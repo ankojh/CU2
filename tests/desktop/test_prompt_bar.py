@@ -27,27 +27,46 @@ MAC = REPO_ROOT / "mac" / "DeskAgent"
 HARNESS = REPO_ROOT / "tests" / "fixtures" / "prompt_agent_harness.swift"
 
 FAKE_CLAUDE = r"""
-import json, os, signal, sys, time
+import json, os, signal, sys, threading, time
 
-LOG = os.path.join(os.environ["HOME"], "claude.log")
+HOME = os.environ["HOME"]
+LOG = os.path.join(HOME, "claude.log")
 
+_write_lock = threading.Lock()
+_log_lock = threading.Lock()
+_req_lock = threading.Lock()
+_control_cond = threading.Condition()
+_control_responses = {}
+_req_counter = 0
 _tool_counter = 0
 _message_counter = 0
+_msg_cond = threading.Condition()
+_messages = []
+_turn_lock = threading.Lock()
+_turn = {"gen": 0, "active": False, "interrupted": threading.Event(), "scenario": ""}
+_received = []
+_action_allowed = threading.Event()
 
 
 def log(event, **fields):
-    with open(LOG, "a") as handle:
-        handle.write(json.dumps({"event": event, "pid": os.getpid(), **fields}) + "\n")
+    with _log_lock:
+        with open(LOG, "a") as handle:
+            handle.write(json.dumps({"event": event, "pid": os.getpid(), **fields}) + "\n")
 
 
 def emit(value):
-    sys.stdout.write(json.dumps(value) + "\n")
-    sys.stdout.flush()
+    with _write_lock:
+        sys.stdout.write(json.dumps(value) + "\n")
+        sys.stdout.flush()
+
+
+def write_raw(text):
+    with _write_lock:
+        sys.stdout.write(text)
+        sys.stdout.flush()
 
 
 def say(*blocks, message_id=None):
-    # Real stream-json shape: one assistant event per content block, all
-    # sharing one message.id.
     global _message_counter
     _message_counter += 1
     mid = message_id if message_id is not None else f"msg-{_message_counter}"
@@ -58,8 +77,12 @@ def say(*blocks, message_id=None):
 def tool(short, **args):
     global _tool_counter
     _tool_counter += 1
-    return {"type": "tool_use", "id": f"tool-{_tool_counter}",
-            "name": "mcp__cua__" + short, "input": args}
+    return {
+        "type": "tool_use",
+        "id": f"tool-{_tool_counter}",
+        "name": "mcp__cua__" + short,
+        "input": args,
+    }
 
 
 def tool_result(use_id, content=None, is_error=False):
@@ -73,135 +96,828 @@ def results(*blocks):
     emit({"type": "user", "message": {"role": "user", "content": list(blocks)}})
 
 
-def result(text, subtype="success", is_error=False):
+def add_message(msg):
+    with _msg_cond:
+        _messages.append(msg)
+        _msg_cond.notify_all()
+
+
+def take_message(timeout=None):
+    with _msg_cond:
+        if not _messages:
+            if timeout is None:
+                while not _messages:
+                    _msg_cond.wait()
+            else:
+                deadline = time.time() + timeout
+                while not _messages:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        return None
+                    _msg_cond.wait(remaining)
+        return _messages.pop(0)
+
+
+def take_pending():
+    with _msg_cond:
+        out = list(_messages)
+        _messages.clear()
+        return out
+
+
+def push_front(items):
+    if not items:
+        return
+    with _msg_cond:
+        _messages[:0] = items
+        _msg_cond.notify_all()
+
+
+def strip_owner_prefix(content):
+    if content.startswith("[The owner stopped"):
+        return content.split("]\n\n", 1)[1]
+    return content
+
+
+def wait_received(count, timeout=2.0):
+    deadline = time.time() + timeout
+    with _msg_cond:
+        while len(_received) < count and time.time() < deadline:
+            _msg_cond.wait(max(0.001, deadline - time.time()))
+        return list(_received)
+
+
+def wait_control(rid, timeout):
+    deadline = time.time() + timeout
+    with _control_cond:
+        while _control_responses.get(rid) is None:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                _control_responses.pop(rid, None)
+                return None
+            _control_cond.wait(remaining)
+        return _control_responses.pop(rid)
+
+
+def control_request(subtype, fields=None, timeout=10):
+    global _req_counter
+    with _req_lock:
+        _req_counter += 1
+        rid = f"fake-{_req_counter}"
+    with _control_cond:
+        _control_responses[rid] = None
+    request = dict(fields or {})
+    request["subtype"] = subtype
+    emit({"type": "control_request", "request_id": rid, "request": request})
+    return rid, wait_control(rid, timeout)
+
+
+def respond(rid, response=None, subtype="success", error=None):
+    body = {"type": "control_response",
+            "response": {"subtype": subtype, "request_id": rid}}
+    if subtype == "success":
+        body["response"]["response"] = response or {}
+    else:
+        body["response"]["error"] = error or "error"
+    emit(body)
+
+
+def is_interrupted(gen):
+    with _turn_lock:
+        return _turn["gen"] != gen or _turn["interrupted"].is_set() or not _turn["active"]
+
+
+def finish_turn(gen, text, subtype="success", is_error=False):
+    with _turn_lock:
+        if _turn["gen"] != gen or not _turn["active"]:
+            return False
+        _turn["active"] = False
+    log("turn_result", text=text, subtype=subtype, is_error=is_error, at=time.time())
     emit({"type": "result", "subtype": subtype, "is_error": is_error, "result": text})
+    return True
 
 
-def late(*_):
-    say(tool("scroll"), message_id="late")
-    result("late answer")
-    log("late")
-    os._exit(0)
+def echo_message(msg, why="delivery"):
+    log("echo", content=msg["content"], uuid=msg["uuid"], why=why, at=time.time())
+    emit({"type": "user", "uuid": msg["uuid"], "isReplay": True,
+          "message": {"role": "user", "content": msg["content"]}})
+
+
+def run_hook(t):
+    full_name = t["name"]
+    short = full_name.replace("mcp__cua__", "")
+    log("hook_request", tool=short, tool_use_id=t["id"], input=t["input"], at=time.time())
+    rid, resp = control_request("hook_callback", fields={
+        "callback_id": "pre",
+        "tool_use_id": t["id"],
+        "input": {"tool_name": full_name, "tool_input": t["input"], "tool_use_id": t["id"]},
+    }, timeout=10)
+    output = {}
+    if resp is not None and resp.get("subtype") == "success":
+        output = (resp.get("response") or {}).get("hookSpecificOutput") or {}
+    decision = output.get("permissionDecision") if output else None
+    allowed = decision == "allow"
+    updated = output.get("updatedInput") if allowed else None
+    reason = output.get("permissionDecisionReason")
+    effective = updated if isinstance(updated, dict) else t["input"]
+    if not allowed and not reason:
+        reason = "hook timed out"
+    log("hook_reply", tool=short, decision=decision, allowed=allowed,
+        updatedInput=updated, effective=effective, reason=reason,
+        tool_use_id=t["id"], at=time.time())
+    return {"allowed": allowed, "effective": effective, "reason": reason,
+            "decision": decision, "updatedInput": updated}
+
+
+def hook_handle(t, short, args, reply):
+    return {"tool": t, "short": short, "args": args, "reply": reply,
+            "allowed": reply["allowed"], "effective": reply["effective"], "id": t["id"]}
+
+
+def start_tool(short, args, *, message_id=None, announce=True):
+    t = tool(short, **args)
+    if announce:
+        say(t, message_id=message_id)
+    reply = run_hook(t)
+    return hook_handle(t, short, args, reply)
+
+
+def start_tool_stream(short, args, *, message_id=None, delay=0.0):
+    t = tool(short, **args)
+    payload = json.dumps(args)
+    emit({"type": "stream_event", "event": {
+        "type": "content_block_start", "index": 0,
+        "content_block": {"type": "tool_use", "id": t["id"],
+                          "name": t["name"], "input": {}}}})
+    step = max(1, len(payload) // 3)
+    for index in range(0, len(payload), step):
+        emit({"type": "stream_event", "event": {
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta",
+                      "partial_json": payload[index:index + step]}}})
+    if delay:
+        time.sleep(delay)
+    say(t, message_id=message_id)
+    reply = run_hook(t)
+    return hook_handle(t, short, args, reply)
+
+
+def finish_tool(handle, content=None, is_error=False):
+    if handle["allowed"]:
+        log("tool_run", tool=handle["short"], arguments=handle["effective"],
+            tool_use_id=handle["id"], at=time.time())
+    else:
+        reason = handle["reply"]["reason"] or "denied"
+        log("tool_denied", tool=handle["short"], reason=reason,
+            tool_use_id=handle["id"], at=time.time())
+        if not is_error:
+            content = reason
+        is_error = True
+    results(tool_result(handle["id"], content=content, is_error=is_error))
+
+
+def use_tool(short, content=None, is_error=False, **args):
+    handle = start_tool(short, args)
+    if not handle["allowed"]:
+        finish_tool(handle)
+    else:
+        finish_tool(handle, content=content, is_error=is_error)
+    return handle
+
+
+def handle_control_request(obj):
+    rid = obj.get("request_id")
+    request = obj.get("request") or {}
+    subtype = request.get("subtype")
+    if subtype == "initialize":
+        log("initialize", request=request, request_id=rid, at=time.time())
+        if os.path.exists(os.path.join(HOME, "fail_init")):
+            respond(rid, subtype="error", error="refused")
+            log("initialize_failed", at=time.time())
+            return
+        if os.path.exists(os.path.join(HOME, "timeout_init")):
+            log("initialize_ignored", at=time.time())
+            return
+        slow_path = os.path.join(HOME, "slow_init")
+        if os.path.exists(slow_path):
+            try:
+                with open(slow_path) as handle:
+                    delay = float(handle.read().strip() or "0.3")
+            except Exception:
+                delay = 0.3
+
+            def finish_initialize():
+                time.sleep(delay)
+                log("initialized", at=time.time())
+                respond(rid)
+
+            threading.Thread(target=finish_initialize, daemon=True).start()
+            return
+        respond(rid)
+        log("initialized", at=time.time())
+    elif subtype == "interrupt":
+        log("interrupt", request_id=rid, at=time.time())
+        with _turn_lock:
+            scenario = _turn["scenario"]
+            active = _turn["active"]
+        if scenario in ("ignoreinterrupt", "deaf"):
+            log("interrupt_ignored", request_id=rid, at=time.time())
+            return
+        if scenario == "staleresult":
+            log("interrupt_ack", request_id=rid, at=time.time())
+            respond(rid)
+            return
+        if scenario in ("stillqueuedold", "stillqueuednew"):
+            def ack_still_queued():
+                msgs = wait_received(2, timeout=2.0)
+                if not msgs:
+                    target = "unknown"
+                elif scenario == "stillqueuedold":
+                    target = msgs[0]["uuid"]
+                else:
+                    target = msgs[-1]["uuid"]
+                log("interrupt_still_queued", request_id=rid, uuid=target, at=time.time())
+                respond(rid, {"still_queued": [target]})
+
+            threading.Thread(target=ack_still_queued, daemon=True).start()
+            return
+        if scenario == "allowedloss":
+            def ack_still_queued_after_action():
+                msgs = wait_received(2, timeout=2.0)
+                _action_allowed.wait(timeout=2.0)
+                target = msgs[0]["uuid"] if msgs else "unknown"
+                log("interrupt_still_queued", request_id=rid, uuid=target, at=time.time())
+                respond(rid, {"still_queued": [target]})
+
+            threading.Thread(target=ack_still_queued_after_action, daemon=True).start()
+            return
+        with _turn_lock:
+            if active:
+                _turn["active"] = False
+                _turn["interrupted"].set()
+        respond(rid)
+        if active:
+            log("turn_result", text="", subtype="error_during_execution",
+                is_error=True, interrupt=True, at=time.time())
+            emit({"type": "result", "subtype": "error_during_execution",
+                  "is_error": True, "result": ""})
+    elif subtype == "set_model":
+        model = request.get("model")
+        log("set_model", model=model, request_id=rid, at=time.time())
+
+        def finish_set_model():
+            if os.path.exists(os.path.join(HOME, "refuse_model")):
+                respond(rid, subtype="error", error="refused")
+                log("set_model_refused", model=model, at=time.time())
+            else:
+                respond(rid, {"model": model})
+                log("set_model_ok", model=model, at=time.time())
+
+        slow_path = os.path.join(HOME, "slow_model")
+        delay = 0.0
+        if os.path.exists(slow_path):
+            try:
+                with open(slow_path) as handle:
+                    delay = float(handle.read().strip() or "0.2")
+            except Exception:
+                delay = 0.2
+        if delay > 0:
+            def delayed_set_model():
+                time.sleep(delay)
+                finish_set_model()
+
+            threading.Thread(target=delayed_set_model, daemon=True).start()
+        else:
+            finish_set_model()
+
+
+def stdin_reader():
+    for line in sys.stdin:
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        kind = obj.get("type")
+        if kind == "control_response":
+            resp = obj.get("response") or {}
+            rid = resp.get("request_id")
+            with _control_cond:
+                _control_responses[rid] = resp
+                _control_cond.notify_all()
+        elif kind == "control_request":
+            handle_control_request(obj)
+        elif kind == "user":
+            message = obj.get("message") or {}
+            msg = {"uuid": obj.get("uuid"), "content": message.get("content", "")}
+            log("prompt", content=msg["content"], uuid=msg["uuid"], at=time.time())
+            with _msg_cond:
+                _received.append(msg)
+                _msg_cond.notify_all()
+            tokens = strip_owner_prefix(msg["content"]).split()
+            scenario = tokens[0] if tokens else ""
+            if scenario == "silent":
+                continue
+            delay = 0.0
+            if scenario == "delayedlifecycle" and len(tokens) > 1:
+                try:
+                    delay = float(tokens[1])
+                except ValueError:
+                    delay = 0.0
+
+            def deliver():
+                if delay > 0:
+                    time.sleep(delay)
+                log("lifecycle", uuid=msg["uuid"], state="queued", at=time.time())
+                emit({"type": "command_lifecycle", "command_uuid": msg["uuid"],
+                      "state": "queued"})
+                add_message(msg)
+
+            if delay > 0:
+                threading.Thread(target=deliver, daemon=True).start()
+            else:
+                deliver()
+
+
+def scenario_ok(gen):
+    write_raw("not json\n")
+    first_tool = tool("launch_app", name="Notes")
+    first = json.dumps({"type": "assistant",
+                        "message": {"id": "ok-msg-1", "content": [first_tool]}})
+    write_raw(first[:20])
+    time.sleep(0.05)
+    write_raw(first[20:] + "\n")
+    h1 = hook_handle(first_tool, "launch_app", {"name": "Notes"}, run_hook(first_tool))
+    second_tool = tool("run_steps", steps=[{"tool": "click", "args": {"name": "New Note"}}])
+    say(second_tool, message_id="ok-msg-2")
+    h2 = hook_handle(second_tool, "run_steps", second_tool["input"], run_hook(second_tool))
+    say({"type": "text", "text": "Working on it."}, message_id="ok-msg-3")
+    finish_tool(h2, "clicked")
+    finish_tool(h1, "opened")
+    finish_turn(gen, "Made the note.")
+
+
+def scenario_wait(gen, message_id):
+    t = tool("launch_app", name="Notes")
+    say(t, message_id=message_id)
+    run_hook(t)
+    while not is_interrupted(gen):
+        time.sleep(0.02)
+
+
+def scenario_wait_readonly(gen, message_id):
+    t = tool("list_windows")
+    say(t, message_id=message_id)
+    run_hook(t)
+    while not is_interrupted(gen):
+        time.sleep(0.02)
+
+
+def scenario_holdtool(gen, tokens):
+    short = tokens[1] if len(tokens) > 1 else "click"
+    if short == "click":
+        args = {"app": "Notes", "name": "Save"}
+    elif short == "type_text":
+        args = {"app": "Notes", "text": "hello"}
+    elif short == "list_windows":
+        args = {}
+    else:
+        args = {"app": "Notes"}
+    t = tool(short, **args)
+    say(t, message_id="hold-1")
+    run_hook(t)
+    while not is_interrupted(gen):
+        time.sleep(0.02)
+
+
+def scenario_noecho(gen):
+    while True:
+        time.sleep(0.05)
+
+
+def scenario_leak(gen):
+    go = os.path.join(HOME, "leak_go")
+    done = os.path.join(HOME, "leak_done")
+    finish = os.path.join(HOME, "leak_finish")
+    deadline = time.time() + 2.0
+    while not os.path.exists(go) and time.time() < deadline:
+        time.sleep(0.001)
+    emit({"type": "stream_event", "event": {
+        "type": "content_block_start", "index": 0,
+        "content_block": {"type": "tool_use", "id": "tool-late-stream",
+                          "name": "mcp__cua__click", "input": {}}}})
+    emit({"type": "assistant", "message": {
+        "id": "leak-msg", "content": [{"type": "text", "text": "Late text"}]}})
+    emit({"type": "assistant", "message": {
+        "id": "leak-msg", "content": [{"type": "tool_use", "id": "tool-leak",
+                                       "name": "mcp__cua__click",
+                                       "input": {"app": "Notes", "name": "Leak"}}]}})
+    results(tool_result("tool-old", content="ok", is_error=False))
+    first_uuid = None
+    with _msg_cond:
+        if _received:
+            first_uuid = _received[0]["uuid"]
+    echo = {"type": "user", "uuid": first_uuid, "isReplay": True,
+            "message": {"role": "user", "content": "leak first"}}
+    emit(echo)
+    t = {"type": "tool_use", "id": "tool-late-hook", "name": "mcp__cua__click",
+         "input": {"app": "Notes", "name": "Leak"}}
+    reply = run_hook(t)
+    finish_tool(hook_handle(t, "click", t["input"], reply))
+    with open(done, "w") as handle:
+        handle.write(str(time.time()))
+    deadline = time.time() + 2.0
+    while not os.path.exists(finish) and time.time() < deadline:
+        time.sleep(0.001)
+
+
+def scenario_staleresult(gen):
+    marker = os.path.join(HOME, "stale_go")
+    deadline = time.time() + 2.0
+    while not os.path.exists(marker) and time.time() < deadline:
+        time.sleep(0.001)
+    finish_turn(gen, "Old finished normally.")
+    with open(os.path.join(HOME, "stale_result_sent"), "w") as handle:
+        handle.write(str(time.time()))
+    finish = os.path.join(HOME, "stale_finish")
+    deadline = time.time() + 2.0
+    while not os.path.exists(finish) and time.time() < deadline:
+        time.sleep(0.001)
+
+
+def scenario_stillqueuedold(gen):
+    while True:
+        time.sleep(0.05)
+
+
+def scenario_stillqueuednew(gen):
+    msg = take_message(timeout=2.0)
+    if msg is None:
+        return
+    echo_message(msg, why="new-turn")
+    finish_turn(gen, "Made the note.")
+
+
+def scenario_allowedloss(gen, tokens):
+    msg = take_message(timeout=2.0)
+    if msg is None:
+        return
+    echo_message(msg, why="new-turn")
+    short = tokens[1] if len(tokens) > 1 else "click"
+    h = use_tool(short, content="clicked", app="Notes", name="Save")
+    if not h["allowed"]:
+        finish_turn(gen, "Denied.")
+        return
+    _action_allowed.set()
+    deadline = time.time() + 1.0
+    while time.time() < deadline:
+        time.sleep(0.02)
+    finish_turn(gen, "Too late.")
+
+
+def scenario_delayedlifecycle(gen):
+    finish_turn(gen, "Delayed lifecycle done.")
+
+
+def scenario_delayedresult(gen, tokens):
+    kind = tokens[1] if len(tokens) > 1 else "ok"
+    marker = os.path.join(HOME, "result_go")
+    deadline = time.time() + 3.0
+    while not os.path.exists(marker) and time.time() < deadline:
+        time.sleep(0.001)
+    if kind == "error":
+        finish_turn(gen, "The provider is overloaded.", is_error=True)
+    else:
+        finish_turn(gen, "Delayed done.")
+
+
+def scenario_errduring(gen):
+    finish_turn(gen, "", subtype="error_during_execution", is_error=True)
+
+
+def scenario_die(gen):
+    use_tool("launch_app", content="opened", name="Notes")
+    log("dying", at=time.time())
+    os._exit(1)
+
+
+def scenario_timed(gen):
+    a = tool("launch_app", name="Notes")
+    say(a, message_id="timed-1")
+    ha = hook_handle(a, "launch_app", a["input"], run_hook(a))
+    time.sleep(0.12)
+    finish_tool(ha, "ok")
+    b = tool("run_steps", steps=[{"tool": "click", "args": {"name": "New Note"}}])
+    say(b, message_id="timed-2")
+    hb = hook_handle(b, "run_steps", b["input"], run_hook(b))
+    time.sleep(0.08)
+    finish_tool(hb, "ok")
+    finish_turn(gen, "Timed done.")
+
+
+def scenario_overlap(gen):
+    a = tool("launch_app", name="Notes")
+    say(a, message_id="ov-1")
+    ha = hook_handle(a, "launch_app", a["input"], run_hook(a))
+    time.sleep(0.30)
+    b = tool("type_text", app="Notes", text="hello")
+    say(b, message_id="ov-2")
+    hb = hook_handle(b, "type_text", b["input"], run_hook(b))
+    time.sleep(0.10)
+    finish_tool(hb, "typed")
+    time.sleep(0.20)
+    finish_tool(ha, "opened")
+    finish_turn(gen, "Overlap done.")
+
+
+def scenario_roundtrips(gen):
+    a = tool("launch_app", name="Notes")
+    b = tool("type_text", app="Notes", text="hello")
+    say(a, message_id="rt-a")
+    say({"type": "text", "text": "thinking"}, message_id="rt-a")
+    say(b, message_id="rt-b")
+    say({"type": "text", "text": "done"}, message_id="rt-b")
+    ha = hook_handle(a, "launch_app", a["input"], run_hook(a))
+    hb = hook_handle(b, "type_text", b["input"], run_hook(b))
+    finish_tool(hb, "typed")
+    finish_tool(ha, "opened")
+    finish_turn(gen, "Round trips done.")
+
+
+def scenario_noid(gen):
+    a = tool("launch_app", name="Notes")
+    emit({"type": "assistant", "message": {"content": [a]}})
+    emit({"type": "assistant",
+          "message": {"content": [{"type": "text", "text": "middle"}]}})
+    b = tool("type_text", app="Notes", text="hello")
+    emit({"type": "assistant", "message": {"content": [b]}})
+    ha = hook_handle(a, "launch_app", a["input"], run_hook(a))
+    hb = hook_handle(b, "type_text", b["input"], run_hook(b))
+    finish_tool(ha, "opened")
+    finish_tool(hb, "typed")
+    finish_turn(gen, "No ids done.")
+
+
+def scenario_toolerror(gen):
+    a = tool("click", app="Notes", name="Save")
+    say(a, message_id="err-1")
+    ha = hook_handle(a, "click", a["input"], run_hook(a))
+    finish_tool(ha, content=[{"type": "text", "text": "permission denied"}], is_error=True)
+    finish_turn(gen, "Tool error done.")
+
+
+def scenario_secret(gen, tokens):
+    token = tokens[1]
+    use_tool("launch_app", content=f"denied {token}", is_error=True, name="Notes",
+             urls=[f"https://example.com/callback?token={token}&next=1"])
+    use_tool("type_text", content=f"ok {token}", app="Notes", text=f"typed {token}")
+    use_tool("click", content="ok", app=f"Notes \u2013 {token}", name=f"Button {token}",
+             title=f"Window {token}")
+    finish_turn(gen, f"Finished {token}")
+
+
+def scenario_logs(gen):
+    use_tool("launch_app", content="opened", name="Notes",
+             urls=["https://example.com/open?token=ACTIONQUERY456"])
+    use_tool("type_text", content="typed", app="Notes", text="plain typed words")
+    finish_turn(gen, "Result at https://example.com/done?token=RESULTQUERY789")
+
+
+def scenario_apps(gen):
+    use_tool("launch_app", content="ok", name="Notes")
+    use_tool("launch_app", content="ok", bundle_id="com.apple.Notes")
+    use_tool("click", content="ok", app="Notes", name="Save",
+             title="WINDOWTITLE_SECRET", window_title="WINDOWTITLE_SECRET")
+    use_tool("click", content="ok", app="Notes \u2013 SECRETAPPNAME", title="WINDOWTITLE_SECRET")
+    finish_turn(gen, "Apps done.")
+
+
+def scenario_partial(gen):
+    h1 = start_tool_stream("click", {"app": "Notes", "name": "Save"},
+                           message_id="partial-1", delay=0.02)
+    finish_tool(h1, "clicked")
+    h2 = start_tool_stream("run_steps", {"steps": [
+        {"tool": "click", "args": {"name": "Next"}},
+        {"tool": "click", "args": {"name": "Finish"}},
+    ]}, message_id="partial-2")
+    finish_tool(h2, "ran")
+    finish_turn(gen, "Partial done.")
+
+
+def scenario_mid(gen):
+    h = use_tool("launch_app", content="opened", name="Notes")
+    if not h["allowed"]:
+        finish_turn(gen, "Denied.")
+        return
+    msg = take_message(timeout=2.0)
+    if msg is None:
+        finish_turn(gen, "No redirect.")
+        return
+    echo_message(msg, why="mid-turn")
+    use_tool("type_text", content="typed", app="Notes", text="redirected")
+    finish_turn(gen, "Done after redirect.")
+
+
+def scenario_race(gen, tokens):
+    mode = tokens[1] if len(tokens) > 1 else "absorb"
+    use_tool("launch_app", content="opened", name="Notes")
+    with open(os.path.join(HOME, "window"), "w") as handle:
+        handle.write(f"{time.time()}\n")
+    log("window", at=time.time())
+    deadline = time.time() + 0.04
+    queued = []
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        msg = take_message(timeout=remaining)
+        if msg is not None:
+            queued.append(msg)
+    queued.extend(take_pending())
+    if mode == "absorb" and queued:
+        for msg in queued:
+            echo_message(msg, why="absorbed")
+        finish_turn(gen, "Race first turn.")
+        return
+    finish_turn(gen, "Race first turn.")
+    if queued:
+        time.sleep(0.04)
+        push_front(queued)
+
+
+def scenario_slowaction(gen, tokens):
+    duration = float(tokens[1]) if len(tokens) > 1 else 0.5
+    t = tool("launch_app", name="Notes")
+    say(t, message_id="slow-1")
+    handle = hook_handle(t, "launch_app", t["input"], run_hook(t))
+    if not handle["allowed"]:
+        finish_tool(handle)
+        finish_turn(gen, "Denied.")
+        return
+    deadline = time.time() + duration
+    while time.time() < deadline:
+        time.sleep(0.01)
+    finish_tool(handle, "opened")
+    with _msg_cond:
+        queued = list(_messages)
+        _messages.clear()
+    finish_turn(gen, "Slow first done.")
+    for m in queued:
+        add_message(m)
+
+
+def scenario_after(gen, tokens):
+    finish_turn(gen, "Race second turn.")
+
+
+def scenario_latehook(gen):
+    use_tool("launch_app", content="opened", name="Notes")
+    marker = os.path.join(HOME, "late_go")
+    deadline = time.time() + 2.0
+    while not os.path.exists(marker) and time.time() < deadline:
+        time.sleep(0.001)
+    t = tool("click", app="Notes", name="Save")
+    say(t, message_id="late-2")
+    reply = run_hook(t)
+    handle = hook_handle(t, "click", t["input"], reply)
+    finish_tool(handle)
+
+
+def scenario_silent(gen):
+    finish_turn(gen, "First done.")
+    while True:
+        msg = take_message()
+        log("ignored_message", content=msg["content"], uuid=msg["uuid"], at=time.time())
+
+
+def scenario_click(gen):
+    h = use_tool("click", content="clicked", app="Notes", name="Save")
+    if is_interrupted(gen):
+        return
+    finish_turn(gen, "Clicked." if h["allowed"] else "Denied.")
+
+
+def scenario_mystery(gen):
+    h = use_tool("mystery", content="ok", app="Notes")
+    if is_interrupted(gen):
+        return
+    finish_turn(gen, "Mystery done." if h["allowed"] else "Mystery denied.")
+
+
+def run_scenario(scenario, tokens, msg, gen):
+    if scenario == "ok":
+        scenario_ok(gen)
+    elif scenario == "hang":
+        scenario_wait(gen, "hang-1")
+    elif scenario in ("ignoreinterrupt", "deaf"):
+        if scenario == "deaf":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        scenario_wait_readonly(gen, {"ignoreinterrupt": "ign-1", "deaf": "deaf-1"}[scenario])
+    elif scenario == "holdtool":
+        scenario_holdtool(gen, tokens)
+    elif scenario == "noecho":
+        scenario_noecho(gen)
+    elif scenario == "leak":
+        scenario_leak(gen)
+    elif scenario == "staleresult":
+        scenario_staleresult(gen)
+    elif scenario == "stillqueuedold":
+        scenario_stillqueuedold(gen)
+    elif scenario == "stillqueuednew":
+        scenario_stillqueuednew(gen)
+    elif scenario == "allowedloss":
+        scenario_allowedloss(gen, tokens)
+    elif scenario == "delayedlifecycle":
+        scenario_delayedlifecycle(gen)
+    elif scenario == "delayedresult":
+        scenario_delayedresult(gen, tokens)
+    elif scenario == "errduring":
+        scenario_errduring(gen)
+    elif scenario == "error":
+        finish_turn(gen, "The provider is overloaded.", is_error=True)
+    elif scenario == "signin":
+        finish_turn(gen, "Not logged in \u00b7 Please run /login", is_error=True)
+    elif scenario == "usage":
+        finish_turn(gen, "You've hit your usage limit \u00b7 resets 5pm", is_error=True)
+    elif scenario == "turns":
+        finish_turn(gen, "", subtype="error_max_turns", is_error=False)
+    elif scenario == "die":
+        scenario_die(gen)
+    elif scenario == "timed":
+        scenario_timed(gen)
+    elif scenario == "overlap":
+        scenario_overlap(gen)
+    elif scenario == "roundtrips":
+        scenario_roundtrips(gen)
+    elif scenario == "noid":
+        scenario_noid(gen)
+    elif scenario == "toolerror":
+        scenario_toolerror(gen)
+    elif scenario == "secret":
+        scenario_secret(gen, tokens)
+    elif scenario == "logs":
+        scenario_logs(gen)
+    elif scenario == "apps":
+        scenario_apps(gen)
+    elif scenario == "partial":
+        scenario_partial(gen)
+    elif scenario == "mid":
+        scenario_mid(gen)
+    elif scenario == "slowaction":
+        scenario_slowaction(gen, tokens)
+    elif scenario == "race":
+        scenario_race(gen, tokens)
+    elif scenario == "after":
+        scenario_after(gen, tokens)
+    elif scenario == "latehook":
+        scenario_latehook(gen)
+    elif scenario == "silent":
+        scenario_silent(gen)
+    elif scenario == "click":
+        scenario_click(gen)
+    elif scenario == "mystery":
+        scenario_mystery(gen)
+    else:
+        finish_turn(gen, "Unknown scenario.")
+
+
+def start_turn(msg):
+    raw = msg["content"]
+    content = strip_owner_prefix(raw)
+    tokens = content.split()
+    scenario = tokens[0] if tokens else ""
+    with _turn_lock:
+        _turn["gen"] += 1
+        gen = _turn["gen"]
+        _turn["active"] = True
+        _turn["interrupted"] = threading.Event()
+        _turn["scenario"] = scenario
+    log("turn_start", scenario=scenario, at=time.time())
+    if scenario == "exit":
+        log("exiting", at=time.time())
+        os._exit(1)
+    if scenario == "after" and len(tokens) > 2 and tokens[1] == "delayed":
+        try:
+            time.sleep(float(tokens[2]))
+        except ValueError:
+            pass
+    skip_echo = scenario in (
+        "silent", "noecho", "stillqueuedold", "stillqueuednew", "allowedloss"
+    )
+    if not skip_echo:
+        echo_message(msg, why="start")
+    try:
+        run_scenario(scenario, tokens, msg, gen)
+    except SystemExit:
+        raise
+    except BaseException as error:
+        log("scenario_error", error=repr(error), at=time.time())
+        finish_turn(gen, f"Scenario error: {error}", is_error=True)
 
 
 log("start", at=time.time(), argv=sys.argv[1:], env=dict(os.environ), cwd=os.getcwd())
-for line in sys.stdin:
-    content = json.loads(line)["message"]["content"]
-    log("prompt", content=content)
-    if content.startswith("[The owner stopped"):
-        content = content.split("]\n\n", 1)[1]
-    scenario = content.split()[0]
-    if scenario == "ok":
-        sys.stdout.write("not json\n")
-        first_tool = tool("launch_app", name="Notes")
-        first = json.dumps({"type": "assistant", "message": {
-            "id": "ok-msg-1", "content": [first_tool]}})
-        sys.stdout.write(first[:20])
-        sys.stdout.flush()
-        time.sleep(0.05)
-        sys.stdout.write(first[20:] + "\n")
-        second_tool = tool("run_steps", steps=[{"tool": "click", "args": {"name": "New Note"}}])
-        say(second_tool, message_id="ok-msg-2")
-        say({"type": "text", "text": "Working on it."}, message_id="ok-msg-3")
-        results(tool_result(second_tool["id"], "clicked"),
-                tool_result(first_tool["id"], "opened"))
-        result("Made the note.")
-    elif scenario in ("hang", "deaf"):
-        signal.signal(signal.SIGTERM, late if scenario == "hang" else signal.SIG_IGN)
-        say(tool("launch_app", name="Notes"), message_id="hang-1")
-        while True:
-            time.sleep(1)
-    elif scenario == "error":
-        result("The provider is overloaded.", is_error=True)
-    elif scenario == "signin":
-        result("Not logged in · Please run /login", is_error=True)
-    elif scenario == "usage":
-        result("You've hit your usage limit · resets 5pm", is_error=True)
-    elif scenario == "turns":
-        emit({"type": "result", "subtype": "error_max_turns", "is_error": False})
-    elif scenario == "exit":
-        sys.exit(1)
-    elif scenario == "timed":
-        a = tool("launch_app", name="Notes")
-        say(a, message_id="timed-1")
-        time.sleep(0.12)
-        results(tool_result(a["id"], "ok"))
-        b = tool("run_steps", steps=[{"tool": "click", "args": {"name": "New Note"}}])
-        say(b, message_id="timed-2")
-        time.sleep(0.08)
-        results(tool_result(b["id"], "ok"))
-        result("Timed done.")
-    elif scenario == "overlap":
-        a = tool("launch_app", name="Notes")
-        say(a, message_id="ov-1")
-        time.sleep(0.30)
-        b = tool("type_text", app="Notes", text="hello")
-        say(b, message_id="ov-2")
-        time.sleep(0.10)
-        results(tool_result(b["id"], "typed"))  # out of order: B ends before A
-        time.sleep(0.20)
-        results(tool_result(a["id"], "opened"))
-        result("Overlap done.")
-    elif scenario == "roundtrips":
-        a = tool("launch_app", name="Notes")
-        b = tool("type_text", app="Notes", text="hello")
-        say(a, message_id="rt-a")
-        say({"type": "text", "text": "thinking"}, message_id="rt-a")
-        say(b, message_id="rt-b")
-        say({"type": "text", "text": "done"}, message_id="rt-b")
-        results(tool_result(b["id"], "typed"), tool_result(a["id"], "opened"))
-        result("Round trips done.")
-    elif scenario == "noid":
-        a = tool("launch_app", name="Notes")
-        emit({"type": "assistant", "message": {"content": [a]}})
-        emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "middle"}]}})
-        b = tool("type_text", app="Notes", text="hello")
-        emit({"type": "assistant", "message": {"content": [b]}})
-        results(tool_result(a["id"], "opened"), tool_result(b["id"], "typed"))
-        result("No ids done.")
-    elif scenario == "toolerror":
-        a = tool("click", app="Notes", name="Save")
-        say(a, message_id="err-1")
-        results(tool_result(a["id"], content=[{"type": "text", "text": "permission denied"}],
-                            is_error=True))
-        result("Tool error done.")
-    elif scenario == "secret":
-        token = content.split()[1]
-        a = tool("launch_app", name="Notes",
-                 urls=[f"https://example.com/callback?token={token}&next=1"])
-        say(a, message_id="sec-1")
-        results(tool_result(a["id"], content=f"denied {token}", is_error=True))
-        b = tool("type_text", app="Notes", text=f"typed {token}")
-        say(b, message_id="sec-2")
-        results(tool_result(b["id"], content=f"ok {token}", is_error=False))
-        c = tool("click", app=f"Notes \u2013 {token}", name=f"Button {token}", title=f"Window {token}")
-        say(c, message_id="sec-3")
-        results(tool_result(c["id"], content="ok", is_error=False))
-        result(f"Finished {token}")
-    elif scenario == "logs":
-        a = tool("launch_app", name="Notes",
-                 urls=["https://example.com/open?token=ACTIONQUERY456"])
-        say(a, message_id="logs-1")
-        results(tool_result(a["id"], "opened"))
-        b = tool("type_text", app="Notes", text="plain typed words")
-        say(b, message_id="logs-2")
-        results(tool_result(b["id"], "typed"))
-        result("Result at https://example.com/done?token=RESULTQUERY789")
-    elif scenario == "apps":
-        a = tool("launch_app", name="Notes")
-        say(a, message_id="apps-1")
-        results(tool_result(a["id"], "ok"))
-        b = tool("launch_app", bundle_id="com.apple.Notes")
-        say(b, message_id="apps-2")
-        results(tool_result(b["id"], "ok"))
-        c = tool("click", app="Notes", name="Save", title="WINDOWTITLE_SECRET",
-                 window_title="WINDOWTITLE_SECRET")
-        say(c, message_id="apps-3")
-        results(tool_result(c["id"], "ok"))
-        d = tool("click", app="Notes \u2013 SECRETAPPNAME", title="WINDOWTITLE_SECRET")
-        say(d, message_id="apps-4")
-        results(tool_result(d["id"], "ok"))
-        result("Apps done.")
+threading.Thread(target=stdin_reader, daemon=True).start()
+while True:
+    start_turn(take_message())
 """
 
 FAKE_DRIVER = r"""
@@ -209,15 +925,65 @@ import json, os, sys, time
 
 home = os.environ["CFFIXED_USER_HOME"]
 args = sys.argv[1:]
-with open(os.path.join(home, "driver.log"), "a") as handle:
-    handle.write(json.dumps(args) + "\n")
-if args == ["stop"] and os.path.exists(os.path.join(home, "slow_stop")):
-    time.sleep(1)
+ready_path = os.path.join(home, "driver_ready_at")
+
+
+def read_float(name, default):
+    path = os.path.join(home, name)
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path) as handle:
+            return float(handle.read().strip() or str(default))
+    except Exception:
+        return default
+
+
+def record(entry):
     with open(os.path.join(home, "driver.log"), "a") as handle:
-        handle.write(json.dumps(["stop finished", time.time()]) + "\n")
+        handle.write(json.dumps(entry) + "\n")
+
+
 if args[:2] == ["permissions", "status"]:
+    record(args)
     granted = not os.path.exists(os.path.join(home, "deny"))
     print(json.dumps({"accessibility": granted, "screen_recording": True}))
+    sys.exit(0)
+
+if args == ["stop"]:
+    record(args)
+    try:
+        os.remove(ready_path)
+    except OSError:
+        pass
+    if os.path.exists(os.path.join(home, "slow_stop")):
+        time.sleep(read_float("slow_stop", 1.0))
+        record(["stop finished", time.time()])
+    sys.exit(0)
+
+if args == ["serve"]:
+    record(args)
+    never = os.path.exists(os.path.join(home, "driver_never_ready"))
+    delay = read_float("serve_delay", 0.0)
+    ready_at = time.time() + (1e9 if never else delay)
+    with open(ready_path, "w") as handle:
+        handle.write(repr(ready_at))
+    sys.exit(0)
+
+if args == ["status"]:
+    deadline = time.time() + 2.0
+    while not os.path.exists(ready_path) and time.time() < deadline:
+        time.sleep(0.002)
+    try:
+        with open(ready_path) as handle:
+            ready_at = float(handle.read().strip())
+    except Exception:
+        ready_at = 0.0
+    ready = time.time() >= ready_at
+    record(["status", ready, time.time()])
+    sys.exit(0 if ready else 1)
+
+record(args)
 """
 
 
@@ -227,12 +993,12 @@ def _script(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-def _wait(check: Callable[[], Any], what: str, timeout: float = 10) -> Any:
+def _wait(check: Callable[[], Any], what: str, timeout: float = 10, interval: float = 0.02) -> Any:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if value := check():
             return value
-        time.sleep(0.02)
+        time.sleep(interval)
     raise AssertionError(f"timed out waiting for {what}")
 
 
@@ -267,8 +1033,15 @@ class Agent:
             "CLAUDE_CODE_OAUTH_TOKEN": "canary",
             **extra_env,
         }
+        # A distinct executable name per pytest process gives each parallel run
+        # its own UserDefaults domain instead of sharing ~/Library/Preferences/Harness.plist.
+        exe = root / f"harness-{os.getpid()}"
+        try:
+            os.link(binary, exe)
+        except OSError:
+            shutil.copy2(binary, exe)
         self.process = subprocess.Popen(
-            [str(binary), str(root / "Fake.app")],
+            [str(exe), str(root / "Fake.app")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             env=env,
@@ -303,11 +1076,14 @@ class Agent:
         return self.until(lambda s: s["phase"] != "running", f"{text!r} to finish")
 
     def events(self, kind: str) -> list[dict[str, Any]]:
+        return [event for event in self.all_events() if event["event"] == kind]
+
+    def all_events(self) -> list[dict[str, Any]]:
         path = self.home / "claude.log"
         if not path.exists():
             return []
         lines = path.read_text(encoding="utf-8").splitlines()
-        return [event for event in map(json.loads, lines) if event["event"] == kind]
+        return [json.loads(line) for line in lines]
 
     def driver_calls(self) -> list[list[str]]:
         path = self.home / "driver.log"
@@ -318,6 +1094,8 @@ class Agent:
     def ready(self) -> Agent:
         self.send("prepare")
         _wait(lambda: self.events("start"), "the prewarmed CLI")
+        _wait(lambda: self.events("initialized"), "the CLI handshake")
+        _wait(lambda: self.send("state")["sessionReady"] is True, "the session to be ready")
         return self
 
     def close(self) -> None:
@@ -344,6 +1122,8 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "-parse-as-library",
             "-Onone",
             str(MAC / "PromptAgent.swift"),
+            str(MAC / "ClaudeSession.swift"),
+            str(MAC / "ActionGate.swift"),
             str(MAC / "RunLog.swift"),
             str(HARNESS),
             "-o",
@@ -405,6 +1185,8 @@ def test_launch_arguments_and_environment(agent: Agent) -> None:
         return str(argv[argv.index(flag) + 1])
 
     assert "-p" in argv and "--strict-mcp-config" in argv and "--no-session-persistence" in argv
+    assert "--include-partial-messages" in argv
+    assert "--replay-user-messages" in argv
     assert value("--tools") == "", "built-in tools must be off"
     assert value("--setting-sources") == ""
     assert value("--input-format") == value("--output-format") == "stream-json"
@@ -439,17 +1221,69 @@ def test_launch_arguments_and_environment(agent: Agent) -> None:
 
 
 @pytest.mark.macos
-def test_stop_ends_the_cli_and_driver_and_ignores_late_events(agent: Agent) -> None:
+def test_initialize_registers_the_pretooluse_hook(agent: Agent) -> None:
+    initializations = agent.events("initialize")
+    assert len(initializations) == 1
+    request = initializations[0]["request"]
+    assert request["subtype"] == "initialize"
+    hooks = request["hooks"]["PreToolUse"]
+    assert len(hooks) == 1
+    assert hooks[0]["matcher"] == ".*"
+    assert hooks[0]["hookCallbackIds"] == ["pre"]
+    assert float(hooks[0]["timeout"]) == 10.0
+
+
+@pytest.mark.macos
+def test_prompt_during_pending_initialize_waits_and_reuses_the_process(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    (agent.home / "slow_init").write_text("0.3", encoding="utf-8")
+    agent.send("prepare")
+    _wait(lambda: agent.events("start"), "the prewarmed CLI")
+    _wait(lambda: agent.events("initialize"), "the initialize request")
+    time.sleep(0.03)
+    assert agent.events("initialized") == []
+    assert agent.events("prompt") == []
+    assert agent.send("state")["sessionReady"] is False
+
+    state = agent.send("run", text="ok during init")
+    assert state["phase"] == "running"
+    assert agent.events("prompt") == [], "no prompt is written before initialize succeeds"
+    state = agent.until(lambda s: s["phase"] != "running", "the prompt after the handshake")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    assert state["phases"] == ["running", "done"]
+    assert len(agent.events("start")) == 1, "one CLI process only"
+    assert len(agent.events("initialize")) == 1
+    initialized = agent.events("initialized")
+    assert len(initialized) == 1
+    prompts = agent.events("prompt")
+    assert len(prompts) == 1
+    assert prompts[0]["content"] == "ok during init"
+    assert prompts[0]["at"] >= initialized[0]["at"], "prompt written only after initialize"
+    pid = agent.events("start")[0]["pid"]
+    assert prompts[0]["pid"] == pid
+    assert agent.events("echo")[0]["pid"] == pid
+    assert ["stop"] not in agent.driver_calls()
+
+
+@pytest.mark.macos
+def test_stop_keeps_the_process_and_ignores_the_interrupt_result(agent: Agent) -> None:
     agent.send("run", text="hang on the report")
     agent.until(lambda s: s["steps"] == ["Opening Notes"], "the first step")
     pid = agent.events("prompt")[0]["pid"]
 
     state = agent.send("stop")
     assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
-    _wait(lambda: agent.events("late"), "the CLI to emit after SIGTERM")
-    _wait(lambda: not _alive(pid), "the CLI to exit")
-    _wait(lambda: ["stop"] in agent.driver_calls(), "cua-driver stop")
-    time.sleep(0.2)  # let anything already queued on the main thread land
+    _wait(lambda: agent.events("interrupt"), "the interrupt request")
+    _wait(lambda: ["stop"] in agent.driver_calls(), "the driver stop for an acting tool")
+    _wait(lambda: ["serve"] in agent.driver_calls(), "the driver to be served again")
+    _wait(
+        lambda: any(call[:1] == ["status"] for call in agent.driver_calls()),
+        "the driver status poll",
+    )
+    _wait(lambda: agent.send("state")["driverReady"] is True, "the driver to be ready")
+    assert _alive(pid), "a normal stop keeps the CLI process"
     state = agent.send("state")
     assert state["phase"] == "stopped"
     assert state["message"] == "Stopped."
@@ -463,28 +1297,216 @@ def test_stop_ends_the_cli_and_driver_and_ignores_late_events(agent: Agent) -> N
         "[The owner stopped your previous task part way: hang on the report]\n\nok next"
     )
     assert third == "ok after", "the interruption is mentioned once"
+    assert len(agent.events("start")) == 1
+    assert {p["pid"] for p in agent.events("prompt")} == {pid}
 
 
 @pytest.mark.macos
-def test_prompt_right_after_stop_waits_for_the_driver_to_finish_stopping(agent: Agent) -> None:
-    (agent.home / "slow_stop").touch()
-    agent.send("run", text="hang")
-    agent.until(lambda s: bool(s["steps"]), "the first step")
-    agent.send("stop")
-    assert agent.send("run", text="ok next")["phase"] == "running"
-    assert agent.until(lambda s: s["phase"] != "running", "the queued prompt")["phase"] == "done"
-    finished = next(call[1] for call in agent.driver_calls() if call[0] == "stop finished")
-    assert agent.events("start")[1]["at"] >= float(finished)
-    assert agent.events("prompt")[1]["content"].endswith("ok next")
+def test_stop_denies_a_late_hook_without_running_gates(agent: Agent) -> None:
+    agent.send("run", text="latehook start")
+    _wait(
+        lambda: [e for e in agent.events("tool_run") if e["tool"] == "launch_app"],
+        "the first action",
+    )
+    pid = agent.events("prompt")[0]["pid"]
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    stopped_log = _latest_log(agent)
+    before_text = stopped_log.read_text(encoding="utf-8")
+    before_events = _read_log(stopped_log)
+    assert (before_events[-1]["event"], before_events[-1]["outcome"]) == ("result", "stopped")
+    # A gate that would hang if it were consulted: the late hook must not reach it.
+    agent.send("gates", specs=[{"kind": "never"}])
+    agent.send("seams", gateLimit=0.2)
+    (agent.home / "late_go").touch()
+    _wait(
+        lambda: [e for e in agent.events("hook_reply") if e["tool"] == "click"],
+        "the late hook reply",
+    )
+    reply = next(e for e in agent.events("hook_reply") if e["tool"] == "click")
+    assert reply["decision"] == "deny"
+    assert reply["reason"] == "Stopped."
+    _wait(
+        lambda: [e for e in agent.events("tool_denied") if e["tool"] == "click"],
+        "the late tool denial",
+    )
+    assert agent.send("gateCalls")["calls"] == [], "a stopped turn's hook skips gates"
+    time.sleep(0.1)
+    state = agent.send("state")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    assert _alive(pid)
+
+    events = _read_log(stopped_log)
+    assert [e["tool"] for e in events if e["event"] == "action_start"] == ["launch_app"]
+    assert not [e for e in events if e["event"] == "hook_deny"]
+    assert events[-1]["event"] == "result", "the stopped run's result stays its last line"
+    after_text = stopped_log.read_text(encoding="utf-8")
+    assert after_text == before_text, "nothing is appended after the stopped run ended"
+    raw = stopped_log.read_text(encoding="utf-8")
+    assert "Save" not in raw and "Stopped." not in raw
+    assert not [e for e in agent.events("tool_run") if e["tool"] == "click"]
+
+    agent.send("gates", specs=[])
+    state = agent.finish("ok next")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    prompts = agent.events("prompt")
+    assert len(agent.events("start")) == 1
+    assert {p["pid"] for p in prompts} == {pid}
+    assert prompts[1]["content"] == (
+        "[The owner stopped your previous task part way: latehook start]\n\nok next"
+    )
+
+
+@pytest.mark.macos
+def test_late_hook_after_stop_and_add_is_denied_in_the_new_run_log(agent: Agent) -> None:
+    agent.send("gates", specs=[{"kind": "allow"}])
+    agent.send("run", text="latehook start")
+    _wait(
+        lambda: [e for e in agent.events("tool_run") if e["tool"] == "launch_app"],
+        "the first action",
+    )
+    pid = agent.events("prompt")[0]["pid"]
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    state = agent.send("add", text="ok next")
+    assert state["phase"] == "running"
+    # The stopped turn is still held before its late hook; release it before the
+    # fake CLI reads the added message and echoes the new turn.
+    (agent.home / "late_go").touch()
+    _wait(
+        lambda: [e for e in agent.events("hook_reply") if e["tool"] == "click"],
+        "the late hook reply",
+    )
+    click_reply = next(e for e in agent.events("hook_reply") if e["tool"] == "click")
+    assert click_reply["decision"] == "deny"
+    assert click_reply["reason"] == "Stopped."
+    state = agent.until(lambda s: s["phase"] != "running", "the new turn after the late hook")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    assert state["phases"] == ["running", "stopped", "running", "done"]
+    assert len(agent.events("start")) == 1
+    assert {p["pid"] for p in agent.events("prompt")} == {pid}
+
+    all_events = agent.all_events()
+    click_at = next(
+        i for i, e in enumerate(all_events) if e["event"] == "hook_reply" and e["tool"] == "click"
+    )
+    echo_new_at = next(
+        i for i, e in enumerate(all_events) if e["event"] == "echo" and "ok next" in e["content"]
+    )
+    assert click_at < echo_new_at, "the stopped turn's hook arrived before the new echo"
+    calls = agent.send("gateCalls")["calls"]
+    assert [c["tool"] for c in calls] == ["launch_app", "launch_app", "run_steps"]
+    assert "click" not in [c["tool"] for c in calls]
+    assert all(c["stopped"] is False for c in calls)
+    assert [(r["tool"], r["decision"]) for r in agent.events("hook_reply")] == [
+        ("launch_app", "allow"),
+        ("click", "deny"),
+        ("launch_app", "allow"),
+        ("run_steps", "allow"),
+    ]
+    prompts = agent.events("prompt")
+    assert len(prompts) == 2
+    assert prompts[1]["content"] == (
+        "[The owner stopped your previous task part way: latehook start]\n\nok next"
+    )
+
+    files = _run_files(agent)
+    assert len(files) == 2
+    by_outcome = {_read_log(path)[-1]["outcome"]: path for path in files}
+    assert set(by_outcome) == {"stopped", "done"}
+    stopped_events = _read_log(by_outcome["stopped"])
+    assert stopped_events[-1]["event"] == "result"
+    assert not [e for e in stopped_events if e["event"] == "hook_deny"]
+    new_events = _read_log(by_outcome["done"])
+    denies = [e for e in new_events if e["event"] == "hook_deny"]
+    assert len(denies) == 1
+    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert denies[0]["tool"] == "click"
+    assert denies[0]["duration"] == 0
+    stays = [e for e in new_events if e["event"] == "action_start"]
+    assert [e["tool"] for e in stays] == ["launch_app", "run_steps"]
+    kinds = [e["event"] for e in new_events]
+    assert kinds.index("hook_deny") < kinds.index("action_start")
+    assert new_events[-1]["event"] == "result"
+    raw = by_outcome["done"].read_text(encoding="utf-8")
+    assert "Stopped." not in raw and "Save" not in raw
+    assert agent.events("ignored_message") == []
+
+
+@pytest.mark.macos
+def test_prompt_right_after_stop_is_written_before_slow_driver_stop_finishes(
+    agent: Agent,
+) -> None:
+    (agent.home / "slow_stop").write_text("0.3", encoding="utf-8")
+    agent.send("run", text="hang first")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the first step")
+    pid = agent.events("prompt")[0]["pid"]
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    state = agent.send("add", text="ok next")
+    assert state["phase"] == "running"
+    _wait(lambda: len(agent.events("prompt")) == 2, "the new prompt written immediately")
+    prompt_at = agent.events("prompt")[1]["at"]
+    state = agent.until(lambda s: s["phase"] != "running", "the new prompt after driver reset")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    calls = agent.driver_calls()
+    assert ["stop"] in calls
+    finished = next(call[1] for call in calls if call[:1] == ["stop finished"])
+    assert prompt_at < float(finished), "the new prompt is written while the driver stop is slow"
+    assert ["serve"] in calls
+    assert len(agent.events("start")) == 1
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == [
+        "hang first",
+        "[The owner stopped your previous task part way: hang first]\n\nok next",
+    ]
+    assert {p["pid"] for p in prompts} == {pid}
+    files = _run_files(agent)
+    assert len(files) == 2
+    outcomes = sorted(_read_log(path)[-1]["outcome"] for path in files)
+    assert outcomes == ["done", "stopped"]
+    assert state["phases"] == ["running", "stopped", "running", "done"]
+
+
+@pytest.mark.macos
+def test_stop_kills_a_cli_that_ignores_the_interrupt_and_the_next_prompt_recovers(
+    agent: Agent,
+) -> None:
+    agent.send("run", text="ignoreinterrupt now")
+    _wait(lambda: agent.events("hook_reply"), "the first allowed hook")
+    pid = agent.events("prompt")[0]["pid"]
+    assert _alive(pid)
+    started = time.monotonic()
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    _wait(lambda: not _alive(pid), "the CLI to be killed after the ack timeout", timeout=2.5)
+    elapsed = time.monotonic() - started
+    assert 0.55 <= elapsed <= 1.6, f"kill should land near 700 ms, took {elapsed:.3f}s"
+    calls = agent.driver_calls()
+    assert not [call for call in calls if call[:1] in (["stop"], ["serve"], ["status"])]
+    state = agent.finish("ok next")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    starts = agent.events("start")
+    assert len(starts) == 2 and starts[1]["pid"] != pid
+    prompts = agent.events("prompt")
+    assert prompts[1]["content"] == (
+        "[The owner stopped your previous task part way: ignoreinterrupt now]\n\nok next"
+    )
+    assert prompts[1]["pid"] == starts[1]["pid"]
 
 
 @pytest.mark.macos
 def test_stop_kills_a_cli_that_ignores_sigterm(agent: Agent) -> None:
     agent.send("run", text="deaf")
-    agent.until(lambda s: bool(s["steps"]), "the first step")
+    _wait(lambda: agent.events("hook_reply"), "the first allowed hook")
     pid = agent.events("prompt")[0]["pid"]
-    agent.send("stop")
-    _wait(lambda: not _alive(pid), "SIGKILL")
+    started = time.monotonic()
+    assert agent.send("stop")["phase"] == "stopped"
+    _wait(lambda: not _alive(pid), "SIGKILL", timeout=5)
+    elapsed = time.monotonic() - started
+    assert elapsed >= 1.9, f"SIGKILL waits 1.5 s after the 700 ms interrupt wait: {elapsed:.3f}s"
+    calls = agent.driver_calls()
+    assert not [call for call in calls if call[:1] in (["stop"], ["serve"], ["status"])]
 
 
 @pytest.mark.macos
@@ -537,17 +1559,20 @@ def test_failures_explain_themselves_and_the_next_prompt_works(
 
 
 @pytest.mark.macos
-def test_empty_and_overlapping_prompts_are_ignored(agent: Agent) -> None:
+def test_empty_prompts_are_ignored_and_a_prompt_while_running_is_added(agent: Agent) -> None:
     for text in ("", "  \n "):
         state = agent.send("run", text=text)
         assert (state["phase"], state["phases"]) == ("idle", [])
 
     agent.send("run", text="hang first")
-    agent.until(lambda s: bool(s["steps"]), "the first step")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the first step")
     state = agent.send("run", text="ok second")
-    assert (state["phase"], state["prompt"]) == ("running", "hang first")
+    assert (state["phase"], state["prompt"], state["message"]) == ("running", "hang first", "")
     assert state["steps"] == ["Opening Notes"]
-    assert [p["content"] for p in agent.events("prompt")] == ["hang first"]
+    _wait(lambda: len(agent.events("prompt")) == 2, "the added message written")
+    assert [p["content"] for p in agent.events("prompt")] == ["hang first", "ok second"]
+    assert len(agent.events("start")) == 1
+    assert agent.send("stop")["phase"] == "stopped"
 
 
 @pytest.mark.macos
@@ -681,6 +1706,10 @@ def _latest_log(agent: Agent) -> Path:
     files = _run_files(agent)
     assert files, "no run log was written"
     return max(files, key=lambda p: (p.stat().st_mtime_ns, p.name))
+
+
+def _driver_lifecycle_calls(agent: Agent) -> list[list[Any]]:
+    return [call for call in agent.driver_calls() if call[:1] in (["stop"], ["serve"], ["status"])]
 
 
 def _state_files(agent: Agent) -> list[Path]:
@@ -1080,17 +2109,23 @@ def test_model_change_is_logged_only_during_an_active_run(
     make_agent: Callable[..., Agent],
 ) -> None:
     agent = make_agent().ready()
+    original_pid = agent.events("start")[0]["pid"]
     state = agent.send("model", value="sonnet")
     assert state["model"] == "sonnet"
+    _wait(lambda: agent.events("set_model_ok"), "the accepted set_model request")
+    assert len(agent.events("start")) == 1, "an accepted set_model keeps the process"
     assert agent.send("runlogTable")["table"] == "No runs recorded."
     assert agent.finish("ok")["phase"] == "done"
     first_events = _read_log(_latest_log(agent))
     first_start = next(event for event in first_events if event["event"] == "run_start")
     assert first_start["model"] == "sonnet"
     assert not any(event["event"] == "model_change" for event in first_events)
+    assert agent.events("prompt")[-1]["pid"] == original_pid
 
     before = set(_run_files(agent))
     assert agent.send("model", value="haiku")["model"] == "haiku"
+    _wait(lambda: len(agent.events("set_model_ok")) == 2, "the second set_model request")
+    assert len(agent.events("start")) == 1, "still the same process"
     assert agent.finish("ok")["phase"] == "done"
     new_files = set(_run_files(agent)) - before
     assert len(new_files) == 1
@@ -1098,17 +2133,96 @@ def test_model_change_is_logged_only_during_an_active_run(
     second_start = next(event for event in second_events if event["event"] == "run_start")
     assert second_start["model"] == "haiku"
     assert not any(event["event"] == "model_change" for event in second_events)
+    assert agent.events("prompt")[-1]["pid"] == original_pid
 
     agent.send("run", text="hang")
     agent.until(lambda state: bool(state["steps"]), "the first step")
+    requests_before = len(agent.events("set_model"))
     assert agent.send("model", value="sonnet")["model"] == "sonnet"
+    time.sleep(0.05)
+    assert len(agent.events("set_model")) == requests_before, "no control request while running"
     assert agent.send("stop")["phase"] == "stopped"
+    _wait(
+        lambda: len(agent.events("set_model")) == requests_before + 1,
+        "the set_model request after Stop",
+    )
+    all_events = agent.all_events()
+    interrupt_at = max(i for i, e in enumerate(all_events) if e["event"] == "interrupt")
+    set_model_at = max(i for i, e in enumerate(all_events) if e["event"] == "set_model")
+    assert interrupt_at < set_model_at, "set_model follows the interrupt request"
+    _wait(
+        lambda: len(agent.events("set_model_ok")) == 3,
+        "the post-Stop set_model response",
+    )
+    time.sleep(0.05)
+    assert _alive(original_pid), "accepted set_model after Stop keeps the CLI"
+    assert len(agent.events("start")) == 1
     events = _read_log(_latest_log(agent))
-    changes = [event for event in events if event["event"] == "model_change"]
+    assert not [event for event in events if event["event"] == "model_change"]
+    assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "stopped")
+    _wait(lambda: agent.send("state")["driverReady"] is True, "the driver reset")
+
+    assert agent.finish("ok after stop")["phase"] == "done"
+    next_events = _read_log(_latest_log(agent))
+    assert next(ev for ev in next_events if ev["event"] == "run_start")["model"] == "sonnet"
+    assert not any(event["event"] == "model_change" for event in next_events)
+    assert agent.events("prompt")[-1]["pid"] == original_pid
+    assert len(agent.events("set_model")) == requests_before + 1
+
+    before_done = set(_run_files(agent))
+    agent.send("run", text="delayedresult ok")
+    _wait(
+        lambda: any(p["content"] == "delayedresult ok" for p in agent.events("prompt")),
+        "the delayed turn",
+    )
+    assert agent.send("model", value="haiku")["model"] == "haiku"
+    time.sleep(0.05)
+    assert len(agent.events("set_model")) == requests_before + 1, "no set_model while running"
+    (agent.home / "result_go").touch()
+    state = agent.until(
+        lambda s: s["phase"] != "running", "the turn that ends after a model change"
+    )
+    assert (state["phase"], state["message"]) == ("done", "Delayed done.")
+    _wait(
+        lambda: len(agent.events("set_model_ok")) == requests_before + 2,
+        "set_model at turn end",
+    )
+    done_files = set(_run_files(agent)) - before_done
+    assert len(done_files) == 1
+    done_events = _read_log(next(iter(done_files)))
+    changes = [e for e in done_events if e["event"] == "model_change"]
     assert len(changes) == 1
-    assert (changes[0]["model"], changes[0]["from"]) == ("sonnet", "haiku")
-    kinds = [event["event"] for event in events]
-    assert kinds.index("model_change") < kinds.index("interrupt") < kinds.index("result")
+    assert (changes[0]["from"], changes[0]["model"]) == ("sonnet", "haiku")
+    kinds = [e["event"] for e in done_events]
+    assert kinds.index("model_change") < kinds.index("result")
+    assert agent.events("prompt")[-1]["pid"] == original_pid
+    assert len(agent.events("start")) == 1
+
+
+@pytest.mark.macos
+def test_refused_set_model_falls_back_to_a_restart_with_the_new_model(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    first_start = agent.events("start")[0]
+    old_pid = first_start["pid"]
+    (agent.home / "refuse_model").touch()
+    state = agent.send("model", value="sonnet")
+    assert state["model"] == "sonnet"
+    _wait(lambda: len(agent.events("start")) == 2, "the restarted CLI")
+    _wait(lambda: not _alive(old_pid), "the old CLI to exit")
+    assert agent.events("set_model_refused")[0]["model"] == "sonnet"
+    new_start = agent.events("start")[1]
+    assert new_start["pid"] != old_pid
+    argv = new_start["argv"]
+    assert argv[argv.index("--model") + 1] == "sonnet"
+    _wait(lambda: len(agent.events("initialized")) == 2, "the restarted handshake")
+    time.sleep(0.02)
+    state = agent.finish("ok after refresh")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    events = _read_log(_latest_log(agent))
+    assert next(e for e in events if e["event"] == "run_start")["model"] == "sonnet"
+    assert agent.events("prompt")[-1]["pid"] == new_start["pid"]
 
 
 @pytest.mark.macos
@@ -1184,7 +2298,690 @@ def test_tool_error_result_logs_status_and_length_only(agent: Agent) -> None:
     assert "permission denied" not in _latest_log(agent).read_text(encoding="utf-8")
 
 
+# Ticket 02: live engine, gates and protocol tests.
+
+
+@pytest.mark.macos
+def test_mid_turn_message_is_delivered_at_the_next_tool_boundary(agent: Agent) -> None:
+    agent.send("run", text="mid start")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the first step")
+    pid = agent.events("prompt")[0]["pid"]
+    state = agent.send("add", text="redirect now")
+    assert state["phase"] == "running"
+    assert state["prompt"] == "mid start"
+    assert state["steps"] == ["Opening Notes"]
+    state = agent.until(lambda s: s["phase"] != "running", "the redirected turn")
+    assert (state["phase"], state["message"]) == ("done", "Done after redirect.")
+    assert state["steps"] == ["Opening Notes", "Typing “redirected”"]
+    assert state["onSteps"] == ["Opening Notes", "Typing “redirected”"]
+    assert state["phases"] == ["running", "done"]
+
+    prompts = agent.events("prompt")
+    echoes = agent.events("echo")
+    assert [p["content"] for p in prompts] == ["mid start", "redirect now"]
+    assert [e["content"] for e in echoes] == ["mid start", "redirect now"]
+    assert [p["pid"] for p in prompts] == [pid, pid]
+    assert prompts[0]["uuid"] == echoes[0]["uuid"]
+    assert prompts[1]["uuid"] == echoes[1]["uuid"]
+    assert prompts[0]["uuid"] != prompts[1]["uuid"]
+    all_events = agent.all_events()
+    first_tool = next(
+        i
+        for i, e in enumerate(all_events)
+        if e["event"] == "tool_run" and e["tool"] == "launch_app"
+    )
+    second_echo = next(
+        i
+        for i, e in enumerate(all_events)
+        if e["event"] == "echo" and e["content"] == "redirect now"
+    )
+    second_tool = next(
+        i
+        for i, e in enumerate(all_events)
+        if e["event"] == "hook_request" and e["tool"] == "type_text"
+    )
+    assert first_tool < second_echo < second_tool, "delivered at the next tool boundary"
+
+    files = _run_files(agent)
+    assert len(files) == 1, "a mid-turn add stays in the current run"
+    events = _read_log(files[0])
+    assert len([e for e in events if e["event"] == "run_start"]) == 1
+    assert len([e for e in events if e["event"] == "message"]) == 2
+    results = [e for e in events if e["event"] == "result"]
+    assert len(results) == 1
+    assert (results[0]["outcome"], results[0]["ok"]) == ("done", True)
+    assert events[-1]["event"] == "result"
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("mode", ["absorb", "next"])
+@pytest.mark.parametrize("delay_ms", [0, 5, 15, 30, 60, 100, 200])
+def test_result_race_never_finishes_with_an_unanswered_message(
+    make_agent: Callable[..., Agent], mode: str, delay_ms: int
+) -> None:
+    agent = make_agent().ready()
+    first = f"race {mode} first"
+    agent.send("run", text=first)
+    marker = agent.home / "window"
+    _wait(lambda: marker.exists(), "the tool_result window", interval=0.001)
+    time.sleep(delay_ms / 1000)
+    state = agent.send("add", text="after second")
+    assert state["phase"] == "running"
+    deadline = time.monotonic() + 5
+    seen_done = None
+    while time.monotonic() < deadline:
+        state = agent.send("state")
+        if state["phase"] == "done":
+            seen_done = state
+            assert any(e["content"] == "after second" for e in agent.events("echo")), (
+                "phase became done before the added message was answered"
+            )
+            break
+        assert state["phase"] == "running", state
+        time.sleep(0.002)
+    assert seen_done is not None, "the race run never reached done"
+
+    all_events = agent.all_events()
+    echoes = [e for e in all_events if e["event"] == "echo"]
+    prompts = [e for e in all_events if e["event"] == "prompt"]
+    assert [p["content"] for p in prompts] == [first, "after second"]
+    assert [e["content"] for e in echoes] == [first, "after second"]
+    assert echoes[0]["uuid"] == prompts[0]["uuid"]
+    assert echoes[1]["uuid"] == prompts[1]["uuid"]
+    second_echo_index = next(
+        i
+        for i, e in enumerate(all_events)
+        if e["event"] == "echo" and e["content"] == "after second"
+    )
+    first_result_index = next(i for i, e in enumerate(all_events) if e["event"] == "turn_result")
+    absorbed = second_echo_index < first_result_index
+    expected = "Race first turn." if absorbed else "Race second turn."
+    assert seen_done["message"] == expected
+    results = [e for e in all_events if e["event"] == "turn_result"]
+    if absorbed:
+        assert len(results) == 1
+    else:
+        assert len(results) >= 2
+        assert results[-1]["text"] == "Race second turn."
+
+
+@pytest.mark.macos
+def test_nothing_is_sent_twice_without_lifecycle_proof_or_echo(
+    make_agent: Callable[..., Agent],
+) -> None:
+    silent = make_agent().ready()
+    silent.send("seams", receiptTimeout=0.08, answerTimeout=1.0)
+    started = time.monotonic()
+    silent.send("run", text="silent message")
+    state = silent.until(lambda s: s["phase"] != "running", "the receipt timeout failure")
+    elapsed = time.monotonic() - started
+    assert (state["phase"], state["message"]) == (
+        "failed",
+        "Claude Code didn't take your message. Try again.",
+    )
+    assert 0.05 <= elapsed <= 1.0, f"receipt timeout should be quick, took {elapsed:.3f}s"
+    prompts = silent.events("prompt")
+    assert len(prompts) == 1, "the text is never written again"
+    assert prompts[0]["content"] == "silent message" and prompts[0]["uuid"]
+    assert silent.events("lifecycle") == []
+    assert silent.events("echo") == []
+    pid = prompts[0]["pid"]
+    _wait(lambda: not _alive(pid), "the silent CLI to be terminated")
+    events = _read_log(_latest_log(silent))
+    assert len([e for e in events if e["event"] == "message"]) == 1
+    assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "failed")
+
+    noecho = make_agent().ready()
+    noecho.send("seams", receiptTimeout=0.08, answerTimeout=0.3)
+    started = time.monotonic()
+    noecho.send("run", text="noecho message")
+    _wait(lambda: noecho.events("lifecycle"), "the queued command_lifecycle")
+    time.sleep(0.16)
+    state = noecho.send("state")
+    assert state["phase"] == "running", "receipt proof keeps waiting past receiptTimeout"
+    assert noecho.events("echo") == []
+    state = noecho.until(lambda s: s["phase"] != "running", "the answer timeout failure")
+    elapsed = time.monotonic() - started
+    assert (state["phase"], state["message"]) == (
+        "failed",
+        "Claude Code is taking too long to answer your message. Try again.",
+    )
+    assert 0.24 <= elapsed <= 1.0, elapsed
+    prompts = noecho.events("prompt")
+    assert len(prompts) == 1, "the text is not resent while waiting for the answer"
+    assert len(noecho.events("lifecycle")) == 1
+    assert noecho.events("lifecycle")[0]["uuid"] == prompts[0]["uuid"]
+    pid = prompts[0]["pid"]
+    _wait(lambda: not _alive(pid), "the unresponsive CLI to be terminated")
+    events = _read_log(_latest_log(noecho))
+    assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "failed")
+
+
+@pytest.mark.macos
+def test_answer_timeout_does_not_fail_a_message_queued_during_a_long_action(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    agent.send("seams", answerTimeout=0.15, receiptTimeout=1.0)
+    agent.send("run", text="slowaction 0.6")
+    _wait(lambda: agent.events("hook_reply"), "the slow action's hook reply")
+    _wait(lambda: len(agent.events("lifecycle")) == 1, "the first message receipt")
+    assert agent.send("add", text="after slow")["phase"] == "running"
+    _wait(lambda: len(agent.events("lifecycle")) == 2, "the added message receipt")
+    time.sleep(0.30)  # longer than answerTimeout while the action is still running
+    state = agent.send("state")
+    assert state["phase"] == "running", "a queued message must not time out during a live turn"
+    state = agent.until(lambda s: s["phase"] != "running", "the slow action run")
+    assert (state["phase"], state["message"]) == ("done", "Race second turn.")
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == ["slowaction 0.6", "after slow"]
+    echoes = agent.events("echo")
+    assert [e["content"] for e in echoes] == ["slowaction 0.6", "after slow"]
+    assert [p["uuid"] for p in prompts] == [e["uuid"] for e in echoes]
+    assert len(agent.events("start")) == 1
+    events = _read_log(_latest_log(agent))
+    assert len([e for e in events if e["event"] == "message"]) == 2
+    assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "done")
+
+
+@pytest.mark.macos
+def test_ignored_interrupt_with_new_request_recovers_on_a_fresh_engine(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    agent.send("run", text="ignoreinterrupt now")
+    _wait(lambda: agent.events("hook_reply"), "the first allowed hook")
+    old_pid = agent.events("prompt")[0]["pid"]
+    started = time.monotonic()
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    state = agent.send("add", text="ok next")
+    assert state["phase"] == "running"
+    _wait(lambda: not _alive(old_pid), "the ignored-interrupt CLI to be killed", timeout=2.5)
+    elapsed = time.monotonic() - started
+    assert 0.55 <= elapsed <= 1.6, f"kill should land near 700 ms, took {elapsed:.3f}s"
+    state = agent.until(lambda s: s["phase"] != "running", "the recovered new request")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    assert state["phases"] == ["running", "stopped", "running", "done"]
+    starts = agent.events("start")
+    assert len(starts) == 2
+    new_pid = starts[1]["pid"]
+    assert new_pid != old_pid
+    prompts = agent.events("prompt")
+    expected = "[The owner stopped your previous task part way: ignoreinterrupt now]\n\nok next"
+    assert [p["content"] for p in prompts] == ["ignoreinterrupt now", expected, expected]
+    assert [p["pid"] for p in prompts] == [old_pid, old_pid, new_pid]
+    assert [p["uuid"] for p in prompts[1:3]] == [prompts[1]["uuid"]] * 2
+    assert _driver_lifecycle_calls(agent) == []
+    files = _run_files(agent)
+    assert len(files) == 2
+    by_outcome = {_read_log(path)[-1]["outcome"]: path for path in files}
+    assert set(by_outcome) == {"stopped", "done"}
+    new_events = _read_log(by_outcome["done"])
+    assert len([e for e in new_events if e["event"] == "run_start"]) == 1
+    assert len([e for e in new_events if e["event"] == "message"]) == 2
+    results = [e for e in new_events if e["event"] == "result"]
+    assert len(results) == 1 and results[0]["outcome"] == "done"
+
+
+@pytest.mark.macos
+def test_stop_during_a_pending_gate_wait_denies_immediately(agent: Agent) -> None:
+    agent.send("gates", specs=[{"kind": "wait", "seconds": 0.5, "times": 1000}])
+    agent.send("run", text="click it")
+    _wait(lambda: agent.events("hook_request"), "the hook callback")
+    pid = agent.events("prompt")[0]["pid"]
+    _wait(lambda: len(agent.send("gateCalls")["calls"]) == 1, "the gate check")
+    started = time.monotonic()
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    _wait(lambda: agent.events("hook_reply"), "the deny hook reply")
+    elapsed = time.monotonic() - started
+    reply = agent.events("hook_reply")[0]
+    assert reply["decision"] == "deny"
+    assert reply["reason"] == "Stopped."
+    assert elapsed < 0.3, f"stop must deny the waiting hook at once, took {elapsed:.3f}s"
+    _wait(lambda: agent.events("tool_denied"), "the denied tool result")
+    time.sleep(0.05)
+    assert agent.send("gateCalls")["calls"][0]["tool"] == "click"
+    state = agent.send("state")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    assert _alive(pid)
+    events = _read_log(_latest_log(agent))
+    assert not [e for e in events if e["event"] == "action_start"]
+    assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "stopped")
+    denies = [e for e in events if e["event"] == "hook_deny"]
+    assert len(denies) == 1
+    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert denies[0]["tool"] == "click"
+    waits = [e for e in events if e["event"] == "hook_wait"]
+    assert len(waits) == 1 and waits[0]["tool"] == "click"
+    agent.send("gates", specs=[])
+    assert agent.finish("ok next")["phase"] == "done"
+    assert len(agent.events("start")) == 1
+
+
+@pytest.mark.macos
+def test_unanswered_gate_times_out_and_denies(agent: Agent) -> None:
+    agent.send("seams", gateLimit=0.08)
+    agent.send("gates", specs=[{"kind": "never"}])
+    started = time.monotonic()
+    state = agent.finish("click")
+    elapsed = time.monotonic() - started
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    assert 0.05 <= elapsed < 0.8, elapsed
+    calls = agent.send("gateCalls")["calls"]
+    assert len(calls) == 1
+    assert calls[0]["tool"] == "click"
+    assert calls[0]["arguments"] == {"app": "Notes", "name": "Save"}
+    assert calls[0]["stopped"] is False
+    reply = agent.events("hook_reply")[0]
+    assert reply["decision"] == "deny"
+    assert reply["reason"] == "The safety check took too long, so the action was not run."
+    assert agent.events("tool_run") == []
+    assert agent.events("tool_denied")[0]["tool"] == "click"
+    events = _read_log(_latest_log(agent))
+    assert not [e for e in events if e["event"] == "action_start"]
+    denies = [e for e in events if e["event"] == "hook_deny"]
+    assert len(denies) == 1
+    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert denies[0]["tool"] == "click"
+    assert denies[0]["duration"] >= 0.05
+
+
+@pytest.mark.macos
+def test_throwing_gate_denies_with_plain_reason(agent: Agent) -> None:
+    agent.send("gates", specs=[{"kind": "throw"}])
+    state = agent.finish("click")
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    calls = agent.send("gateCalls")["calls"]
+    assert len(calls) == 1 and calls[0]["tool"] == "click"
+    reply = agent.events("hook_reply")[0]
+    assert reply["decision"] == "deny"
+    assert reply["reason"] == "The safety check failed, so the action was not run."
+    assert agent.events("tool_run") == []
+    events = _read_log(_latest_log(agent))
+    assert not [e for e in events if e["event"] == "action_start"]
+    denies = [e for e in events if e["event"] == "hook_deny"]
+    assert len(denies) == 1
+    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert denies[0]["tool"] == "click"
+    assert "The safety check failed" not in _latest_log(agent).read_text(encoding="utf-8")
+
+
+@pytest.mark.macos
+def test_late_gate_answer_after_the_limit_is_ignored(agent: Agent) -> None:
+    agent.send("seams", gateLimit=0.06)
+    agent.send(
+        "gates",
+        specs=[
+            {
+                "kind": "late",
+                "delay": 0.18,
+                "then": "allowWithChanges",
+                "changes": {"app": "Notes", "name": "Too Late"},
+            }
+        ],
+    )
+    state = agent.finish("click")
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    reply = agent.events("hook_reply")[0]
+    assert reply["decision"] == "deny"
+    assert reply["reason"] == "The safety check took too long, so the action was not run."
+    assert agent.events("tool_run") == []
+    time.sleep(0.25)
+    assert len(agent.events("hook_request")) == 1
+    assert len(agent.events("hook_reply")) == 1, "the late answer sends no second reply"
+    events = _read_log(_latest_log(agent))
+    assert not [e for e in events if e["event"] == "action_start"]
+    denies = [e for e in events if e["event"] == "hook_deny"]
+    assert len(denies) == 1 and denies[0]["tool"] == "click"
+
+
+@pytest.mark.macos
+def test_gate_allow_with_changes_reaches_the_cli(agent: Agent) -> None:
+    changes = {"app": "Notes", "name": "Save As"}
+    agent.send("gates", specs=[{"kind": "allowWithChanges", "changes": changes}])
+    state = agent.finish("click")
+    assert (state["phase"], state["message"]) == ("done", "Clicked.")
+    calls = agent.send("gateCalls")["calls"]
+    assert len(calls) == 1
+    assert calls[0]["arguments"] == {"app": "Notes", "name": "Save"}
+    reply = agent.events("hook_reply")[0]
+    assert reply["decision"] == "allow"
+    assert reply["updatedInput"] == changes
+    run = agent.events("tool_run")[0]
+    assert run["tool"] == "click"
+    assert run["arguments"] == changes, "the CLI ran with the changed arguments"
+    events = _read_log(_latest_log(agent))
+    starts = [e for e in events if e["event"] == "action_start"]
+    assert len(starts) == 1
+    assert starts[0]["tool"] == "click" and starts[0]["app"] == "Notes"
+    assert starts[0]["id"] == agent.events("hook_request")[0]["tool_use_id"]
+    assert not [e for e in events if e["event"] == "hook_deny"]
+
+
+@pytest.mark.macos
+def test_chained_gates_see_previous_changes_and_the_final_arguments_win(
+    agent: Agent,
+) -> None:
+    agent.send(
+        "gates",
+        specs=[
+            {"kind": "allowWithChanges", "changes": {"app": "Notes", "name": "Middle"}},
+            {"kind": "allowWithChanges", "changes": {"app": "Notes", "name": "Final"}},
+        ],
+    )
+    state = agent.finish("click")
+    assert (state["phase"], state["message"]) == ("done", "Clicked.")
+    calls = agent.send("gateCalls")["calls"]
+    assert len(calls) == 2
+    assert [c["tool"] for c in calls] == ["click", "click"]
+    assert [c["arguments"] for c in calls] == [
+        {"app": "Notes", "name": "Save"},
+        {"app": "Notes", "name": "Middle"},
+    ]
+    assert all(c["stopped"] is False for c in calls)
+    assert calls[0]["toolUseID"] == calls[1]["toolUseID"] == "tool-1"
+    reply = agent.events("hook_reply")[0]
+    assert reply["decision"] == "allow"
+    assert reply["updatedInput"] == {"app": "Notes", "name": "Final"}
+    run = agent.events("tool_run")[0]
+    assert run["arguments"] == {"app": "Notes", "name": "Final"}
+    events = _read_log(_latest_log(agent))
+    starts = [e for e in events if e["event"] == "action_start"]
+    assert len(starts) == 1 and starts[0]["app"] == "Notes"
+
+
+@pytest.mark.macos
+def test_gate_wait_then_allow_logs_hook_wait_without_arguments(agent: Agent) -> None:
+    agent.send(
+        "gates",
+        specs=[{"kind": "wait", "seconds": 0.05, "times": 1, "then": "allow"}],
+    )
+    started = time.monotonic()
+    state = agent.finish("click")
+    elapsed = time.monotonic() - started
+    assert (state["phase"], state["message"]) == ("done", "Clicked.")
+    assert elapsed >= 0.04
+    calls = agent.send("gateCalls")["calls"]
+    assert len(calls) == 2, "the wait re-runs the same gate with fresh state"
+    assert [c["arguments"] for c in calls] == [{"app": "Notes", "name": "Save"}] * 2
+    assert all(c["stopped"] is False for c in calls)
+    reply = agent.events("hook_reply")[0]
+    assert reply["decision"] == "allow"
+    assert reply["updatedInput"] == {"app": "Notes", "name": "Save"}
+    events = _read_log(_latest_log(agent))
+    waits = [e for e in events if e["event"] == "hook_wait"]
+    assert len(waits) == 1
+    assert set(waits[0]) == {"event", "at", "tool", "duration"}
+    assert waits[0]["tool"] == "click"
+    assert waits[0]["duration"] == pytest.approx(0.05, abs=0.03)
+    starts = [e for e in events if e["event"] == "action_start"]
+    assert len(starts) == 1 and starts[0]["tool"] == "click"
+    raw = _latest_log(agent).read_text(encoding="utf-8")
+    assert "Save" not in raw, "hook_wait never logs arguments or reasons"
+
+
+@pytest.mark.macos
+def test_gate_deny_reason_reaches_the_cli_without_running_the_action(
+    agent: Agent,
+) -> None:
+    reason = "Not on this Mac."
+    agent.send("gates", specs=[{"kind": "deny", "reason": reason}])
+    state = agent.finish("click")
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    reply = agent.events("hook_reply")[0]
+    assert reply["decision"] == "deny"
+    assert reply["reason"] == reason
+    assert reply["updatedInput"] is None
+    assert agent.events("tool_run") == []
+    denied = agent.events("tool_denied")[0]
+    assert denied["tool"] == "click"
+    assert denied["reason"] == reason
+    events = _read_log(_latest_log(agent))
+    assert not [e for e in events if e["event"] == "action_start"]
+    denies = [e for e in events if e["event"] == "hook_deny"]
+    assert len(denies) == 1
+    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert denies[0]["tool"] == "click"
+    assert denies[0]["duration"] >= 0
+    raw = _latest_log(agent).read_text(encoding="utf-8")
+    assert reason not in raw and "Save" not in raw
+
+
+@pytest.mark.macos
+def test_unknown_tool_name_still_goes_through_the_gate(agent: Agent) -> None:
+    reason = "Unknown tools are not allowed."
+    agent.send("gates", specs=[{"kind": "deny", "reason": reason}])
+    state = agent.finish("mystery")
+    assert (state["phase"], state["message"]) == ("done", "Mystery denied.")
+    calls = agent.send("gateCalls")["calls"]
+    assert len(calls) == 1
+    assert calls[0]["tool"] == "mystery"
+    assert calls[0]["arguments"] == {"app": "Notes"}
+    assert calls[0]["stopped"] is False
+    reply = agent.events("hook_reply")[0]
+    assert reply["tool"] == "mystery"
+    assert reply["decision"] == "deny"
+    assert reply["reason"] == reason
+    assert agent.events("tool_run") == []
+    events = _read_log(_latest_log(agent))
+    assert not [e for e in events if e["event"] == "action_start"]
+    denies = [e for e in events if e["event"] == "hook_deny"]
+    assert len(denies) == 1 and denies[0]["tool"] == "mystery"
+
+
+@pytest.mark.macos
+def test_failed_initialize_error_is_silent_on_prewarm_and_fails_a_run(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    (agent.home / "fail_init").touch()
+    agent.send("prepare")
+    _wait(lambda: agent.events("initialize_failed"), "the failed handshake")
+    time.sleep(0.1)
+    state = agent.send("state")
+    assert (state["phase"], state["message"]) == ("idle", "")
+    assert state["phases"] == []
+    assert agent.events("prompt") == []
+
+    state = agent.send("run", text="ok should not run")
+    assert state["phase"] == "running"
+    state = agent.until(lambda s: s["phase"] != "running", "the refused run")
+    assert state["phase"] == "failed"
+    assert state["message"] == (
+        "DeskAgent couldn't set up its safety check, so it didn't run anything. Try again."
+    )
+    assert state["phases"] == ["running", "failed"]
+    assert len(agent.events("start")) == 2
+    assert len(agent.events("initialize_failed")) == 2
+    assert agent.events("prompt") == []
+    assert agent.events("echo") == []
+    assert agent.events("hook_request") == []
+    assert agent.events("tool_run") == []
+    events = _read_log(_latest_log(agent))
+    assert events[-1]["event"] == "result"
+    assert (events[-1]["outcome"], events[-1]["ok"]) == ("failed", False)
+
+
+@pytest.mark.macos
+def test_failed_initialize_timeout_fails_without_writing_a_prompt(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    (agent.home / "timeout_init").touch()
+    started = time.monotonic()
+    state = agent.send("run", text="ok should not run either")
+    assert state["phase"] == "running"
+    state = agent.until(lambda s: s["phase"] != "running", "the initialize timeout")
+    elapsed = time.monotonic() - started
+    assert state["phase"] == "failed"
+    assert state["message"] == (
+        "DeskAgent couldn't set up its safety check, so it didn't run anything. Try again."
+    )
+    assert 3.5 <= elapsed <= 6.0, elapsed
+    assert len(agent.events("initialize")) == 1
+    assert agent.events("prompt") == []
+    assert agent.events("echo") == []
+    assert agent.events("hook_request") == []
+    assert agent.events("tool_run") == []
+    events = _read_log(_latest_log(agent))
+    assert events[-1]["event"] == "result"
+    assert (events[-1]["outcome"], events[-1]["ok"]) == ("failed", False)
+
+
+@pytest.mark.macos
+def test_partial_stream_events_refine_a_step_in_place(agent: Agent) -> None:
+    state = agent.finish("partial")
+    assert (state["phase"], state["message"]) == ("done", "Partial done.")
+    assert state["steps"] == ["Clicking “Save”", "Clicking “Next”", "Clicking “Finish”"]
+    assert state["onSteps"] == [
+        "Clicking",
+        "Clicking “Save”",
+        "Clicking “Next”",
+        "Clicking “Finish”",
+    ]
+    assert len(state["steps"]) == len(set(state["steps"])) == 3
+    assert [e["tool"] for e in agent.events("hook_request")] == ["click", "run_steps"]
+    events = _read_log(_latest_log(agent))
+    kinds = [e["event"] for e in events]
+    assert len([e for e in events if e["event"] == "first_output"]) == 1
+    assert len([e for e in events if e["event"] == "round_trip"]) == 2
+    starts = [e for e in events if e["event"] == "action_start"]
+    assert [e["tool"] for e in starts] == ["click", "run_steps"]
+    assert kinds.index("first_output") < kinds.index("action_start")
+    assert agent.send("runlogSummary")["roundTrips"] == 2
+
+
+@pytest.mark.macos
+def test_cli_death_mid_turn_fails_once_and_next_prompt_recovers(agent: Agent) -> None:
+    agent.send("run", text="die now")
+    state = agent.until(lambda s: s["phase"] != "running", "the mid-turn crash")
+    assert state["phase"] == "failed"
+    assert state["message"] == "Claude Code stopped unexpectedly. Try again."
+    assert state["steps"] == ["Opening Notes"]
+    assert state["phases"] == ["running", "failed"]
+    pid = agent.events("prompt")[0]["pid"]
+    _wait(lambda: not _alive(pid), "the crashed CLI")
+    events = _read_log(_latest_log(agent))
+    assert events[-1]["event"] == "result"
+    assert (events[-1]["outcome"], events[-1]["ok"]) == ("failed", False)
+    assert [e["tool"] for e in events if e["event"] == "action_start"] == ["launch_app"]
+    assert len([e for e in events if e["event"] == "result"]) == 1
+    assert agent.finish("ok recover")["phase"] == "done"
+    starts = agent.events("start")
+    assert len(starts) == 2 and starts[1]["pid"] != pid
+    prompts = agent.events("prompt")
+    assert prompts[-1]["pid"] == starts[1]["pid"]
+    assert prompts[-1]["content"] == "ok recover"
+
+
+@pytest.mark.macos
+def test_stopped_turn_events_and_old_echo_do_not_leak_into_the_new_run(agent: Agent) -> None:
+    agent.send("gates", specs=[{"kind": "allow"}])
+    agent.send("run", text="leak first")
+    _wait(lambda: agent.events("echo"), "the first turn echo")
+    old_prompt = agent.events("prompt")[0]
+    pid = old_prompt["pid"]
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    state = agent.send("add", text="ok next")
+    assert state["phase"] == "running"
+    (agent.home / "leak_go").touch()
+    _wait(lambda: (agent.home / "leak_done").exists(), "the late stopped-turn events")
+    _wait(
+        lambda: [e for e in agent.events("hook_reply") if e["tool"] == "click"],
+        "the late hook denial",
+    )
+    state = agent.send("state")
+    assert (state["phase"], state["steps"], state["message"]) == ("running", [], "")
+    assert state["phases"] == ["running", "stopped", "running"]
+    assert agent.send("gateCalls")["calls"] == [], "the stopped hook is denied before the gate"
+    reply = next(e for e in agent.events("hook_reply") if e["tool"] == "click")
+    assert (reply["decision"], reply["reason"]) == ("deny", "Stopped.")
+    prompts = agent.events("prompt")
+    assert len(prompts) == 2
+    assert prompts[1]["content"] == (
+        "[The owner stopped your previous task part way: leak first]\n\nok next"
+    )
+    assert len(agent.events("echo")) == 1, "the old stopped uuid echo is ignored"
+    events = _read_log(_latest_log(agent))
+    assert not [
+        e
+        for e in events
+        if e["event"] in ("first_output", "round_trip", "action_start", "action_end")
+    ]
+    denies = [e for e in events if e["event"] == "hook_deny"]
+    assert len(denies) == 1
+    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert denies[0]["tool"] == "click" and denies[0]["duration"] == 0
+
+    (agent.home / "leak_finish").touch()
+    state = agent.until(lambda s: s["phase"] != "running", "the new turn after the late events")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    assert state["steps"] == ["Opening Notes", "Clicking “New Note”"]
+    assert state["phases"] == ["running", "stopped", "running", "done"]
+    assert len(agent.events("start")) == 1 and _alive(pid)
+    calls = agent.send("gateCalls")["calls"]
+    assert [c["tool"] for c in calls] == ["launch_app", "run_steps"]
+    assert [(r["tool"], r["decision"]) for r in agent.events("hook_reply")] == [
+        ("click", "deny"),
+        ("launch_app", "allow"),
+        ("run_steps", "allow"),
+    ]
+    files = _run_files(agent)
+    assert len(files) == 2
+    by_outcome = {_read_log(path)[-1]["outcome"]: path for path in files}
+    assert set(by_outcome) == {"stopped", "done"}
+    new_events = _read_log(by_outcome["done"])
+    assert len([e for e in new_events if e["event"] == "first_output"]) == 1
+    assert len([e for e in new_events if e["event"] == "round_trip"]) == 3
+    starts = [e for e in new_events if e["event"] == "action_start"]
+    assert [e["tool"] for e in starts] == ["launch_app", "run_steps"]
+    ends = [e for e in new_events if e["event"] == "action_end"]
+    assert len(ends) == 2
+    assert {e["id"] for e in starts} == {e["id"] for e in ends}
+    assert (new_events[-1]["event"], new_events[-1]["outcome"]) == ("result", "done")
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize(
+    ("tool", "stops_driver"),
+    [("click", True), ("list_windows", False)],
+)
+def test_stop_requests_driver_stop_only_for_acting_action_in_flight(
+    agent: Agent, tool: str, stops_driver: bool
+) -> None:
+    agent.send("run", text=f"holdtool {tool}")
+    _wait(lambda: agent.events("hook_reply"), f"{tool} hook allowed")
+    pid = agent.events("prompt")[0]["pid"]
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    if stops_driver:
+        _wait(lambda: ["stop"] in agent.driver_calls(), "cua-driver stop")
+        _wait(lambda: ["serve"] in agent.driver_calls(), "cua-driver serve")
+        _wait(
+            lambda: any(call[:1] == ["status"] for call in agent.driver_calls()),
+            "driver status poll",
+        )
+        _wait(lambda: agent.send("state")["driverReady"] is True, "driver ready")
+    else:
+        time.sleep(0.15)
+        assert _driver_lifecycle_calls(agent) == []
+        assert agent.send("state")["driverReady"] is True
+    assert _alive(pid)
+
+
 # Source checks for RunLog, --last-run and the dev packaging scripts.
+
+
+def test_live_engine_sources_are_in_the_app_target() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    for name in ("ClaudeSession.swift", "ActionGate.swift"):
+        assert (MAC / name).is_file()
+        assert f"path = {name};" in project
+        assert f"/* {name} in Sources */ = {{isa = PBXBuildFile;" in project
+        assert f"/* {name} in Sources */," in project
 
 
 def test_run_log_is_in_the_app_target() -> None:

@@ -15,10 +15,72 @@ struct StubVerification {
 }
 enum PermissionsController { static func verifyCuaInstallation() -> StubVerification { StubVerification() } }
 
+/// Scripted gate for tests. The spec comes from a JSON command.
+final class ConfiguredGate: ActionGate {
+    private let spec: [String: Any]
+    private let recorder: (String, [String: Any], ActionState) -> Void
+    private var checks = 0
+
+    init(spec: [String: Any], recorder: @escaping (String, [String: Any], ActionState) -> Void) {
+        self.spec = spec
+        self.recorder = recorder
+    }
+
+    private func afterWait(_ completion: @escaping (GateDecision) -> Void) {
+        let then = spec["then"] as? String ?? "allow"
+        switch then {
+        case "allowWithChanges":
+            completion(.allowWithChanges(spec["changes"] as? [String: Any] ?? [:]))
+        case "deny":
+            completion(.deny(spec["reason"] as? String ?? "Not allowed."))
+        default:
+            completion(.allow)
+        }
+    }
+
+    func check(tool: String, arguments: [String: Any], state: ActionState,
+               completion: @escaping (GateDecision) -> Void) throws {
+        recorder(tool, arguments, state)
+        checks += 1
+        let kind = spec["kind"] as? String ?? "allow"
+        switch kind {
+        case "allow":
+            completion(.allow)
+        case "allowWithChanges":
+            completion(.allowWithChanges(spec["changes"] as? [String: Any] ?? [:]))
+        case "deny":
+            completion(.deny(spec["reason"] as? String ?? "Not allowed."))
+        case "throw":
+            throw NSError(domain: "harness", code: 1, userInfo: nil)
+        case "never":
+            break
+        case "late":
+            let delay = spec["delay"] as? Double ?? 0.2
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.afterWait(completion)
+            }
+        case "wait":
+            let seconds = spec["seconds"] as? Double ?? 0.05
+            let times = spec["times"] as? Int ?? 1
+            if checks <= times {
+                completion(.wait(seconds))
+            } else {
+                afterWait(completion)
+            }
+        default:
+            completion(.allow)
+        }
+    }
+}
+
 @main
 enum Harness {
     static func main() {
         signal(SIGPIPE, SIG_IGN)  // as DeskAgentHost does
+        // Each test harness starts from the default model; the test process
+        // otherwise shares its own preference domain across harness runs.
+        UserDefaults.standard.removeObject(forKey: "promptModel")
         // Never fall through to a real Claude Code install.
         let home = environment["CFFIXED_USER_HOME"]!
         // Foundation drops the /private prefix, so compare resolved paths.
@@ -36,12 +98,37 @@ enum Harness {
         agent.onStep = { onSteps.append($0) }
         var fakeNow = 1000.0
         var testLog: RunLog?
+        var gateCalls: [[String: Any]] = []
+
+        func installGates(_ specs: [[String: Any]]) {
+            gateCalls = []
+            guard !specs.isEmpty else {
+                agent.gates = [PassThroughGate()]
+                return
+            }
+            agent.gates = specs.map { spec in
+                ConfiguredGate(spec: spec) { tool, arguments, state in
+                    gateCalls.append([
+                        "tool": tool, "arguments": arguments, "stopped": state.stopped,
+                        "toolUseID": state.toolUseID.map { $0 as Any } ?? NSNull(),
+                        "startedAt": state.startedAt,
+                    ])
+                }
+            }
+        }
+
+        func mirrorBool(_ name: String) -> Bool {
+            Mirror(reflecting: agent).children.contains { child in
+                child.label == name && (child.value as? Bool) == true
+            }
+        }
 
         func state() -> [String: Any] {
             [
                 "phase": "\(agent.phase)", "steps": agent.steps.map(\.text), "message": agent.message,
                 "prompt": agent.prompt, "hasAccess": agent.hasAccess as Any? ?? NSNull(),
                 "phases": phases, "onSteps": onSteps, "model": agent.model,
+                "sessionReady": mirrorBool("sessionReady"), "driverReady": mirrorBool("driverReady"),
             ]
         }
 
@@ -54,10 +141,19 @@ enum Harness {
             case "prepare": agent.prepare()
             case "refreshAccess": agent.refreshAccess()
             case "run": agent.run(command["text"] as! String, context: command["context"] as? String ?? "")
+            case "add": agent.add(command["text"] as! String, context: command["context"] as? String ?? "")
             case "stop": agent.stop()
             case "new": agent.newConversation()
             case "shutdown": agent.shutdown()
             case "model": agent.model = command["value"] as! String
+            case "seams":
+                if let value = command["receiptTimeout"] as? Double { agent.receiptTimeout = value }
+                if let value = command["answerTimeout"] as? Double { agent.answerTimeout = value }
+                if let value = command["gateLimit"] as? Double { agent.gateLimit = value }
+            case "gates":
+                installGates(command["specs"] as? [[String: Any]] ?? [])
+            case "gateCalls":
+                return ["calls": gateCalls]
             case "state": break
             case "describe":
                 return ["labels": PromptAgent.describe(command["tool"] as! String,
@@ -170,6 +266,7 @@ enum Harness {
             }
             DispatchQueue.main.sync {
                 agent.shutdown()
+                UserDefaults.standard.removeObject(forKey: "promptModel")
                 exit(0)
             }
         }

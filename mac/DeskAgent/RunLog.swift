@@ -219,6 +219,39 @@ final class RunLog {
         }
     }
 
+    /// Records the first streamed output of the run as "first model output".
+    /// Only the first call for a run writes the event.
+    func firstOutput() {
+        let at = clock()
+        var first = false
+        lock.lock()
+        if var run = active, !run.firstOutputLogged {
+            run.firstOutputLogged = true
+            first = true
+            active = run
+        }
+        let currentSink = sink
+        lock.unlock()
+        guard first, let currentSink else { return }
+        queue.async {
+            currentSink.write(Self.encode(["event": "first_output", "at": at]))
+        }
+    }
+
+    /// A gate held this tool call for `duration` seconds. Tool name and
+    /// duration only: never the arguments or the reason.
+    func hookWait(tool: String, duration: Double) {
+        let at = clock()
+        emit { _ in ["event": "hook_wait", "at": at, "tool": tool, "duration": duration] }
+    }
+
+    /// A gate or a stop denied this tool call after `duration` seconds. Tool
+    /// name and duration only: never the arguments or the reason.
+    func hookDenied(tool: String, duration: Double) {
+        let at = clock()
+        emit { _ in ["event": "hook_deny", "at": at, "tool": tool, "duration": duration] }
+    }
+
     @discardableResult
     func actionStart(id: String?, tool: String, app: String?) -> String {
         let at = clock()

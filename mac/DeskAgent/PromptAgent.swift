@@ -5,8 +5,8 @@ import Foundation
 /// CLI decides, the verified CuaDriver acts. Main-thread only, except where noted.
 ///
 /// This path is deliberately separate from the approval-based worker session.
-/// Typing a prompt and pressing Return is the authorization. Confirmation of
-/// risky steps is an instruction to the model, not an enforced gate.
+/// Typing a prompt and pressing Return is the authorization. Every action is
+/// checked by the action gates before the CLI is allowed to run it.
 final class PromptAgent: ObservableObject {
     enum Phase: Equatable {
         case idle, running, done, stopped, failed
@@ -44,9 +44,12 @@ final class PromptAgent: ObservableObject {
         set {
             let previous = model
             UserDefaults.standard.set(newValue, forKey: "promptModel")
-            if previous != newValue { log.modelChanged(newValue) }
             objectWillChange.send()
-            if phase != .running { newConversation() }
+            guard previous != newValue else { return }
+            // During a run the change takes effect when the turn ends: applied
+            // with set_model then, and logged at that moment.
+            guard phase != .running else { return }
+            applyModelChange(refused: { [weak self] _ in self?.newConversation() })
         }
     }
 
@@ -58,6 +61,14 @@ final class PromptAgent: ObservableObject {
         "replay_trajectory", "set_config", "check_for_update", "clipboard_read", "page",
         "get_accessibility_tree",
     ].map { "mcp__cua__" + $0 }
+
+    /// Driver tools that only read. Every other tool, including unknown ones,
+    /// is treated as acting and makes Stop ask the driver to stop.
+    static let readOnlyTools: Set<String> = [
+        "list_windows", "list_apps", "get_window_state", "get_desktop_state", "get_browser_state",
+        "list_sessions", "get_session", "get_cursor_position", "get_screen_size", "get_config",
+        "check_permissions", "get_recording_state", "get_agent_cursor_state", "health_report", "get_guide",
+    ]
 
     static let instructions = """
     You operate this Mac for its owner through the cua tools. The owner typed a request into a small prompt \
@@ -87,46 +98,130 @@ final class PromptAgent: ObservableObject {
     if it did not work or you are unsure.
     """
 
-    private var process: Process?
-    private var input: FileHandle?
-    private var generation = 0
+    /// Gates that check every action, in order. Each sees the previous gate's changes.
+    var gates: [ActionGate] = [PassThroughGate()]
+    /// Test seam for the check limit; production uses `ActionGateRunner.limit`.
+    var gateLimit: TimeInterval {
+        get { gateRunner.maxDuration }
+        set { gateRunner.maxDuration = newValue }
+    }
+    /// Test seam: how long the CLI has to prove it received a message
+    /// (`command_lifecycle`) before the run fails plainly.
+    var receiptTimeout: TimeInterval = 3.0
+    /// Test seam: once receipt is proven, how long to wait for delivery and an
+    /// answer before failing plainly.
+    var answerTimeout: TimeInterval = 60.0
+    /// Longest a hook may be held while the driver restarts. The hold is also
+    /// capped by `gateLimit`, so it stays below the hook timeout.
+    static let driverHoldLimit: TimeInterval = 5.0
+    /// Plain reason when an action is denied because the driver did not come
+    /// back from a restart in time.
+    static let driverNotReadyReason = "The computer control helper didn't come back in time, so the action was not run. Try again."
+
+    private struct Outgoing {
+        let uuid: String
+        let text: String
+        /// When the message was written to the CLI.
+        var sentAt: TimeInterval?
+        /// When the CLI proved receipt with a `command_lifecycle` event.
+        var receivedAt: TimeInterval?
+    }
+
+    private struct HeldHook {
+        let hook: ClaudeSession.HookCallback
+        let tool: String
+        let session: ClaudeSession
+        let startedAt: TimeInterval
+        var timer: DispatchWorkItem?
+    }
+
+    private let gateRunner = ActionGateRunner()
+    private var session: ClaudeSession?
+    private var sessionReady = false
+    /// The model the running session is actually using.
+    private var sessionModel: String?
+    private var applyingModel: String?
+    private var modelWaiters: [() -> Void] = []
+    /// Messages waiting for the hook setup to finish before they are written.
+    private var outbox: [Outgoing] = []
+    /// Messages written to stdin that have not been echoed as delivered yet.
+    private var pendingAcks: [Outgoing] = []
+    /// Every message written for the current run (also after its echo), so a
+    /// fresh engine can be given the request if the old one is lost.
+    private var runSent: [Outgoing] = []
+    private var watchdog: DispatchWorkItem?
+    /// A delivered message's turn has not produced its result yet.
+    private var awaitingResult = false
+    /// When the last turn ended. A received message queued behind a live turn
+    /// starts its answer clock from the later of receipt and this moment.
+    private var lastTurnEndedAt: TimeInterval?
+    /// A turn is live and not stopped, so its events and hooks may run.
+    private var turnLive = false
+    /// Stop sent an interrupt; any result before the new echo is the old turn's.
+    private var awaitingInterruptResult = false
+    private var interruptKill: DispatchWorkItem?
+    private var interruptGeneration = 0
+    /// True from sending an interrupt until it is acknowledged, the old turn
+    /// ends, or the kill timer fires. A new echo clears `awaitingInterruptResult`
+    /// but must not disarm the kill timer when the CLI ignores the interrupt.
+    private var interruptAwaitingAck = false
+    /// Messages that were sent but unanswered at the moment of Stop.
+    private var stoppedUnanswered: Set<String> = []
+    /// Allowed tool calls with no tool_result yet: tool call id -> tool name.
+    private var inFlightActions: [String: String] = [:]
+    /// Whether an action of the current run has been allowed yet.
+    private var allowedInRun = false
+    private var turnID = 0
+    private var heldHooks: [String: HeldHook] = [:]
+    /// False from the moment Stop asks the driver to stop until it is back up.
+    private var driverReady = true
+    private var driverResetActive = false
+    private var driverResetGeneration = 0
     private var stepCounter = 0
+    /// Tool call id -> the ids of the steps shown for it.
+    private var stepByTool: [String: [Int]] = [:]
     private var interrupted = ""
     private var activity: NSObjectProtocol?
     private var accessTimer: Timer?
     private var driverVerified: Bool?
-    /// The driver is still shutting down after Stop. New work waits for it,
-    /// or the shutdown would cut that work off.
-    private var driverStopping = false
-    private var queued: (text: String, context: String)?
 
     // MARK: - Running
 
     /// Start the CLI ahead of time so the first prompt does not wait for it.
     /// Nothing is sent to the provider until a prompt is submitted.
     func prewarm() {
-        guard process == nil, !driverStopping, driverVerified == true, hasAccess == true else { return }
-        do { try launch() } catch { process = nil }
+        guard session == nil, driverVerified == true, hasAccess == true else { return }
+        startSession()
     }
 
     func run(_ text: String, context: String = "") {
+        add(text, context: context)
+    }
+
+    /// Adds a message to the current turn while running, or starts a new run
+    /// when idle. This is what `run` and the mid-turn path both use.
+    func add(_ text: String, context: String = "") {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, phase != .running else { return }
+        guard !text.isEmpty else { return }
+        if phase == .running {
+            var content = text
+            if !context.isEmpty { content += "\n\n[\(context)]" }
+            let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content)
+            if sessionReady, let current = session {
+                send(item, on: current)
+            } else {
+                outbox.append(item)
+                if session == nil { startSession() }
+            }
+            return
+        }
         prompt = text
         steps = []
+        stepByTool = [:]
         message = ""
         beginLog(text)
         guard driverVerified != false else {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
-        }
-        if driverStopping {
-            queued = (text, context)
-            return setPhase(.running)
-        }
-        do {
-            if process == nil { try launch() }
-        } catch {
-            return fail(error.localizedDescription)
         }
         var content = text
         if !context.isEmpty { content += "\n\n[\(context)]" }
@@ -134,49 +229,114 @@ final class PromptAgent: ObservableObject {
             content = "[The owner stopped your previous task part way: \(interrupted)]\n\n" + content
             interrupted = ""
         }
-        let body: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
-        guard let data = try? JSONSerialization.data(withJSONObject: body), let input else {
-            return fail("The request could not be sent.")
-        }
+        resetTurn()
+        turnID += 1
+        allowedInRun = false
+        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content)]
         setPhase(.running)
-        do {
-            try input.write(contentsOf: data + Data([0x0A]))
-        } catch {
-            discardProcess()
-            fail("Claude Code stopped unexpectedly. Try again.")
+        if let current = session {
+            // If initialize is still in flight, its completion flushes the outbox.
+            if sessionReady { flushOutbox(on: current) }
+        } else {
+            startSession()
         }
-        log.messageSent(chars: content.count, text: content)
     }
 
-    /// Ends the model process and the driver, which cancels a batch in progress.
+    /// Stops the current turn without killing the process or forgetting the
+    /// conversation. Pending gate checks and later actions from this turn are
+    /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
         guard phase == .running else { return }
-        interrupted = prompt
-        queued = nil
         let interruptedAt = log.now()
-        discardProcess()
+        interrupted = prompt
+        stoppedUnanswered = Set(pendingAcks.map(\.uuid))
+        turnLive = false
+        awaitingResult = false
+        outbox = []
+        pendingAcks = []
+        runSent = []
+        cancelWatchdog()
+        turnID += 1
+        let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
+        inFlightActions = [:]
+        // 1. End every pending gate check and held hook now; the denies go to
+        //    the CLI before the CLI has answered anything.
+        gateRunner.cancelAll(reason: "Stopped.")
+        denyHeldHooks(reason: "Stopped.")
+        // 2. Stop an action still running in the driver, whatever tool it is
+        //    (the CLI's interrupt does not cancel one). Bring the driver back
+        //    straight away and hold the next action until it is ready.
+        if acting { beginDriverReset() }
+        // 3. Interrupt the turn. If no acknowledgement arrives in time, kill.
+        if let current = session, sessionReady {
+            awaitingInterruptResult = true
+            interruptAwaitingAck = true
+            interruptGeneration += 1
+            let token = interruptGeneration
+            let kill = DispatchWorkItem { [weak self, weak current] in
+                guard let self, let current, self.session === current, self.interruptAwaitingAck,
+                      self.interruptGeneration == token else { return }
+                self.interruptAwaitingAck = false
+                self.awaitingInterruptResult = false
+                self.stoppedUnanswered = []
+                self.endSession(current)
+                if self.phase == .running { self.recoverAfterEngineLoss(current) }
+            }
+            interruptKill?.cancel()
+            interruptKill = kill
+            DispatchQueue.main.asyncAfter(deadline: .now() + ClaudeSession.interruptTimeout, execute: kill)
+            current.interrupt { [weak self, weak current] result in
+                guard let self, let current, self.session === current,
+                      self.interruptGeneration == token else { return }
+                guard case .success(let response) = result else { return }
+                self.interruptAwaitingAck = false
+                self.interruptKill?.cancel()
+                self.interruptKill = nil
+                let queued = response["still_queued"] as? [String] ?? []
+                let stopped = self.stoppedUnanswered
+                self.stoppedUnanswered = []
+                // Only a message that was already unanswered at Stop counts;
+                // the new request written just after the interrupt does not.
+                if queued.contains(where: { stopped.contains($0) }) {
+                    self.awaitingInterruptResult = false
+                    self.endSession(current)
+                    if self.phase == .running { self.recoverAfterEngineLoss(current) }
+                }
+            }
+        }
+        // 4. A model picked during this run takes effect when the turn ends.
+        if model != sessionModel, sessionReady {
+            applyModelChange(refused: { [weak self] current in
+                guard let self else { return }
+                if self.phase == .running {
+                    self.recoverAfterEngineLoss(current)
+                } else {
+                    self.prewarm()
+                }
+            })
+        }
         log.interrupt(at: interruptedAt)
         message = reason
         finishLog(outcome: "stopped", ok: false)
         setPhase(.stopped)
-        guard !driverStopping else { return }
-        driverStopping = true
-        Self.background(Self.driver, ["stop"]) { [weak self] _, _ in
-            guard let self else { return }
-            self.driverStopping = false
-            guard let next = self.queued else { return self.prewarm() }
-            self.queued = nil
-            self.phase = .idle
-            self.run(next.text, context: next.context)
-        }
     }
 
     func newConversation() {
         guard phase != .running else { return }
-        discardProcess()
+        denyHeldHooks(reason: "Stopped.")
+        if let current = session { endSession(current) }
+        interruptKill?.cancel()
+        interruptKill = nil
+        interruptGeneration += 1
+        interruptAwaitingAck = false
+        awaitingInterruptResult = false
+        stoppedUnanswered = []
+        turnID += 1
+        resetTurn()
         interrupted = ""
         prompt = ""
         steps = []
+        stepByTool = [:]
         message = ""
         finishLog(outcome: "stopped", ok: false)
         log.flush()
@@ -188,88 +348,306 @@ final class PromptAgent: ObservableObject {
         accessTimer?.invalidate()
         let running = phase == .running
         let interruptedAt = runLogged ? log.now() : nil
-        discardProcess()
+        let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
+        inFlightActions = [:]
+        gateRunner.cancelAll(reason: "Stopped.")
+        denyHeldHooks(reason: "Stopped.")
+        if let current = session { endSession(current) }
+        interruptKill?.cancel()
+        interruptKill = nil
+        interruptGeneration += 1
+        interruptAwaitingAck = false
+        awaitingInterruptResult = false
+        stoppedUnanswered = []
+        resetTurn()
         if runLogged {
             if let interruptedAt { log.interrupt(at: interruptedAt) }
             finishLog(outcome: "stopped", ok: false)
         }
         log.flush()
-        guard running else { return }
-        // The app is quitting, so do not leave a batch of actions running.
+        guard running, acting else { return }
+        // The app is quitting, so do not leave an acting tool running.
         let child = Process()
         child.executableURL = URL(fileURLWithPath: Self.driver)
         child.arguments = ["stop"]
+        child.standardInput = FileHandle.nullDevice
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
         if (try? child.run()) != nil { child.waitUntilExit() }
     }
 
-    private func launch() throws {
-        guard let claude = Self.claudePath() else {
-            throw PromptError("Claude Code isn't installed. Install it, sign in once, then try again.")
-        }
-        let root = try ApplicationSupportDirectory.ensure().appendingPathComponent("prompt", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let config: [String: Any] = ["mcpServers": ["cua": ["command": Self.driver, "args": ["mcp"]]]]
-        let configText = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
+    // MARK: - Session
 
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: claude)
-        child.arguments = [
+    private func startSession() {
+        guard session == nil else { return }
+        guard let claude = Self.claudePath() else {
+            if phase == .running {
+                fail("Claude Code isn't installed. Install it, sign in once, then try again.")
+            }
+            return
+        }
+        let root: URL
+        do {
+            root = try ApplicationSupportDirectory.ensure().appendingPathComponent("prompt", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            if phase == .running { fail(error.localizedDescription) }
+            return
+        }
+        let config: [String: Any] = ["mcpServers": ["cua": ["command": Self.driver, "args": ["mcp"]]]]
+        let configText = String(decoding: try! JSONSerialization.data(withJSONObject: config), as: UTF8.self)
+        let arguments = [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages", "--replay-user-messages",
             "--model", model, "--effort", "low", "--max-turns", String(Self.maxTurns),
             "--tools", "", "--strict-mcp-config", "--mcp-config", configText,
             "--allowedTools", "mcp__cua", "--disallowedTools", Self.blockedTools.joined(separator: ","),
             "--setting-sources", "", "--no-session-persistence", "--system-prompt", Self.instructions,
         ]
-        child.currentDirectoryURL = root
-        child.environment = [
+        let environment = [
             "HOME": NSHomeDirectory(), "USER": NSUserName(), "LOGNAME": NSUserName(),
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
             "TMPDIR": NSTemporaryDirectory(), "LANG": "en_US.UTF-8", "MCP_TOOL_TIMEOUT": "90000",
         ]
-        let stdin = Pipe(), stdout = Pipe()
-        child.standardInput = stdin
-        child.standardOutput = stdout
-        child.standardError = FileHandle.nullDevice
+        let current = ClaudeSession()
+        do {
+            try current.launch(path: claude, arguments: arguments, environment: environment, directory: root)
+        } catch {
+            if phase == .running { fail(error.localizedDescription) }
+            return
+        }
+        session = current
+        sessionReady = false
+        sessionModel = model
+        current.onEvent = { [weak self] event in self?.handle(event) }
+        current.onHook = { [weak self] hook in self?.handleHook(hook) }
+        current.onEnded = { [weak self] in self?.sessionEnded(current) }
+        current.initialize { [weak self, weak current] result in
+            guard let self, let current, self.session === current else { return }
+            switch result {
+            case .success:
+                self.sessionReady = true
+                self.flushOutbox(on: current)
+            case .failure, .timeout:
+                // Never run without the gate in place.
+                self.session = nil
+                self.sessionReady = false
+                self.sessionModel = nil
+                current.onEvent = nil
+                current.onHook = nil
+                current.onEnded = nil
+                current.terminate()
+                if self.phase == .running {
+                    self.fail("DeskAgent couldn't set up its safety check, so it didn't run anything. Try again.")
+                }
+            }
+        }
+    }
 
-        generation += 1
-        let current = generation
-        let lines = LineBuffer()
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                DispatchQueue.main.async { self?.processEnded(current) }
+    private func flushOutbox(on current: ClaudeSession) {
+        guard sessionReady, session === current, !outbox.isEmpty else { return }
+        let items = outbox
+        outbox = []
+        for item in items { send(item, on: current) }
+    }
+
+    private func send(_ item: Outgoing, on current: ClaudeSession) {
+        do {
+            try current.sendUser(text: item.text, uuid: item.uuid)
+        } catch {
+            endSession(current)
+            if phase == .running { fail("Claude Code stopped unexpectedly. Try again.") }
+            return
+        }
+        var sent = item
+        sent.sentAt = log.now()
+        pendingAcks.append(sent)
+        runSent.append(sent)
+        log.messageSent(chars: sent.text.count, text: sent.text)
+        scheduleWatchdog()
+    }
+
+    private func endSession(_ current: ClaudeSession) {
+        guard session === current else { return }
+        session = nil
+        sessionReady = false
+        sessionModel = nil
+        current.onEvent = nil
+        current.onHook = nil
+        current.onEnded = nil
+        current.terminate()
+        interruptKill?.cancel()
+        interruptKill = nil
+        interruptGeneration += 1
+        interruptAwaitingAck = false
+        gateRunner.cancelAll(reason: "Stopped.")
+        dropHeldHooks(for: current)
+    }
+
+    private func sessionEnded(_ current: ClaudeSession) {
+        guard session === current else { return }
+        session = nil
+        sessionReady = false
+        sessionModel = nil
+        interruptKill?.cancel()
+        interruptKill = nil
+        interruptGeneration += 1
+        interruptAwaitingAck = false
+        awaitingInterruptResult = false
+        stoppedUnanswered = []
+        gateRunner.cancelAll(reason: "Claude Code stopped unexpectedly.")
+        dropHeldHooks(for: current)
+        if phase == .running {
+            fail("Claude Code stopped unexpectedly. Try again.")
+        }
+    }
+
+    /// The old CLI was ended while a request sent right after Stop may be
+    /// running on it. If nothing of that request has acted yet, give it to a
+    /// fresh engine and stay running; otherwise stop and say so plainly.
+    private func recoverAfterEngineLoss(_ current: ClaudeSession) {
+        if session === current { endSession(current) }
+        guard phase == .running else { return }
+        if allowedInRun {
+            fail("Claude Code stopped unexpectedly. The new request had already started, so it was stopped too. Try again.")
+            prewarm()
+            return
+        }
+        let carried = (runSent.isEmpty ? (pendingAcks + outbox) : runSent)
+            .map { Outgoing(uuid: $0.uuid, text: $0.text) }
+        cancelWatchdog()
+        pendingAcks = []
+        runSent = []
+        awaitingResult = false
+        turnLive = false
+        inFlightActions = [:]
+        steps = []
+        stepByTool = [:]
+        message = ""
+        turnID += 1
+        guard !carried.isEmpty else {
+            fail("Claude Code stopped unexpectedly. Try again.")
+            return
+        }
+        outbox = carried
+        startSession()
+    }
+
+    // MARK: - Driver restart
+
+    /// Asks the shared driver daemon to stop (the only thing that ends an
+    /// action in progress), starts it again straight away, and reports ready
+    /// once `cua-driver status` succeeds. Hooks wait for that.
+    private func beginDriverReset() {
+        driverReady = false
+        driverResetActive = true
+        driverResetGeneration += 1
+        let generation = driverResetGeneration
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let stop = Process()
+            stop.executableURL = URL(fileURLWithPath: PromptAgent.driver)
+            stop.arguments = ["stop"]
+            stop.standardInput = FileHandle.nullDevice
+            stop.standardOutput = FileHandle.nullDevice
+            stop.standardError = FileHandle.nullDevice
+            if (try? stop.run()) != nil { stop.waitUntilExit() }
+
+            let serve = Process()
+            serve.executableURL = URL(fileURLWithPath: PromptAgent.driver)
+            serve.arguments = ["serve"]
+            serve.standardInput = FileHandle.nullDevice
+            serve.standardOutput = FileHandle.nullDevice
+            serve.standardError = FileHandle.nullDevice
+            try? serve.run()
+
+            let deadline = Date().addingTimeInterval(10.0)
+            var ready = false
+            while Date() < deadline {
+                let status = Process()
+                status.executableURL = URL(fileURLWithPath: PromptAgent.driver)
+                status.arguments = ["status"]
+                status.standardInput = FileHandle.nullDevice
+                status.standardOutput = FileHandle.nullDevice
+                status.standardError = FileHandle.nullDevice
+                if (try? status.run()) != nil {
+                    status.waitUntilExit()
+                    if status.terminationStatus == 0 {
+                        ready = true
+                        break
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.04)
+            }
+            DispatchQueue.main.async {
+                guard let self, self.driverResetGeneration == generation else { return }
+                self.driverResetActive = false
+                if ready { self.driverBecameReady() }
+            }
+        }
+    }
+
+    private func driverBecameReady() {
+        driverReady = true
+        let hooks = heldHooks.values.sorted { $0.startedAt < $1.startedAt }
+        heldHooks.removeAll()
+        for held in hooks {
+            held.timer?.cancel()
+            let waited = log.now() - held.startedAt
+            if waited > 0 { log.hookWait(tool: held.tool, duration: waited) }
+            runGates(for: held.hook, tool: held.tool, session: held.session,
+                     startedAt: held.startedAt, budget: gateLimit - waited)
+        }
+    }
+
+    // MARK: - Model
+
+    /// Applies a model picked earlier, keeping the conversation when the CLI
+    /// accepts set_model. The change is logged only when it takes effect.
+    private func applyModelChange(refused: @escaping (ClaudeSession) -> Void,
+                                  then completion: (() -> Void)? = nil) {
+        let target = model
+        guard target != sessionModel else { completion?(); return }
+        guard let current = session else { completion?(); return }
+        guard sessionReady else {
+            // Still starting: restart so the new model is used from the first prompt.
+            newConversation()
+            completion?()
+            return
+        }
+        if applyingModel == target {
+            if let completion { modelWaiters.append(completion) }
+            return
+        }
+        applyingModel = target
+        current.setModel(target) { [weak self, weak current] result in
+            guard let self else { completion?(); return }
+            guard let current, self.session === current else {
+                self.applyingModel = nil
+                self.drainModelWaiters()
+                completion?()
                 return
             }
-            for line in lines.append(chunk) {
-                guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-                DispatchQueue.main.async { self?.handle(object, generation: current) }
+            self.applyingModel = nil
+            self.sessionModel = target
+            self.log.modelChanged(target)
+            if case .success = result {
+                self.drainModelWaiters()
+                completion?()
+                return
             }
-        }
-        try child.run()
-        process = child
-        input = stdin.fileHandleForWriting
-    }
-
-    private func discardProcess() {
-        generation += 1
-        try? input?.close()
-        input = nil
-        guard let child = process else { return }
-        process = nil
-        guard child.isRunning else { return }
-        child.terminate()
-        let pid = child.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
-            if child.isRunning { kill(pid, SIGKILL) }
+            // Refused: fall back to a restart.
+            self.endSession(current)
+            refused(current)
+            self.drainModelWaiters()
+            completion?()
         }
     }
 
-    private func processEnded(_ ended: Int) {
-        guard ended == generation else { return }
-        discardProcess()
-        if phase == .running { fail("Claude Code stopped unexpectedly. Try again.") }
+    private func drainModelWaiters() {
+        let waiters = modelWaiters
+        modelWaiters = []
+        for waiter in waiters { waiter() }
     }
 
     // MARK: - Events
@@ -286,10 +664,38 @@ final class PromptAgent: ObservableObject {
         runLogged = false
     }
 
-    private func handle(_ event: [String: Any], generation current: Int) {
-        guard current == generation, phase == .running else { return }
-        switch event["type"] as? String {
+    private func resetTurn() {
+        cancelWatchdog()
+        outbox = []
+        pendingAcks = []
+        runSent = []
+        awaitingResult = false
+        lastTurnEndedAt = nil
+        turnLive = false
+        inFlightActions = [:]
+    }
+
+    private func handle(_ event: [String: Any]) {
+        let type = event["type"] as? String ?? ""
+        if type == "result" {
+            handleResult(event)
+            return
+        }
+        guard phase == .running else { return }
+        switch type {
+        case "command_lifecycle":
+            // Proof of receipt: the CLI has read a message from stdin.
+            guard let uuid = event["command_uuid"] as? String,
+                  let index = pendingAcks.firstIndex(where: { $0.uuid == uuid }),
+                  pendingAcks[index].receivedAt == nil else { return }
+            pendingAcks[index].receivedAt = log.now()
+            scheduleWatchdog()
+        case "stream_event":
+            // Model output only counts while a live, un-stopped turn exists.
+            guard turnLive else { return }
+            handleStream(event)
         case "assistant":
+            guard turnLive else { return }
             let messageObject = event["message"] as? [String: Any]
             let content = messageObject?["content"] as? [[String: Any]] ?? []
             let toolCalls = content.filter { $0["type"] as? String == "tool_use" }.count
@@ -300,32 +706,270 @@ final class PromptAgent: ObservableObject {
                 } else if block["type"] as? String == "tool_use" {
                     let name = (block["name"] as? String ?? "").replacingOccurrences(of: "mcp__cua__", with: "")
                     let input = block["input"] as? [String: Any] ?? [:]
-                    let app = RunLog.appName(tool: name, input: input)
-                    log.actionStart(id: block["id"] as? String, tool: name, app: app)
-                    for label in Self.describe(name, input) { addStep(label) }
+                    showSteps(toolID: block["id"] as? String ?? "", tool: name, input: input)
                 }
             }
         case "user":
-            let content = (event["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
-            for block in content where block["type"] as? String == "tool_result" {
-                guard let id = block["tool_use_id"] as? String else { continue }
-                let isError = block["is_error"] as? Bool == true
-                let length = isError ? Self.contentLength(block["content"]) : 0
-                log.actionEnd(id: id, ok: !isError, errorChars: length)
-            }
-        case "result":
-            let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if event["is_error"] as? Bool == true || event["subtype"] as? String != "success" {
-                discardProcess()
-                fail(Self.explain(text, subtype: event["subtype"] as? String ?? ""))
-                prewarm()
-            } else {
-                message = text.isEmpty ? "Finished." : text
-                finishLog(outcome: "done", ok: true)
-                setPhase(.done)
+            let messageObject = event["message"] as? [String: Any]
+            if let content = messageObject?["content"] as? String {
+                // --replay-user-messages: the CLI has delivered a message to the model.
+                _ = content
+                delivered(uuid: event["uuid"] as? String)
+            } else if let blocks = messageObject?["content"] as? [[String: Any]] {
+                guard turnLive else { return }
+                for block in blocks where block["type"] as? String == "tool_result" {
+                    guard let id = block["tool_use_id"] as? String else { continue }
+                    inFlightActions.removeValue(forKey: id)
+                    let isError = block["is_error"] as? Bool == true
+                    let length = isError ? Self.contentLength(block["content"]) : 0
+                    log.actionEnd(id: id, ok: !isError, errorChars: length)
+                }
             }
         default:
             break
+        }
+    }
+
+    private func handleStream(_ event: [String: Any]) {
+        log.firstOutput()
+        guard let inner = event["event"] as? [String: Any] else { return }
+        guard inner["type"] as? String == "content_block_start",
+              let block = inner["content_block"] as? [String: Any],
+              block["type"] as? String == "tool_use",
+              let name = block["name"] as? String else { return }
+        let tool = name.replacingOccurrences(of: "mcp__cua__", with: "")
+        let id = block["id"] as? String ?? ""
+        // Show the step as soon as the tool name is known; arguments refine it.
+        showSteps(toolID: id, tool: tool, input: block["input"] as? [String: Any] ?? [:])
+    }
+
+    private func delivered(uuid: String?) {
+        // Only an echo carrying a uuid we wrote and are still waiting on counts.
+        // Echoes we don't recognise are ignored: a stopped message's late echo
+        // must never make the new request look delivered.
+        guard let uuid, let index = pendingAcks.firstIndex(where: { $0.uuid == uuid }) else { return }
+        pendingAcks.remove(at: index)
+        awaitingResult = true
+        turnLive = true
+        awaitingInterruptResult = false
+        scheduleWatchdog()
+    }
+
+    private func handleResult(_ event: [String: Any]) {
+        if awaitingInterruptResult {
+            // The turn was stopped and no new request has been delivered yet:
+            // any result arriving now belongs to the old turn. Drop it.
+            awaitingInterruptResult = false
+            interruptAwaitingAck = false
+            interruptKill?.cancel()
+            interruptKill = nil
+            lastTurnEndedAt = log.now()
+            scheduleWatchdog()
+            return
+        }
+        guard phase == .running else { return }
+        let subtype = event["subtype"] as? String ?? ""
+        let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isError = event["is_error"] as? Bool == true || subtype != "success"
+        turnLive = false
+        if isError {
+            let changedModel = model != sessionModel
+            if let current = session { endSession(current) }
+            if changedModel {
+                sessionModel = model
+                log.modelChanged(model)
+            }
+            fail(Self.explain(text, subtype: subtype))
+            prewarm()
+            return
+        }
+        awaitingResult = false
+        if !pendingAcks.isEmpty || !outbox.isEmpty {
+            // A message was sent just as the turn ended. The CLI starts another
+            // turn for it; wait for its echo before calling the run done.
+            lastTurnEndedAt = log.now()
+            scheduleWatchdog()
+            return
+        }
+        cancelWatchdog()
+        let id = turnID
+        let finish = { [weak self] in
+            guard let self, self.turnID == id, self.phase == .running else { return }
+            guard self.pendingAcks.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
+            self.message = text.isEmpty ? "Finished." : text
+            self.finishLog(outcome: "done", ok: true)
+            self.setPhase(.done)
+        }
+        if model != sessionModel {
+            // Apply a model picked during the run now that the turn has ended.
+            applyModelChange(refused: { [weak self] current in
+                guard let self else { return }
+                if self.phase == .running && self.turnID != id {
+                    self.recoverAfterEngineLoss(current)
+                } else {
+                    self.prewarm()
+                }
+            }, then: finish)
+        } else {
+            finish()
+        }
+    }
+
+    private func scheduleWatchdog() {
+        cancelWatchdog()
+        guard phase == .running, !pendingAcks.isEmpty else { return }
+        let now = log.now()
+        var next: TimeInterval?
+        for item in pendingAcks {
+            let deadline: TimeInterval
+            if let received = item.receivedAt {
+                // While a turn is live a received message is only queued (it is
+                // delivered at the next tool boundary or when the turn ends),
+                // so its answer clock does not run yet. When the turn ends,
+                // handleResult reschedules this watchdog.
+                guard !turnLive else { continue }
+                let base = max(received, lastTurnEndedAt ?? 0)
+                deadline = base + max(0, answerTimeout)
+            } else {
+                deadline = (item.sentAt ?? now) + max(0, receiptTimeout)
+            }
+            next = min(next ?? deadline, deadline)
+        }
+        guard let next else { return }
+        let delay = max(0.005, next - now)
+        let item = DispatchWorkItem { [weak self] in self?.watchdogFired() }
+        watchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func cancelWatchdog() {
+        watchdog?.cancel()
+        watchdog = nil
+    }
+
+    private func watchdogFired() {
+        watchdog = nil
+        guard phase == .running, !pendingAcks.isEmpty else { return }
+        let now = log.now()
+        let missing = pendingAcks.contains { item in
+            item.receivedAt == nil && now >= (item.sentAt ?? now) + receiptTimeout
+        }
+        if missing {
+            // The CLI never even acknowledged reading the message. Never write
+            // it again to the same process.
+            if let current = session { endSession(current) }
+            fail("Claude Code didn't take your message. Try again.")
+            prewarm()
+            return
+        }
+        if !turnLive {
+            let waiting = pendingAcks.contains { item in
+                guard let received = item.receivedAt else { return false }
+                let base = max(received, lastTurnEndedAt ?? 0)
+                return now >= base + answerTimeout
+            }
+            if waiting {
+                if let current = session { endSession(current) }
+                fail("Claude Code is taking too long to answer your message. Try again.")
+                prewarm()
+                return
+            }
+        }
+        scheduleWatchdog()
+    }
+
+    // MARK: - Gates
+
+    private func handleHook(_ hook: ClaudeSession.HookCallback) {
+        let tool = hook.toolName.replacingOccurrences(of: "mcp__cua__", with: "")
+        guard let current = session, sessionReady, turnLive, phase == .running else {
+            // A callback from a stopped or finished turn: deny at once.
+            session?.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+            log.hookDenied(tool: tool, duration: 0)
+            return
+        }
+        let startedAt = log.now()
+        if !driverReady {
+            holdHook(hook, tool: tool, session: current, startedAt: startedAt)
+            return
+        }
+        runGates(for: hook, tool: tool, session: current, startedAt: startedAt, budget: gateLimit)
+    }
+
+    /// Holds a hook until the driver is back up, for at most the gate limit.
+    private func holdHook(_ hook: ClaudeSession.HookCallback, tool: String,
+                          session current: ClaudeSession, startedAt: TimeInterval) {
+        // If the last reset gave up, try bringing the driver up again.
+        if !driverResetActive { beginDriverReset() }
+        let limit = min(Self.driverHoldLimit, max(0, gateLimit))
+        let timer = DispatchWorkItem { [weak self, weak current] in
+            guard let self, self.heldHooks[hook.requestId] != nil else { return }
+            self.heldHooks.removeValue(forKey: hook.requestId)
+            let duration = self.log.now() - startedAt
+            current?.replyHook(requestId: hook.requestId, decision: "deny", reason: Self.driverNotReadyReason)
+            self.log.hookDenied(tool: tool, duration: duration)
+        }
+        heldHooks[hook.requestId] = HeldHook(hook: hook, tool: tool, session: current,
+                                             startedAt: startedAt, timer: timer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: timer)
+    }
+
+    private func runGates(for hook: ClaudeSession.HookCallback, tool: String,
+                          session current: ClaudeSession, startedAt: TimeInterval, budget: TimeInterval) {
+        guard session === current, sessionReady, turnLive, phase == .running else {
+            current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+            log.hookDenied(tool: tool, duration: log.now() - startedAt)
+            return
+        }
+        guard budget > 0 else {
+            current.replyHook(requestId: hook.requestId, decision: "deny", reason: Self.driverNotReadyReason)
+            log.hookDenied(tool: tool, duration: log.now() - startedAt)
+            return
+        }
+        let toolUseID = hook.toolUseID
+        gateRunner.run(
+            gates: gates, tool: tool, arguments: hook.input,
+            state: { [weak self] in
+                ActionState(stopped: !(self?.turnLive ?? false), toolUseID: toolUseID, startedAt: startedAt)
+            },
+            onWait: { [weak self] seconds in
+                self?.log.hookWait(tool: tool, duration: seconds)
+            },
+            limit: budget,
+            completion: { [weak self, weak current] result in
+                guard let self, let current, self.session === current else { return }
+                let duration = self.log.now() - startedAt
+                if result.allowed, self.turnLive, self.phase == .running {
+                    if let id = toolUseID { self.inFlightActions[id] = tool }
+                    self.allowedInRun = true
+                    self.log.actionStart(id: toolUseID, tool: tool,
+                                         app: RunLog.appName(tool: tool, input: result.arguments))
+                    current.replyHook(requestId: hook.requestId, decision: "allow",
+                                      updatedInput: result.arguments)
+                } else {
+                    let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
+                    current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
+                    self.log.hookDenied(tool: tool, duration: duration)
+                }
+            })
+    }
+
+    private func denyHeldHooks(reason: String) {
+        guard !heldHooks.isEmpty else { return }
+        let hooks = heldHooks.values.sorted { $0.startedAt < $1.startedAt }
+        heldHooks.removeAll()
+        for held in hooks {
+            held.timer?.cancel()
+            guard let current = session, current === held.session else { continue }
+            current.replyHook(requestId: held.hook.requestId, decision: "deny", reason: reason)
+            log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt)
+        }
+    }
+
+    private func dropHeldHooks(for current: ClaudeSession) {
+        for (id, held) in heldHooks where held.session === current {
+            held.timer?.cancel()
+            heldHooks.removeValue(forKey: id)
         }
     }
 
@@ -342,14 +986,54 @@ final class PromptAgent: ObservableObject {
         return 0
     }
 
-    private func addStep(_ text: String) {
-        guard steps.last?.text != text else { return }
+    /// Shows the labels for one tool call, refining the same steps when the
+    /// arguments arrive later so a call is never listed twice.
+    private func showSteps(toolID: String, tool: String, input: [String: Any]) {
+        let labels = Self.describe(tool, input)
+        guard !labels.isEmpty else { return }
+        var ids = stepByTool[toolID] ?? []
+        if ids.isEmpty {
+            for label in labels {
+                if let id = appendStep(label) { ids.append(id) }
+            }
+            stepByTool[toolID] = ids
+            return
+        }
+        var kept: [Int] = []
+        var dropped: Set<Int> = []
+        for (index, label) in labels.enumerated() {
+            if index < ids.count {
+                let stepID = ids[index]
+                guard let position = steps.firstIndex(where: { $0.id == stepID }) else { continue }
+                let previous = position > 0 ? steps[position - 1] : nil
+                if let previous, previous.text == label, !dropped.contains(previous.id) {
+                    dropped.insert(stepID)
+                    continue
+                }
+                if steps[position].text != label {
+                    steps[position] = Step(id: stepID, text: label)
+                    onStep?(label)
+                }
+                kept.append(stepID)
+            } else if let id = appendStep(label) {
+                kept.append(id)
+            }
+        }
+        for extra in ids.dropFirst(labels.count) { dropped.insert(extra) }
+        if !dropped.isEmpty { steps.removeAll { dropped.contains($0.id) } }
+        stepByTool[toolID] = kept
+    }
+
+    private func appendStep(_ text: String) -> Int? {
+        guard steps.last?.text != text else { return nil }
         stepCounter += 1
         steps.append(Step(id: stepCounter, text: text))
         onStep?(text)
+        return stepCounter
     }
 
     private func fail(_ text: String) {
+        resetTurn()
         message = text
         finishLog(outcome: "failed", ok: false)
         setPhase(.failed)
@@ -500,11 +1184,6 @@ final class PromptAgent: ObservableObject {
             DispatchQueue.main.async { completion(status, data) }
         }
     }
-}
-
-private struct PromptError: LocalizedError {
-    let errorDescription: String?
-    init(_ text: String) { errorDescription = text }
 }
 
 /// Splits a byte stream into newline-terminated records. Used from one reader.
