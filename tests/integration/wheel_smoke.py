@@ -15,6 +15,10 @@ import sys
 from pathlib import Path
 
 import deskagent
+from deskagent.drivers.browser import (
+    load_orders_profile,
+    site_profile_path,
+)
 from deskagent.planner import (
     STANDARD_API_BASE_URL,
     TOOL_DESCRIPTION,
@@ -26,7 +30,12 @@ from deskagent.planner import (
     verify_provider_schema,
 )
 from deskagent.planner.prompt import SYSTEM_PROMPT_PATH
-from deskagent.resources import PROFILE_BASE_RESOURCE, PROMPT_V1_RESOURCE, resource_path
+from deskagent.resources import (
+    PROFILE_BASE_RESOURCE,
+    PROFILE_ORDERS_RESOURCE,
+    PROMPT_V1_RESOURCE,
+    resource_path,
+)
 from deskagent.safety import (
     IMMUTABLE_PROHIBITIONS,
     default_profile_path,
@@ -130,7 +139,43 @@ def main(argv: list[str]) -> int:
     if "secrets_entry_by_model" not in profile.immutable_prohibitions:
         raise AssertionError("bundled policy is missing an immutable prohibition")
 
-    for bad in ("../profiles/base.json", "/etc/passwd", "prompts/../../x"):
+    # The packaged orders site/policy profile is loaded from bundled wheel data
+    # and carries the trusted search/select target definitions.
+    if "playwright" in sys.modules:
+        raise AssertionError("importing the browser package eagerly imported playwright")
+    resolved_orders = Path(site_profile_path("orders")).resolve()
+    expected_orders_path = (
+        site_root / "deskagent" / "_resources" / "profiles" / "orders.json"
+    ).resolve()
+    if resolved_orders != expected_orders_path:
+        raise AssertionError(f"orders profile path is not bundled wheel data: {resolved_orders}")
+    if _under(resolved_orders, repo_root):
+        raise AssertionError("orders profile resolved inside the source checkout")
+    canonical_orders = (repo_root / PROFILE_ORDERS_RESOURCE).read_text(encoding="utf-8")
+    if resolved_orders.read_text(encoding="utf-8") != canonical_orders:
+        raise AssertionError("bundled orders profile bytes differ from canonical source")
+    orders = load_orders_profile()
+    if orders.id != "orders":
+        raise AssertionError("bundled orders profile id is wrong")
+    target_roles = {(target.role, target.name) for target in orders.targets}
+    if ("textbox", "Search orders") not in target_roles or ("button", "Search") not in target_roles:
+        raise AssertionError("bundled orders profile lost trusted search targets")
+    if set(orders.operations) != {"orders.search", "orders.select"}:
+        raise AssertionError("bundled orders profile lost registered operations")
+    if "orders_reader" not in orders.readers:
+        raise AssertionError("bundled orders profile lost orders reader")
+    orders_policy = load_profile(site_profile_path("orders"))
+    if orders_policy.id != "orders" or "orders.search" not in orders_policy.aliases:
+        raise AssertionError("bundled orders policy profile metadata is wrong")
+    if "playwright" in sys.modules:
+        raise AssertionError("loading the orders profile imported playwright")
+
+    for bad in (
+        "../profiles/base.json",
+        "../profiles/orders.json",
+        "/etc/passwd",
+        "prompts/../../x",
+    ):
         try:
             resource_path(bad)
         except ValueError:
@@ -147,6 +192,7 @@ def main(argv: list[str]) -> int:
                 "prompt_sha_fingerprint": fingerprint,
                 "tool": tool["name"],
                 "profile": profile.id,
+                "orders_profile": str(resolved_orders),
                 "credentials_used": False,
             },
             sort_keys=True,

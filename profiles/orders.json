@@ -1,0 +1,309 @@
+{
+  "v": 1,
+  "id": "orders",
+  "aliases": [
+    "orders.search"
+  ],
+  "policy_revision": 1,
+  "default": "deny",
+  "immutable_prohibitions": [
+    "secrets_entry_by_model",
+    "permissions_changes",
+    "arbitrary_shell",
+    "unauthorized_domains",
+    "password_fields",
+    "unattended_login",
+    "protected_os_surfaces",
+    "unregistered_effect",
+    "untrusted_destination",
+    "content_flow_not_allowed",
+    "approval_display_incomplete"
+  ],
+  "blocked_field_kinds": [
+    "password",
+    "passcode",
+    "passphrase",
+    "secret",
+    "credential",
+    "api_key",
+    "token",
+    "otp",
+    "one_time_code",
+    "pin",
+    "cvv",
+    "private_key",
+    "session_token"
+  ],
+  "blocked_roles": [
+    "password",
+    "terminal",
+    "shell",
+    "console",
+    "os_surface",
+    "permissions",
+    "permission_manager"
+  ],
+  "blocked_surface_tags": [
+    "terminal",
+    "arbitrary_shell",
+    "permissions",
+    "os_settings",
+    "keychain"
+  ],
+  "protected_os_surfaces": [
+    "system_settings",
+    "os_settings",
+    "security_settings",
+    "keychain",
+    "password_manager",
+    "credential_store",
+    "firewall",
+    "disk_utility",
+    "terminal",
+    "system_preferences",
+    "system_security"
+  ],
+  "blocked_domains": [],
+  "allowed_content_flows": [
+    {
+      "source": "user",
+      "destination": "field"
+    },
+    {
+      "source": "user",
+      "destination": "clipboard"
+    },
+    {
+      "source": "user",
+      "destination": "tool"
+    },
+    {
+      "source": "user",
+      "destination": "browser"
+    },
+    {
+      "source": "user",
+      "destination": "file"
+    },
+    {
+      "source": "trusted_read",
+      "destination": "field"
+    },
+    {
+      "source": "screen",
+      "destination": "field"
+    },
+    {
+      "source": "dom",
+      "destination": "field"
+    },
+    {
+      "source": "ocr",
+      "destination": "field"
+    },
+    {
+      "source": "clipboard",
+      "destination": "field"
+    },
+    {
+      "source": "email",
+      "destination": "field"
+    },
+    {
+      "source": "download",
+      "destination": "field"
+    },
+    {
+      "source": "tool_result",
+      "destination": "field"
+    },
+    {
+      "source": "untrusted",
+      "destination": "field"
+    }
+  ],
+  "safe_fields": [
+    "title",
+    "page_title",
+    "status",
+    "state",
+    "count",
+    "ok",
+    "ratio",
+    "empty",
+    "enabled",
+    "visible",
+    "selected",
+    "focused",
+    "modal_open",
+    "revision",
+    "scale",
+    "progress",
+    "step"
+  ],
+  "safe_actions": [
+    "click",
+    "fill",
+    "press",
+    "scroll",
+    "inspect",
+    "invoke",
+    "run_skill",
+    "focus",
+    "select"
+  ],
+  "reviewed_rules": {},
+  "allowed_ops": [],
+  "allowed_operations": [],
+  "allow_registered_operations": true,
+  "allow_reversible_drafts": true,
+  "commit_requires_approval": true,
+  "description": "Reviewed orders.search profile with trusted target definitions for the loopback fixture: read-only search and approval-gated order selection with independent read-back.",
+  "allow_websockets": false,
+  "allowed_requests": {
+    "GET": [
+      "/",
+      "/api/selection",
+      "/api/search/status",
+      "/api/select/status"
+    ],
+    "POST": [
+      "/api/search",
+      "/api/select",
+      "/api/overlay/dismiss"
+    ]
+  },
+  "blocked_request_prefixes": [
+    "/api/admin"
+  ],
+  "operations": [
+    {
+      "id": "orders.search",
+      "effect": "read",
+      "known_effect": true,
+      "reversible": false,
+      "read_only": true,
+      "description": "Read-only order search and navigation; the query field is a reversible draft."
+    },
+    {
+      "id": "orders.select",
+      "effect": "commit",
+      "known_effect": true,
+      "reversible": false,
+      "read_only": false,
+      "description": "Select one tenant-scoped order. Requires approval, a one-shot permit and independent persisted-selection verification."
+    }
+  ],
+  "readers": [
+    {
+      "id": "orders_reader",
+      "fields": [
+        "selected",
+        "record_id",
+        "tenant",
+        "confirmed"
+      ],
+      "subjects": [
+        "orders:selection"
+      ]
+    }
+  ],
+  "targets": [
+    {
+      "id": "orders_search_query",
+      "role": "textbox",
+      "name": "Search orders",
+      "control_type": "input.text",
+      "actions": [
+        "fill",
+        "press"
+      ],
+      "operation": "orders.search",
+      "fill_effect": "draft",
+      "press_effect": "read",
+      "field_kind": "search",
+      "form_submit": true,
+      "autosave": false,
+      "reversible": true,
+      "result_assertion": "status_loaded",
+      "tags": [
+        "search",
+        "query",
+        "reversible_draft"
+      ]
+    },
+    {
+      "id": "orders_search_button",
+      "role": "button",
+      "name": "Search",
+      "control_type": "button",
+      "actions": [
+        "click",
+        "press"
+      ],
+      "operation": "orders.search",
+      "click_effect": "read",
+      "press_effect": "read",
+      "form_submit": true,
+      "result_assertion": "status_loaded",
+      "tags": [
+        "search",
+        "read_only"
+      ]
+    },
+    {
+      "id": "orders_next_page",
+      "role": "button",
+      "name": "Next page",
+      "control_type": "button",
+      "actions": [
+        "click"
+      ],
+      "operation": "orders.search",
+      "click_effect": "read",
+      "result_assertion": "status_loaded",
+      "tags": [
+        "pagination",
+        "read_only"
+      ]
+    },
+    {
+      "id": "orders_dismiss_overlay",
+      "role": "button",
+      "name": "Dismiss overlay",
+      "control_type": "button",
+      "actions": [
+        "click",
+        "press"
+      ],
+      "operation": "orders.search",
+      "click_effect": "read",
+      "press_effect": "read",
+      "result_assertion": "modal_closed",
+      "tags": [
+        "overlay",
+        "read_only"
+      ]
+    },
+    {
+      "id": "orders_select_row",
+      "role": "button",
+      "control_type": "button",
+      "requires_row_key": true,
+      "row_key_attr": "data-order-id",
+      "row_key_pattern": "^[1-9][0-9]{0,8}$",
+      "actions": [
+        "click"
+      ],
+      "operation": "orders.select",
+      "click_effect": "commit",
+      "result_assertion": "independent_read",
+      "tags": [
+        "select",
+        "row",
+        "commit"
+      ],
+      "exact_record_id": true
+    }
+  ]
+}

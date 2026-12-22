@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -159,6 +160,7 @@ class TargetSpec:
     ref: str
     role: str = "button"
     label: str = ""
+    display_target: str | None = None
     visible: bool = True
     enabled: bool = True
     field_kind: str | None = None
@@ -183,6 +185,15 @@ class TargetSpec:
             object.__setattr__(self, "field_kind", self.field_kind.strip().lower())
         if self.role:
             object.__setattr__(self, "role", self.role.strip().lower())
+        if self.display_target is not None:
+            if not isinstance(self.display_target, str):
+                raise ValueError("display_target must be text or None")
+            cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", self.display_target)
+            cleaned = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", cleaned)
+            cleaned = re.sub(r"<[^<>]{0,512}>", " ", cleaned)
+            cleaned = cleaned.replace("<", " ").replace(">", " ")
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+            object.__setattr__(self, "display_target", cleaned[:160] if cleaned else None)
 
 
 @dataclass(frozen=True)

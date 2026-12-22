@@ -5,7 +5,7 @@ MYPY := uv run --no-sync mypy
 RUFF := uv run --no-sync ruff
 BUILD_CONSTRAINTS := tests/fixtures/build-constraints.txt
 
-.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test fixtures-test wheel-smoke
+.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test fixtures-test browser-test wheel-smoke
 
 sync:
 	uv sync --locked --python 3.12
@@ -29,13 +29,16 @@ schemas-check: sync
 	$(PYTHON) -m deskagent.contracts.export --check
 
 test: sync
-	$(PYTEST) -m "not live and not desktop"
+	$(PYTEST) -m "not live and not desktop and not browser"
 
 contracts-test: sync
 	$(PYTEST) tests/unit/test_contracts.py -m "not live and not desktop"
 
 fixtures-test: sync
 	$(PYTEST) tests/integration/test_oracles.py -m "not live"
+
+browser-test: sync
+	$(PYTEST) tests/integration/test_browser.py -m "not live"
 
 wheel-smoke: sync
 	@set -eu; \

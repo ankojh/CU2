@@ -1296,10 +1296,15 @@ def classify(intent: Intent, task: Task, surface: Surface) -> Decision:
     reversible = bool(op_spec is not None and op_spec.reversible)
     requires_approval = False
     required_fields: tuple[str, ...] = ()
+    display_target = (
+        target_spec.display_target
+        if target_spec is not None and target_spec.display_target
+        else str(intent.target)
+    )
     display: dict[str, str | None] = {
         "account": scope.account,
         "recipient": None,
-        "target": str(intent.target),
+        "target": display_target,
         "diff": None,
         "amount": None,
     }
