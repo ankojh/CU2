@@ -1219,6 +1219,52 @@ class Journal:
             ),
         )
 
+    def ensure_run(
+        self,
+        run_id: str,
+        scope: Scope | str,
+        *,
+        profile: str = "unknown",
+        policy_rev: int = 0,
+        epoch: int = 0,
+    ) -> None:
+        """Ensure the run row exists for *scope* without creating an action.
+
+        Used by the ticket-11 controller so verified no-op runs and recovered
+        runs still carry a durable terminal state and code for their scope.
+        """
+        run = _safe_identifier(run_id, label="run_id")
+        if not isinstance(scope, (Scope, str)):
+            raise JournalError("ensure_run requires a Scope or scope id")
+        if type(policy_rev) is not int or policy_rev < 0:
+            raise JournalError("policy_rev must be a non-negative integer")
+        if type(epoch) is not int or epoch < 0:
+            raise JournalError("epoch must be a non-negative integer")
+        profile_id = _safe_identifier(profile, label="profile")
+        scope_hash = scope_hash_for(scope)
+        with self._lock, self.db.write_transaction() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run,)).fetchone()
+            if row is not None:
+                if str(row["scope_hash"]) != scope_hash:
+                    raise StateConflictError("run belongs to a different scope")
+                new_profile = profile_id if profile_id != "unknown" else str(row["profile"])
+                new_policy = max(int(row["policy_rev"]), policy_rev)
+                new_epoch = max(int(row["epoch"]), epoch)
+                conn.execute(
+                    "UPDATE runs SET profile = ?, policy_rev = ?, epoch = ? WHERE id = ?",
+                    (new_profile, new_policy, new_epoch, run),
+                )
+                return
+            self._ensure_run_row(
+                conn,
+                run,
+                scope_hash=scope_hash,
+                profile=profile_id,
+                policy_rev=policy_rev,
+                epoch=epoch,
+                strict_scope=True,
+            )
+
     def begin(
         self,
         intent: Intent,

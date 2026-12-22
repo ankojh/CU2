@@ -36,7 +36,9 @@ jobs:
         run: uv run --no-sync pytest tests/unit/test_safety.py -m "not live" -q
       - name: Install locked Playwright Chromium and OS dependencies
         run: uv run --no-sync playwright install --with-deps chromium
-      - name: Ticket 06 browser suite (sandboxed headless Chromium, loopback fixtures only)
+      - name: Ticket 11 controller suite (fakes, contention and real browser/tool workflows)
+        run: make controller-test
+      - name: Ticket 06/10 browser suite (sandboxed headless Chromium, loopback fixtures only)
         run: make browser-test
 
   macos-arm64:
@@ -61,7 +63,9 @@ jobs:
         run: make fixtures-test
       - name: Install locked Playwright Chromium
         run: uv run --no-sync playwright install chromium
-      - name: Ticket 06 browser suite (sandboxed headless Chromium, loopback fixtures only)
+      - name: Ticket 11 controller suite (fakes, contention and real browser/tool workflows)
+        run: make controller-test
+      - name: Ticket 06/10 browser suite (sandboxed headless Chromium, loopback fixtures only)
         run: make browser-test
       - name: Build AppKit host and Fixture with xcodebuild
         run: |

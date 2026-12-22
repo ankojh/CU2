@@ -1219,6 +1219,8 @@ class SkillExecutor:
         self.approval_provider = approval_provider
         self.confirmation_provider = confirmation_provider
         self.write_reconciler = write_reconciler
+        self._local_wait_credit_ns = 0
+        self._local_pause_budget_ns = 0
         self._guard: RuntimeGuard = registry.new_runtime_guard(self.scope)
 
     def _now_ns(self) -> int:
@@ -1226,6 +1228,14 @@ class SkillExecutor:
         if type(value) is not int or value < 0:
             raise KnowledgeError("monotonic clock returned an invalid time")
         return value
+
+    def _wait_credit_ns(self) -> int:
+        value = getattr(self, "_local_wait_credit_ns", 0)
+        return value if type(value) is int and value > 0 else 0
+
+    def _pause_budget_ns(self) -> int:
+        value = getattr(self, "_local_pause_budget_ns", 0)
+        return value if type(value) is int and value > 0 else 0
 
     def _snapshot(
         self,
@@ -1520,6 +1530,7 @@ class SkillExecutor:
                     digest=bundle.digest,
                 ),
             )
+        self._local_wait_credit_ns = 0
         start_ns = self._now_ns()
         overall_deadline_ns = start_ns + task.deadline_ms * 1_000_000
         initial_deadline = min(
@@ -1712,7 +1723,8 @@ class SkillExecutor:
                     step_index=step_index,
                 )
             now_ns = self._now_ns()
-            if now_ns > overall_deadline_ns:
+            effective_overall_ns = overall_deadline_ns + self._wait_credit_ns()
+            if now_ns > effective_overall_ns:
                 return fail_with(
                     RunStatus.TIMEOUT,
                     capability=template.capability,
@@ -1720,13 +1732,14 @@ class SkillExecutor:
                     code="TIMEOUT",
                     step_index=step_index,
                 )
-            remaining_ns = overall_deadline_ns - now_ns
+            remaining_ns = effective_overall_ns - now_ns
             step_timeout_ns = min(
                 MAX_STEP_TIMEOUT_MS * 1_000_000,
                 template.timeout_ms * 1_000_000,
                 remaining_ns,
             )
             step_deadline_ns = now_ns + max(0, step_timeout_ns)
+            step_credit_at_start = self._wait_credit_ns()
             try:
                 bundle_now = self._active_bundle(bundle.app, bundle.name, bundle.digest)
                 if scope_hash(self.scope) != bundle_now.scope_hash:
@@ -1951,7 +1964,7 @@ class SkillExecutor:
             # Resolve freshly through the concrete driver (sync or async) and
             # use its bound Intent unchanged for bound-equality safety.
             resolve_start_ns = self._now_ns()
-            resolve_remaining_ns = overall_deadline_ns - resolve_start_ns
+            resolve_remaining_ns = overall_deadline_ns + self._wait_credit_ns() - resolve_start_ns
             if resolve_remaining_ns <= 0:
                 return fail_with(
                     RunStatus.TIMEOUT,
@@ -1960,12 +1973,14 @@ class SkillExecutor:
                     code="TIMEOUT",
                     step_index=step_index,
                 )
-            resolve_timeout_ns = min(
+            resolve_active_timeout_ns = min(
                 MAX_STEP_TIMEOUT_MS * 1_000_000,
                 template.timeout_ms * 1_000_000,
                 resolve_remaining_ns,
             )
-            resolve_deadline_ms = max(1, min(MAX_STEP_TIMEOUT_MS, resolve_timeout_ns // 1_000_000))
+            pause_budget_ns = self._pause_budget_ns()
+            resolve_timeout_ns = resolve_active_timeout_ns + pause_budget_ns
+            resolve_deadline_ms = max(1, resolve_timeout_ns // 1_000_000)
             resolve_task = task.model_copy(update={"deadline_ms": resolve_deadline_ms})
             try:
                 raw_driver_intent = self.driver.resolve(step, observation, resolve_task)
@@ -1999,8 +2014,11 @@ class SkillExecutor:
                     intent = driver_intent
                     now_after_resolve = self._now_ns()
                     if intent.deadline_ns > min(
-                        overall_deadline_ns,
-                        now_after_resolve + MAX_STEP_TIMEOUT_MS * 1_000_000 + 20_000_000,
+                        overall_deadline_ns + self._pause_budget_ns(),
+                        now_after_resolve
+                        + MAX_STEP_TIMEOUT_MS * 1_000_000
+                        + 20_000_000
+                        + self._pause_budget_ns(),
                     ):
                         return fail_with(
                             RunStatus.REFUSED,
@@ -2039,11 +2057,21 @@ class SkillExecutor:
                     code="INVALID",
                     step_index=step_index,
                 )
-            intent_deadline_ns = (
-                min(intent.deadline_ns, overall_deadline_ns, step_deadline_ns)
-                if self._driver_manages_dispatch
-                else min(step_deadline_ns, overall_deadline_ns)
-            )
+            intent_credit_at_resolve = self._wait_credit_ns()
+
+            def _extended_deadlines(
+                *,
+                intent_base: Intent = intent,
+                step_deadline_base: int = step_deadline_ns,
+                step_credit_base: int = step_credit_at_start,
+                intent_credit_base: int = intent_credit_at_resolve,
+            ) -> tuple[int, int, Intent]:
+                credit_now = self._wait_credit_ns()
+                overall_now = overall_deadline_ns + credit_now
+                step_now = step_deadline_base + max(0, credit_now - step_credit_base)
+                del intent_credit_base
+                return overall_now, step_now, intent_base
+
             try:
                 if self._driver_has_policy_surface:
                     raw_surface = self.driver.policy_surface(  # type: ignore[attr-defined]
@@ -2110,10 +2138,19 @@ class SkillExecutor:
                 step_intent: Intent = intent,
                 step_decision: Any = decision,
                 step_verified: set[str] = verified_additional,
-                step_deadline_ns: int = intent_deadline_ns,
+                step_deadline_ns: int | None = None,
                 step_timeout_ns_local: int = step_timeout_ns,
             ) -> tuple[bool, str]:
                 nonlocal snapshot, rule_eval, confirmed_rule
+                if step_deadline_ns is None:
+                    _ext_overall, _ext_step, _ext_intent = _extended_deadlines()
+                    effective_step_deadline = min(
+                        _ext_step,
+                        _ext_overall,
+                        _ext_intent.deadline_ns if self._driver_manages_dispatch else _ext_step,
+                    )
+                else:
+                    effective_step_deadline = step_deadline_ns
                 for _attempt in range(3):
                     try:
                         snapshot = self._snapshot(
@@ -2168,7 +2205,7 @@ class SkillExecutor:
                                 task=task,
                                 driver=self.driver,
                                 deadline_ns=min(
-                                    step_deadline_ns,
+                                    effective_step_deadline,
                                     self._now_ns() + step_timeout_ns_local,
                                 ),
                                 grant=snapshot.context.grant,
@@ -2234,15 +2271,16 @@ class SkillExecutor:
             ok, why = await satisfy_requirements()
             if not ok:
                 return fail_gate(why, template, step_index)
+            _gate_overall, _gate_step, _gate_intent = _extended_deadlines()
             gate_ok, gate_reason = self._final_dispatch_gate(
                 bundle=bundle,
                 task=task,
                 template=template,
                 observation=observation,
-                intent=intent,
+                intent=_gate_intent,
                 start_epoch=start_epoch,
-                overall_deadline_ns=overall_deadline_ns,
-                step_deadline_ns=step_deadline_ns,
+                overall_deadline_ns=_gate_overall,
+                step_deadline_ns=_gate_step,
                 confirmed_rule=confirmed_rule,
                 verified_additional=verified_additional,
             )
@@ -2308,15 +2346,16 @@ class SkillExecutor:
             dispatch_attempted = False
             dispatch_start_ns = self._now_ns()
             if self._driver_manages_dispatch:
+                _gate_overall, _gate_step, _gate_intent = _extended_deadlines()
                 gate_ok, gate_reason = self._final_dispatch_gate(
                     bundle=bundle,
                     task=task,
                     template=template,
                     observation=observation,
-                    intent=intent,
+                    intent=_gate_intent,
                     start_epoch=start_epoch,
-                    overall_deadline_ns=overall_deadline_ns,
-                    step_deadline_ns=step_deadline_ns,
+                    overall_deadline_ns=_gate_overall,
+                    step_deadline_ns=_gate_step,
                     confirmed_rule=confirmed_rule,
                     verified_additional=verified_additional,
                 )
@@ -2394,8 +2433,8 @@ class SkillExecutor:
                     step_template: Template = template,
                     step_observation: Observation = observation,
                     step_intent: Intent = intent,
-                    step_overall_deadline: int = overall_deadline_ns,
-                    step_step_deadline: int = step_deadline_ns,
+                    step_overall_deadline: int | None = None,
+                    step_step_deadline: int | None = None,
                     step_confirmed: bool = confirmed_rule,
                     step_verified: set[str] = verified_additional,
                     step_journal: str | None = journal_id,
@@ -2403,15 +2442,22 @@ class SkillExecutor:
                     step_gate_failure: list[tuple[RunStatus, str, str]] = gate_failure,
                 ) -> Result:
                     nonlocal dispatch_attempted
+                    _gate_overall, _gate_step, _gate_intent = _extended_deadlines()
                     gate_ok, gate_reason = self._final_dispatch_gate(
                         bundle=bundle,
                         task=task,
                         template=step_template,
                         observation=step_observation,
-                        intent=step_intent,
+                        intent=_gate_intent,
                         start_epoch=start_epoch,
-                        overall_deadline_ns=step_overall_deadline,
-                        step_deadline_ns=step_step_deadline,
+                        overall_deadline_ns=(
+                            step_overall_deadline
+                            if step_overall_deadline is not None
+                            else _gate_overall
+                        ),
+                        step_deadline_ns=(
+                            step_step_deadline if step_step_deadline is not None else _gate_step
+                        ),
                         confirmed_rule=step_confirmed,
                         verified_additional=step_verified,
                     )
@@ -2656,7 +2702,13 @@ class SkillExecutor:
                     current_observation=observation,
                     task=task,
                     driver=self.driver,
-                    step_deadline_ns=intent_deadline_ns,
+                    step_deadline_ns=min(
+                        _extended_deadlines()[2].deadline_ns,
+                        _extended_deadlines()[0],
+                        _extended_deadlines()[1],
+                    )
+                    if self._driver_manages_dispatch
+                    else min(_extended_deadlines()[0], _extended_deadlines()[1]),
                     grant=snapshot.context.grant,
                     not_before_ns=dispatch_start_ns,
                 )
@@ -2713,7 +2765,7 @@ class SkillExecutor:
                                 task=task,
                                 driver=self.driver,
                                 deadline_ns=min(
-                                    overall_deadline_ns,
+                                    overall_deadline_ns + self._wait_credit_ns(),
                                     self._now_ns() + step_timeout_ns,
                                 ),
                                 grant=fresh_snapshot.context.grant,
@@ -2746,7 +2798,7 @@ class SkillExecutor:
                             task=task,
                             driver=self.driver,
                             deadline_ns=min(
-                                overall_deadline_ns,
+                                overall_deadline_ns + self._wait_credit_ns(),
                                 self._now_ns() + step_timeout_ns,
                             ),
                             grant=snapshot.context.grant,
@@ -2774,7 +2826,7 @@ class SkillExecutor:
                             raw_verdict = self.driver.read(
                                 task_check,
                                 min(
-                                    overall_deadline_ns,
+                                    overall_deadline_ns + self._wait_credit_ns(),
                                     self._now_ns() + step_timeout_ns,
                                 ),
                             )
