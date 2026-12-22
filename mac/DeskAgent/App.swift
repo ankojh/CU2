@@ -105,6 +105,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { return "invalid" }
         let ready = sessionStarted && !stopLatched && bridge?.isHandshakeComplete == true
             && bridge?.isStopped == false && bridge?.isFenced == false
+        if fields == ["action": "result"], stopLatched, let reason = stopReason,
+           ["lock", "permission_lost", "operator_stop", "pointer_motion", "unknown_origin",
+            "app_exit", "tap_unhealthy", "escape", "proposal_dispatch_failed"].contains(reason) {
+            return "stopped_" + reason
+        }
         return sessionController.propose(fields, ready: ready, stopped: stopLatched,
                                          idle: !sessionStarted && bridge == nil)
     }
@@ -327,7 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func heartbeatTick() {
         let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
         let unlocked = session["unlocked"] as? Bool ?? false
-        let tap: [String: Any] = sessionStarted ? inputWatch.heartbeatSnapshot(sessionUnlocked: unlocked) : [:]
+        let tap: [String: Any] = sessionStarted ? sessionTapSnapshot(unlocked) : [:]
         let snapshot = permissions.permissionReportSnapshot()
         let now = [
             "accessibility": snapshot["accessibility_trusted"] as? Bool ?? false,
@@ -405,10 +410,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return candidate
     }
 
+    // A missing grant at startup disables desktop control. Only a subsequent
+    // loss is a stop event. Never invent a healthy tap for the local lanes.
+    private func sessionTapSnapshot(_ unlocked: Bool) -> [String: Any] {
+        if desktopLaneBlockedReason != nil {
+            return ["healthy": false, "enabled": false, "listen_access": false,
+                    "session_unlocked": unlocked, "injection_separable": false]
+        }
+        return inputWatch.heartbeatSnapshot(sessionUnlocked: unlocked)
+    }
+
     private func heartbeatBody() -> [String: Any] {
         let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
         let unlocked = session["unlocked"] as? Bool ?? false
-        let tap = inputWatch.heartbeatSnapshot(sessionUnlocked: unlocked)
+        let tap = sessionTapSnapshot(unlocked)
         let perms = permissions.permissionReportSnapshot()
         var body: [String: Any] = [
             "tap_healthy": tap["healthy"] as? Bool ?? false,
@@ -448,6 +463,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusText = "Launching bundled worker"
         updateMenuPresentation()
         do {
+            guard permissions.listenAccessGranted() else {
+                throw InputWatchError.unavailable("input_monitoring_unavailable")
+            }
             try inputWatch.start()
         } catch {
             // Desktop input monitoring denied: keep the independent browser and
