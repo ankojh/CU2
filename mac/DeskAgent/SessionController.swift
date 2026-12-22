@@ -57,6 +57,8 @@ final class SessionController {
     private var previewWindow: NSWindow?
     private var pendingIntent: [String: Any]?
     private var pendingProfile = ""
+    private var startOnConfirm = false
+    var onStartApprovedProposal: (([String: Any]) -> Void)?
     private var profilePopup: NSPopUpButton?
     private var executionPopup: NSPopUpButton?
     private var goalField: NSSecureTextField?
@@ -573,6 +575,7 @@ final class SessionController {
         }
         previewWindow = nil
         pendingIntent = nil
+        startOnConfirm = false
         pendingProfile = ""
     }
 
@@ -645,13 +648,15 @@ final class SessionController {
 
     // Local MCP clients may only propose one of the reviewed skills.
     // Validate here even if the caller bypasses the Python adapter.
-    func propose(_ fields: [String: String], ready: Bool, stopped: Bool) -> String {
+    func propose(_ fields: [String: String], ready: Bool, stopped: Bool, idle: Bool) -> String {
         guard let action = fields["action"] else { return "invalid" }
         let state = stopped || isStopLatched ? "stopped" : (ready ? "ready" : "start_session")
+        if fields.count == 1 && (action == "status" || action == "result") && previewWindow?.isVisible == true {
+            return "review_pending"
+        }
         if action == "status" && fields.count == 1 { return state }
         if action == "result" && fields.count == 1 {
             if state != "ready" { return state }
-            if previewWindow?.isVisible == true { return "review_pending" }
             return Self.exitCodes[lastTerminalStatus] != nil ? lastTerminalStatus.lowercased() : "unknown"
         }
         guard fields.count == 3 else { return "invalid" }
@@ -690,9 +695,10 @@ final class SessionController {
         guard let encoded = try? JSONSerialization.data(withJSONObject: intent),
               encoded.count <= Self.maxIntentBytes else { return "invalid" }
         if action.hasPrefix("validate_") { return "valid" }
-        guard state == "ready" else { return state }
+        guard state == "ready" || (idle && state == "start_session") else { return state }
         guard runPromptWindow == nil, previewWindow == nil, pendingIntent == nil,
               learningWindow == nil, NSApp.modalWindow == nil else { return "busy" }
+        startOnConfirm = idle
         pendingIntent = intent
         pendingProfile = profile
         presentEgressPreview(profile: profile, account: account, workspace: workspace,
@@ -804,6 +810,7 @@ final class SessionController {
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelRunPrompt))
         cancel.keyEquivalent = ""
         let confirm = NSButton(title: "Confirm & Send Trusted Intent", target: self, action: #selector(confirmPendingIntent))
+        if startOnConfirm { confirm.title = "Start Secure Session & Send" }
         confirm.keyEquivalent = ""
         buttons.addArrangedSubview(cancel)
         buttons.addArrangedSubview(confirm)
@@ -820,6 +827,15 @@ final class SessionController {
     @objc private func confirmPendingIntent() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.confirmPendingIntent() }
+            return
+        }
+        if startOnConfirm {
+            guard let approved = pendingIntent, !isStopLatched, bridge == nil else {
+                closeRunPrompt()
+                return
+            }
+            closeRunPrompt()
+            onStartApprovedProposal?(approved)
             return
         }
         guard let bridge, bridge.isHandshakeComplete, !bridge.isStopped, !bridge.isFenced, !isStopLatched else {

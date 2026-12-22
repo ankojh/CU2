@@ -105,7 +105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { return "invalid" }
         let ready = sessionStarted && !stopLatched && bridge?.isHandshakeComplete == true
             && bridge?.isStopped == false && bridge?.isFenced == false
-        return sessionController.propose(fields, ready: ready, stopped: stopLatched)
+        return sessionController.propose(fields, ready: ready, stopped: stopLatched,
+                                         idle: !sessionStarted && bridge == nil)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -258,6 +259,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Callbacks and observers
 
     private func wireCallbacks() {
+        sessionController.onStartApprovedProposal = { [weak self] intent in
+            guard let self, !self.sessionStarted, self.bridge == nil, !self.stopLatched else { return }
+            self.startSession(approved: intent)
+        }
         inputWatch.onPriorityStop = { [weak self] reason in
             self?.signalStopImmediately(reason: reason)
         }
@@ -322,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func heartbeatTick() {
         let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
         let unlocked = session["unlocked"] as? Bool ?? false
-        let tap = inputWatch.heartbeatSnapshot(sessionUnlocked: unlocked)
+        let tap: [String: Any] = sessionStarted ? inputWatch.heartbeatSnapshot(sessionUnlocked: unlocked) : [:]
         let snapshot = permissions.permissionReportSnapshot()
         let now = [
             "accessibility": snapshot["accessibility_trusted"] as? Bool ?? false,
@@ -355,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func makeBridge() throws -> StrictBridge {
+    private func makeBridge(approved: [String: Any]? = nil) throws -> StrictBridge {
         let root = try ApplicationSupportDirectory.ensure()
         let sessionDirectory = try ApplicationSupportDirectory.sessionDirectory(under: root)
         let resources = Bundle.main.resourceURL ?? URL(fileURLWithPath: ".")
@@ -378,9 +383,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         candidate.setOnMessage { [weak self] message in
             self?.handleWorkerMessage(message)
         }
-        candidate.setOnReady { [weak self] in
+        candidate.setOnReady { [weak self, weak candidate] in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, let candidate, self.bridge === candidate, !self.stopLatched else { return }
+                if let approved {
+                    candidate.setOnReady {}
+                    do {
+                        try candidate.sendTrustedIntent(approved)
+                    } catch {
+                        self.signalStopImmediately(reason: "proposal_dispatch_failed")
+                    }
+                    return
+                }
                 self.sessionController.noteReady(desktopBlockedReason: self.desktopLaneBlockedReason)
                 self.updateMenuPresentation()
             }
@@ -419,7 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startSession()
     }
 
-    private func startSession() {
+    private func startSession(approved: [String: Any]? = nil) {
         if let existing = bridge {
             existing.shutdown()
             bridge = nil
@@ -442,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusText = "Desktop input monitoring unavailable; launching browser/tools lanes"
         }
         do {
-            let created = try makeBridge()
+            let created = try makeBridge(approved: approved)
             bridge = created
             sessionController.bind(bridge: created)
             try created.launch()

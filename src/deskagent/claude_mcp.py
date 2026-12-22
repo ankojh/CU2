@@ -52,7 +52,7 @@ def _request(action: str, **fields: str) -> str:
 
 @server.tool()
 def status() -> str:
-    """Check DeskAgent on this Mac. For start_session use DA > Start Secure Session.
+    """Check DeskAgent on this Mac. start_session means idle; review can open a start prompt.
     If offline open DeskAgent. No screen, window titles or document data are read.
     """
     return _request("status")
