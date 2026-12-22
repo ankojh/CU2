@@ -17,6 +17,10 @@ func canonicalDiagnosticJSON(_ value: [String: Any]) -> String {
 enum DeskAgentHost {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments.contains("--mcp-request") {
+            print(ProposalPort.request())
+            return
+        }
         if CommandLine.arguments.contains("--bridge-selftest") {
             let resources = Bundle.main.resourceURL ?? URL(fileURLWithPath: ".")
             var python = resources.appendingPathComponent("python/bin/python3.12").path
@@ -94,6 +98,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var desktopLaneBlockedReason: String?
     private var cuaWindowStateStatus = "not_run"
     private var heartbeatCounter = 0
+    private var proposalPort: CFMessagePort?
+
+    fileprivate func handleProposal(_ data: Data) -> String {
+        guard let fields = try? JSONDecoder().decode([String: String].self, from: data)
+        else { return "invalid" }
+        let ready = sessionStarted && !stopLatched && bridge?.isHandshakeComplete == true
+            && bridge?.isStopped == false && bridge?.isFenced == false
+        return sessionController.propose(fields, ready: ready, stopped: stopLatched)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = notification
@@ -115,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         buildMenu()
+        proposalPort = ProposalPort.listen()
         wireCallbacks()
         installObservers()
         refreshPermissionBaseline()
@@ -129,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
+        if let proposalPort { CFMessagePortInvalidate(proposalPort) }
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         approvalController.invalidate(reason: "shutdown")
@@ -1052,5 +1067,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return String(cString: buffer)
         }
         return "unknown"
+    }
+}
+
+/// The rendezvous name is random per launch and published only inside the
+/// private support directory. The port accepts untrusted proposals, never
+/// approvals. All replies are fixed labels, never window or document data.
+enum ProposalPort {
+    static func endpoint() throws -> URL {
+        try ApplicationSupportDirectory.ensure().appendingPathComponent("proposal-port")
+    }
+
+    static func request() -> String {
+        let data = FileHandle.standardInput.readData(ofLength: 8193)
+        guard !data.isEmpty, data.count <= 8192,
+              let name = try? String(contentsOf: endpoint(), encoding: .utf8),
+              UUID(uuidString: name) != nil,
+              let remote = CFMessagePortCreateRemote(nil, name as CFString)
+        else { return "offline" }
+        var reply: Unmanaged<CFData>?
+        let rc = CFMessagePortSendRequest(remote, 1, data as CFData, 1, 3,
+                                          CFRunLoopMode.defaultMode.rawValue, &reply)
+        guard rc == kCFMessagePortSuccess, let bytes = reply?.takeRetainedValue()
+        else { return "offline" }
+        return String(data: bytes as Data, encoding: .utf8) ?? "unknown"
+    }
+
+    static func listen() -> CFMessagePort? {
+        let name = UUID().uuidString
+        guard let port = CFMessagePortCreateLocal(nil, name as CFString, { _, _, data, _ in
+            guard let data, CFDataGetLength(data) <= 8192,
+                  let host = NSApp.delegate as? AppDelegate else { return nil }
+            let state = host.handleProposal(data as Data)
+            return Unmanaged.passRetained(Data(state.utf8) as CFData)
+        }, nil, nil), let source = CFMessagePortCreateRunLoopSource(nil, port, 0)
+        else { return nil }
+        do {
+            try name.write(to: endpoint(), atomically: true, encoding: .utf8)
+        } catch { return nil }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        return port
     }
 }

@@ -643,18 +643,83 @@ final class SessionController {
         return lines
     }
 
+    // Local MCP clients may only propose one of the reviewed skills.
+    // Validate here even if the caller bypasses the Python adapter.
+    func propose(_ fields: [String: String], ready: Bool, stopped: Bool) -> String {
+        guard let action = fields["action"] else { return "invalid" }
+        let state = stopped || isStopLatched ? "stopped" : (ready ? "ready" : "start_session")
+        if action == "status" && fields.count == 1 { return state }
+        if action == "result" && fields.count == 1 {
+            if state != "ready" { return state }
+            if previewWindow?.isVisible == true { return "review_pending" }
+            return Self.exitCodes[lastTerminalStatus] != nil ? lastTerminalStatus.lowercased() : "unknown"
+        }
+        guard fields.count == 3 else { return "invalid" }
+        let account = "operator-local"
+        let profile: String
+        let slots: [String: String]
+        let skill: String
+        var workspace: String?
+        var origin: String?
+        switch action {
+        case "validate_draft", "review_draft":
+            guard let file = fields["filename"],
+                  file.range(of: #"\A[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.(txt|md)\z"#, options: .regularExpression) != nil,
+                  let body = fields["body"], Self.reviewable(body, limit: 4096)
+            else { return "invalid" }
+            profile = "workspace"
+            skill = "workspace.create_draft"
+            workspace = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("DeskAgentWorkspace").path
+            slots = ["dest": "drafts/" + file, "body": body]
+        case "validate_orders", "review_orders":
+            guard let raw = fields["port"], let port = UInt16(raw), port > 0,
+                  String(port) == raw, let query = fields["query"], Self.reviewable(query, limit: 512)
+            else { return "invalid" }
+            profile = "orders"
+            skill = "orders.search"
+            origin = "http://127.0.0.1:" + raw
+            slots = ["query": query]
+        default: return "invalid"
+        }
+        var intent: [String: Any] = [
+            "v": 1, "account": account, "profile": profile, "skill": skill,
+            "goal": "Run reviewed local skill " + skill, "slots": slots, "headless": false,
+        ]
+        if let workspace { intent["workspace"] = workspace }
+        if let origin { intent["origin"] = origin }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: intent),
+              encoded.count <= Self.maxIntentBytes else { return "invalid" }
+        if action.hasPrefix("validate_") { return "valid" }
+        guard state == "ready" else { return state }
+        guard runPromptWindow == nil, previewWindow == nil, pendingIntent == nil,
+              learningWindow == nil, NSApp.modalWindow == nil else { return "busy" }
+        pendingIntent = intent
+        pendingProfile = profile
+        presentEgressPreview(profile: profile, account: account, workspace: workspace,
+                             origin: origin, slots: slots, localSkill: skill, external: true)
+        return "review_pending"
+    }
+
+    private static func reviewable(_ text: String, limit: Int) -> Bool {
+        text.utf8.count <= limit && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && text.unicodeScalars.allSatisfy {
+                $0 == "\n" || $0 == "\t" || !CharacterSet.controlCharacters.contains($0)
+            }
+    }
+
     private func presentEgressPreview(
         profile: String,
         account: String,
         workspace: String?,
         origin: String?,
         slots: [String: String],
-        localSkill: String?
+        localSkill: String?,
+        external: Bool = false
     ) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
                 self?.presentEgressPreview(profile: profile, account: account, workspace: workspace,
-                                           origin: origin, slots: slots, localSkill: localSkill)
+                                           origin: origin, slots: slots, localSkill: localSkill, external: external)
             }
             return
         }
@@ -664,7 +729,7 @@ final class SessionController {
             existing.close()
         }
         previewWindow = nil
-        let lines = SessionController.egressPreviewLines(
+        var lines = SessionController.egressPreviewLines(
             profile: profile,
             account: account,
             workspace: workspace,
@@ -672,6 +737,15 @@ final class SessionController {
             slots: slots,
             localSkill: localSkill
         )
+        if external {
+            lines = [
+                "Untrusted MCP proposal. Verify the destination and full text.",
+                "Claude Code may already have sent the proposal to its provider.",
+                "DeskAgent will run the local skill only after your approval.",
+                "Workspace or origin: " + (workspace ?? origin ?? ""),
+                "Skill: " + (localSkill ?? ""),
+            ] + slots.keys.sorted().map { $0 + ": " + (slots[$0] ?? "").debugDescription }
+        }
         let panel = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 520),
             styleMask: [.titled, .closable],
@@ -679,6 +753,10 @@ final class SessionController {
             defer: false
         )
         panel.title = "DeskAgent · Egress Preview — Confirm Before Sending"
+        if external {
+            panel.title = "DeskAgent · Review external MCP proposal"
+            panel.styleMask.remove(.closable)
+        }
         panel.isReleasedWhenClosed = false
         panel.center()
         let content = NSView(frame: panel.contentView?.bounds ?? .zero)
