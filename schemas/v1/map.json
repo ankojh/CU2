@@ -1,0 +1,506 @@
+{
+  "$defs": {
+    "Anchor": {
+      "additionalProperties": false,
+      "description": "Stable semantic anchor: a UI role/name[/ancestor] or a registered operation.",
+      "properties": {
+        "ancestor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ancestor"
+        },
+        "id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Name"
+        },
+        "operation": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Operation"
+        },
+        "params": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Params"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Role"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "name",
+        "ancestor",
+        "operation",
+        "params"
+      ],
+      "title": "Anchor",
+      "type": "object"
+    },
+    "CheckOp": {
+      "enum": [
+        "eq",
+        "exists",
+        "absent",
+        "contains"
+      ],
+      "title": "CheckOp",
+      "type": "string"
+    },
+    "DestinationPredicate": {
+      "additionalProperties": false,
+      "description": "Reviewed predicate required on the fresh observation after a transition.",
+      "properties": {
+        "anchors": {
+          "items": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "type": "string"
+          },
+          "title": "Anchors",
+          "type": "array"
+        },
+        "check": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Check"
+        },
+        "facts": {
+          "patternProperties": {
+            "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "title": "Facts",
+          "type": "object"
+        },
+        "screen": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Screen"
+        }
+      },
+      "required": [
+        "screen",
+        "facts",
+        "anchors",
+        "check"
+      ],
+      "title": "DestinationPredicate",
+      "type": "object"
+    },
+    "Fingerprint": {
+      "additionalProperties": false,
+      "description": "Trusted capability fingerprint matched exactly against a runtime context.",
+      "properties": {
+        "account_scope": {
+          "title": "Account Scope",
+          "type": "string"
+        },
+        "app_build": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "App Build"
+        },
+        "bundle_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Bundle Id"
+        },
+        "locale": {
+          "title": "Locale",
+          "type": "string"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Origin"
+        },
+        "profile_version": {
+          "title": "Profile Version",
+          "type": "string"
+        },
+        "required_anchors": {
+          "items": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "type": "string"
+          },
+          "title": "Required Anchors",
+          "type": "array"
+        }
+      },
+      "required": [
+        "profile_version",
+        "origin",
+        "bundle_id",
+        "account_scope",
+        "locale",
+        "app_build",
+        "required_anchors"
+      ],
+      "title": "Fingerprint",
+      "type": "object"
+    },
+    "NamedCheck": {
+      "additionalProperties": false,
+      "description": "Named local precondition/postcondition over trusted facts, nodes or a reader.",
+      "properties": {
+        "anchor": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Anchor"
+        },
+        "fact": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fact"
+        },
+        "field": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Field"
+        },
+        "kind": {
+          "enum": [
+            "fact",
+            "anchor",
+            "reader"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "op": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckOp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reader": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reader"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Slot"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "enum": [
+                "present",
+                "absent"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "State"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Subject"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Value"
+        }
+      },
+      "required": [
+        "kind",
+        "fact",
+        "op",
+        "value",
+        "slot",
+        "anchor",
+        "state",
+        "reader",
+        "subject",
+        "field"
+      ],
+      "title": "NamedCheck",
+      "type": "object"
+    },
+    "Screen": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_transitions": {
+          "items": {
+            "$ref": "#/$defs/Transition"
+          },
+          "title": "Allowed Transitions",
+          "type": "array"
+        },
+        "anchors": {
+          "items": {
+            "$ref": "#/$defs/Anchor"
+          },
+          "title": "Anchors",
+          "type": "array"
+        },
+        "destinations": {
+          "patternProperties": {
+            "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$": {
+              "$ref": "#/$defs/DestinationPredicate"
+            }
+          },
+          "title": "Destinations",
+          "type": "object"
+        },
+        "entry": {
+          "title": "Entry",
+          "type": "boolean"
+        },
+        "id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "entry",
+        "anchors",
+        "allowed_transitions",
+        "destinations"
+      ],
+      "title": "Screen",
+      "type": "object"
+    },
+    "Transition": {
+      "additionalProperties": false,
+      "description": "Allowed screen transition triggered by an anchor.",
+      "properties": {
+        "destination": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Destination"
+        },
+        "to": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "To",
+          "type": "string"
+        },
+        "via": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Via",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to",
+        "via",
+        "destination"
+      ],
+      "title": "Transition",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Reviewed map of stable anchors, screens and expected destinations.",
+  "properties": {
+    "app": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "App",
+      "type": "string"
+    },
+    "checks": {
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$": {
+          "$ref": "#/$defs/NamedCheck"
+        }
+      },
+      "title": "Checks",
+      "type": "object"
+    },
+    "fingerprint": {
+      "$ref": "#/$defs/Fingerprint"
+    },
+    "screens": {
+      "items": {
+        "$ref": "#/$defs/Screen"
+      },
+      "title": "Screens",
+      "type": "array"
+    },
+    "v": {
+      "const": 1,
+      "title": "V",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "v",
+    "app",
+    "fingerprint",
+    "screens",
+    "checks"
+  ],
+  "title": "MapDocument",
+  "type": "object"
+}

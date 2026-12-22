@@ -36,6 +36,14 @@ packages = ["src/deskagent"]
 "profiles/desktop.json" = "deskagent/_resources/profiles/desktop.json"
 "profiles/orders.json" = "deskagent/_resources/profiles/orders.json"
 "profiles/tools.json" = "deskagent/_resources/profiles/tools.json"
+"skills/builtin/orders.search/map.json" = "deskagent/_resources/skills/builtin/orders.search/map.json"
+"skills/builtin/orders.search/rules.json" = "deskagent/_resources/skills/builtin/orders.search/rules.json"
+"skills/builtin/orders.search/skill.json" = "deskagent/_resources/skills/builtin/orders.search/skill.json"
+"skills/builtin/orders.search/fixtures.json" = "deskagent/_resources/skills/builtin/orders.search/fixtures.json"
+"skills/builtin/workspace.create_draft/map.json" = "deskagent/_resources/skills/builtin/workspace.create_draft/map.json"
+"skills/builtin/workspace.create_draft/rules.json" = "deskagent/_resources/skills/builtin/workspace.create_draft/rules.json"
+"skills/builtin/workspace.create_draft/skill.json" = "deskagent/_resources/skills/builtin/workspace.create_draft/skill.json"
+"skills/builtin/workspace.create_draft/fixtures.json" = "deskagent/_resources/skills/builtin/workspace.create_draft/fixtures.json"
 
 [tool.ruff]
 target-version = "py312"

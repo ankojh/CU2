@@ -31,6 +31,7 @@ from deskagent.drivers.tools import (
     load_tools_profile,
     mcp_schema_digest,
 )
+from deskagent.knowledge import load_builtin_sources
 from deskagent.planner import (
     STANDARD_API_BASE_URL,
     TOOL_DESCRIPTION,
@@ -43,6 +44,7 @@ from deskagent.planner import (
 )
 from deskagent.planner.prompt import SYSTEM_PROMPT_PATH
 from deskagent.resources import (
+    BUILTIN_SKILLS_RESOURCE_PREFIX,
     PROFILE_BASE_RESOURCE,
     PROFILE_DESKTOP_RESOURCE,
     PROFILE_ORDERS_RESOURCE,
@@ -178,6 +180,8 @@ def main(argv: list[str]) -> int:
         raise AssertionError("bundled orders profile lost registered operations")
     if "orders_reader" not in orders.readers:
         raise AssertionError("bundled orders profile lost orders reader")
+    if "orders_search_reader" not in orders.readers:
+        raise AssertionError("bundled orders profile lost search reader")
     orders_policy = load_profile(site_profile_path("orders"))
     if orders_policy.id != "orders" or "orders.search" not in orders_policy.aliases:
         raise AssertionError("bundled orders policy profile metadata is wrong")
@@ -283,6 +287,42 @@ def main(argv: list[str]) -> int:
     if "playwright" in sys.modules or "mcp" in sys.modules:
         raise AssertionError("loading the desktop profile imported optional drivers")
 
+    # Ticket 10 reviewed builtins are bundled wheel data under
+    # deskagent/_resources/skills/builtin and load without the checkout.
+    builtin_summary: dict[str, dict[str, object]] = {}
+    for skill_name in ("orders.search", "workspace.create_draft"):
+        for filename in ("map.json", "rules.json", "skill.json", "fixtures.json"):
+            relative = f"{BUILTIN_SKILLS_RESOURCE_PREFIX}/{skill_name}/{filename}"
+            resolved = Path(resource_path(relative)).resolve()
+            expected = (
+                site_root
+                / "deskagent"
+                / "_resources"
+                / "skills"
+                / "builtin"
+                / skill_name
+                / filename
+            ).resolve()
+            if resolved != expected:
+                raise AssertionError(
+                    f"builtin resource is not bundled wheel data: {relative} -> {resolved}"
+                )
+            if _under(resolved, repo_root):
+                raise AssertionError(f"builtin resource resolved inside checkout: {relative}")
+            canonical = (repo_root / relative).read_text(encoding="utf-8")
+            if resolved.read_text(encoding="utf-8") != canonical:
+                raise AssertionError(f"bundled builtin bytes differ from canonical: {relative}")
+        map_doc, rules_doc, skill_doc = load_builtin_sources(skill_name)
+        if skill_doc.name != skill_name or map_doc.app != skill_name.split(".", 1)[0]:
+            raise AssertionError(f"bundled builtin identity is wrong: {skill_name}")
+        if not rules_doc or len(skill_doc.steps) > 12:
+            raise AssertionError(f"bundled builtin rules/steps are invalid: {skill_name}")
+        builtin_summary[skill_name] = {
+            "version": skill_doc.version,
+            "steps": len(skill_doc.steps),
+            "anchors": sorted(anchor.id for screen in map_doc.screens for anchor in screen.anchors),
+        }
+
     for bad in (
         "../profiles/base.json",
         "../profiles/orders.json",
@@ -311,6 +351,7 @@ def main(argv: list[str]) -> int:
                 "desktop_profile": str(resolved_desktop),
                 "desktop_manifest_version": manifest.version,
                 "desktop_allowed_tools": sorted(manifest.allowed_tools),
+                "knowledge_builtins": builtin_summary,
                 "credentials_used": False,
             },
             sort_keys=True,

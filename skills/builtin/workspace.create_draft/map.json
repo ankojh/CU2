@@ -1,0 +1,70 @@
+{
+  "v": 1,
+  "app": "workspace",
+  "fingerprint": {
+    "profile_version": "workspace.draft@1",
+    "origin": null,
+    "bundle_id": "deskagent.workspace.fixture",
+    "account_scope": "$scope",
+    "locale": "en-US",
+    "app_build": null,
+    "required_anchors": ["create_draft"]
+  },
+  "screens": [
+    {
+      "id": "workspace.draft",
+      "entry": true,
+      "anchors": [
+        {
+          "id": "create_draft",
+          "role": null,
+          "name": null,
+          "ancestor": null,
+          "operation": "workspace.create_draft",
+          "params": ["dest", "body"]
+        }
+      ],
+      "allowed_transitions": [
+        {
+          "to": "workspace.draft",
+          "via": "create_draft",
+          "destination": "draft_created"
+        }
+      ],
+      "destinations": {
+        "draft_created": {
+          "screen": "workspace.draft",
+          "facts": {},
+          "anchors": ["create_draft"],
+          "check": "draft_created"
+        }
+      }
+    }
+  ],
+  "checks": {
+    "draft_created": {
+      "kind": "reader",
+      "fact": null,
+      "op": "exists",
+      "value": null,
+      "slot": null,
+      "anchor": null,
+      "state": null,
+      "reader": "workspace_reader",
+      "subject": "workspace:draft",
+      "field": "exists"
+    },
+    "content_matches": {
+      "kind": "reader",
+      "fact": null,
+      "op": "eq",
+      "value": null,
+      "slot": "body",
+      "anchor": null,
+      "state": null,
+      "reader": "workspace_reader",
+      "subject": "workspace:draft",
+      "field": "content"
+    }
+  }
+}

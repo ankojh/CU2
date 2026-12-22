@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "rules": [
+    {
+      "id": "workspace.draft.blocked_account",
+      "revision": 1,
+      "scope": "$scope",
+      "source": "bundled_profile",
+      "when": {"account_scope": "blocked"},
+      "require": "deny",
+      "expires_utc": null
+    }
+  ]
+}

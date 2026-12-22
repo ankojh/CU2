@@ -206,6 +206,17 @@
       "subjects": [
         "orders:selection"
       ]
+    },
+    {
+      "id": "orders_search_reader",
+      "fields": [
+        "query",
+        "result_ids",
+        "result_id"
+      ],
+      "subjects": [
+        "orders:search"
+      ]
     }
   ],
   "targets": [

@@ -1,0 +1,46 @@
+{
+  "fixture_only": true,
+  "synthetic": true,
+  "skill": "orders.search",
+  "scope": {
+    "account": "fixture-tenant",
+    "origins": [
+      "http://127.0.0.1:8123"
+    ],
+    "roots": []
+  },
+  "context": {
+    "profile_version": "orders.search@1",
+    "origin": "http://127.0.0.1:8123",
+    "locale": "en-US",
+    "app_build": null
+  },
+  "slots": {
+    "query": "synthetic-query"
+  },
+  "observation": {
+    "lane": "browser",
+    "surface": "orders",
+    "screen": "orders.list",
+    "facts": {
+      "results_loaded": false
+    },
+    "nodes": [
+      {
+        "role": "textbox",
+        "label": "Search orders",
+        "actions": [
+          "fill",
+          "press"
+        ]
+      },
+      {
+        "role": "button",
+        "label": "Search",
+        "actions": [
+          "click"
+        ]
+      }
+    ]
+  }
+}

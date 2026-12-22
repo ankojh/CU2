@@ -39,7 +39,11 @@ a `BrowserSession` starts.
   `orders.search`) with trusted target definitions for the query field and
   Search button, read-only pagination/overlay controls, the approval-gated
   `orders.select` row target, registered `orders.search`/`orders.select`
-  operations, the `orders_reader` reader definition and a strict fixture
+  operations, the `orders_reader` selection reader and reviewed
+  `orders_search_reader` (`orders:search` query/result-id read-back from fresh
+  main-frame page-driven `POST /api/search` (and pending-token status) evidence
+  correlated to the active local action plus same-page rendered visible result
+  IDs/active query; it makes no network requests), and a strict fixture
   request policy (`/api/admin` blocked, only fixture endpoints allowed).
 - `tests/integration/test_browser.py` — ticket 06 real-Chromium acceptance
   suite (marked `browser` and `allow_loopback`; excludes `live`).

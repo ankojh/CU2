@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "name": "workspace.create_draft",
+  "version": 1,
+  "entry": "workspace.draft",
+  "inputs": {"dest": "text", "body": "text"},
+  "steps": [
+    {
+      "op": "invoke",
+      "anchor": "create_draft",
+      "bind": {"dest": "dest", "body": "body"},
+      "check": "draft_created"
+    }
+  ],
+  "post": ["content_matches"],
+  "on_failure": "stop_refresh"
+}

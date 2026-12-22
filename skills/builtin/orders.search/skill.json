@@ -1,0 +1,29 @@
+{
+  "v": 1,
+  "name": "orders.search",
+  "version": 1,
+  "entry": "orders.list",
+  "inputs": {
+    "query": "text"
+  },
+  "steps": [
+    {
+      "op": "fill",
+      "anchor": "filter",
+      "bind": {
+        "value": "query"
+      },
+      "check": "filter_matches"
+    },
+    {
+      "op": "click",
+      "anchor": "search",
+      "bind": {},
+      "check": "results_loaded"
+    }
+  ],
+  "post": [
+    "search_results_match"
+  ],
+  "on_failure": "stop_refresh"
+}

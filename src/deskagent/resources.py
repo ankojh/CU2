@@ -15,6 +15,7 @@ from importlib import resources
 from pathlib import Path, PurePosixPath
 
 __all__ = [
+    "BUILTIN_SKILLS_RESOURCE_PREFIX",
     "BUNDLED_RESOURCE_DIR",
     "ORDERS_PROFILE_RESOURCE",
     "PROFILE_BASE_RESOURCE",
@@ -32,6 +33,7 @@ PROFILE_DESKTOP_RESOURCE = "profiles/desktop.json"
 PROFILE_ORDERS_RESOURCE = "profiles/orders.json"
 PROFILE_TOOLS_RESOURCE = "profiles/tools.json"
 ORDERS_PROFILE_RESOURCE = PROFILE_ORDERS_RESOURCE
+BUILTIN_SKILLS_RESOURCE_PREFIX = "skills/builtin"
 BUNDLED_RESOURCE_DIR = "_resources"
 _PACKAGE_NAME = "deskagent"
 

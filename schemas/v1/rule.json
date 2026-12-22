@@ -1,0 +1,120 @@
+{
+  "$defs": {
+    "Rule": {
+      "additionalProperties": false,
+      "description": "Declarative narrowing rule evaluated over trusted typed facts only.",
+      "properties": {
+        "expires_utc": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expires Utc"
+        },
+        "id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "require": {
+          "title": "Require",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 1,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "scope": {
+          "title": "Scope",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/RuleSource"
+        },
+        "when": {
+          "patternProperties": {
+            "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "title": "When",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "scope",
+        "source",
+        "when",
+        "require",
+        "expires_utc"
+      ],
+      "title": "Rule",
+      "type": "object"
+    },
+    "RuleFile": {
+      "additionalProperties": false,
+      "properties": {
+        "rules": {
+          "items": {
+            "$ref": "#/$defs/Rule"
+          },
+          "title": "Rules",
+          "type": "array"
+        },
+        "v": {
+          "const": 1,
+          "title": "V",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "v",
+        "rules"
+      ],
+      "title": "RuleFile",
+      "type": "object"
+    },
+    "RuleSource": {
+      "enum": [
+        "local_operator",
+        "bundled_profile"
+      ],
+      "title": "RuleSource",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/Rule"
+    },
+    {
+      "$ref": "#/$defs/RuleFile"
+    }
+  ],
+  "description": "One declarative narrowing rule, or a version-1 rule file containing a rules array of Rule objects.",
+  "title": "Rule"
+}

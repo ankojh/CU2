@@ -1,0 +1,24 @@
+{
+  "fixture_only": true,
+  "synthetic": true,
+  "skill": "workspace.create_draft",
+  "scope": {
+    "account": "fixture-tenant",
+    "origins": [],
+    "roots": ["./synthetic-workspace"]
+  },
+  "context": {
+    "profile_version": "workspace.draft@1",
+    "bundle_id": "deskagent.workspace.fixture",
+    "locale": "en-US",
+    "app_build": null
+  },
+  "slots": {"dest": "drafts/synthetic.txt", "body": "synthetic body\n"},
+  "observation": {
+    "lane": "tool",
+    "surface": "tools",
+    "screen": "workspace.draft",
+    "facts": {"state": "ready"},
+    "nodes": []
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "$defs": {
+    "SkillStep": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Anchor",
+          "type": "string"
+        },
+        "bind": {
+          "patternProperties": {
+            "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            }
+          },
+          "title": "Bind",
+          "type": "object"
+        },
+        "check": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Check",
+          "type": "string"
+        },
+        "op": {
+          "enum": [
+            "click",
+            "fill",
+            "press",
+            "scroll",
+            "invoke",
+            "inspect"
+          ],
+          "title": "Op",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "anchor",
+        "bind",
+        "check"
+      ],
+      "title": "SkillStep",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Flat, bounded straight-line procedure with no values or expressions.",
+  "properties": {
+    "entry": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Entry",
+      "type": "string"
+    },
+    "inputs": {
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$": {
+          "enum": [
+            "text",
+            "int",
+            "bool",
+            "resource"
+          ],
+          "type": "string"
+        }
+      },
+      "title": "Inputs",
+      "type": "object"
+    },
+    "name": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Name",
+      "type": "string"
+    },
+    "on_failure": {
+      "const": "stop_refresh",
+      "title": "On Failure",
+      "type": "string"
+    },
+    "post": {
+      "items": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+        "type": "string"
+      },
+      "title": "Post",
+      "type": "array"
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/SkillStep"
+      },
+      "maxItems": 12,
+      "minItems": 1,
+      "title": "Steps",
+      "type": "array"
+    },
+    "v": {
+      "const": 1,
+      "title": "V",
+      "type": "integer"
+    },
+    "version": {
+      "minimum": 1,
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "v",
+    "name",
+    "version",
+    "entry",
+    "inputs",
+    "steps",
+    "post",
+    "on_failure"
+  ],
+  "title": "Skill",
+  "type": "object"
+}

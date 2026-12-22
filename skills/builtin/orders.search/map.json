@@ -1,0 +1,95 @@
+{
+  "v": 1,
+  "app": "orders",
+  "fingerprint": {
+    "profile_version": "orders.search@1",
+    "origin": "$scope_origin",
+    "bundle_id": null,
+    "account_scope": "$scope",
+    "locale": "en-US",
+    "app_build": null,
+    "required_anchors": [
+      "filter",
+      "search"
+    ]
+  },
+  "screens": [
+    {
+      "id": "orders.list",
+      "entry": true,
+      "anchors": [
+        {
+          "id": "filter",
+          "role": "textbox",
+          "name": "Search orders",
+          "ancestor": null,
+          "operation": null,
+          "params": null
+        },
+        {
+          "id": "search",
+          "role": "button",
+          "name": "Search",
+          "ancestor": null,
+          "operation": null,
+          "params": null
+        }
+      ],
+      "allowed_transitions": [
+        {
+          "to": "orders.list",
+          "via": "search",
+          "destination": "results_loaded"
+        }
+      ],
+      "destinations": {
+        "results_loaded": {
+          "screen": "orders.list",
+          "facts": {},
+          "anchors": [
+            "search"
+          ],
+          "check": "search_results_match"
+        }
+      }
+    }
+  ],
+  "checks": {
+    "filter_matches": {
+      "kind": "anchor",
+      "fact": null,
+      "op": null,
+      "value": null,
+      "slot": null,
+      "anchor": "filter",
+      "state": "present",
+      "reader": null,
+      "subject": null,
+      "field": null
+    },
+    "results_loaded": {
+      "kind": "reader",
+      "fact": null,
+      "op": "eq",
+      "value": null,
+      "slot": "query",
+      "anchor": null,
+      "state": null,
+      "reader": "orders_search_reader",
+      "subject": "orders:search",
+      "field": "query"
+    },
+    "search_results_match": {
+      "kind": "reader",
+      "fact": null,
+      "op": "eq",
+      "value": null,
+      "slot": "query",
+      "anchor": null,
+      "state": null,
+      "reader": "orders_search_reader",
+      "subject": "orders:search",
+      "field": "query"
+    }
+  }
+}

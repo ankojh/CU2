@@ -78,6 +78,7 @@ from .readers import (
     BrowserReader,
     BrowserRegistry,
     OrdersReader,
+    OrdersSearchReader,
     ReadContext,
 )
 from .resolve import ResolutionError, TargetResolver
@@ -271,6 +272,12 @@ class BrowserDriver:
             and site_profile.reader("orders_reader") is not None
         ):
             self.readers["orders_reader"] = OrdersReader()
+        if (
+            "orders_search_reader" not in self.readers
+            and site_profile is not None
+            and site_profile.reader("orders_search_reader") is not None
+        ):
+            self.readers["orders_search_reader"] = OrdersSearchReader()
         self.run_id = run_id if run_id is not None else new_uuid4()
         self._session: BrowserSession | None = None
         self._observer: BrowserObserver | None = None
@@ -883,6 +890,8 @@ class BrowserDriver:
                 return post_assertion
             if not ok:
                 return _possible(intent, ErrorCode.TIMEOUT)
+        settle_timeout = min(2.0, max(0.05, self._remaining_ms(intent.deadline_ns) / 1000.0))
+        await self.session.settle_search_capture(timeout_s=settle_timeout)
         if not bound.operation_read_only:
             try:
                 verified, evidence = await self._verify_checks(intent, bound.checks)
@@ -903,6 +912,7 @@ class BrowserDriver:
         if self._scope is None:
             raise MismatchError("driver has no active scope")
         scope = self._scope
+        self.session.begin_search_capture(intent.action_id)
         recipe = await self._refresh_for_dispatch(intent, bound)
         if intent.op == StepOp.INSPECT:
             if recipe is None:
@@ -1099,6 +1109,10 @@ class BrowserDriver:
                     return post_assertion
                 if not ok:
                     return _possible(intent, ErrorCode.TIMEOUT)
+                settle_timeout = min(
+                    2.0, max(0.05, self._remaining_ms(intent.deadline_ns) / 1000.0)
+                )
+                await self.session.settle_search_capture(timeout_s=settle_timeout)
             return _ok(intent, effect=ResultEffect.NONE)
         return _refused(intent, ErrorCode.REFUSAL)
 

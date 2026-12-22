@@ -28,7 +28,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from ...contracts.errors import DeskAgentError, ErrorCode
 from ...contracts.types import is_opaque_id, new_uuid4
@@ -65,6 +65,8 @@ __all__ = [
     "Origin",
     "ReaderDefinition",
     "RequestPolicy",
+    "SearchEvidenceSnapshot",
+    "SearchResponseRecord",
     "SecurityEvent",
     "SiteProfile",
     "TargetDefinition",
@@ -892,6 +894,97 @@ def load_orders_profile() -> SiteProfile:
 
 
 @dataclass(frozen=True)
+class SearchResponseRecord:
+    """Sanitized page-driven orders search/status response evidence (RAM only)."""
+
+    seq: int
+    action_id: str
+    context_id: str
+    tab_id: str
+    document_generation: int
+    origin: str
+    method: str
+    path: str
+    request_query: str | None
+    request_token: str | None
+    status_code: int
+    kind: str
+    response_query: str | None
+    response_token: str | None
+    result_ids: tuple[int, ...]
+    revision: int | None
+    captured_ns: int
+
+
+@dataclass(frozen=True)
+class SearchEvidenceSnapshot:
+    """Current page identity plus only records captured for its active action."""
+
+    action_id: str | None
+    context_id: str
+    tab_id: str
+    document_generation: int
+    origin: str
+    records: tuple[SearchResponseRecord, ...]
+
+
+@dataclass
+class _SearchRequestMeta:
+    action_id: str
+    capture_epoch: int
+    context_id: str
+    tab_id: str
+    document_generation: int
+    origin: str
+    method: str
+    path: str
+    request_query: str | None
+    request_token: str | None
+
+
+_SEARCH_RENDER_VERIFY_SCRIPT = r"""({query, ids}) => {
+  const visible = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    let node = el;
+    while (node && node.nodeType === Node.ELEMENT_NODE) {
+      if (node.hidden || node.getAttribute('aria-hidden') === 'true' ||
+          node.hasAttribute('inert')) return false;
+      try {
+        const style = getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden' ||
+            style.visibility === 'collapse' || parseFloat(style.opacity) === 0) return false;
+      } catch (e) { return false; }
+      node = node.parentElement;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const queryInputs = Array.from(document.querySelectorAll('input#query, input[name="query"]'));
+  const visibleQueries = queryInputs.filter((el) => visible(el) && !el.disabled && !el.readOnly);
+  const queryOk = visibleQueries.length === 1 && visibleQueries[0].value === query;
+  const rows = new Set();
+  for (const container of document.querySelectorAll('#results, [role="list"]')) {
+    if (!visible(container)) continue;
+    for (const el of container.querySelectorAll('[data-order-id]')) {
+      if (visible(el)) rows.add(el);
+    }
+  }
+  const rendered = [];
+  for (const el of rows) {
+    const raw = el.getAttribute('data-order-id') || '';
+    if (!/^[1-9][0-9]{0,8}$/.test(raw)) return {ok: false, queryOk, idsOk: false, rendered: 0};
+    rendered.push(Number(raw));
+  }
+  rendered.sort((a, b) => a - b);
+  const expected = ids.slice().sort((a, b) => a - b);
+  const idsOk = expected.length > 0 && expected.length === rendered.length &&
+    expected.every((item, index) => item === rendered[index]);
+  return {ok: queryOk && idsOk && rendered.length === expected.length,
+          queryOk, idsOk, rendered: rendered.length};
+}"""
+
+
+@dataclass(frozen=True)
 class BrowserSessionConfig:
     origins: tuple[str, ...]
     headless: bool = False
@@ -1031,6 +1124,12 @@ class BrowserSession:
         self._event_lock = threading.Lock()
         self._event_counts: Counter[str] = Counter()
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._search_capture_lock = threading.Lock()
+        self._search_capture_epoch = 0
+        self._search_action_id: str | None = None
+        self._search_requests: dict[int, _SearchRequestMeta] = {}
+        self._search_records: list[SearchResponseRecord] = []
+        self._search_capture_tasks: set[asyncio.Task[Any]] = set()
         self._profile_clean = False
         self._closed_pages = 0
         self._browser_env_snapshot: dict[str, str | float | bool] = {}
@@ -1245,6 +1344,7 @@ class BrowserSession:
         self._page = page
         self._tab_id = new_uuid4()
         self.bump_document_generation()
+        self._clear_search_capture()
         self._attach_page(page)
         self._context.on("page", self._on_context_page)
         if self._initial_url is not None:
@@ -1257,6 +1357,302 @@ class BrowserSession:
         page.on("framenavigated", self._on_frame_navigated)
         page.on("framedetached", self._on_frame_detached)
         page.on("close", self._on_page_close)
+        page.on("request", self._on_page_request)
+        page.on("response", self._on_page_response)
+
+    def begin_search_capture(self, action_id: str) -> None:
+        """Clear/invalidate stale search evidence before a new local action."""
+        with self._search_capture_lock:
+            self._search_capture_epoch += 1
+            self._search_action_id = action_id
+            self._search_requests.clear()
+            self._search_records.clear()
+
+    def _clear_search_capture(self) -> None:
+        with self._search_capture_lock:
+            self._search_capture_epoch += 1
+            self._search_requests.clear()
+            self._search_records.clear()
+            self._search_action_id = None
+
+    def _search_meta_matches_current(self, meta: _SearchRequestMeta) -> bool:
+        if self._closed or self._page is None or self._page.is_closed():
+            return False
+        if self._current_origin is None:
+            return False
+        if self._search_action_id != meta.action_id:
+            return False
+        if self._search_capture_epoch != meta.capture_epoch:
+            return False
+        if self.context_id != meta.context_id or self._tab_id != meta.tab_id:
+            return False
+        if self._main_generation != meta.document_generation:
+            return False
+        return self._current_origin.normalized() == meta.origin
+
+    def _on_page_request(self, request: Any) -> None:
+        try:
+            if self._closed or self._page is None or request.frame != self._page.main_frame:
+                return
+            method = str(request.method).upper()
+            url = str(request.url)
+            parsed = urlsplit(url)
+            path = parsed.path or "/"
+            if not (
+                (method == "POST" and path == "/api/search")
+                or (method == "GET" and path == "/api/search/status")
+            ):
+                return
+            origin = origin_of(url)
+            if origin is None or not self._allowlist.allows_origin(origin):
+                return
+            with self._search_capture_lock:
+                action_id = self._search_action_id
+                if action_id is None:
+                    return
+                epoch = self._search_capture_epoch
+            if self._current_origin is None or origin != self._current_origin:
+                return
+            request_query: str | None = None
+            request_token: str | None = None
+            if method == "POST":
+                raw_body = request.post_data
+                if not isinstance(raw_body, str):
+                    return
+                try:
+                    body = json.loads(raw_body)
+                except (TypeError, ValueError):
+                    return
+                if not isinstance(body, dict):
+                    return
+                query_value = body.get("query")
+                if not isinstance(query_value, str) or not query_value.strip():
+                    return
+                if len(query_value.encode("utf-8")) > 512:
+                    return
+                request_query = query_value
+            else:
+                values = parse_qs(parsed.query).get("token", [])
+                if len(values) != 1 or not values[0]:
+                    return
+                if len(values[0]) > 256 or _WINDOW_CONTROL_RE.search(values[0]):
+                    return
+                request_token = values[0]
+            meta = _SearchRequestMeta(
+                action_id=action_id,
+                capture_epoch=epoch,
+                context_id=self.context_id,
+                tab_id=self._tab_id or "",
+                document_generation=self._main_generation,
+                origin=origin.normalized(),
+                method=method,
+                path=path,
+                request_query=request_query,
+                request_token=request_token,
+            )
+            with self._search_capture_lock:
+                if action_id != self._search_action_id or epoch != self._search_capture_epoch:
+                    return
+                self._search_requests[id(request)] = meta
+        except Exception:
+            return
+
+    def _on_page_response(self, response: Any) -> None:
+        try:
+            request = response.request
+            with self._search_capture_lock:
+                meta = self._search_requests.pop(id(request), None)
+            if meta is None:
+                return
+            self._schedule_search_capture(meta, response)
+        except Exception:
+            return
+
+    def _schedule_search_capture(self, meta: _SearchRequestMeta, response: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _runner() -> None:
+            await self._capture_search_response(meta, response)
+
+        task: asyncio.Task[Any] = loop.create_task(_runner())
+        self._tasks.add(task)
+        self._search_capture_tasks.add(task)
+
+        def _done(done: asyncio.Task[Any]) -> None:
+            self._tasks.discard(done)
+            self._search_capture_tasks.discard(done)
+            with contextlib.suppress(Exception):
+                done.result()
+
+        task.add_done_callback(_done)
+
+    async def _capture_search_response(self, meta: _SearchRequestMeta, response: Any) -> None:
+        try:
+            status = int(response.status)
+            response_url = str(response.url)
+            parsed = urlsplit(response_url)
+            origin = origin_of(response_url)
+            if origin is None or origin.normalized() != meta.origin:
+                return
+            if (parsed.path or "/") != meta.path:
+                return
+            raw = await response.body()
+            if not isinstance(raw, (bytes, bytearray)) or len(raw) > 256 * 1024:
+                return
+            payload = json.loads(bytes(raw).decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        body_status = payload.get("status")
+        kind = "invalid"
+        response_query: str | None = None
+        response_token: str | None = None
+        result_ids: tuple[int, ...] = ()
+        revision: int | None = None
+        if body_status == "ready":
+            query_value = payload.get("query")
+            results = payload.get("results")
+            rev = payload.get("revision")
+            if not isinstance(query_value, str) or len(query_value.encode("utf-8")) > 512:
+                return
+            response_query = query_value
+            if type(rev) is int and rev >= 0:
+                revision = rev
+            if isinstance(results, list) and results:
+                ids: list[int] = []
+                valid = True
+                for row in results:
+                    if not isinstance(row, dict):
+                        valid = False
+                        break
+                    row_id = row.get("id")
+                    if type(row_id) is not int or row_id <= 0:
+                        valid = False
+                        break
+                    ids.append(row_id)
+                if valid and len(set(ids)) == len(ids):
+                    result_ids = tuple(ids)
+                    kind = "ready"
+        elif body_status == "pending":
+            token_value = payload.get("token")
+            if isinstance(token_value, str) and token_value and len(token_value) <= 256:
+                response_token = token_value
+                kind = "pending"
+                query_value = payload.get("query")
+                if isinstance(query_value, str) and len(query_value.encode("utf-8")) <= 512:
+                    response_query = query_value
+        with self._search_capture_lock:
+            if not self._search_meta_matches_current(meta):
+                return
+            # Revalidate current page/context/session/generation while locked.
+            if self._current_origin is None or self._current_origin.normalized() != meta.origin:
+                return
+            self._search_records.append(
+                SearchResponseRecord(
+                    seq=len(self._search_records),
+                    action_id=meta.action_id,
+                    context_id=meta.context_id,
+                    tab_id=meta.tab_id,
+                    document_generation=meta.document_generation,
+                    origin=meta.origin,
+                    method=meta.method,
+                    path=meta.path,
+                    request_query=meta.request_query,
+                    request_token=meta.request_token,
+                    status_code=status,
+                    kind=kind,
+                    response_query=response_query,
+                    response_token=response_token,
+                    result_ids=result_ids,
+                    revision=revision,
+                    captured_ns=time.monotonic_ns(),
+                )
+            )
+
+    async def settle_search_capture(self, timeout_s: float = 2.0) -> None:
+        """Await already-scheduled response decoders; never creates requests."""
+        await asyncio.sleep(0)
+        pending = list(self._search_capture_tasks)
+        if pending:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True), timeout=timeout_s
+                )
+
+    def search_evidence_snapshot(self) -> SearchEvidenceSnapshot | None:
+        """Return current page identity plus records captured for its active action."""
+        if self._closed or self._page is None or self._page.is_closed():
+            return None
+        if self._current_origin is None or self._tab_id is None:
+            return None
+        with self._search_capture_lock:
+            action_id = self._search_action_id
+            epoch = self._search_capture_epoch
+            records = tuple(
+                record
+                for record in self._search_records
+                if action_id is not None
+                and record.action_id == action_id
+                and record.context_id == self.context_id
+                and record.tab_id == self._tab_id
+                and record.document_generation == self._main_generation
+                and record.origin == self._current_origin.normalized()
+            )
+            del epoch
+            return SearchEvidenceSnapshot(
+                action_id=action_id,
+                context_id=self.context_id,
+                tab_id=self._tab_id,
+                document_generation=self._main_generation,
+                origin=self._current_origin.normalized(),
+                records=records,
+            )
+
+    async def verify_rendered_search(
+        self,
+        expected_query: str,
+        expected_ids: tuple[int, ...],
+        *,
+        snapshot: SearchEvidenceSnapshot,
+        timeout_ms: int,
+    ) -> bool:
+        """Verify active query and visible result IDs in the same live page."""
+        if self._closed or self._page is None or self._page.is_closed():
+            return False
+        if self._current_origin is None or self._tab_id != snapshot.tab_id:
+            return False
+        if self._main_generation != snapshot.document_generation:
+            return False
+        if self._current_origin.normalized() != snapshot.origin:
+            return False
+        timeout_s = max(0.05, min(timeout_ms, 5000) / 1000.0)
+        try:
+            result = await asyncio.wait_for(
+                self._page.evaluate(
+                    _SEARCH_RENDER_VERIFY_SCRIPT,
+                    {"query": expected_query, "ids": list(expected_ids)},
+                ),
+                timeout=timeout_s,
+            )
+        except Exception:
+            return False
+        if self._closed or self._page is None or self._page.is_closed():
+            return False
+        if self._current_origin is None or self._current_origin.normalized() != snapshot.origin:
+            return False
+        if self._tab_id != snapshot.tab_id or self._main_generation != snapshot.document_generation:
+            return False
+        if not isinstance(result, dict):
+            return False
+        if result.get("ok") is not True:
+            return False
+        if result.get("queryOk") is not True or result.get("idsOk") is not True:
+            return False
+        return result.get("rendered") == len(expected_ids)
 
     def _schedule(self, coro: Any) -> None:
         try:
@@ -1329,6 +1725,7 @@ class BrowserSession:
             return
         if main:
             self.bump_document_generation()
+            self._clear_search_capture()
             url = str(getattr(frame, "url", ""))
             if url and not url.startswith(("about:blank", "about:srcdoc")):
                 origin = origin_of(url)
@@ -1349,6 +1746,7 @@ class BrowserSession:
     def _on_page_close(self, page: Any) -> None:
         if page is self._page:
             self._closed_pages += 1
+            self._clear_search_capture()
 
     async def ensure_page(self) -> Page:
         """Return the live dedicated tab, restoring it if the old tab closed."""
@@ -1374,6 +1772,7 @@ class BrowserSession:
         if origin is None:
             self._record_event("blocked_navigation", origin=_sanitize_target(normalized))
             raise BrowserBlockedError("navigation URL is outside authorized origins")
+        self._clear_search_capture()
         page = await self.ensure_page()
         timeout = timeout_ms or self.config.navigation_timeout_ms
         blocked_before = self.event_counts.get("blocked_navigation", 0)
@@ -1618,6 +2017,7 @@ class BrowserSession:
     async def close(self) -> None:
         if self._closed:
             return
+        self._clear_search_capture()
         await self._teardown()
         self._closed = True
         self._started = False

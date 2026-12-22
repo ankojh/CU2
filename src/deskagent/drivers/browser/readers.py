@@ -34,6 +34,7 @@ __all__ = [
     "BrowserReader",
     "BrowserRegistry",
     "OrdersReader",
+    "OrdersSearchReader",
     "ReadContext",
     "check_id_for",
 ]
@@ -195,6 +196,248 @@ class OrdersReader:
             state=VerdictState.PASS if passed else VerdictState.FAIL,
             check_id=check_id,
             evidence_ref=evidence_ref if passed else None,
+            observed_ns=int(context.clock_ns()),
+        )
+
+
+class OrdersSearchReader:
+    """Independent read-back of page-driven loopback search evidence.
+
+    The reader performs no network requests.  It consumes only sanitized RAM
+    evidence captured from actual main-frame page-driven ``POST /api/search``
+    exchanges (including pending-token status polls) initiated by the active
+    local action in the same context/tab/origin/document generation, then
+    verifies the active visible query field and rendered visible result IDs in
+    that same live page with the fixed packaged script.  Status text or DOM
+    alone never passes.  The task ``query`` slot is always used for the query;
+    ``expected_slot`` for result_id/result_ids checks names a distinct result
+    ID slot and is never treated as the query.
+    """
+
+    async def read(self, check: Check, context: ReadContext, deadline: int) -> Verdict:
+        now = int(context.clock_ns())
+        check_id = check_id_for(check)
+        remaining_ms = max(0, (deadline - now) // 1_000_000)
+        if remaining_ms <= 0:
+            return Verdict(
+                state=VerdictState.UNKNOWN,
+                check_id=check_id,
+                evidence_ref=None,
+                observed_ns=now,
+            )
+        if check.subject != "orders:search":
+            return Verdict(
+                state=VerdictState.UNKNOWN,
+                check_id=check_id,
+                evidence_ref=None,
+                observed_ns=int(context.clock_ns()),
+            )
+        if check.field not in {"query", "result_ids", "result_id"}:
+            raise ContractError("check field is not supported by orders_search_reader")
+        task = context.task
+        if task is None:
+            return Verdict(
+                state=VerdictState.UNKNOWN,
+                check_id=check_id,
+                evidence_ref=None,
+                observed_ns=int(context.clock_ns()),
+            )
+        query_slot = task.slots.get("query")
+        if (
+            query_slot is None
+            or query_slot.kind.value != "text"
+            or type(query_slot.value) is not str
+            or not query_slot.value.strip()
+            or len(query_slot.value.encode("utf-8")) > 512
+        ):
+            return Verdict(
+                state=VerdictState.UNKNOWN,
+                check_id=check_id,
+                evidence_ref=None,
+                observed_ns=int(context.clock_ns()),
+            )
+        expected_query = query_slot.value
+        expected_slot_value: str | None = None
+        if check.expected_slot is not None:
+            expected_slot = task.slots.get(check.expected_slot)
+            if expected_slot is None or expected_slot.kind.value == "secret_ref":
+                return Verdict(
+                    state=VerdictState.UNKNOWN,
+                    check_id=check_id,
+                    evidence_ref=None,
+                    observed_ns=int(context.clock_ns()),
+                )
+            if expected_slot.kind.value == "text" or expected_slot.kind.value == "resource":
+                if type(expected_slot.value) is not str or not expected_slot.value:
+                    return Verdict(
+                        state=VerdictState.UNKNOWN,
+                        check_id=check_id,
+                        evidence_ref=None,
+                        observed_ns=int(context.clock_ns()),
+                    )
+                expected_slot_value = expected_slot.value
+            elif expected_slot.kind.value == "int":
+                if type(expected_slot.value) is not int:
+                    return Verdict(
+                        state=VerdictState.UNKNOWN,
+                        check_id=check_id,
+                        evidence_ref=None,
+                        observed_ns=int(context.clock_ns()),
+                    )
+                expected_slot_value = str(expected_slot.value)
+            else:
+                return Verdict(
+                    state=VerdictState.UNKNOWN,
+                    check_id=check_id,
+                    evidence_ref=None,
+                    observed_ns=int(context.clock_ns()),
+                )
+        snapshot = context.session.search_evidence_snapshot()
+        if snapshot is None or snapshot.origin != context.origin:
+            return Verdict(
+                state=VerdictState.FAIL,
+                check_id=check_id,
+                evidence_ref=None,
+                observed_ns=int(context.clock_ns()),
+            )
+        records = tuple(
+            record
+            for record in snapshot.records
+            if record.action_id == snapshot.action_id
+            and record.context_id == snapshot.context_id
+            and record.tab_id == snapshot.tab_id
+            and record.origin == snapshot.origin
+            and record.document_generation == snapshot.document_generation
+        )
+        post_records = [
+            record for record in records if record.method == "POST" and record.path == "/api/search"
+        ]
+        ready_ids: tuple[int, ...] | None = None
+        ready_query: str | None = None
+        if len(post_records) == 1:
+            post = post_records[0]
+            if post.request_query != expected_query or post.origin != context.origin:
+                ready_ids = None
+            elif post.status_code == 200 and post.kind == "ready":
+                if (
+                    post.response_query == expected_query
+                    and post.result_ids
+                    and post.request_query == post.response_query
+                ):
+                    ready_ids = post.result_ids
+                    ready_query = post.response_query
+            elif (
+                post.status_code == 202
+                and post.kind == "pending"
+                and post.response_token is not None
+                and post.request_query == expected_query
+            ):
+                token = post.response_token
+                pending_chain = True
+                for record in records:
+                    if record.seq <= post.seq:
+                        continue
+                    if record.path != "/api/search/status" or record.method != "GET":
+                        continue
+                    if record.request_token != token:
+                        continue
+                    if record.status_code != 200:
+                        pending_chain = False
+                        break
+                    if record.kind == "pending":
+                        if record.response_token is not None and record.response_token != token:
+                            pending_chain = False
+                            break
+                        continue
+                    if record.kind == "ready":
+                        if (
+                            record.response_query == expected_query
+                            and record.result_ids
+                            and record.request_query is None
+                        ):
+                            ready_ids = record.result_ids
+                            ready_query = record.response_query
+                        break
+                    pending_chain = False
+                    break
+                if not pending_chain:
+                    ready_ids = None
+                if ready_ids is None:
+                    ready_query = None
+        valid = False
+        if ready_ids is not None and ready_query == expected_query:
+            # Optional intended target ID check when the task carries target_id.
+            # When a distinct result_id slot is used by the check, the query
+            # slot is not reinterpreted as a numeric result ID.
+            target_slot = task.slots.get("target_id")
+            if target_slot is not None and type(target_slot.value) is int:
+                valid = int(target_slot.value) in ready_ids
+            elif "result_id" in task.slots and check.field in {"result_id", "result_ids"}:
+                valid = True
+            elif expected_query.strip().isdigit():
+                valid = int(expected_query.strip()) in ready_ids
+            else:
+                valid = True
+            if valid and len(set(ready_ids)) != len(ready_ids):
+                valid = False
+        if valid and ready_ids is not None:
+            valid = await context.session.verify_rendered_search(
+                expected_query,
+                ready_ids,
+                snapshot=snapshot,
+                timeout_ms=min(remaining_ms, 5000),
+            )
+        if not valid or ready_ids is None:
+            return Verdict(
+                state=VerdictState.FAIL,
+                check_id=check_id,
+                evidence_ref=None,
+                observed_ns=int(context.clock_ns()),
+            )
+        op = check.op
+        if check.field == "query":
+            field_value: str | None = expected_query
+            if op == CheckOp.EXISTS:
+                passed = field_value is not None
+            elif op == CheckOp.ABSENT:
+                passed = field_value is None
+            elif expected_slot_value is None:
+                passed = False
+            elif op == CheckOp.EQ:
+                passed = field_value == expected_slot_value
+            else:
+                passed = field_value is not None and expected_slot_value in field_value
+        elif check.field == "result_ids":
+            field_value = ",".join(str(item) for item in ready_ids)
+            if op == CheckOp.EXISTS:
+                passed = True
+            elif op == CheckOp.ABSENT or expected_slot_value is None:
+                passed = False
+            elif op == CheckOp.EQ:
+                passed = field_value == expected_slot_value
+            else:
+                passed = field_value is not None and expected_slot_value in field_value
+        else:  # result_id
+            id_values = {str(item) for item in ready_ids}
+            if op == CheckOp.EXISTS:
+                passed = bool(id_values)
+            elif op == CheckOp.ABSENT:
+                passed = not id_values
+            elif expected_slot_value is None:
+                passed = False
+            elif op == CheckOp.EQ:
+                passed = expected_slot_value in id_values
+            else:
+                passed = any(expected_slot_value in item for item in id_values)
+        evidence_ref: str | None = None
+        if passed and ready_ids:
+            candidate = f"orders:search:{ready_ids[0]}"
+            if _EVIDENCE_SAFE_RE.fullmatch(candidate):
+                evidence_ref = candidate
+        return Verdict(
+            state=VerdictState.PASS if passed else VerdictState.FAIL,
+            check_id=check_id,
+            evidence_ref=evidence_ref,
             observed_ns=int(context.clock_ns()),
         )
 

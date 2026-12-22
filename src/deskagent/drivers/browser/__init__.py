@@ -21,6 +21,7 @@ from .readers import (
     BrowserReader,
     BrowserRegistry,
     OrdersReader,
+    OrdersSearchReader,
     ReadContext,
     check_id_for,
 )
@@ -90,6 +91,7 @@ __all__ = [
     "ObservationResult",
     "OperationDefinition",
     "OrdersReader",
+    "OrdersSearchReader",
     "Origin",
     "ReadContext",
     "ReaderDefinition",
