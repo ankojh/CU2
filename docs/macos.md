@@ -430,3 +430,34 @@ Review window. The macOS CLI itself still permits only `status` and `stop`.
 Worker/fake-host parity and Python-side contracts execute on Linux; native
 Swift compilation, physical AppKit approval sheet, Xcode/notarization and live
 Mac capture/replay remain **BLOCKED/NOT RUN** on this host.
+
+## Claude Code integration
+
+Open DeskAgent.app, then run `bash packaging/macos/install_claude_mcp.sh` once.
+The default is `~/Applications/DeskAgent.app`. Pass the absolute app path
+as the first argument for another location. The script checks the signature
+and registers a user-scoped stdio server for all projects. Open a fresh
+Claude Code session and check `/mcp` or run `claude mcp get deskagent`.
+
+Try “Use DeskAgent to validate hello.txt containing Hello, then request
+review.” The draft and orders_search tools validate only by default.
+Set review=true to open a native review. From idle, **Start Secure Session
+& Send** launches the worker with the reviewed request. Cancel discards it.
+A stopped session requires a fresh start. Check **DA** for the result.
+The status tool reports session readiness. The last_result tool reports
+a session-wide outcome, which may belong to a different task. Neither
+validation nor an open review proves execution.
+
+Drafts accept simple .txt or .md filenames under ~/DeskAgentWorkspace/drafts
+and up to 4096 UTF-8 bytes. Orders searches require the port of a running
+local orders fixture and a query of up to 512 UTF-8 bytes. No file contents,
+order records, or screen data are returned. Claude Code handles its own
+authentication and may send your prompt and tool arguments to its provider.
+Keep secrets out of proposals. DeskAgent uses the reviewed local skills,
+so the native natural-language planner's API key is unnecessary here.
+
+Any local client with access to the private endpoint can propose a task.
+The app treats proposals as untrusted, validates them again, and requires
+a local click. Check the full proposal including the destination before
+approving. There is no MCP approval, shell, credential or generic input tool.
+Remove the registration with `claude mcp remove deskagent -s user`.

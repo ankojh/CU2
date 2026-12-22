@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 import Foundation
@@ -55,6 +56,9 @@ enum DeskAgentHost {
             print(canonicalDiagnosticJSON(report))
             Darwin.exit(0)
         }
+        if let index = CommandLine.arguments.firstIndex(of: "--ask") {
+            PromptCommand.run(CommandLine.arguments.dropFirst(index + 1).joined(separator: " "))
+        }
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate
@@ -70,6 +74,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let approvalController = ApprovalController()
     private let keyStore = KeyStore()
     private let sessionController = SessionController()
+    private let promptAgent = PromptAgent()
+    private lazy var promptBar = PromptBar(agent: promptAgent)
+    private let hotKeys = GlobalHotKeys()
+    private var modelMenuItems: [NSMenuItem] = []
+    /// Apps the worker has targeted in this session. Only their exit stops it.
+    private var controlledPIDs = Set<pid_t>()
     private var bridge: StrictBridge?
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
@@ -145,10 +155,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         RunLoop.main.add(timer, forMode: .common)
         heartbeatTimer = timer
         DispatchQueue.main.async { [weak self] in self?.refreshFrontmostApp() }
+        startPromptBar()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        promptBar.show()
+        return false
+    }
+
+    private func startPromptBar() {
+        promptAgent.onPhaseChanged = { [weak self] _ in self?.updateMenuPresentation() }
+        hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
+            self?.promptBar.toggle()
+        }
+        hotKeys.register(id: 2, key: kVK_Escape, modifiers: optionKey | shiftKey) { [weak self] in
+            self?.stopMenuClicked()
+        }
+        promptAgent.prepare()
+        promptBar.show()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
+        promptAgent.shutdown()
         if let proposalPort { CFMessagePortInvalidate(proposalPort) }
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
@@ -164,73 +193,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func buildMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "DA"
-        item.button?.toolTip = "DeskAgent macOS host"
+        item.button?.toolTip = "DeskAgent"
         let menu = NSMenu()
         menu.autoenablesItems = false
         item.menu = menu
         statusItem = item
 
-        let status = NSMenuItem(title: "Status: Ready", action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        statusMenuItem = status
-        menu.addItem(status)
-        let current = NSMenuItem(title: "Current app: —", action: nil, keyEquivalent: "")
-        current.isEnabled = false
-        currentAppMenuItem = current
-        menu.addItem(current)
-        let operation = NSMenuItem(title: "Operation: Idle", action: nil, keyEquivalent: "")
-        operation.isEnabled = false
-        operationMenuItem = operation
-        menu.addItem(operation)
-        menu.addItem(.separator())
-
-        let stop = NSMenuItem(title: "Stop", action: #selector(stopMenuClicked), keyEquivalent: "")
+        let ask = NSMenuItem(title: "Ask DeskAgent…", action: #selector(askMenuClicked), keyEquivalent: " ")
+        ask.keyEquivalentModifierMask = [.option, .shift]
+        ask.target = self
+        menu.addItem(ask)
+        let stop = NSMenuItem(title: "Stop", action: #selector(stopMenuClicked), keyEquivalent: "\u{1b}")
+        stop.keyEquivalentModifierMask = [.option, .shift]
         stop.target = self
         stop.isEnabled = true
         stopMenuItem = stop
         menu.addItem(stop)
         menu.addItem(.separator())
+        for (model, name) in PromptAgent.models {
+            let choice = NSMenuItem(title: name == "Fast" ? "Fast Model" : "Smart Model (Slower)",
+                                    action: #selector(modelMenuClicked(_:)), keyEquivalent: "")
+            choice.representedObject = model
+            choice.target = self
+            modelMenuItems.append(choice)
+            menu.addItem(choice)
+        }
+        menu.addItem(.separator())
+
+        // The approval-based worker session, kept apart from everyday use.
+        let advanced = NSMenu()
+        advanced.autoenablesItems = false
+        let advancedItem = NSMenuItem(title: "Advanced", action: nil, keyEquivalent: "")
+        advancedItem.submenu = advanced
+        menu.addItem(advancedItem)
+        let status = NSMenuItem(title: "Status: Ready", action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        statusMenuItem = status
+        advanced.addItem(status)
+        let current = NSMenuItem(title: "Current app: —", action: nil, keyEquivalent: "")
+        current.isEnabled = false
+        currentAppMenuItem = current
+        advanced.addItem(current)
+        let operation = NSMenuItem(title: "Operation: Idle", action: nil, keyEquivalent: "")
+        operation.isEnabled = false
+        operationMenuItem = operation
+        advanced.addItem(operation)
+        advanced.addItem(.separator())
 
         let start = NSMenuItem(title: "Start Secure Session…", action: #selector(startMenuClicked), keyEquivalent: "")
         start.target = self
         start.isEnabled = true
         startMenuItem = start
-        menu.addItem(start)
+        advanced.addItem(start)
         let run = NSMenuItem(title: "Run Task…", action: #selector(runTaskMenuClicked), keyEquivalent: "")
         run.target = self
         run.isEnabled = false
         runMenuItem = run
-        menu.addItem(run)
+        advanced.addItem(run)
         let captureLearning = NSMenuItem(title: "Capture Learning Session…", action: #selector(captureLearningMenuClicked), keyEquivalent: "")
         captureLearning.target = self
         captureLearning.isEnabled = false
         captureLearningMenuItem = captureLearning
-        menu.addItem(captureLearning)
+        advanced.addItem(captureLearning)
         let reviewLearning = NSMenuItem(title: "Review Learning Procedures…", action: #selector(reviewLearningMenuClicked), keyEquivalent: "")
         reviewLearning.target = self
         reviewLearning.isEnabled = false
         reviewLearningMenuItem = reviewLearning
-        menu.addItem(reviewLearning)
+        advanced.addItem(reviewLearning)
         let liveEval = NSMenuItem(title: "Run Live Qualification…", action: #selector(liveEvalMenuClicked), keyEquivalent: "")
         liveEval.target = self
         liveEval.isEnabled = false
         liveEvalMenuItem = liveEval
-        menu.addItem(liveEval)
+        advanced.addItem(liveEval)
         let review = NSMenuItem(title: "Review Current Run", action: #selector(reviewMenuClicked), keyEquivalent: "")
         review.target = self
-        menu.addItem(review)
+        advanced.addItem(review)
         let setup = NSMenuItem(title: "Setup Permissions and Cua Driver…", action: #selector(setupMenuClicked), keyEquivalent: "")
         setup.target = self
-        menu.addItem(setup)
+        advanced.addItem(setup)
         let verify = NSMenuItem(title: "Verify Setup After Relaunch…", action: #selector(verifySetupMenuClicked), keyEquivalent: "")
         verify.target = self
-        menu.addItem(verify)
+        advanced.addItem(verify)
         let storeCredential = NSMenuItem(title: "Store Provider Credential…", action: #selector(storeCredentialMenuClicked), keyEquivalent: "")
         storeCredential.target = self
-        menu.addItem(storeCredential)
+        advanced.addItem(storeCredential)
         let deleteCredential = NSMenuItem(title: "Delete Provider Credential…", action: #selector(deleteCredentialMenuClicked), keyEquivalent: "")
         deleteCredential.target = self
-        menu.addItem(deleteCredential)
+        advanced.addItem(deleteCredential)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit DeskAgent", action: #selector(quitMenuClicked), keyEquivalent: "q")
         quit.target = self
@@ -247,7 +296,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         captureLearningMenuItem?.isEnabled = sessionStarted && !stopLatched && (bridge?.isHandshakeComplete ?? false)
         reviewLearningMenuItem?.isEnabled = sessionStarted && !stopLatched && (bridge?.isHandshakeComplete ?? false)
         liveEvalMenuItem?.isEnabled = sessionStarted && !stopLatched && (bridge?.isHandshakeComplete ?? false)
-        statusItem?.button?.title = stopLatched ? "DA!" : (sessionStarted ? "DA•" : "DA")
+        for item in modelMenuItems {
+            item.state = item.representedObject as? String == promptAgent.model ? .on : .off
+            item.isEnabled = promptAgent.phase != .running
+        }
+        let busy = sessionStarted || promptAgent.phase == .running
+        statusItem?.button?.title = busy ? "DA•" : "DA"
     }
 
     private func refreshFrontmostApp() {
@@ -299,15 +353,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]
         for (center, name, reason) in stopNames {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if reason == "lock" || reason == "sleep" { self?.promptAgent.stop(reason: "Stopped because the Mac locked or slept.") }
                 self?.signalStopImmediately(reason: reason)
             }
         }
-        workspace.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.sessionStarted, !self.stopLatched else { return }
+        workspace.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            // The bundled Chromium quits after every browser task, and other apps
+            // quit all the time. Only losing an app under control is a reason to stop.
+            guard let self, self.sessionStarted, !self.stopLatched,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  self.controlledPIDs.contains(app.processIdentifier) else { return }
             self.signalStopImmediately(reason: "app_exit")
         }
         for name in ["com.apple.screenIsLocked", "com.apple.screensaver.didstart"] {
             distributed.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                self?.promptAgent.stop(reason: "Stopped because the screen locked.")
                 self?.signalStopImmediately(reason: "lock")
             }
         }
@@ -455,6 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         stopLatched = false
         stopReason = nil
+        controlledPIDs = []
         desktopLaneBlockedReason = nil
         cuaWindowStateStatus = "not_run"
         sessionStarted = true
@@ -509,6 +570,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Callable from the CGEvent-tap thread: fence and signal the priority stop
     /// pipe immediately, then update UI after the signal.
     private func signalStopImmediately(reason: String) {
+        // With nothing running there is nothing to stop. Latching here left the
+        // app "stopped" after every screen lock until it was relaunched.
+        guard sessionStarted || bridge != nil else { return }
         stopLock.lock()
         let already = stopLatched
         stopLatched = true
@@ -537,7 +601,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateMenuPresentation()
     }
 
+    @objc private func askMenuClicked() {
+        promptBar.show()
+    }
+
+    @objc private func modelMenuClicked(_ sender: NSMenuItem) {
+        guard let model = sender.representedObject as? String else { return }
+        promptAgent.model = model
+        updateMenuPresentation()
+    }
+
     @objc private func stopMenuClicked() {
+        promptAgent.stop()
         signalStopImmediately(reason: "operator_stop")
     }
 
@@ -958,6 +1033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     reply(["ok": false, "error": "host_unavailable"])
                     return
                 }
+                if pid > 0 { self.controlledPIDs.insert(pid) }
                 reply(self.windowProbe.focusedControlPayload(pid: pid, bounds: bounds))
             }
         case "workspace":
@@ -1139,5 +1215,37 @@ enum ProposalPort {
         } catch { return nil }
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
         return port
+    }
+}
+
+/// `DeskAgent --ask "open Notes"` runs one prompt in Terminal through the same
+/// engine as the prompt bar.
+enum PromptCommand {
+    static func run(_ prompt: String) -> Never {
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            print("Usage: DeskAgent --ask \"what you want done\"")
+            Darwin.exit(2)
+        }
+        let agent = PromptAgent()
+        let started = Date()
+        func line(_ text: String) {
+            print(String(format: "%5.1fs  %@", Date().timeIntervalSince(started), text))
+            fflush(stdout)
+        }
+        agent.onStep = { line($0) }
+        agent.onPhaseChanged = { phase in
+            guard phase != .running else { return }
+            line(agent.message)
+            agent.shutdown()
+            Darwin.exit(phase == .done ? 0 : 5)
+        }
+        agent.prepare {
+            if agent.hasAccess == false {
+                line("Open DeskAgent and choose Turn On Access first.")
+                Darwin.exit(3)
+            }
+            agent.run(prompt)
+        }
+        dispatchMain()
     }
 }
