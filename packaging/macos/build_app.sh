@@ -132,6 +132,8 @@ fi
 # Inspect bundled executables and dylibs: Mach-O files must contain arm64;
 # shebang scripts (pip/Playwright shims) are treated separately and rewritten
 # to the bundled python3 on PATH rather than passed to lipo.
+# Imported Python sources and WebAssembly modules are data, not launchers.
+find "$resources/python/lib" "$resources/site-packages" -type f \( -name "*.py" -o -name "*.wasm" \) -perm -111 -exec chmod a-x {} +
 script_count=0
 macho_count=0
 while IFS= read -r -d '' candidate; do
