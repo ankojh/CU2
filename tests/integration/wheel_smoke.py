@@ -19,6 +19,12 @@ from deskagent.drivers.browser import (
     load_orders_profile,
     site_profile_path,
 )
+from deskagent.drivers.desktop import (
+    DEFAULT_DESKTOP_PROFILE,
+    PINNED_CUA_DRIVER_VERSION,
+    default_desktop_profile_path,
+    load_desktop_profile,
+)
 from deskagent.drivers.tools import (
     PINNED_MCP_SDK,
     default_tools_profile_path,
@@ -38,6 +44,7 @@ from deskagent.planner import (
 from deskagent.planner.prompt import SYSTEM_PROMPT_PATH
 from deskagent.resources import (
     PROFILE_BASE_RESOURCE,
+    PROFILE_DESKTOP_RESOURCE,
     PROFILE_ORDERS_RESOURCE,
     PROFILE_TOOLS_RESOURCE,
     PROMPT_V1_RESOURCE,
@@ -216,6 +223,66 @@ def main(argv: list[str]) -> int:
     ):
         raise AssertionError("bundled tools profile MCP schema digest does not match manifest")
 
+    # Ticket 08 desktop profile is bundled wheel data with the pinned CUA
+    # Driver release/executable digest and checked-in MCP tool schemas.
+    if DEFAULT_DESKTOP_PROFILE != PROFILE_DESKTOP_RESOURCE:
+        raise AssertionError("desktop profile resource constant changed")
+    resolved_desktop = Path(default_desktop_profile_path()).resolve()
+    expected_desktop_path = (
+        site_root / "deskagent" / "_resources" / "profiles" / "desktop.json"
+    ).resolve()
+    if resolved_desktop != expected_desktop_path:
+        raise AssertionError(f"desktop profile path is not bundled wheel data: {resolved_desktop}")
+    if _under(resolved_desktop, repo_root):
+        raise AssertionError("desktop profile resolved inside the source checkout")
+    canonical_desktop = (repo_root / PROFILE_DESKTOP_RESOURCE).read_text(encoding="utf-8")
+    if resolved_desktop.read_text(encoding="utf-8") != canonical_desktop:
+        raise AssertionError("bundled desktop profile bytes differ from canonical source")
+    desktop_profile = load_desktop_profile()
+    if desktop_profile.id != "desktop" or "desktop.records" not in desktop_profile.aliases:
+        raise AssertionError("bundled desktop profile metadata is wrong")
+    if set(desktop_profile.operations) != {
+        "desktop.observe",
+        "desktop.search",
+        "desktop.select",
+        "desktop.note",
+    }:
+        raise AssertionError("bundled desktop profile lost registered operations")
+    if "desktop_reader" not in desktop_profile.readers:
+        raise AssertionError("bundled desktop profile lost desktop reader")
+    target_names = {(target.role, target.name) for target in desktop_profile.targets}
+    if ("button", "Search") not in target_names or ("text", "") not in target_names:
+        raise AssertionError("bundled desktop profile lost trusted target definitions")
+    manifest = desktop_profile.manifest
+    if manifest.name != "cua-driver" or manifest.version != PINNED_CUA_DRIVER_VERSION:
+        raise AssertionError("bundled desktop manifest lost pinned CUA Driver release")
+    if manifest.release_tag != "cua-driver-rs-v0.55.0":
+        raise AssertionError("bundled desktop manifest release tag changed")
+    if manifest.executable_sha256 != (
+        "5d7ff450488e6a3e796d5c69c6d835dda71933c15c572097bc3bc6707212f826"
+    ):
+        raise AssertionError("bundled desktop manifest executable digest changed")
+    if manifest.asset_sha256 != (
+        "1cb8aa6d30e5cdf5bf4d222cb3693a50af2c178073a49dc59e88737c5f7807e6"
+    ):
+        raise AssertionError("bundled desktop manifest asset digest changed")
+    allowed = {
+        "list_windows",
+        "get_window_state",
+        "click",
+        "type_text",
+        "press_key",
+        "scroll",
+        "zoom",
+    }
+    if set(manifest.allowed_tools) != allowed or set(manifest.tool_schemas) != allowed:
+        raise AssertionError("bundled desktop manifest lost allowed CUA tools")
+    click_params = set(manifest.tool_schemas["click"].parameters)
+    if not {"element_token", "pid", "window_id", "x", "y"} <= click_params:
+        raise AssertionError("bundled desktop click schema lost discovered parameters")
+    if "playwright" in sys.modules or "mcp" in sys.modules:
+        raise AssertionError("loading the desktop profile imported optional drivers")
+
     for bad in (
         "../profiles/base.json",
         "../profiles/orders.json",
@@ -241,6 +308,9 @@ def main(argv: list[str]) -> int:
                 "orders_profile": str(resolved_orders),
                 "tools_profile": str(resolved_tools),
                 "tools_enabled": tools_profile.enabled,
+                "desktop_profile": str(resolved_desktop),
+                "desktop_manifest_version": manifest.version,
+                "desktop_allowed_tools": sorted(manifest.allowed_tools),
                 "credentials_used": False,
             },
             sort_keys=True,

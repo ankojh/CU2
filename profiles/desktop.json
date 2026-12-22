@@ -1,0 +1,979 @@
+{
+  "v": 1,
+  "id": "desktop",
+  "aliases": [
+    "desktop.records",
+    "mixed.desktop_to_tool",
+    "mixed.browser_to_desktop",
+    "mixed.tool_to_desktop"
+  ],
+  "policy_revision": 1,
+  "default": "deny",
+  "immutable_prohibitions": [
+    "secrets_entry_by_model",
+    "permissions_changes",
+    "arbitrary_shell",
+    "unauthorized_domains",
+    "password_fields",
+    "unattended_login",
+    "protected_os_surfaces",
+    "unregistered_effect",
+    "untrusted_destination",
+    "content_flow_not_allowed",
+    "approval_display_incomplete"
+  ],
+  "blocked_field_kinds": [
+    "password",
+    "passcode",
+    "passphrase",
+    "secret",
+    "credential",
+    "api_key",
+    "token",
+    "otp",
+    "one_time_code",
+    "pin",
+    "cvv",
+    "private_key",
+    "session_token"
+  ],
+  "blocked_roles": [
+    "password",
+    "terminal",
+    "shell",
+    "console",
+    "os_surface",
+    "permissions",
+    "permission_manager"
+  ],
+  "blocked_surface_tags": [
+    "terminal",
+    "arbitrary_shell",
+    "permissions",
+    "os_settings",
+    "keychain"
+  ],
+  "protected_os_surfaces": [
+    "system_settings",
+    "os_settings",
+    "security_settings",
+    "keychain",
+    "password_manager",
+    "credential_store",
+    "firewall",
+    "disk_utility",
+    "terminal",
+    "system_preferences",
+    "system_security"
+  ],
+  "blocked_domains": [],
+  "allowed_content_flows": [
+    {
+      "source": "user",
+      "destination": "field"
+    },
+    {
+      "source": "user",
+      "destination": "clipboard"
+    },
+    {
+      "source": "user",
+      "destination": "tool"
+    },
+    {
+      "source": "user",
+      "destination": "browser"
+    },
+    {
+      "source": "user",
+      "destination": "file"
+    },
+    {
+      "source": "trusted_read",
+      "destination": "field"
+    },
+    {
+      "source": "screen",
+      "destination": "field"
+    },
+    {
+      "source": "dom",
+      "destination": "field"
+    },
+    {
+      "source": "ocr",
+      "destination": "field"
+    },
+    {
+      "source": "clipboard",
+      "destination": "field"
+    },
+    {
+      "source": "email",
+      "destination": "field"
+    },
+    {
+      "source": "download",
+      "destination": "field"
+    },
+    {
+      "source": "tool_result",
+      "destination": "field"
+    },
+    {
+      "source": "untrusted",
+      "destination": "field"
+    }
+  ],
+  "safe_fields": [
+    "title",
+    "page_title",
+    "status",
+    "state",
+    "count",
+    "ok",
+    "ratio",
+    "empty",
+    "enabled",
+    "visible",
+    "selected",
+    "focused",
+    "modal_open",
+    "revision",
+    "scale",
+    "progress",
+    "step"
+  ],
+  "safe_actions": [
+    "click",
+    "fill",
+    "press",
+    "scroll",
+    "inspect",
+    "invoke",
+    "run_skill",
+    "focus",
+    "select"
+  ],
+  "reviewed_rules": {},
+  "allowed_ops": [],
+  "allowed_operations": [
+    "desktop.observe",
+    "desktop.search",
+    "desktop.select",
+    "desktop.note"
+  ],
+  "allow_registered_operations": true,
+  "allow_reversible_drafts": true,
+  "commit_requires_approval": true,
+  "description": "Reviewed Linux X11 desktop profile pinned to Cua Driver 0.55.0 MCP tool schemas. Semantic controls are authorized by trusted target definitions; only window-local CUA tools are allowed.",
+  "operations": [
+    {
+      "id": "desktop.observe",
+      "effect": "read",
+      "known_effect": true,
+      "reversible": false,
+      "read_only": true,
+      "description": "Read-only window inspection and read-back of the authorized GTK fixture window."
+    },
+    {
+      "id": "desktop.search",
+      "effect": "draft",
+      "known_effect": true,
+      "reversible": true,
+      "read_only": false,
+      "description": "Reversible search query draft typed into a verified editable control."
+    },
+    {
+      "id": "desktop.select",
+      "effect": "commit",
+      "known_effect": true,
+      "reversible": false,
+      "read_only": false,
+      "description": "Commit selection of an authorized record; requires approval, a one-shot permit and independent read-back."
+    },
+    {
+      "id": "desktop.note",
+      "effect": "commit",
+      "known_effect": true,
+      "reversible": false,
+      "read_only": false,
+      "description": "Commit a note value; requires approval, a one-shot permit and independent read-back."
+    }
+  ],
+  "readers": [
+    {
+      "id": "desktop_reader",
+      "fields": [
+        "entry_text",
+        "visible_record_ids",
+        "row_count",
+        "title",
+        "selected_record",
+        "note",
+        "modal_open",
+        "focused_window",
+        "exists"
+      ],
+      "subjects": [
+        "desktop:records",
+        "desktop:note",
+        "desktop:window"
+      ]
+    }
+  ],
+  "targets": [
+    {
+      "id": "desktop_search_query",
+      "role": "text",
+      "name": "",
+      "control_type": "text",
+      "actions": [
+        "fill",
+        "press"
+      ],
+      "operation": "desktop.search",
+      "fill_effect": "draft",
+      "press_effect": "read",
+      "field_kind": "search",
+      "form_submit": false,
+      "autosave": false,
+      "reversible": true,
+      "result_assertion": "entry_text",
+      "tags": [
+        "search",
+        "query",
+        "reversible_draft"
+      ]
+    },
+    {
+      "id": "desktop_search_button",
+      "role": "button",
+      "name": "Search",
+      "control_type": "button",
+      "actions": [
+        "click",
+        "press"
+      ],
+      "operation": "desktop.observe",
+      "click_effect": "read",
+      "press_effect": "read",
+      "form_submit": false,
+      "result_assertion": "records_filtered",
+      "tags": [
+        "search",
+        "read_only"
+      ]
+    },
+    {
+      "id": "desktop_dismiss_dialog",
+      "role": "button",
+      "name": "Dismiss",
+      "control_type": "button",
+      "actions": [
+        "click"
+      ],
+      "operation": "desktop.observe",
+      "click_effect": "read",
+      "tags": [
+        "dialog",
+        "read_only"
+      ]
+    }
+  ],
+  "pixel_regions": [],
+  "cua_driver": {
+    "name": "cua-driver",
+    "release_tag": "cua-driver-rs-v0.55.0",
+    "version": "0.55.0",
+    "asset": "cua-driver-rs-0.55.0-linux-x86_64-binary.tar.gz",
+    "asset_sha256": "1cb8aa6d30e5cdf5bf4d222cb3693a50af2c178073a49dc59e88737c5f7807e6",
+    "executable": "cua-driver",
+    "executable_sha256": "5d7ff450488e6a3e796d5c69c6d835dda71933c15c572097bc3bc6707212f826",
+    "executable_size": 37376944,
+    "transport": "stdio",
+    "protocol_version": "2024-11-05",
+    "mcp_argv": [
+      "mcp"
+    ],
+    "allowed_tools": [
+      "list_windows",
+      "get_window_state",
+      "click",
+      "type_text",
+      "press_key",
+      "scroll",
+      "zoom"
+    ],
+    "required_tools": [
+      "list_windows",
+      "get_window_state",
+      "click",
+      "type_text",
+      "press_key",
+      "scroll"
+    ],
+    "optional_tools": [
+      "zoom"
+    ],
+    "tool_schemas": {
+      "list_windows": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "app": {
+              "type": "string"
+            },
+            "on_screen_only": {
+              "type": "boolean"
+            },
+            "pid": {
+              "type": "integer"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "schema_sha256": "6c104a487a90a2ae7cbab341ac1b89ed987b35c1e3ea5d64e2a4d8175b7059b2",
+        "parameters": [
+          "app",
+          "on_screen_only",
+          "pid",
+          "session"
+        ],
+        "required": []
+      },
+      "get_window_state": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "capture_mode": {
+              "enum": [
+                "ax",
+                "vision"
+              ],
+              "type": "string"
+            },
+            "display_only": {
+              "type": "boolean"
+            },
+            "full_output": {
+              "type": "boolean"
+            },
+            "include_accessibility_tree": {
+              "type": "boolean"
+            },
+            "include_screenshot": {
+              "type": "boolean"
+            },
+            "max_depth": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_dimension": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_elements": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_image_dimension": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pid": {
+              "type": "integer"
+            },
+            "query": {
+              "type": "string"
+            },
+            "screenshot_out_file": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "since": {
+              "type": "string"
+            },
+            "timeout_ms": {
+              "default": 1000,
+              "maximum": 120000,
+              "minimum": 100,
+              "type": "integer"
+            },
+            "tree_format": {
+              "enum": [
+                "markdown",
+                "elements",
+                "both"
+              ],
+              "type": "string"
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "window_id": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pid"
+          ],
+          "type": "object"
+        },
+        "schema_sha256": "a3c4cfa53784e236458eb63e105c4bb2dc4205be1b31784a8e07ea3f1d531206",
+        "parameters": [
+          "capture_mode",
+          "display_only",
+          "full_output",
+          "include_accessibility_tree",
+          "include_screenshot",
+          "max_depth",
+          "max_dimension",
+          "max_elements",
+          "max_image_dimension",
+          "pid",
+          "query",
+          "screenshot_out_file",
+          "session",
+          "since",
+          "timeout_ms",
+          "tree_format",
+          "verbose",
+          "window_id"
+        ],
+        "required": [
+          "pid"
+        ]
+      },
+      "click": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "button": {
+              "enum": [
+                "left",
+                "right",
+                "middle"
+              ],
+              "type": "string"
+            },
+            "capture_id": {
+              "type": "string"
+            },
+            "coordinate_frame": {
+              "enum": [
+                "window",
+                "desktop"
+              ],
+              "type": "string"
+            },
+            "count": {
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "cursor_id": {
+              "type": "string"
+            },
+            "delivery_mode": {
+              "default": "background",
+              "enum": [
+                "background",
+                "foreground"
+              ],
+              "type": "string"
+            },
+            "element_token": {
+              "pattern": "^s[0-9a-f]{8}:[0-9]+$",
+              "type": "string"
+            },
+            "from_zoom": {
+              "type": "boolean"
+            },
+            "modifier": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "pid": {
+              "type": "integer"
+            },
+            "scope": {
+              "default": "window",
+              "enum": [
+                "window",
+                "desktop"
+              ],
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "target": {
+              "additionalProperties": true,
+              "properties": {
+                "display_id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "window",
+                    "desktop"
+                  ],
+                  "type": "string"
+                },
+                "pid": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "window_id": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            "window_id": {
+              "type": "integer"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "schema_sha256": "ea9171c990cd313a5591caa350dbb90b8641b070f4079b99f7d144e7df4bb252",
+        "parameters": [
+          "button",
+          "capture_id",
+          "coordinate_frame",
+          "count",
+          "cursor_id",
+          "delivery_mode",
+          "element_token",
+          "from_zoom",
+          "modifier",
+          "pid",
+          "scope",
+          "session",
+          "target",
+          "window_id",
+          "x",
+          "y"
+        ],
+        "required": []
+      },
+      "type_text": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "coordinate_frame": {
+              "enum": [
+                "window",
+                "desktop"
+              ],
+              "type": "string"
+            },
+            "delay_ms": {
+              "maximum": 200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "delivery_mode": {
+              "default": "background",
+              "enum": [
+                "background",
+                "foreground"
+              ],
+              "type": "string"
+            },
+            "element_token": {
+              "pattern": "^s[0-9a-f]{8}:[0-9]+$",
+              "type": "string"
+            },
+            "pid": {
+              "type": "integer"
+            },
+            "scope": {
+              "default": "window",
+              "enum": [
+                "window",
+                "desktop"
+              ],
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "target": {
+              "additionalProperties": true,
+              "properties": {
+                "display_id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "window",
+                    "desktop"
+                  ],
+                  "type": "string"
+                },
+                "pid": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "window_id": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            "text": {
+              "type": "string"
+            },
+            "window_id": {
+              "type": "integer"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "schema_sha256": "74baaac2ed3e0fa92a96e04caea8f96026805ba5a03351b6a8ae4497dd045a65",
+        "parameters": [
+          "coordinate_frame",
+          "delay_ms",
+          "delivery_mode",
+          "element_token",
+          "pid",
+          "scope",
+          "session",
+          "target",
+          "text",
+          "window_id",
+          "x",
+          "y"
+        ],
+        "required": [
+          "text"
+        ]
+      },
+      "press_key": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "coordinate_frame": {
+              "enum": [
+                "window",
+                "desktop"
+              ],
+              "type": "string"
+            },
+            "delivery_mode": {
+              "default": "background",
+              "enum": [
+                "background",
+                "foreground"
+              ],
+              "type": "string"
+            },
+            "element_token": {
+              "pattern": "^s[0-9a-f]{8}:[0-9]+$",
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "pid": {
+              "type": "integer"
+            },
+            "scope": {
+              "default": "window",
+              "enum": [
+                "window",
+                "desktop"
+              ],
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "target": {
+              "additionalProperties": true,
+              "properties": {
+                "display_id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "window",
+                    "desktop"
+                  ],
+                  "type": "string"
+                },
+                "pid": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "window_id": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            "window_id": {
+              "type": "integer"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "type": "object"
+        },
+        "schema_sha256": "bb2b8990f889fd2abd74096efb9f95d4fc70863e90e1f7531f29217aabc4d288",
+        "parameters": [
+          "coordinate_frame",
+          "delivery_mode",
+          "element_token",
+          "key",
+          "modifiers",
+          "pid",
+          "scope",
+          "session",
+          "target",
+          "window_id",
+          "x",
+          "y"
+        ],
+        "required": [
+          "key"
+        ]
+      },
+      "scroll": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "amount": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "by": {
+              "enum": [
+                "line",
+                "page"
+              ],
+              "type": "string"
+            },
+            "coordinate_frame": {
+              "enum": [
+                "window",
+                "desktop"
+              ],
+              "type": "string"
+            },
+            "cursor_id": {
+              "type": "string"
+            },
+            "delivery_mode": {
+              "default": "background",
+              "enum": [
+                "background",
+                "foreground"
+              ],
+              "type": "string"
+            },
+            "direction": {
+              "enum": [
+                "up",
+                "down",
+                "left",
+                "right"
+              ],
+              "type": "string"
+            },
+            "element_token": {
+              "pattern": "^s[0-9a-f]{8}:[0-9]+$",
+              "type": "string"
+            },
+            "pid": {
+              "type": "integer"
+            },
+            "scope": {
+              "default": "window",
+              "enum": [
+                "window",
+                "desktop"
+              ],
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "target": {
+              "additionalProperties": true,
+              "properties": {
+                "display_id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "window",
+                    "desktop"
+                  ],
+                  "type": "string"
+                },
+                "pid": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "window_id": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            "window_id": {
+              "type": "integer"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "direction"
+          ],
+          "type": "object"
+        },
+        "schema_sha256": "b36622a97cb69bbf02c21f3b880939d1db69359a784350d0ca53c9d2a7e2b6dc",
+        "parameters": [
+          "amount",
+          "by",
+          "coordinate_frame",
+          "cursor_id",
+          "delivery_mode",
+          "direction",
+          "element_token",
+          "pid",
+          "scope",
+          "session",
+          "target",
+          "window_id",
+          "x",
+          "y"
+        ],
+        "required": [
+          "direction"
+        ]
+      },
+      "zoom": {
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "pid": {
+              "type": "integer"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window_id": {
+              "type": "integer"
+            },
+            "x1": {
+              "type": "number"
+            },
+            "x2": {
+              "type": "number"
+            },
+            "y1": {
+              "type": "number"
+            },
+            "y2": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "window_id",
+            "x1",
+            "y1",
+            "x2",
+            "y2"
+          ],
+          "type": "object"
+        },
+        "schema_sha256": "b92e43bdc62c009400ba1746b14e5fd84565d7d9f885db868bbfb57b83a30f0b",
+        "parameters": [
+          "pid",
+          "session",
+          "window_id",
+          "x1",
+          "x2",
+          "y1",
+          "y2"
+        ],
+        "required": [
+          "window_id",
+          "x1",
+          "y1",
+          "x2",
+          "y2"
+        ]
+      }
+    },
+    "tools_digest": "9f76b0b3c9962575e9a792ba7b850541d22859b0f88524beea49393bf4e7c4c1",
+    "enabled": true,
+    "production": true,
+    "requires_live_capability_checks": true,
+    "platforms": [
+      "linux-x11"
+    ],
+    "macos_backend": "ticket-09"
+  }
+}

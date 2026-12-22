@@ -33,6 +33,7 @@ packages = ["src/deskagent"]
 [tool.hatch.build.targets.wheel.force-include]
 "prompts/v1.txt" = "deskagent/_resources/prompts/v1.txt"
 "profiles/base.json" = "deskagent/_resources/profiles/base.json"
+"profiles/desktop.json" = "deskagent/_resources/profiles/desktop.json"
 "profiles/orders.json" = "deskagent/_resources/profiles/orders.json"
 "profiles/tools.json" = "deskagent/_resources/profiles/tools.json"
 
