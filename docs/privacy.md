@@ -1,0 +1,121 @@
+# Privacy, data boundaries and operator controls
+
+DeskAgent keeps task evidence local. This page documents what is stored, what
+can leave the device, how to delete or rotate it, and which trust boundaries
+apply to the operator CLI and the signed macOS host.
+
+## Local state and permissions
+
+Private state is resolved from the account database (`pwd.getpwuid`), not from
+ambient `HOME` (the macOS host intentionally launches each worker with a fresh
+temporary `HOME`):
+
+- Linux: `~/.local/state/deskagent/` (override only with the explicit
+  `DESKAGENT_STATE_ROOT` test/isolation variable).
+- macOS: `~/Library/Application Support/DeskAgent/`.
+
+Every state directory is owner-only `0700`; every private file (journal,
+knowledge store, scope store, run reports, last status, lock file, control
+socket, sockets are `0600`) is owner-only `0600`. Symlinks, hard-linked files,
+wrong owners or unsafe permissions fail closed rather than being repaired or
+followed. The state root must be outside a workspace root. The per-user session
+lease is an exclusive non-blocking OS file lock (`session.lock`) released on
+process death; a second worker fails closed with `session_locked`.
+
+Stored records contain only safe metadata:
+
+- SQLite journal: opaque run/action IDs, scope hash, state transitions, safe
+  evidence references, provider usage counts/cost fields, sanitized stage
+  timings and events. Raw goals, slot values, prompts, files, DOM/HTML,
+  screenshots, cookies, credentials and secrets are never persisted. The
+  journal request digest is keyed through the OS keychain (`secret-tool` on
+  Linux, Keychain on macOS); if no key is available the journal degrades to no
+  cross-run comparison without writing plaintext key material.
+- Knowledge store: reviewed built-in bundles and SQLite active pointers under
+  `knowledge/` with canonical bytes verified on load.
+- Run reports/status: only the safe terminal report subset (status, reason,
+  safe check/action IDs, safe evidence refs, costs, timings, sanitized
+  clarification). No raw slots or goals.
+- Scope store: canonical scope definition hash -> stable UUIDv4, so scope IDs
+  survive restarts and worker HOME changes.
+
+Importing DeskAgent modules opens no database, credential, display or socket.
+The CLI creates private state only for explicit commands. `--live` is the only
+doctor flag that enables any live local smoke check; there are no network
+provider calls by default.
+
+## What can leave the device
+
+- Reviewed local skills (`deskagent skill run NAME`) execute with zero provider
+  calls and no API key: browser orders loopback search and scoped workspace
+  draft stay local. Only the explicitly granted loopback origin or workspace
+  root is in scope.
+- Natural-language planning uses exactly one pinned Anthropic Haiku planner
+  (`claude-haiku-5-5`) and the fixed standard endpoint. The trusted goal
+  (secret-masked, up to 2048 chars), task and trusted-check metadata,
+  allowlisted slot field values after secret masking (text values up to 1024
+  chars, including query, dest and draft body), redacted safe observation
+  fields (safe-field allowlist, no hidden/sensitive controls, no raw DOM, no
+  raw images unless explicitly prepared/masked) and planning metadata are sent.
+  Local reviewed skills make no cloud calls. Orders searches send the query
+  to the selected loopback service on this device. Before consent, both the Linux CLI and native macOS dialog show the
+  context-specific egress preview naming local-only vs named-cloud egress and
+  the slot field/content categories that may leave; raw sensitive values are
+  hidden. No alternate provider, model router, telemetry or SDK debug logging
+  is used. Without a
+  configured provider credential, natural-language planning is blocked before
+  driver launch and no network attempt is made; local skills and diagnostics
+  still work.
+- Credentials live in macOS Keychain (`service local.deskagent.host`,
+  `account deskagent.anthropic.api_key.v1`) and are released to the worker only
+  as a private `C` control frame after the worker requests them. On Linux they
+  come from `secret-tool` or `ANTHROPIC_API_KEY` in the development process.
+  Secrets never enter argv, environment of child tools/browser/CUA, logs,
+  prompts, journal or reports; approval displays are masked with
+  `mask_text` and escape terminal control/bidi characters. Evidence and
+  approval surfaces remain local.
+
+## Operator trust and approvals
+
+- Linux approvals use the foreground TTY only: secret/challenge input is read
+  with echo/canonical mode off, queued typeahead is flushed, fresh challenge
+  words (`approve <code>`/`confirm <code>`) are required, Enter never confirms,
+  and denial/expiry/stop/cancel restore terminal state and invalidate the
+  prompt. No approval is accepted from piped stdin, a file, a web page, model
+  output, MCP or clipboard. Approval callbacks are asynchronous/cancellable
+  and late replies are discarded by the controller/permit authority.
+- macOS approvals use only the signed AppKit host's native sheet; Escape/Deny
+  stop the run, Return/Enter never confirms, the sheet is closed on
+  stop/cancel, and a synthetic/unknown input event stops the run while
+  ordinary typing is only suspended inside trusted approval mode with
+  actuation fenced. The host never edits TCC or infers permissions between
+  processes.
+- Stop (Linux local socket/Ctrl+C, macOS priority stop frame/menu/Escape) trips
+  the shared `StopController` and fences the dispatch lock before UI or
+  acknowledgement. A blocked/denied approval has zero side effects; unknown
+  writes are never replayed automatically and require manual review.
+
+## Deleting stored state, rotating credentials and restricting apps
+
+- **Delete local state**: stop active runs first, review unresolved receipts
+  (`deskagent review RUN_ID`), then remove the private state directory
+  (`~/.local/state/deskagent` on Linux or
+  `~/Library/Application Support/DeskAgent` on macOS, or run the macOS
+  uninstaller with `--purge-data`). `deskagent purge --scope ID` applies
+  retention (events 7 days, resolved receipts 30 days) and refuses/preserves
+  unresolved receipts unless explicitly reviewed; it never deletes unresolved
+  writes automatically. Evidence references never include raw content.
+- **Rotate credentials**: replace/delete the provider credential through the
+  macOS host's Store/Delete Provider Credential menu or Keychain Access
+  (`service local.deskagent.host`), or on Linux clear/store the
+  `secret-tool` item (`service deskagent key deskagent.anthropic.api_key.v1`)
+  or restart with a new `ANTHROPIC_API_KEY`. The old value is never written to
+  logs by DeskAgent. Do not put credentials in shell arguments or files.
+- **Restrict apps**: on macOS grant/revoke Accessibility, Screen & System Audio
+  Recording and optional Input Monitoring per app in System Settings > Privacy
+  & Security; DeskAgent checks only its own grants and the signed CuaDriver
+  identity, and never edits TCC. On Linux only grant an explicit owner-only
+  workspace root and explicit loopback origin; leave desktop control disabled
+  unless an isolated X11 session and pinned CUA Driver are deliberately
+  provisioned. No physical desktop monitoring, global text logging, wake words
+  or public control server is implemented.

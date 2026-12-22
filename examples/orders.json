@@ -1,0 +1,41 @@
+{
+  "v": 1,
+  "profile": "orders",
+  "description": "Synthetic example of the reviewed loopback orders operator profile. Runtime never accepts this file as a privileged profile; the allowlisted name 'orders' is selected via --profile.",
+  "scope": {
+    "account": "fixture-tenant",
+    "roots": [],
+    "origins": ["http://127.0.0.1:8123"],
+    "windows": [],
+    "policy_rev": 1
+  },
+  "task": {
+    "profile": "orders.search",
+    "goal": "Search orders for synthetic-query and verify the visible query locally",
+    "scope_id": "persisted-by-deskagent-scope-store",
+    "slots": {
+      "query": {"kind": "text", "value": "synthetic-query", "origin": "user"}
+    },
+    "checks": [
+      {
+        "reader": "orders_search_reader",
+        "subject": "orders:search",
+        "field": "query",
+        "op": "eq",
+        "expected_slot": "query"
+      }
+    ],
+    "allow": ["orders.search", "orders.select"],
+    "deadline_ms": 60000
+  },
+  "commands": [
+    "deskagent doctor --workspace /absolute/owner-only/DeskAgentWorkspace",
+    "deskagent run --profile orders --account fixture-tenant --origin http://127.0.0.1:8123",
+    "deskagent skill run orders.search --account fixture-tenant --origin http://127.0.0.1:8123"
+  ],
+  "notes": [
+    "The query and goal are read from the foreground TTY with echo disabled, not from argv or shell history.",
+    "Only an explicit loopback HTTP origin is accepted; no public network origin is admitted.",
+    "Local skill execution makes zero provider calls and requires no API key."
+  ]
+}

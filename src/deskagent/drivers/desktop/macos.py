@@ -34,6 +34,7 @@ import queue
 import re
 import select
 import stat
+import struct
 import subprocess
 import threading
 import time
@@ -45,6 +46,7 @@ from typing import Any, Protocol, cast
 
 from ...contracts.errors import DeskAgentError, ErrorCode
 from ...safety.permit import ApprovalPrompt
+from ...safety.redact import mask_text
 from ...safety.stop import (
     StopController,
     StopReason,
@@ -77,6 +79,10 @@ __all__ = [
     "APPROVAL_DISPLAY_FIELDS",
     "APP_BUNDLE_ID",
     "APP_SUPPORT_BYTES",
+    "CONTROL_FRAME_CREDENTIAL",
+    "CONTROL_FRAME_INTENT",
+    "CONTROL_FRAME_NONCE",
+    "CONTROL_FRAME_STOP",
     "CUA_APP_BUNDLE_ID",
     "CUA_TEAM_ID",
     "PERMISSION_EXPLANATIONS",
@@ -103,8 +109,12 @@ __all__ = [
     "MacSetupSession",
     "SnapshotGeometry",
     "appkit_to_quartz",
+    "approval_prompt_body",
     "authored_bridge_spec",
+    "build_approval_body",
+    "canonical_approval_digest",
     "darwin_volume_metadata",
+    "mask_approval_display",
     "open_hardened_workspace",
     "probe_volume_contract",
     "quartz_to_appkit",
@@ -137,6 +147,7 @@ NONCE_BYTES = 32
 MAX_CREDENTIAL_BYTES = 8192
 CONTROL_FRAME_NONCE = 0x4E
 CONTROL_FRAME_CREDENTIAL = 0x43
+CONTROL_FRAME_INTENT = 0x49
 CONTROL_FRAME_STOP = 0x53
 MAX_CONTROL_PAYLOAD_BYTES = 8192
 APPROVAL_DISPLAY_FIELDS = (
@@ -416,6 +427,7 @@ class MacHostBridge:
         self._control_stop_event = threading.Event()
         self._control_stop_reason: str | None = None
         self._control_credentials: queue.Queue[bytes] = queue.Queue(maxsize=4)
+        self._control_intents: queue.Queue[bytes] = queue.Queue(maxsize=4)
         self._control_lock = threading.Lock()
         self._control_thread: threading.Thread | None = None
         self._handshake_resolved = threading.Event()
@@ -567,6 +579,12 @@ class MacHostBridge:
                 except queue.Full:
                     self._signal_control_stop("control_credential_overflow")
                     return
+            elif frame_type == CONTROL_FRAME_INTENT:
+                try:
+                    self._control_intents.put_nowait(payload)
+                except queue.Full:
+                    self._signal_control_stop("control_intent_overflow")
+                    return
             elif frame_type == CONTROL_FRAME_STOP:
                 reason = payload.decode("ascii", errors="ignore").strip().lower() or "stop_command"
                 self._signal_control_stop(reason)
@@ -597,6 +615,17 @@ class MacHostBridge:
         except queue.Empty:
             return None
 
+    def read_control_intent(self, timeout_s: float = 0.0) -> bytes | None:
+        """Read one trusted host intent frame (private control pipe type ``I``)."""
+        if self._control_fd is None:
+            return None
+        try:
+            return self._control_intents.get(timeout=max(0.0, timeout_s))
+        except queue.Empty:
+            return None
+
+    wait_control_intent = read_control_intent
+
     def _read_exact(self, fd: int, count: int, timeout_s: float) -> bytes:
         data = bytearray()
         deadline = time.monotonic() + timeout_s
@@ -620,29 +649,34 @@ class MacHostBridge:
         return bytes(data)
 
     def _send_line(self, line: bytes) -> None:
-        view = memoryview(line)
-        deadline = time.monotonic() + self._default_timeout_s
-        while view:
-            if not self.alive:
-                raise BridgeClosed("native bridge is not connected")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise BridgeTimeout("native bridge write timed out")
-            try:
-                _, ready, _ = select.select([], [self._write_fd], [], min(0.25, remaining))
-            except (OSError, ValueError) as exc:
-                raise BridgeClosed("native bridge write descriptor is closed") from exc
-            if not ready:
-                continue
-            try:
-                written = os.write(self._write_fd, view)
-            except InterruptedError:
-                continue
-            except OSError as exc:
-                raise BridgeClosed("native bridge write failed") from exc
-            if written <= 0:
-                raise BridgeClosed("native bridge write made no progress")
-            view = view[written:]
+        # Multiple worker threads (priority stop ack, run events, heartbeat,
+        # approval cancellation) may write to the same private pipe.  Hold one
+        # lock for the entire line and loop over partial writes so NDJSON
+        # frames can never interleave on the wire.
+        with self._write_lock:
+            view = memoryview(line)
+            deadline = time.monotonic() + self._default_timeout_s
+            while view:
+                if not self.alive:
+                    raise BridgeClosed("native bridge is not connected")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BridgeTimeout("native bridge write timed out")
+                try:
+                    _, ready, _ = select.select([], [self._write_fd], [], min(0.25, remaining))
+                except (OSError, ValueError) as exc:
+                    raise BridgeClosed("native bridge write descriptor is closed") from exc
+                if not ready:
+                    continue
+                try:
+                    written = os.write(self._write_fd, view)
+                except InterruptedError:
+                    continue
+                except OSError as exc:
+                    raise BridgeClosed("native bridge write failed") from exc
+                if written <= 0:
+                    raise BridgeClosed("native bridge write made no progress")
+                view = view[written:]
 
     def _mark_dead(self, reason: str) -> None:
         with self._lock:
@@ -2890,6 +2924,198 @@ def verify_application_support_root(path: str | Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
+_DISPLAY_BIDI_AND_FORMAT = frozenset(
+    {
+        0x061C,
+        0x200E,
+        0x200F,
+        0x202A,
+        0x202B,
+        0x202C,
+        0x202D,
+        0x202E,
+        0x2066,
+        0x2067,
+        0x2068,
+        0x2069,
+        0x2028,
+        0x2029,
+        0xFEFF,
+    }
+)
+
+
+def _escape_display_text(text: str) -> str:
+    """Escape remaining controls/bidi formats to visible text without truncation."""
+    parts: list[str] = []
+    for char in text:
+        code = ord(char)
+        if char == "\n":
+            parts.append("\\n")
+        elif char == "\r":
+            parts.append("\\r")
+        elif char == "\t":
+            parts.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            parts.append(f"\\x{code:02x}")
+        elif 0x80 <= code <= 0x9F or code in _DISPLAY_BIDI_AND_FORMAT or not char.isprintable():
+            parts.append(f"\\u{code:04x}")
+        else:
+            parts.append(char)
+    return "".join(parts)
+
+
+def _mask_display_string(value: str) -> str:
+    escaped = _escape_display_text(mask_text(value))
+    if not escaped:
+        return "—"
+    return escaped
+
+
+def mask_approval_display(display: Mapping[str, Any]) -> dict[str, Any]:
+    """Recursively mask secret spans in a display payload without mutating the source.
+
+    Non-secret strings and all scalar types (int/bool/None/float) are preserved
+    exactly so the local operator still sees the real account/recipient/target/
+    diff/amount and typed resolved values.  Nested mappings/lists are copied and
+    every string (including mapping keys) is passed through ``mask_text`` so
+    registered local secrets and token/canary patterns never reach the host UI.
+    """
+
+    def copy_mask(value: Any) -> Any:
+        if value is None or type(value) in (bool, int):
+            return value
+        if type(value) is float:
+            if not math.isfinite(value):
+                raise ValueError("display float must be finite")
+            return value
+        if isinstance(value, str):
+            return _mask_display_string(value)
+        if isinstance(value, Mapping):
+            masked: dict[str, Any] = {}
+            for raw_key, raw_item in value.items():
+                if not isinstance(raw_key, str):
+                    raise ValueError("display mapping keys must be text")
+                key = _mask_display_string(raw_key)
+                if key in masked:
+                    raise ValueError("display mapping keys collide after masking")
+                masked[key] = copy_mask(raw_item)
+            return masked
+        if isinstance(value, (list, tuple)):
+            return [copy_mask(item) for item in value]
+        raise ValueError("display value is not a JSON scalar/object/array")
+
+    if not isinstance(display, Mapping):
+        raise ValueError("display must be an object")
+    return cast(dict[str, Any], copy_mask(display))
+
+
+def _append_canonical(out: bytearray, value: Any) -> None:
+    if value is None:
+        out.extend(b"N")
+    elif value is True:
+        out.extend(b"T")
+    elif value is False:
+        out.extend(b"F")
+    elif type(value) is int:
+        out.extend(b"I" + str(value).encode("ascii"))
+    elif type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("canonical float must be finite")
+        # JSON numeric round-trips may surface integral floats as integer-valued
+        # NSNumber in Foundation.  Normalize all finite integral floats in the
+        # exact-safe range (including -0.0 -> 0) to the integer encoding so the
+        # Python and Swift canonical encoders agree deterministically.
+        if value.is_integer() and -9_007_199_254_740_992.0 <= value <= 9_007_199_254_740_992.0:
+            out.extend(b"I" + str(int(value)).encode("ascii"))
+        else:
+            out.extend(b"D" + struct.pack(">d", value))
+    elif isinstance(value, str):
+        raw = value.encode("utf-8", "strict")
+        out.extend(b"S" + len(raw).to_bytes(4, "big") + raw)
+    elif isinstance(value, Mapping):
+        items: list[tuple[str, Any]] = []
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("canonical mapping keys must be text")
+            items.append((key, item))
+        items.sort(key=lambda pair: pair[0])
+        out.extend(b"M" + len(items).to_bytes(4, "big"))
+        for key, item in items:
+            _append_canonical(out, key)
+            _append_canonical(out, item)
+    elif isinstance(value, (list, tuple)):
+        out.extend(b"L" + len(value).to_bytes(4, "big"))
+        for item in value:
+            _append_canonical(out, item)
+    else:
+        raise ValueError("value cannot be canonically encoded")
+
+
+def canonical_approval_digest(display: Mapping[str, Any]) -> str:
+    """SHA-256 of the cross-language canonical encoding of a masked display."""
+    out = bytearray()
+    _append_canonical(out, display)
+    return hashlib.sha256(bytes(out)).hexdigest()
+
+
+def build_approval_body(
+    display: Mapping[str, Any],
+    *,
+    prompt_id: str,
+    nonce_sha256: str,
+    expires_ns: int,
+    operation_digest: str,
+    intent_digest: str,
+) -> dict[str, Any]:
+    """Build the private approval/confirmation request body for the Swift host."""
+    if not isinstance(prompt_id, str) or not prompt_id or len(prompt_id) > 128:
+        raise ApprovalBridgeError("approval prompt id is invalid")
+    if len(nonce_sha256) != 64 or any(ch not in "0123456789abcdef" for ch in nonce_sha256):
+        raise ApprovalBridgeError("approval nonce digest is invalid")
+    if type(expires_ns) is not int or expires_ns <= 0:
+        raise ApprovalBridgeError("approval prompt expiry is invalid")
+    try:
+        masked = mask_approval_display(display)
+        digest = canonical_approval_digest(masked)
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise ApprovalBridgeError("approval display payload is invalid") from exc
+    return {
+        "prompt_id": prompt_id,
+        "display": masked,
+        "display_sha256": digest,
+        "nonce_sha256": nonce_sha256,
+        "expires_ns": expires_ns,
+        "operation_digest": operation_digest,
+        "intent_digest": intent_digest,
+    }
+
+
+def approval_prompt_body(prompt: ApprovalPrompt) -> dict[str, Any]:
+    display = prompt.display
+    required_text = {
+        "operation": display.operation,
+        "account": display.account,
+        "target": display.target,
+        "task_id": display.task_id,
+    }
+    for key, value in required_text.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ApprovalBridgeError(f"approval display field {key} is empty")
+    if type(display.epoch) is not int or display.epoch < 0:
+        raise ApprovalBridgeError("approval epoch is invalid")
+    if prompt.expires_ns <= 0:
+        raise ApprovalBridgeError("approval prompt expiry is invalid")
+    return build_approval_body(
+        display.as_dict(),
+        prompt_id=prompt.prompt_id,
+        nonce_sha256=hashlib.sha256(prompt.nonce.encode("utf-8")).hexdigest(),
+        expires_ns=prompt.expires_ns,
+        operation_digest=prompt.operation_digest,
+        intent_digest=prompt.intent_digest,
+    )
+
+
 class MacApprovalRequester:
     """Send a trusted approval prompt to the native AppKit host sheet."""
 
@@ -2899,28 +3125,7 @@ class MacApprovalRequester:
 
     @staticmethod
     def _prompt_body(prompt: ApprovalPrompt) -> dict[str, Any]:
-        display = prompt.display
-        required_text = {
-            "operation": display.operation,
-            "account": display.account,
-            "target": display.target,
-            "task_id": display.task_id,
-        }
-        for key, value in required_text.items():
-            if not isinstance(value, str) or not value.strip():
-                raise ApprovalBridgeError(f"approval display field {key} is empty")
-        if type(display.epoch) is not int or display.epoch < 0:
-            raise ApprovalBridgeError("approval epoch is invalid")
-        if prompt.expires_ns <= 0:
-            raise ApprovalBridgeError("approval prompt expiry is invalid")
-        return {
-            "prompt_id": prompt.prompt_id,
-            "display": display.as_dict(),
-            "nonce_sha256": hashlib.sha256(prompt.nonce.encode("utf-8")).hexdigest(),
-            "expires_ns": prompt.expires_ns,
-            "operation_digest": prompt.operation_digest,
-            "intent_digest": prompt.intent_digest,
-        }
+        return approval_prompt_body(prompt)
 
     def request(self, prompt: ApprovalPrompt, *, now_ns: int) -> bool:
         if not isinstance(prompt, ApprovalPrompt):

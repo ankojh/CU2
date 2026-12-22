@@ -9,12 +9,14 @@ the installed wheel package rather than the repository.
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import sys
 from pathlib import Path
 
 import deskagent
+import deskagent.cli as cli_module
 from deskagent.drivers.browser import (
     load_orders_profile,
     site_profile_path,
@@ -336,6 +338,45 @@ def main(argv: list[str]) -> int:
         else:
             raise AssertionError(f"resource traversal was not rejected: {bad}")
 
+    # Ticket 12 operator package: CLI entry point and bundled example resources.
+    cli_file = Path(str(cli_module.__file__)).resolve()
+    if not _under(cli_file, site_root) or _under(cli_file, repo_root):
+        raise AssertionError(f"operator CLI imported outside installed wheel: {cli_file}")
+    if not callable(cli_module.main):
+        raise AssertionError("operator CLI main is not callable")
+    workspace = {}
+    for example_name in ("orders.json", "workspace.json"):
+        resolved_example = Path(resource_path(f"examples/{example_name}")).resolve()
+        expected_example = (
+            site_root / "deskagent" / "_resources" / "examples" / example_name
+        ).resolve()
+        if resolved_example != expected_example:
+            raise AssertionError(f"bundled example is not wheel data: {example_name}")
+        canonical_example = (repo_root / "examples" / example_name).read_text(encoding="utf-8")
+        if resolved_example.read_text(encoding="utf-8") != canonical_example:
+            raise AssertionError(f"bundled example bytes differ: {example_name}")
+        parsed_example = json.loads(canonical_example)
+        if parsed_example.get("v") != 1 or parsed_example.get("profile") not in (
+            "orders",
+            "workspace",
+        ):
+            raise AssertionError(f"bundled example profile is invalid: {example_name}")
+        workspace[example_name] = str(resolved_example)
+    try:
+        distribution = importlib.metadata.distribution("deskagent")
+    except importlib.metadata.PackageNotFoundError:
+        distribution = None
+    if distribution is not None:
+        scripts = {
+            entry.name: entry.value
+            for entry in distribution.entry_points
+            if entry.group == "console_scripts"
+        }
+        if scripts.get("deskagent") != "deskagent.cli:main":
+            raise AssertionError(f"deskagent console script entry point is wrong: {scripts}")
+    if "playwright" in sys.modules:
+        raise AssertionError("importing operator CLI eagerly imported Playwright")
+
     print(
         json.dumps(
             {
@@ -352,6 +393,8 @@ def main(argv: list[str]) -> int:
                 "desktop_manifest_version": manifest.version,
                 "desktop_allowed_tools": sorted(manifest.allowed_tools),
                 "knowledge_builtins": builtin_summary,
+                "operator_cli": str(cli_file),
+                "operator_examples": workspace,
                 "credentials_used": False,
             },
             sort_keys=True,

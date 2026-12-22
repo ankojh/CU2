@@ -345,3 +345,67 @@ prerequisite on other hosts.  Signing/notarization/DMG checks and
 macOS CI `xcodebuild` results are also BLOCKED until run on an Apple silicon
 Mac with the required signing/notarization access.  Actual command results
 and counts from the current host are recorded in the ticket handoff.
+
+## Ticket 12 operator integration (signed host and bundled CLI)
+
+Ticket 12 connects the ticket 09 AppKit host and the bundled worker to the
+trusted operator controls:
+
+- `mac/DeskAgent/SessionController.swift` is compiled into the `DeskAgent`
+  target (see `mac/DeskAgent.xcodeproj/project.pbxproj`) and integrated with
+  the existing menu bar. It adds **Run Task…**, **Store Provider Credential…**
+  and **Delete Provider Credential…** while preserving Start Secure Session,
+  Stop, Review and the existing setup items. Trusted intent is collected only
+  in a native AppKit dialog (hidden secure fields for goal and slot values;
+  no web, file, argv, environment or piped-stdin surface). Clicking **Send
+  Trusted Intent** first shows a second context-specific egress preview dialog
+  (account, scope, allowed operations, expected verified outcome, local-only
+  vs named-cloud Anthropic Haiku 5.5 egress, and slot field/content categories
+  with values hidden); only a deliberate click on **Confirm & Send Trusted
+  Intent** dispatches, exclusively as a bounded `I` frame on the private fd2
+  control pipe. Stop/cancel closes a pending preview and clears it.
+- `Bridge.swift` keeps the 09 nonce (`N`), Keychain credential (`C`) and
+  priority stop (`S`) frames and adds `sendTrustedIntent` for the `I` frame
+  (maximum 8192 bytes, refused while fenced or stopped). Approval prompts
+  continue through the native AppKit `ApprovalController` sheet; the canonical
+  approval-display digest aligns integral floats (`1.0`, `0.0`, `-0.0`) and
+  integers across Python and Swift via a shared vector; the worker's
+  `approval_cancel` event invalidates that sheet immediately when a run is
+  stopped/cancelled, and late replies are discarded by the controller and
+  `PermitAuthority` rechecks.
+- Stop is fenced before UI or acknowledgement: `AppDelegate.signalStopImmediately`
+  writes the priority stop frame and marks the session controller as stop
+  latched synchronously before dispatching UI updates; the worker trips its
+  shared `StopController` on reading `S` before acknowledging and lets any
+  active run return a cancelled/uncertain outcome. Stale `run_complete` events
+  are ignored once stop is latched.
+- `packaging/macos/worker_entry.py` keeps the idle handshake/selftest task path
+  and `verify_cua_window_state`; it adds trusted-intent execution from `I`
+  frames and `HostBridgeKeychain`, which reads provider credentials only from
+  the private `C` frame after explicitly requesting them from the host
+  KeyStore. Approvals in worker mode use `MacApprovalRequester`-equivalent
+  bridge calls only; there is no TTY fallback on macOS.
+- Stable private account paths are resolved from `pwd.getpwuid` (never the
+  per-launch `HOME` directory supplied by the host): journal, knowledge,
+  scopes, run reports and the session lease live under
+  `~/Library/Application Support/DeskAgent` with owner-only 0700/0600
+  permissions, so scope IDs and recovery state survive worker restarts even
+  though the host launches each worker with a fresh temporary `HOME`.
+- On macOS the CLI permits only `status` and `stop` for an active run. All
+  other commands (`doctor`, `run`, `skill run`, `review`, `purge`) are refused
+  before prompts, path resolution, purge or diagnostics with
+  `macos_cli_restricted` (exit 3) and a remediation to use the signed host's
+  **Run Task…** menu / review window. The worker still exposes the same
+  owner-only local control socket for active-run stop/status from another
+  terminal, peer-UID checked and limited to stop/minimal status.
+- `examples/{orders,workspace}.json` show the named operator profile shapes;
+  the runtime selects only the allowlisted profile names and never accepts a
+  file as a privileged profile. `docs/linux.md` and `docs/privacy.md` cover
+  the Linux operator workflow, deletion/rotation and restricted-app guidance.
+
+macOS execution of the new Swift session controller, native dialogs,
+Keychain round-trip, real Chromium and Toolkit lanes and physical
+Accessibility/Screen Recording permissions is BLOCKED/NOT RUN on this Linux
+host; those checks are explicitly gated and never counted as passes. Static
+Swift/Xcode-project/internal-frame contracts and the Python/worker side are
+verified on Linux where executable.

@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let inputWatch = InputWatch()
     private let approvalController = ApprovalController()
     private let keyStore = KeyStore()
+    private let sessionController = SessionController()
     private var bridge: StrictBridge?
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
@@ -72,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var operationMenuItem: NSMenuItem?
     private var stopMenuItem: NSMenuItem?
     private var startMenuItem: NSMenuItem?
+    private var runMenuItem: NSMenuItem?
     private var reviewWindow: NSWindow?
     private var operationText = "Idle"
     private var statusText = "Ready"
@@ -94,6 +96,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             statusText = "Blocked: unsafe Application Support directory"
         }
+        sessionController.onOperationChanged = { [weak self] value in
+            DispatchQueue.main.async {
+                self?.operationText = value
+                self?.updateMenuPresentation()
+            }
+        }
+        sessionController.onStatusChanged = { [weak self] value in
+            DispatchQueue.main.async {
+                self?.statusText = value
+                self?.updateMenuPresentation()
+            }
+        }
         buildMenu()
         wireCallbacks()
         installObservers()
@@ -113,6 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         heartbeatTimer = nil
         approvalController.invalidate(reason: "shutdown")
         inputWatch.stop()
+        sessionController.unbind()
         bridge?.shutdown()
         bridge = nil
     }
@@ -154,6 +169,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         start.isEnabled = true
         startMenuItem = start
         menu.addItem(start)
+        let run = NSMenuItem(title: "Run Task…", action: #selector(runTaskMenuClicked), keyEquivalent: "")
+        run.target = self
+        run.isEnabled = false
+        runMenuItem = run
+        menu.addItem(run)
         let review = NSMenuItem(title: "Review Current Run", action: #selector(reviewMenuClicked), keyEquivalent: "")
         review.target = self
         menu.addItem(review)
@@ -163,6 +183,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let verify = NSMenuItem(title: "Verify Setup After Relaunch…", action: #selector(verifySetupMenuClicked), keyEquivalent: "")
         verify.target = self
         menu.addItem(verify)
+        let storeCredential = NSMenuItem(title: "Store Provider Credential…", action: #selector(storeCredentialMenuClicked), keyEquivalent: "")
+        storeCredential.target = self
+        menu.addItem(storeCredential)
+        let deleteCredential = NSMenuItem(title: "Delete Provider Credential…", action: #selector(deleteCredentialMenuClicked), keyEquivalent: "")
+        deleteCredential.target = self
+        menu.addItem(deleteCredential)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit DeskAgent", action: #selector(quitMenuClicked), keyEquivalent: "q")
         quit.target = self
@@ -175,6 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         operationMenuItem?.title = "Operation: \(operationText)"
         stopMenuItem?.isEnabled = true
         startMenuItem?.title = sessionStarted ? "Restart Secure Session…" : "Start Secure Session…"
+        runMenuItem?.isEnabled = sessionStarted && !stopLatched && (bridge?.isHandshakeComplete ?? false)
         statusItem?.button?.title = stopLatched ? "DA!" : (sessionStarted ? "DA•" : "DA")
     }
 
@@ -315,12 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         candidate.setOnReady { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.operationText = "Session ready"
-                if let blocked = self.desktopLaneBlockedReason {
-                    self.statusText = "Worker connected; desktop blocked (\(blocked)); browser/tools lanes available"
-                } else {
-                    self.statusText = "Worker connected (handshake verified)"
-                }
+                self.sessionController.noteReady(desktopBlockedReason: self.desktopLaneBlockedReason)
                 self.updateMenuPresentation()
             }
         }
@@ -368,6 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         desktopLaneBlockedReason = nil
         cuaWindowStateStatus = "not_run"
         sessionStarted = true
+        sessionController.beginSession()
         operationText = "Starting secure session"
         statusText = "Launching bundled worker"
         updateMenuPresentation()
@@ -382,9 +405,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             let created = try makeBridge()
             bridge = created
+            sessionController.bind(bridge: created)
             try created.launch()
         } catch {
             sessionStarted = false
+            sessionController.unbind()
             operationText = "Not started"
             statusText = "Blocked: \(error)"
             if let failed = bridge {
@@ -399,11 +424,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.sessionStarted = false
-            self.operationText = "Stopped"
-            self.statusText = "Stopped: \(reason)"
+            self.sessionController.sessionEnded(reason: reason)
+            self.sessionController.unbind()
             self.approvalController.invalidate(reason: reason)
             self.inputWatch.setApprovalModeFenced(false)
             self.refreshFrontmostApp()
+            self.operationText = "Stopped"
+            self.statusText = "Stopped: \(reason)"
             self.updateMenuPresentation()
         }
     }
@@ -418,6 +445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let activeBridge = bridge
         stopLock.unlock()
         activeBridge?.signalPriorityStop(reason: reason)
+        sessionController.noteStopFenced(reason: reason)
         if already { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -428,8 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func finishStop(reason: String) {
         approvalController.invalidate(reason: reason)
         inputWatch.setApprovalModeFenced(false)
-        operationText = "Stopped"
-        statusText = "Stopped: \(reason)"
+        sessionController.finishStop(reason: reason)
         refreshFrontmostApp()
         updateMenuPresentation()
         if let activeBridge = bridge {
@@ -441,6 +468,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func stopMenuClicked() {
         signalStopImmediately(reason: "operator_stop")
+    }
+
+    @objc private func runTaskMenuClicked() {
+        sessionController.presentRunPrompt()
+    }
+
+    @objc private func storeCredentialMenuClicked() {
+        sessionController.presentCredentialDialog()
+    }
+
+    @objc private func deleteCredentialMenuClicked() {
+        sessionController.deleteCredential()
     }
 
     @objc private func reviewMenuClicked() {
@@ -467,15 +506,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stack.alignment = .leading
         stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let lines = [
-            "Status: \(statusText)",
-            "Current app: \(currentFrontmostApp)",
-            "Active operation: \(operationText)",
-            "Session active: \(sessionStarted ? "yes" : "no")",
-            "Stop latch: \(stopLatched ? (stopReason ?? "stopped") : "clear")",
-            "Approval sheet active: \(approvalController.isActive ? "yes" : "no")",
-            "No web-based approval surface is used; approvals are native AppKit only.",
-        ]
+        let lines = sessionController.reviewLines(
+            approvalActive: approvalController.isActive,
+            currentApp: currentFrontmostApp
+        )
         for line in lines {
             let label = NSTextField(labelWithString: line)
             label.maximumNumberOfLines = 2
@@ -609,18 +643,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if message.kind == "event" {
-                if let operation = message.body["active_operation"] as? String, !operation.isEmpty {
-                    self.operationText = String(operation.prefix(120))
-                }
-                if let status = message.body["status"] as? String, !status.isEmpty {
-                    self.statusText = String(status.prefix(120))
-                }
-                if message.body["type"] as? String == "cua_window_state" {
+                let eventType = message.body["type"] as? String ?? ""
+                if eventType == "cua_window_state" {
                     let ok = message.body["ok"] as? Bool ?? false
                     let snapshot = message.body["snapshot_id"] as? String ?? ""
                     self.cuaWindowStateStatus = ok && !snapshot.isEmpty
                         ? "verified snapshot \(snapshot.prefix(48))"
                         : "blocked (\(message.body["error"] as? String ?? "unavailable"))"
+                } else if eventType == "approval_cancel" {
+                    self.approvalController.invalidate(reason: "approval_cancel")
+                    self.sessionController.handleEvent(message.body)
+                    self.updateMenuPresentation()
+                    return
+                } else {
+                    self.sessionController.handleEvent(message.body)
+                }
+                if eventType != "session_status" && eventType != "run_complete" {
+                    if let operation = message.body["active_operation"] as? String, !operation.isEmpty {
+                        self.operationText = String(operation.prefix(120))
+                    }
+                    if let status = message.body["status"] as? String, !status.isEmpty {
+                        self.statusText = String(status.prefix(120))
+                    }
                 }
                 self.updateMenuPresentation()
             } else if message.kind == "stopped" {
@@ -655,7 +699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "task":
             DispatchQueue.main.async { [weak self] in
                 if let operation = message.body["operation"] as? String, !operation.isEmpty {
-                    self?.operationText = String(operation.prefix(120))
+                    self?.sessionController.noteOperation(String(operation.prefix(120)))
                 }
                 self?.updateMenuPresentation()
             }

@@ -1,0 +1,43 @@
+{
+  "description": "Shared Python/Swift canonical approval display vector: bool/int/integral float/-0.0/fraction/string/null/list/nested map.",
+  "display": {
+    "account": "acct",
+    "amount": null,
+    "diff": null,
+    "epoch": 2,
+    "operation": "click:n2",
+    "policy_revision": 3,
+    "recipient": null,
+    "resolved_values": {
+      "bool_false": false,
+      "bool_true": true,
+      "float_frac": 1.5,
+      "float_negfrac": -2.5,
+      "float_negzero": -0.0,
+      "float_one": 1.0,
+      "float_zero": 0.0,
+      "int_neg": -2,
+      "int_one": 1,
+      "int_zero": 0,
+      "list": [
+        1,
+        1.0,
+        -0.0,
+        true,
+        null,
+        "x"
+      ],
+      "nested": {
+        "a": 1.0,
+        "b": false
+      },
+      "none": null,
+      "text": "café"
+    },
+    "resource_version": 7,
+    "target": "Approve",
+    "task_id": "task-vector"
+  },
+  "display_sha256": "bb6cd4e6dd6bc3b64ee8976301e2c4a098eeed8bdbce56d29fa751256e41931b",
+  "v": 1
+}

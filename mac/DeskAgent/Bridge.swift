@@ -9,6 +9,8 @@ enum DeskAgentHostConstants {
     static let maxLineBytes = 64 * 1024
     static let nonceBytes = 32
     static let heartbeatInterval: TimeInterval = 0.25
+    static let controlFrameIntent: UInt8 = 0x49
+    static let maxControlIntentBytes = 8192
     static let allowedKinds: Set<String> = [
         "hello", "task", "heartbeat", "front_window", "event", "approve",
         "cancel", "stopped", "status", "shutdown",
@@ -317,6 +319,28 @@ final class StrictBridge {
         }
         guard writeControlFrame(type: 0x43, payload: data) else {
             throw BridgeError.configuration("credential private control pipe is unavailable")
+        }
+    }
+
+    /// Supply trusted operator intent on the private fd2 control channel (`I` frame).
+    /// Refuses while stopped/fenced or if the intent exceeds the bounded frame size.
+    func sendTrustedIntent(_ intent: [String: Any]) throws {
+        guard isHandshakeComplete else { throw BridgeError.notConnected }
+        guard JSONSerialization.isValidJSONObject(intent) else {
+            throw BridgeError.protocolViolation("trusted intent is not JSON serialisable")
+        }
+        stateLock.lock()
+        let blocked = stopped || shuttingDown || fenced
+        stateLock.unlock()
+        guard !blocked else {
+            throw BridgeError.protocolViolation("session is fenced or stopped")
+        }
+        let data = try JSONSerialization.data(withJSONObject: intent, options: [.sortedKeys])
+        guard data.count <= DeskAgentHostConstants.maxControlIntentBytes else {
+            throw BridgeError.configuration("trusted intent exceeds private control frame limit")
+        }
+        guard writeControlFrame(type: DeskAgentHostConstants.controlFrameIntent, payload: data) else {
+            throw BridgeError.configuration("trusted intent private control pipe is unavailable")
         }
     }
 
@@ -822,7 +846,11 @@ enum BridgeSelfTest {
             print("{\"selftest\":\"failed\",\"phase\":\"closed_descriptors\",\"code\":\(closed)}")
             return closed
         }
-        print("{\"selftest\":\"ok\",\"nonce\":true,\"task_ack\":true,\"stop_pipe\":true,\"closed_descriptor_failure\":true}")
+        guard ApprovalController.canonicalVectorSelfTest() else {
+            print("{\"selftest\":\"failed\",\"phase\":\"approval_canonical_vector\",\"code\":2}")
+            return 2
+        }
+        print("{\"selftest\":\"ok\",\"nonce\":true,\"task_ack\":true,\"stop_pipe\":true,\"closed_descriptor_failure\":true,\"approval_canonical_vector\":true}")
         return 0
     }
 

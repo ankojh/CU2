@@ -1,0 +1,49 @@
+{
+  "v": 1,
+  "profile": "workspace",
+  "description": "Synthetic example of the reviewed scoped workspace operator profile. Runtime never accepts this file as a privileged profile; the allowlisted name 'workspace' is selected via --profile.",
+  "scope": {
+    "account": "operator-local",
+    "roots": ["/absolute/owner-only/DeskAgentWorkspace"],
+    "origins": [],
+    "windows": [],
+    "policy_rev": 1
+  },
+  "task": {
+    "profile": "workspace.draft",
+    "goal": "Create a verified scoped draft note without overwriting existing files",
+    "scope_id": "persisted-by-deskagent-scope-store",
+    "slots": {
+      "dest": {"kind": "text", "value": "drafts/synthetic.txt", "origin": "user"},
+      "body": {"kind": "text", "value": "synthetic body\n", "origin": "trusted_read"}
+    },
+    "checks": [
+      {
+        "reader": "workspace_reader",
+        "subject": "workspace:draft",
+        "field": "content",
+        "op": "eq",
+        "expected_slot": "body"
+      },
+      {
+        "reader": "workspace_reader",
+        "subject": "workspace:draft",
+        "field": "exists",
+        "op": "exists",
+        "expected_slot": null
+      }
+    ],
+    "allow": ["workspace.create_draft", "workspace.read_text"],
+    "deadline_ms": 60000
+  },
+  "commands": [
+    "deskagent doctor --workspace /absolute/owner-only/DeskAgentWorkspace",
+    "deskagent run --profile workspace --workspace /absolute/owner-only/DeskAgentWorkspace",
+    "deskagent skill run workspace.create_draft --workspace /absolute/owner-only/DeskAgentWorkspace"
+  ],
+  "notes": [
+    "The goal, draft path and body are read from the foreground TTY with echo disabled, not from argv or shell history.",
+    "The workspace root and drafts directory are verified owner-only and never include the private state root.",
+    "Local skill execution makes zero provider calls and requires no API key."
+  ]
+}

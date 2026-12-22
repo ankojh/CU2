@@ -2,6 +2,9 @@
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[project.scripts]
+deskagent = "deskagent.cli:main"
+
 [project]
 name = "deskagent"
 version = "0.1.0"
@@ -36,6 +39,8 @@ packages = ["src/deskagent"]
 "profiles/desktop.json" = "deskagent/_resources/profiles/desktop.json"
 "profiles/orders.json" = "deskagent/_resources/profiles/orders.json"
 "profiles/tools.json" = "deskagent/_resources/profiles/tools.json"
+"examples/orders.json" = "deskagent/_resources/examples/orders.json"
+"examples/workspace.json" = "deskagent/_resources/examples/workspace.json"
 "skills/builtin/orders.search/map.json" = "deskagent/_resources/skills/builtin/orders.search/map.json"
 "skills/builtin/orders.search/rules.json" = "deskagent/_resources/skills/builtin/orders.search/rules.json"
 "skills/builtin/orders.search/skill.json" = "deskagent/_resources/skills/builtin/orders.search/skill.json"

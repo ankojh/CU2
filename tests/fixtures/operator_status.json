@@ -1,0 +1,87 @@
+{
+  "v": 1,
+  "description": "Shared terminal status fixture consumed by Linux CLI rendering and asserted against the macOS SessionController contract; no platform claims hardware execution.",
+  "states": [
+    "observing",
+    "planning",
+    "running",
+    "waiting_for_confirmation",
+    "verifying",
+    "stopped",
+    "needs_review"
+  ],
+  "exit_codes": {
+    "VERIFIED": 0,
+    "BLOCKED": 3,
+    "NEEDS_REVIEW": 4,
+    "FAILED": 5,
+    "CANCELLED": 130
+  },
+  "labels": {
+    "VERIFIED": "verified",
+    "BLOCKED": "blocked",
+    "NEEDS_REVIEW": "needs review",
+    "FAILED": "failed",
+    "CANCELLED": "cancelled"
+  },
+  "platform_exit_codes": {
+    "invalid_invocation": 2
+  },
+  "cases": [
+    {
+      "name": "verified_local_skill",
+      "status": "VERIFIED",
+      "state": "verified",
+      "exit_code": 0,
+      "reason": "task_verified",
+      "completed_checks": ["workspace_reader.content", "workspace_reader.exists"],
+      "outstanding_actions": [],
+      "estimated_cost_micro_usd": 0,
+      "confirmed_cost_micro_usd": 0
+    },
+    {
+      "name": "blocked_approval",
+      "status": "BLOCKED",
+      "state": "blocked",
+      "exit_code": 3,
+      "reason": "approval_required",
+      "completed_checks": [],
+      "outstanding_actions": [],
+      "estimated_cost_micro_usd": 0,
+      "confirmed_cost_micro_usd": 0
+    },
+    {
+      "name": "needs_review_uncertain",
+      "status": "NEEDS_REVIEW",
+      "state": "needs_review",
+      "exit_code": 4,
+      "reason": "unresolved_receipts",
+      "completed_checks": [],
+      "outstanding_actions": ["action:0000000000000001"],
+      "estimated_cost_micro_usd": 12,
+      "confirmed_cost_micro_usd": 10
+    },
+    {
+      "name": "failed_runtime",
+      "status": "FAILED",
+      "state": "failed",
+      "exit_code": 5,
+      "reason": "operator_failure",
+      "completed_checks": [],
+      "outstanding_actions": [],
+      "estimated_cost_micro_usd": 0,
+      "confirmed_cost_micro_usd": 0
+    },
+    {
+      "name": "cancelled_by_stop",
+      "status": "CANCELLED",
+      "state": "stopped",
+      "exit_code": 130,
+      "reason": "stop_latched",
+      "completed_checks": [],
+      "outstanding_actions": [],
+      "estimated_cost_micro_usd": 0,
+      "confirmed_cost_micro_usd": 0
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 final class ApprovalWindow: NSWindow {
@@ -28,6 +29,7 @@ final class ApprovalController: NSObject {
     private var window: ApprovalWindow?
     private var promptId = ""
     private var nonceSHA256 = ""
+    private var displaySHA256 = ""
     private var displayEpoch = 0
     private var rawDisplay: [String: Any] = [:]
     private var active = false
@@ -59,11 +61,115 @@ final class ApprovalController: NSObject {
         return cleaned.isEmpty ? "—" : String(cleaned.prefix(2000))
     }
 
+    private static func canonicalBytes(_ value: Any) -> Data? {
+        if value is NSNull { return Data("N".utf8) }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return Data((number.boolValue ? "T" : "F").utf8)
+            }
+            let d = number.doubleValue
+            if !d.isFinite { return nil }
+            // Match Python canonical encoding: finite integral floats in the
+            // exact-safe Int64 range (including 1.0 and -0.0) use the integer
+            // encoding regardless of the NSNumber internal numeric type;
+            // non-integral values use IEEE-754 bits.
+            if d == floor(d) && d >= -9_007_199_254_740_992.0 && d <= 9_007_199_254_740_992.0 {
+                return Data("I\(Int64(d))".utf8)
+            }
+            var bits = d.bitPattern.bigEndian
+            var out = Data("D".utf8)
+            withUnsafeBytes(of: &bits) { raw in out.append(contentsOf: raw) }
+            return out
+        }
+        if let text = value as? String {
+            let utf8 = Array(text.utf8)
+            var out = Data("S".utf8)
+            var length = UInt32(utf8.count).bigEndian
+            withUnsafeBytes(of: &length) { raw in out.append(contentsOf: raw) }
+            out.append(contentsOf: utf8)
+            return out
+        }
+        if let dict = value as? [String: Any] {
+            let keys = dict.keys.sorted { lhs, rhs in
+                Array(lhs.utf8).lexicographicallyPrecedes(Array(rhs.utf8))
+            }
+            var out = Data("M".utf8)
+            var count = UInt32(keys.count).bigEndian
+            withUnsafeBytes(of: &count) { raw in out.append(contentsOf: raw) }
+            for key in keys {
+                guard let keyBytes = canonicalBytes(key),
+                      let value = dict[key],
+                      let valueBytes = canonicalBytes(value) else { return nil }
+                out.append(keyBytes)
+                out.append(valueBytes)
+            }
+            return out
+        }
+        if let array = value as? [Any] {
+            var out = Data("L".utf8)
+            var count = UInt32(array.count).bigEndian
+            withUnsafeBytes(of: &count) { raw in out.append(contentsOf: raw) }
+            for item in array {
+                guard let itemBytes = canonicalBytes(item) else { return nil }
+                out.append(itemBytes)
+            }
+            return out
+        }
+        return nil
+    }
+
+    private static func canonicalDisplayDigest(_ display: [String: Any]) -> String? {
+        guard let bytes = canonicalBytes(display) else { return nil }
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Shared canonical vector (also asserted by Python tests from
+    /// tests/fixtures/approval_display_vector.json).  Ensures integral floats
+    /// and -0.0 use the same integer encoding as Python JSON round-trips.
+    static func canonicalVectorSelfTest() -> Bool {
+        let nested: [String: Any] = ["a": 1.0, "b": false]
+        let list: [Any] = [1, 1.0, -0.0, true, NSNull(), "x"]
+        let resolved: [String: Any] = [
+            "bool_false": false,
+            "bool_true": true,
+            "float_frac": 1.5,
+            "float_negfrac": -2.5,
+            "float_negzero": -0.0,
+            "float_one": 1.0,
+            "float_zero": 0.0,
+            "int_neg": -2,
+            "int_one": 1,
+            "int_zero": 0,
+            "list": list,
+            "nested": nested,
+            "none": NSNull(),
+            "text": "café",
+        ]
+        let display: [String: Any] = [
+            "account": "acct",
+            "amount": NSNull(),
+            "diff": NSNull(),
+            "epoch": 2,
+            "operation": "click:n2",
+            "policy_revision": 3,
+            "recipient": NSNull(),
+            "resolved_values": resolved,
+            "resource_version": 7,
+            "target": "Approve",
+            "task_id": "task-vector",
+        ]
+        guard let digest = canonicalDisplayDigest(display) else { return false }
+        return digest == "bb6cd4e6dd6bc3b64ee8976301e2c4a098eeed8bdbce56d29fa751256e41931b"
+    }
+
     private static func isValidPrompt(_ prompt: [String: Any]) -> Bool {
         guard let promptId = prompt["prompt_id"] as? String, !promptId.isEmpty, promptId.count <= 128,
               let display = prompt["display"] as? [String: Any],
               let nonce = prompt["nonce_sha256"] as? String,
               nonce.count == 64, nonce.allSatisfy({ $0.isHexDigit }),
+              let displayDigest = prompt["display_sha256"] as? String,
+              displayDigest.count == 64, displayDigest.allSatisfy({ $0.isHexDigit }),
+              canonicalDisplayDigest(display) == displayDigest,
               let expires = prompt["expires_ns"] as? NSNumber, expires.int64Value > 0 else {
             return false
         }
@@ -94,12 +200,14 @@ final class ApprovalController: NSObject {
         }
         guard let display = prompt["display"] as? [String: Any],
               let promptId = prompt["prompt_id"] as? String,
-              let nonce = prompt["nonce_sha256"] as? String else {
+              let nonce = prompt["nonce_sha256"] as? String,
+              let displayDigest = prompt["display_sha256"] as? String else {
             reply(["ok": false, "error": "invalid_approval_prompt"])
             return
         }
         self.promptId = promptId
         self.nonceSHA256 = nonce
+        self.displaySHA256 = displayDigest
         self.rawDisplay = display
         self.displayEpoch = (display["epoch"] as? NSNumber)?.intValue ?? 0
         self.reply = reply
@@ -241,6 +349,7 @@ final class ApprovalController: NSObject {
         let callback = reply
         reply = nil
         let token = nonceSHA256
+        let currentDisplayDigest = displaySHA256
         let currentPrompt = promptId
         let epoch = displayEpoch
         window?.orderOut(nil)
@@ -249,12 +358,14 @@ final class ApprovalController: NSObject {
         countdownLabel = nil
         rawDisplay = [:]
         nonceSHA256 = ""
+        displaySHA256 = ""
         promptId = ""
         onFenceChanged?(false)
         var response: [String: Any] = [
             "ok": true,
             "prompt_id": currentPrompt,
             "nonce_sha256": token,
+            "display_sha256": currentDisplayDigest,
             "approved": approved,
             "expired": expired,
             "invalidated": invalidated,

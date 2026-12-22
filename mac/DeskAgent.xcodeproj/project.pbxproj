@@ -14,6 +14,7 @@
 		A10000000000000000000005 /* InputWatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000005 /* InputWatch.swift */; };
 		A10000000000000000000006 /* Approval.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000006 /* Approval.swift */; };
 		A10000000000000000000007 /* KeyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000007 /* KeyStore.swift */; };
+		A10000000000000000000008 /* SessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000A /* SessionController.swift */; };
 		A20000000000000000000001 /* FixtureApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000001 /* FixtureApp.swift */; };
 /* End PBXBuildFile section */
 
@@ -25,6 +26,7 @@
 		B10000000000000000000005 /* InputWatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputWatch.swift; sourceTree = "<group>"; };
 		B10000000000000000000006 /* Approval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Approval.swift; sourceTree = "<group>"; };
 		B10000000000000000000007 /* KeyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyStore.swift; sourceTree = "<group>"; };
+		B1000000000000000000000A /* SessionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionController.swift; sourceTree = "<group>"; };
 		B10000000000000000000008 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B10000000000000000000009 /* DeskAgent.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DeskAgent.entitlements; sourceTree = "<group>"; };
 		B20000000000000000000001 /* FixtureApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FixtureApp.swift; sourceTree = "<group>"; };
@@ -70,6 +72,7 @@
 				B10000000000000000000005 /* InputWatch.swift */,
 				B10000000000000000000006 /* Approval.swift */,
 				B10000000000000000000007 /* KeyStore.swift */,
+				B1000000000000000000000A /* SessionController.swift */,
 				B10000000000000000000008 /* Info.plist */,
 				B10000000000000000000009 /* DeskAgent.entitlements */,
 			);
@@ -197,6 +200,7 @@
 				A10000000000000000000005 /* InputWatch.swift in Sources */,
 				A10000000000000000000006 /* Approval.swift in Sources */,
 				A10000000000000000000007 /* KeyStore.swift in Sources */,
+				A10000000000000000000008 /* SessionController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -20,3 +20,4 @@ Typed, versioned contracts, runtime ports, resettable verification harness, the 
 
 No display server, model provider, credentials or user profile are touched at import time.
 Optional drivers and watchdogs are imported/created lazily behind explicit factories or constructors.
+- Ticket 12 trusted operator controls live in `src/deskagent/cli.py`, `src/deskagent/operator/`, `mac/DeskAgent/SessionController.swift`, `examples/` and `packaging/linux/`; operator notes, stable paths, approvals, exit codes, packaging/uninstall and blocked platform checks are in `docs/linux.md`, `docs/macos.md` and `docs/privacy.md`, with named tests `make operator-test` and `make linux-package`.
