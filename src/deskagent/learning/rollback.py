@@ -599,12 +599,24 @@ def reconcile_revocation(
     *,
     operator: KnowledgeOperator,
     reconciled_by: str = "operator",
+    scope: Scope | None = None,
+    expected_digest: str | None = None,
 ) -> None:
     if not isinstance(operator, KnowledgeOperator):
         raise LearningPermissionError("reconciliation requires a local KnowledgeOperator")
     if not isinstance(store, LearningStore):
         raise LearningValidationError("reconciliation requires a LearningStore")
-    store.reconcile_revocation(revocation_id, reconciled_by=reconciled_by)
+    scope_value: str | None = None
+    if scope is not None:
+        if not isinstance(scope, Scope):
+            raise LearningValidationError("reconciliation requires a validated scope")
+        scope_value = scope_hash(scope)
+    store.reconcile_revocation(
+        revocation_id,
+        reconciled_by=reconciled_by,
+        scope_value=scope_value,
+        expected_digest=expected_digest,
+    )
 
 
 def enforce_on_restart(

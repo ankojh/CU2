@@ -201,3 +201,24 @@ unauthorized socket refusal, stop from another terminal, crash/restart and an
 offline installed-wheel smoke. Live provider calls, physical desktop
 monitoring and macOS hardware checks remain blocked on this host and are
 reported honestly, never as passes.
+
+### Ticket 14 learning commands
+
+The ticket-13 `learn` commands are registered on the same Linux CLI parser
+(see `docs/learning.md` for syntax). They remain lazy: importing/parsing opens
+no store, socket, display or credential. Consent (`capture`), promotion
+(`approve`) and `rollback` display a fresh foreground-TTY challenge phrase and
+refuse piped/file input. Capture drives the real reviewed-skill
+`OperatorSession` with `RuntimePorts.capture`; normal completion retains
+value-free traces for 7 days (private 0700/0600 store under the stable state
+root), interruption withdraws and purges immediately. `learn candidates` mines
+captured demonstrations; `learn test` executes the real 10/5/5 disposable
+Chromium replay backend (needs provisioned Chromium; `source
+../.build-tools/browser-env` on the Debian development host, never commit local
+paths); `learn approve` publishes a READY candidate atomically; `learn
+disable` / `learn rollback` / `learn reconcile` / `learn withdraw --session ID`
+cover lifecycle and reconciliation. Exact learned invocations use `deskagent
+skill run <app.learned_name>` with zero cloud calls. `make eval-offline`
+runs the release benchmark/reporting harness; `make eval-live OS=linux LIVE=1`
+requires explicit opt-in, an X11 desktop, credentials and a durable spend cap
+and is not run on this host.

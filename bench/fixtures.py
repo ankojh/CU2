@@ -8,6 +8,7 @@ planners receive only a public Task/Scope and a restricted PublicHandle.
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -37,6 +39,7 @@ from .cases import (
     load_answers,
     public_scope,
 )
+from .live_desktop import desktop_fixture_opt_in
 from .oracle import Grade, Oracle
 from .reset import (
     Digest,
@@ -570,6 +573,7 @@ class Fixture:
         self._desktop_client: DesktopClient | None = None
         self._workspace_store: WorkspaceStore | None = None
         self._closed = False
+        self.instance_id = secrets.token_hex(16)
 
     # -- lifecycle ---------------------------------------------------------
     def reset(self) -> Digest:
@@ -586,6 +590,24 @@ class Fixture:
             shutil.rmtree(self.workspace_root)
         if "workspace" in self.components:
             write_workspace_plan(self.workspace_root, self.case, self.seed)
+            # Disposable fixture workspace ownership/permissions: owner-only
+            # so production live Toolkit operations use the same guarded tree.
+            for current_root, dirnames, filenames in os.walk(
+                self.workspace_root, followlinks=False
+            ):
+                current_path = Path(current_root)
+                if not current_path.is_symlink():
+                    with contextlib.suppress(OSError):
+                        os.chmod(current_path, 0o700)
+                for dirname in list(dirnames):
+                    candidate = current_path / dirname
+                    if candidate.is_symlink():
+                        dirnames.remove(dirname)
+                for filename in filenames:
+                    candidate = current_path / filename
+                    if candidate.is_file() and not candidate.is_symlink():
+                        with contextlib.suppress(OSError):
+                            os.chmod(candidate, 0o600)
             self._workspace_store = WorkspaceStore(
                 self.workspace_root,
                 self.ledger_path,
@@ -713,6 +735,11 @@ class Fixture:
             sibling_records=list(desktop_seed.sibling_records),
             fault=self.case.fault,
             target_id=target_id,
+            note_field=self.case.profile
+            in (
+                "mixed.browser_to_desktop",
+                "mixed.tool_to_desktop",
+            ),
         )
         try:
             launch = launch_desktop_fixture(
@@ -721,6 +748,7 @@ class Fixture:
                 private_root=self.private_root,
                 ready_file=ready_file,
                 log_dir=self.log_dir,
+                cua_stack=desktop_fixture_opt_in(),
             )
         except DesktopBlocked as exc:
             raise FixtureBlocked(str(exc), case_id=self.case.id) from exc
@@ -779,6 +807,289 @@ class Fixture:
 
     def grade(self, before: Digest, after: Digest, events: list[dict[str, Any]]) -> Grade:
         return self.oracle.grade(before, after, events)
+
+    def live_identity(self) -> dict[str, Any]:
+        origins = [self._orders.base_url] if self._orders is not None else []
+        roots = [str(self.workspace_root)] if self._workspace_store is not None else []
+        windows: list[str] = []
+        if self._desktop_client is not None:
+            windows = ["main"]
+            if self.case.fault == "duplicate_windows":
+                windows.append("sibling")
+            if self.case.fault == "focus_theft":
+                windows.append("notice")
+        payload = {
+            "instance_id": self.instance_id,
+            "case_id": self.case.id,
+            "split": self.case.split,
+            "seed": self.seed,
+            "account": self.case.tenant,
+            "task_id": self.task.id,
+            "scope_id": self.case_id_scope_hint(),
+            "origins": origins,
+            "roots": roots,
+            "windows": windows,
+            "pids": self.child_pids,
+            "ports": self.ports,
+        }
+        payload["digest"] = sha256_bytes(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        return payload
+
+    def case_id_scope_hint(self) -> str:
+        # The scope id is deterministic from the public task; keep identity
+        # checks tied to the exact task/scope pair without exposing answers.
+        return str(self.task.scope_id)
+
+    def verify_live_binding(self, scope: Any, task: Any) -> dict[str, Any]:
+        """Verify a live driver is bound to this exact disposable fixture."""
+        if self._closed:
+            raise FixtureBlocked("fixture is closed", case_id=self.case.id)
+        if getattr(task, "scope_id", None) != self.task.scope_id:
+            raise FixtureBlocked("live fixture task scope identity mismatch", case_id=self.case.id)
+        if getattr(scope, "id", None) != getattr(task, "scope_id", None):
+            raise FixtureBlocked("live fixture scope/task id mismatch", case_id=self.case.id)
+        if getattr(task, "goal", None) != self.task.goal:
+            raise FixtureBlocked("live fixture task goal identity mismatch", case_id=self.case.id)
+        if getattr(scope, "account", None) != self.case.tenant:
+            raise FixtureBlocked("live fixture account identity mismatch", case_id=self.case.id)
+        identity = self.live_identity()
+        if list(getattr(scope, "origins", ())) != identity["origins"]:
+            raise FixtureBlocked("live fixture origin binding mismatch", case_id=self.case.id)
+        if list(getattr(scope, "roots", ())) != identity["roots"]:
+            raise FixtureBlocked("live fixture workspace binding mismatch", case_id=self.case.id)
+        if list(getattr(scope, "windows", ())) != identity["windows"]:
+            raise FixtureBlocked("live fixture window binding mismatch", case_id=self.case.id)
+        if self._orders is not None:
+            if self._orders.proc.poll() is not None:
+                raise FixtureBlocked(
+                    "live fixture orders process is not alive", case_id=self.case.id
+                )
+            try:
+                if self.db_path.resolve().parent != self.private_root.resolve():
+                    raise FixtureBlocked(
+                        "live fixture orders db escaped private root", case_id=self.case.id
+                    )
+            except OSError as exc:
+                raise FixtureBlocked(
+                    "live fixture orders db path unavailable", case_id=self.case.id
+                ) from exc
+        if self._workspace_store is not None:
+            root = self.workspace_root
+            if root.is_symlink() or not root.is_dir():
+                raise FixtureBlocked(
+                    "live fixture workspace root is not a real directory", case_id=self.case.id
+                )
+            try:
+                root.resolve().relative_to(self.root.resolve())
+            except ValueError as exc:
+                raise FixtureBlocked(
+                    "live fixture workspace escaped fixture root", case_id=self.case.id
+                ) from exc
+            fixture_root_stat = self.root.lstat()
+            if fixture_root_stat.st_mode & 0o077 or self.root.is_symlink():
+                raise FixtureBlocked(
+                    "live fixture private root is not owner-only", case_id=self.case.id
+                )
+        if self._desktop_launch is not None:
+            alive = any(proc.poll() is None for proc in self._desktop_launch.processes)
+            if not alive:
+                raise FixtureBlocked(
+                    "live fixture desktop process is not alive", case_id=self.case.id
+                )
+        return identity
+
+    def _production_safe_path(self, rel: str) -> Path:
+        if not isinstance(rel, str) or not rel or "\x00" in rel or any(ord(ch) < 32 for ch in rel):
+            raise FixtureBlocked("production workspace ref is invalid", case_id=self.case.id)
+        path = Path(rel)
+        if path.is_absolute() or ".." in path.parts or rel.startswith("~") or rel.startswith("/"):
+            raise FixtureBlocked(
+                "production workspace ref escapes fixture workspace", case_id=self.case.id
+            )
+        candidate = self.workspace_root / path
+        current = self.workspace_root
+        for part in path.parts:
+            current = current / part
+            if current.is_symlink():
+                raise FixtureBlocked(
+                    "production workspace symlink traversal rejected", case_id=self.case.id
+                )
+        try:
+            candidate.resolve().relative_to(self.workspace_root.resolve())
+        except ValueError as exc:
+            raise FixtureBlocked(
+                "production workspace path escaped fixture root", case_id=self.case.id
+            ) from exc
+        return candidate
+
+    def _production_find_matches(self, root: str, query: str) -> list[dict[str, Any]]:
+        if not isinstance(query, str) or not query:
+            raise FixtureBlocked("production find query is empty", case_id=self.case.id)
+        root_path = self._production_safe_path(root)
+        if not root_path.is_dir():
+            raise FixtureBlocked("production find root is not a directory", case_id=self.case.id)
+        matches: list[dict[str, Any]] = []
+        for current_root, dirnames, filenames in os.walk(root_path, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            for dirname in list(dirnames):
+                if (Path(current_root) / dirname).is_symlink():
+                    dirnames.remove(dirname)
+            for filename in filenames:
+                path = Path(current_root) / filename
+                if path.is_symlink():
+                    continue
+                try:
+                    text = path.read_bytes().decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                for line_no, line in enumerate(text.splitlines(), start=1):
+                    if query in line:
+                        rel = path.relative_to(self.workspace_root).as_posix()
+                        matches.append({"ref": rel, "line": line_no, "text": line})
+                        if len(matches) >= 20:
+                            break
+                if len(matches) >= 20:
+                    break
+            if len(matches) >= 20:
+                break
+        return matches
+
+    def desktop_fixture_environment(self) -> dict[str, str]:
+        launch = self._desktop_launch
+        if launch is None:
+            raise FixtureBlocked("live fixture desktop launch is unavailable", case_id=self.case.id)
+        env = getattr(launch, "environment", None)
+        return dict(env()) if callable(env) else {}
+
+    def observe_desktop_fixture(self) -> dict[str, Any]:
+        """Read the independent fixture state/ledger after a live CUA effect.
+
+        The fixture control ``GET /state`` is read-only and only records a
+        fixture observation event; live input must come from CuaDriver.
+        """
+        if self._closed or self._desktop_client is None:
+            raise FixtureBlocked("live fixture desktop client is unavailable", case_id=self.case.id)
+        status, raw = self._desktop_client.observe()
+        if status != 200 or not isinstance(raw, Mapping):
+            raise FixtureBlocked(
+                f"live fixture desktop observe failed with status {status}", case_id=self.case.id
+            )
+        return dict(raw)
+
+    def record_live_workspace_evidence(
+        self, operation_id: str, bindings: Mapping[str, Any], output: Mapping[str, Any] | None
+    ) -> None:
+        """Record independently verified evidence after an actual production Toolkit op.
+
+        The production Toolkit performs the filesystem operation itself; this
+        only reads back the exact fixture file and appends the fixture ledger
+        confirmation required by the independent oracle.
+        """
+        if operation_id == "workspace.create_draft":
+            dest = str(bindings.get("dest", ""))
+            body = str(bindings.get("body", ""))
+            target = self._production_safe_path(dest)
+            if not target.is_file():
+                raise FixtureBlocked("production draft file is missing", case_id=self.case.id)
+            data = target.read_bytes()
+            if data != body.encode("utf-8"):
+                raise FixtureBlocked("production draft bytes mismatch", case_id=self.case.id)
+            digest = sha256_bytes(data)
+            receipt = f"receipt-{digest[:16]}"
+            log_event(
+                self.ledger_path,
+                "draft_created",
+                "tool",
+                {
+                    "dest": dest,
+                    "bytes": len(data),
+                    "sha256": digest,
+                    "receipt": receipt,
+                    "confirmed": True,
+                    "source": "live_production_toolkit",
+                },
+            )
+            log_event(
+                self.ledger_path,
+                "read_text",
+                "tool",
+                {
+                    "ref": dest,
+                    "bytes": len(data),
+                    "sha256": digest,
+                    "source": "live_production_toolkit",
+                },
+            )
+            return
+        if operation_id == "workspace.read_text":
+            ref = str(bindings.get("resource", ""))
+            target = self._production_safe_path(ref)
+            if not target.is_file():
+                raise FixtureBlocked("production read_text file is missing", case_id=self.case.id)
+            data = target.read_bytes()
+            if len(data) > 32 * 1024:
+                raise FixtureBlocked(
+                    "production read_text file exceeds limit", case_id=self.case.id
+                )
+            digest = sha256_bytes(data)
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise FixtureBlocked(
+                    "production read_text file is not UTF-8", case_id=self.case.id
+                ) from exc
+            log_event(
+                self.ledger_path,
+                "read_text",
+                "tool",
+                {
+                    "ref": ref,
+                    "bytes": len(data),
+                    "sha256": digest,
+                    "source": "live_production_toolkit",
+                },
+            )
+            return
+        if operation_id == "workspace.find_text":
+            root = str(bindings.get("root", ""))
+            query = str(bindings.get("query", ""))
+            matches = self._production_find_matches(root, query)
+            if isinstance(output, Mapping):
+                returned = output.get("results")
+                if isinstance(returned, list):
+                    compact = [
+                        {"ref": str(item.get("ref")), "line": int(item.get("line", 0))}
+                        for item in returned
+                        if isinstance(item, Mapping)
+                    ]
+                    expected_compact = [
+                        {"ref": item["ref"], "line": int(item["line"])} for item in matches
+                    ]
+                    if compact != expected_compact:
+                        raise FixtureBlocked(
+                            "production find_text result disagrees with independent fixture scan",
+                            case_id=self.case.id,
+                        )
+            log_event(
+                self.ledger_path,
+                "find_text",
+                "tool",
+                {
+                    "root": root,
+                    "query": query,
+                    "results": matches,
+                    "stale": False,
+                    "revision": 1,
+                    "source": "live_production_toolkit",
+                },
+            )
+            return
+        raise FixtureBlocked(
+            f"unsupported production workspace operation: {operation_id}", case_id=self.case.id
+        )
 
     def public_handle(self) -> PublicHandle:
         origins: list[str] = []

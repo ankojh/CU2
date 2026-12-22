@@ -95,6 +95,7 @@ from .session import (
     TargetDefinition,
     load_orders_profile,
     site_profile_path,
+    validate_upstream_overrides,
 )
 
 if TYPE_CHECKING:
@@ -233,6 +234,7 @@ class BrowserDriver:
         target_wait_ms: int = TARGET_WAIT_MS,
         assertion_wait_ms: int = RESULT_WAIT_MS,
         run_id: str | None = None,
+        upstream_overrides: Mapping[str, str] | None = None,
     ) -> None:
         if type(target_wait_ms) is not int or target_wait_ms <= 0:
             raise BrowserConfigurationError("target_wait_ms must be a positive integer")
@@ -291,6 +293,7 @@ class BrowserDriver:
         self._expected_record_id: int | None = None
         self._expected_tenant: str | None = None
         self._closed = False
+        self._upstream_overrides = validate_upstream_overrides(upstream_overrides)
 
     @classmethod
     def for_orders(cls, **kwargs: Any) -> BrowserDriver:
@@ -366,6 +369,7 @@ class BrowserDriver:
                 start_url=self._start_url,
                 target_wait_ms=self._target_wait_ms,
                 assertion_wait_ms=self._assertion_wait_ms,
+                upstream_overrides=self._upstream_overrides,
             )
             session = BrowserSession(config)
             await session.start()
@@ -830,16 +834,20 @@ class BrowserDriver:
         self,
         intent: Intent,
         checks: tuple[Check, ...],
+        *,
+        timeout_ms: int | None = None,
     ) -> tuple[bool, str | None]:
         if not checks:
             return False, None
+        wait_ms = self._assertion_wait_ms
+        if timeout_ms is not None:
+            wait_ms = max(1, min(wait_ms, timeout_ms))
         assertion_deadline_ns = min(
             intent.deadline_ns,
-            self._now_ns() + self._assertion_wait_ms * 1_000_000,
+            self._now_ns() + wait_ms * 1_000_000,
         )
         wall_deadline = (
-            time.monotonic()
-            + min(self._assertion_wait_ms, max(1, self._remaining_ms(intent.deadline_ns))) / 1000.0
+            time.monotonic() + min(wait_ms, max(1, self._remaining_ms(intent.deadline_ns))) / 1000.0
         )
         while True:
             self.controller.require_active(intent.epoch)
@@ -894,14 +902,61 @@ class BrowserDriver:
         await self.session.settle_search_capture(timeout_s=settle_timeout)
         if not bound.operation_read_only:
             try:
-                verified, evidence = await self._verify_checks(intent, bound.checks)
+                verified, evidence = await self._verify_checks(
+                    intent, bound.checks, timeout_ms=2000
+                )
             except StopRequested:
                 return _possible(intent, ErrorCode.INTERRUPTED)
             if not verified:
+                # For a reviewed orders selection commit, independently read
+                # the persisted selection API *and* require positive
+                # action-correlated capture of this exact POST /api/select
+                # returning 409 STALE before allowing a safe re-search.  A
+                # malformed/empty/delayed/missing/ambiguous response, or any
+                # other selection state, remains POSSIBLE (never replayed).
+                if (
+                    self.site_profile is not None
+                    and self.site_profile.id == "orders"
+                    and bound.expected_record_id is not None
+                ):
+                    remaining = max(0.01, self._remaining_ms(intent.deadline_ns) / 1000.0)
+                    await self.session.settle_search_capture(timeout_s=min(0.25, remaining))
+                    try:
+                        status, payload = await self.session.trusted_get_json(
+                            "/api/selection", timeout_ms=1000
+                        )
+                    except Exception:
+                        status, payload = 0, None
+                    explicit_null = (
+                        status == 200
+                        and isinstance(payload, Mapping)
+                        and set(payload.keys()) == {"selection"}
+                        and payload.get("selection") is None
+                    )
+                    stale_capture = self.session.has_definite_stale_select(
+                        action_id=intent.action_id,
+                        expected_order_id=bound.expected_record_id,
+                    )
+                    if explicit_null and stale_capture:
+                        return _refused(intent, ErrorCode.STALE)
                 return _possible(intent, ErrorCode.TIMEOUT)
             return _ok(intent, effect=ResultEffect.CONFIRMED, evidence_ref=evidence)
         del recipe
-        return _ok(intent, effect=ResultEffect.NONE)
+        evidence_ref: str | None = None
+        snapshot = self.session.search_evidence_snapshot()
+        if snapshot is not None and snapshot.action_id == intent.action_id:
+            action_suffix = intent.action_id.replace("-", "")[:8]
+            for record in snapshot.records:
+                if (
+                    record.action_id == intent.action_id
+                    and record.kind == "ready"
+                    and record.result_ids
+                ):
+                    candidate = f"orders:search:{record.result_ids[0]}:{record.seq}:{action_suffix}"
+                    if re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", candidate):
+                        evidence_ref = candidate
+                        break
+        return _ok(intent, effect=ResultEffect.NONE, evidence_ref=evidence_ref)
 
     async def _execute(self, intent: Intent, bound: BoundIntent) -> Result:
         from playwright.async_api import Error as PlaywrightError

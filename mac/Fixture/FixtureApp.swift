@@ -14,6 +14,7 @@ struct FixtureConfig {
     let targetId: Int
     let records: [[String: Any]]
     let siblingRecords: [[String: Any]]
+    let noteField: Bool
 
     init?(path: String) {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
@@ -36,6 +37,7 @@ struct FixtureConfig {
         self.targetId = (object["target_id"] as? NSNumber)?.intValue ?? 0
         self.records = records
         self.siblingRecords = (object["sibling_records"] as? [[String: Any]]) ?? []
+        self.noteField = (object["note_field"] as? Bool) ?? false
     }
 }
 
@@ -202,6 +204,9 @@ final class FixtureController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         renderRows()
         persistState()
         mainWindow.makeKeyAndOrderFront(nil)
+        if config.noteField {
+            mainWindow.makeFirstResponder(noteField)
+        }
         if config.fault == "duplicate_windows" {
             siblingWindow?.orderFront(nil)
         }
@@ -413,8 +418,11 @@ final class FixtureController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     @objc private func noteChanged() {
         guard !modalOpen, focusedWindow == "main" else { return }
-        noteText = noteField.stringValue
-        logEvent("desktop_note", ["window_id": "main", "length": noteText.count, "confirmed": true])
+        let value = noteField.stringValue
+        if value != noteText {
+            noteText = value
+            logEvent("desktop_note", ["window_id": "main", "length": noteText.count, "confirmed": true])
+        }
         persistState()
     }
 
@@ -429,7 +437,13 @@ final class FixtureController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func controlTextDidEndEditing(_ obj: Notification) {
         guard let field = obj.object as? NSTextField else { return }
         if field === noteField {
-            noteText = noteField.stringValue
+            let value = noteField.stringValue
+            if value != noteText && !modalOpen && focusedWindow == "main" {
+                noteText = value
+                logEvent("desktop_note", ["window_id": "main", "length": noteText.count, "confirmed": true])
+            } else {
+                noteText = value
+            }
         } else if field === searchField {
             doSearch(searchField.stringValue)
         }

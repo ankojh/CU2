@@ -71,6 +71,7 @@ __all__ = [
     "resolve_operator_paths",
     "resolve_profile",
     "resolve_skill",
+    "resolve_skill_or_learned",
     "safe_identifier",
     "sanitize_json_value",
     "stable_account_home",
@@ -395,6 +396,10 @@ class OperatorPaths:
         return self.journal_dir / "journal.sqlite3"
 
     @property
+    def learning_root(self) -> Path:
+        return self.root / "learning"
+
+    @property
     def workspace_root(self) -> Path:
         return self.home / DEFAULT_WORKSPACE_NAME
 
@@ -411,6 +416,7 @@ class OperatorPaths:
             "scopes_file": str(self.scopes_file),
             "lock_path": str(self.lock_path),
             "workspace_root": str(self.workspace_root),
+            "learning_root": str(self.learning_root),
         }
 
 
@@ -866,6 +872,41 @@ def resolve_skill(name: str) -> tuple[OperatorProfile, str]:
     return PROFILE_BY_SKILL[name], name
 
 
+def resolve_skill_or_learned(name: str) -> tuple[OperatorProfile, str, bool]:
+    """Resolve a reviewed builtin or an app-qualified learned procedure name.
+
+    Learned names are validated for identifier shape and app prefix only here;
+    existence, active status and scope binding are enforced against the private
+    knowledge registry inside the operator session (fail closed when absent or
+    disabled). Paths, files and arbitrary names are never accepted.
+    """
+    if isinstance(name, str) and name in PROFILE_BY_SKILL:
+        return PROFILE_BY_SKILL[name], name, False
+    if (
+        not isinstance(name, str)
+        or not name
+        or len(name) > 128
+        or ".." in name
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or _SAFE_IDENT_RE.fullmatch(name) is None
+    ):
+        raise OperatorUsageError(
+            "unknown or disallowed reviewed skill",
+            remediation=f"use one of: {', '.join(SKILL_NAMES)} or an active learned skill name",
+        )
+    app, dot, rest = name.partition(".")
+    if not dot or app not in OPERATOR_PROFILES or not rest:
+        raise OperatorUsageError(
+            "unknown or disallowed reviewed skill",
+            remediation=f"use one of: {', '.join(SKILL_NAMES)} or an active learned skill name",
+        )
+    if any(ch.isspace() or ord(ch) < 32 for ch in name):
+        raise OperatorUsageError("unknown or disallowed reviewed skill")
+    return OPERATOR_PROFILES[app], name, True
+
+
 def _validate_slot_value(name: str, value: str, *, spec: SlotPrompt) -> str:
     if not isinstance(value, str):
         raise OperatorUsageError(f"slot {name} must be text")
@@ -1058,7 +1099,7 @@ def parse_worker_intent(
     if skill_raw is not None:
         if not isinstance(skill_raw, str) or not skill_raw:
             raise OperatorUsageError("trusted worker intent skill must be a reviewed skill name")
-        skill_profile, resolved_skill = resolve_skill(skill_raw)
+        skill_profile, resolved_skill, _learned = resolve_skill_or_learned(skill_raw)
         if skill_profile.id != profile.id:
             raise OperatorUsageError("trusted worker intent skill does not match the profile")
         explicit_skill = resolved_skill

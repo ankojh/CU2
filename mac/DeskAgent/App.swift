@@ -74,6 +74,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var stopMenuItem: NSMenuItem?
     private var startMenuItem: NSMenuItem?
     private var runMenuItem: NSMenuItem?
+    private var captureLearningMenuItem: NSMenuItem?
+    private var reviewLearningMenuItem: NSMenuItem?
+    private var liveEvalMenuItem: NSMenuItem?
+    private var liveEvalWindow: NSWindow?
+    private var liveEvalCapField: NSTextField?
+    private var liveEvalErrorLabel: NSTextField?
     private var reviewWindow: NSWindow?
     private var operationText = "Idle"
     private var statusText = "Ready"
@@ -174,6 +180,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         run.isEnabled = false
         runMenuItem = run
         menu.addItem(run)
+        let captureLearning = NSMenuItem(title: "Capture Learning Session…", action: #selector(captureLearningMenuClicked), keyEquivalent: "")
+        captureLearning.target = self
+        captureLearning.isEnabled = false
+        captureLearningMenuItem = captureLearning
+        menu.addItem(captureLearning)
+        let reviewLearning = NSMenuItem(title: "Review Learning Procedures…", action: #selector(reviewLearningMenuClicked), keyEquivalent: "")
+        reviewLearning.target = self
+        reviewLearning.isEnabled = false
+        reviewLearningMenuItem = reviewLearning
+        menu.addItem(reviewLearning)
+        let liveEval = NSMenuItem(title: "Run Live Qualification…", action: #selector(liveEvalMenuClicked), keyEquivalent: "")
+        liveEval.target = self
+        liveEval.isEnabled = false
+        liveEvalMenuItem = liveEval
+        menu.addItem(liveEval)
         let review = NSMenuItem(title: "Review Current Run", action: #selector(reviewMenuClicked), keyEquivalent: "")
         review.target = self
         menu.addItem(review)
@@ -202,6 +223,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopMenuItem?.isEnabled = true
         startMenuItem?.title = sessionStarted ? "Restart Secure Session…" : "Start Secure Session…"
         runMenuItem?.isEnabled = sessionStarted && !stopLatched && (bridge?.isHandshakeComplete ?? false)
+        captureLearningMenuItem?.isEnabled = sessionStarted && !stopLatched && (bridge?.isHandshakeComplete ?? false)
+        reviewLearningMenuItem?.isEnabled = sessionStarted && !stopLatched && (bridge?.isHandshakeComplete ?? false)
+        liveEvalMenuItem?.isEnabled = sessionStarted && !stopLatched && (bridge?.isHandshakeComplete ?? false)
         statusItem?.button?.title = stopLatched ? "DA!" : (sessionStarted ? "DA•" : "DA")
     }
 
@@ -474,6 +498,138 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sessionController.presentRunPrompt()
     }
 
+    @objc private func captureLearningMenuClicked() {
+        sessionController.presentCaptureLearningPrompt()
+    }
+
+    @objc private func reviewLearningMenuClicked() {
+        sessionController.presentLearningProceduresPrompt()
+    }
+
+    @objc private func liveEvalMenuClicked() {
+        presentLiveEvalPrompt()
+    }
+
+    private func presentLiveEvalPrompt() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.presentLiveEvalPrompt() }
+            return
+        }
+        guard let activeBridge = bridge, activeBridge.isHandshakeComplete,
+              !activeBridge.isStopped, !activeBridge.isFenced, !stopLatched, sessionStarted else {
+            statusText = "Start the secure session before live qualification"
+            updateMenuPresentation()
+            return
+        }
+        if liveEvalWindow != nil {
+            liveEvalWindow?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let panel = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 260),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "DeskAgent · Guarded Live Qualification"
+        panel.isReleasedWhenClosed = false
+        panel.center()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let note = NSTextField(labelWithString: "Runs the guarded macOS evaluation using only this signed host's approval sheet and Keychain credential bridge. No script, path, command or secret is accepted here. This can make paid provider calls and requires explicit local approvals.")
+        note.maximumNumberOfLines = 4
+        note.lineBreakMode = .byWordWrapping
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(note)
+        let capLabel = NSTextField(labelWithString: "Maximum spend cap (USD, 0–100)")
+        capLabel.font = NSFont.systemFont(ofSize: 11)
+        stack.addArrangedSubview(capLabel)
+        let cap = NSTextField(frame: NSRect(x: 0, y: 0, width: 160, height: 24))
+        cap.stringValue = "15"
+        stack.addArrangedSubview(cap)
+        let error = NSTextField(labelWithString: "")
+        error.textColor = .systemRed
+        error.maximumNumberOfLines = 2
+        stack.addArrangedSubview(error)
+        let buttons = NSStackView()
+        buttons.orientation = .horizontal
+        buttons.spacing = 12
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelLiveEvalPrompt))
+        cancel.keyEquivalent = ""
+        let send = NSButton(title: "Run Guarded Live Qualification", target: self, action: #selector(sendLiveEvalIntent))
+        send.keyEquivalent = ""
+        buttons.addArrangedSubview(cancel)
+        buttons.addArrangedSubview(send)
+        stack.addArrangedSubview(buttons)
+        let content = NSView(frame: panel.contentView?.bounds ?? .zero)
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+        ])
+        panel.contentView = content
+        panel.defaultButtonCell = nil
+        panel.initialFirstResponder = nil
+        liveEvalWindow = panel
+        liveEvalCapField = cap
+        liveEvalErrorLabel = error
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func cancelLiveEvalPrompt() {
+        liveEvalWindow?.orderOut(nil)
+        liveEvalWindow?.close()
+        liveEvalWindow = nil
+        liveEvalCapField = nil
+        liveEvalErrorLabel = nil
+    }
+
+    private func liveEvalError(_ message: String) {
+        liveEvalErrorLabel?.stringValue = message
+    }
+
+    @objc private func sendLiveEvalIntent() {
+        guard let activeBridge = bridge, activeBridge.isHandshakeComplete,
+              !activeBridge.isStopped, !activeBridge.isFenced, !stopLatched, sessionStarted else {
+            liveEvalError("Session is not ready or has been stopped; start a fresh session.")
+            return
+        }
+        let raw = (liveEvalCapField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let cap = Double(raw), cap.isFinite, cap > 0, cap <= 100 else {
+            liveEvalError("Spend cap must be a number greater than 0 and at most 100 USD.")
+            return
+        }
+        let intent: [String: Any] = [
+            "v": 1,
+            "purpose": "live_eval",
+            "action": "run",
+            "platform": "macos",
+            "spend_cap_usd": cap,
+        ]
+        guard JSONSerialization.isValidJSONObject(intent),
+              let encoded = try? JSONSerialization.data(withJSONObject: intent, options: [.sortedKeys]),
+              encoded.count <= SessionController.maxIntentBytes else {
+            liveEvalError("Live qualification intent exceeds the private control frame limit.")
+            return
+        }
+        do {
+            try activeBridge.sendTrustedIntent(intent)
+        } catch {
+            liveEvalError("Could not send live qualification intent to the verified worker.")
+            return
+        }
+        cancelLiveEvalPrompt()
+        operationText = "Live qualification request sent"
+        statusText = "Waiting for host approvals / live qualification result"
+        updateMenuPresentation()
+    }
+
     @objc private func storeCredentialMenuClicked() {
         sessionController.presentCredentialDialog()
     }
@@ -653,6 +809,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else if eventType == "approval_cancel" {
                     self.approvalController.invalidate(reason: "approval_cancel")
                     self.sessionController.handleEvent(message.body)
+                    self.updateMenuPresentation()
+                    return
+                } else if eventType == "live_eval_result" {
+                    let ok = (message.body["ok"] as? Bool) ?? false
+                    let status = SessionController.sanitize(
+                        message.body["status"] as? String ?? "BLOCKED",
+                        maxLength: 64
+                    )
+                    let reason = SessionController.sanitize(
+                        message.body["reason"] as? String ?? "",
+                        maxLength: 140
+                    )
+                    let suffix = reason == "—" ? "" : " (\(reason))"
+                    self.operationText = ok ? "Live qualification: \(status)" : "Live qualification blocked"
+                    self.statusText = ok
+                        ? "Live qualification \(status)\(suffix)"
+                        : "Live qualification blocked: \(reason)"
                     self.updateMenuPresentation()
                     return
                 } else {

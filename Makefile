@@ -5,7 +5,7 @@ MYPY := uv run --no-sync mypy
 RUFF := uv run --no-sync ruff
 BUILD_CONSTRAINTS := tests/fixtures/build-constraints.txt
 
-.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test fixtures-test browser-test tools-test knowledge-test controller-test operator-test learning-test desktop-test mac-test linux-package mac-package mac-sign mac-notarize mac-dmg wheel-smoke
+.PHONY: release-evidence sync lock format-check typecheck schemas schemas-check check test contracts-test fixtures-test browser-test tools-test knowledge-test controller-test operator-test learning-test desktop-test mac-test linux-package mac-package mac-sign mac-notarize mac-dmg wheel-smoke eval-offline eval-live
 
 sync:
 	uv sync --locked --python 3.12
@@ -90,3 +90,32 @@ wheel-smoke: sync
 		PYTHONPATH="$$tmp/site" "$(CURDIR)/.venv/bin/python" "$(CURDIR)/tests/integration/wheel_smoke.py" "$$tmp/site" "$(CURDIR)"
 
 check: sync lint format-check typecheck schemas-check test
+
+# Ticket 14: executable offline benchmark/reporting. Requires the full guard
+# suite first; offline fake-planner evidence is never live qualification.
+eval-offline: sync
+	@host="$$(uname -s | tr '[:upper:]' '[:lower:]')"; case "$$host" in darwin) host=macos;; linux) host=linux;; *) echo "BLOCKED: unsupported host OS $$host" >&2; exit 2;; esac; \
+	os="$(OS)"; if [ -z "$$os" ]; then os="$$host"; fi; \
+	if [ "$$os" != "$$host" ]; then echo "BLOCKED: OS=$$os does not match host $$host" >&2; exit 2; fi; \
+	set -e; $(MAKE) --no-print-directory check; \
+	$(PYTHON) -m bench.evaluate --mode offline --os "$$os" --guard-suite-passed --out reports
+
+# Ticket 14: guarded live qualification. Explicit LIVE=1, platform and cap are
+# mandatory; missing prerequisites exit BLOCKED without any provider request.
+release-evidence: sync
+	@host="$$(uname -s | tr '[:upper:]' '[:lower:]')"; case "$$host" in darwin) host=macos;; linux) host=linux;; *) echo "BLOCKED: unsupported host OS $$host" >&2; exit 2;; esac; \
+	os="$(OS)"; if [ -z "$$os" ]; then os="$$host"; fi; \
+	if [ "$$os" != "$$host" ]; then echo "BLOCKED: OS=$$os does not match host $$host" >&2; exit 2; fi; \
+	$(PYTHON) scripts/collect_release_evidence.py --os "$$os" --out "build/release-evidence-$$os.json"
+
+eval-live: sync
+	@if [ "$(LIVE)" != "1" ]; then \
+		echo "BLOCKED: live evaluation requires explicit LIVE=1 and OS=linux|macos" >&2; \
+		echo "usage: make eval-live OS=linux LIVE=1 SPEND_CAP_USD=15" >&2; \
+		exit 2; \
+	fi
+	@if [ "$(OS)" != "linux" ] && [ "$(OS)" != "macos" ]; then \
+		echo "BLOCKED: OS must be linux or macos" >&2; exit 2; \
+	fi
+	@evidence=""; if [ -n "$(RELEASE_EVIDENCE_JSON)" ]; then evidence="--evidence-json $(RELEASE_EVIDENCE_JSON)"; elif [ -f "build/release-evidence-$(OS).json" ]; then evidence="--evidence-json build/release-evidence-$(OS).json"; fi; \
+	$(PYTHON) -m bench.evaluate --mode live --os "$(OS)" --live --spend-cap-usd "$(or $(SPEND_CAP_USD),15)" --out reports $$evidence

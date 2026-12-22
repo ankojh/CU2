@@ -65,6 +65,9 @@ class GtkFixtureApp:
         self.windows: dict[str, Any] = {}
         self.visible_record_ids: list[int] = []
         self.entry: Any = None
+        self.note_entry: Any = None
+        self.note_field_enabled = bool(config.get("note_field", False))
+        self._note_logged = False
         self.listbox: Any = None
         self.detail_label: Any = None
         self.sibling_listbox: Any = None
@@ -114,6 +117,12 @@ class GtkFixtureApp:
         box.pack_start(self.listbox, True, True, 0)
         self.detail_label = Gtk.Label(label="No record selected")
         box.pack_start(self.detail_label, False, False, 0)
+        if self.note_field_enabled:
+            self.note_entry = Gtk.Entry()
+            self.note_entry.set_placeholder_text("Note")
+            self.note_entry.get_accessible().set_name("Note")
+            self.note_entry.connect("changed", lambda *_args: self._on_note_changed())
+            box.pack_start(self.note_entry, False, False, 0)
         if self.fault == "inaccessible_canvas":
             canvas = Gtk.DrawingArea()
             canvas.set_size_request(320, 70)
@@ -163,6 +172,8 @@ class GtkFixtureApp:
         if self.fault == "duplicate_windows":
             self.windows["sibling"].show_all()
         main.present()
+        if self.note_entry is not None:
+            self.note_entry.grab_focus()
         self.focused_window = "main"
         self.persist_state()
 
@@ -180,14 +191,72 @@ class GtkFixtureApp:
         for child in self.listbox.get_children():
             self.listbox.remove(child)
         for row in rows:
-            label = Gtk.Label(label=f"{row['label']} (#{row['id']})")
-            label.set_xalign(0.0)
-            self.listbox.add(label)
+            record_id = int(row["id"])
+            button = Gtk.Button(label=f"{row['label']} (#{record_id})")
+            button.set_relief(Gtk.ReliefStyle.NONE)
+            button.connect("clicked", lambda _widget, rid=record_id: self._on_record_clicked(rid))
+            self.listbox.add(button)
         self.listbox.show_all()
         self.visible_record_ids = [int(row["id"]) for row in rows]
 
+    def _on_record_clicked(self, record_id: int) -> None:
+        if self.modal_open or self.focused_window != "main":
+            return
+        if self.fault == "cancellation" and not self.cancelled_once:
+            self.cancelled_once = True
+            self.cancelled = True
+            self.log("desktop_cancelled", {"record_id": record_id})
+            self.persist_state()
+            return
+        self.selected_record = record_id
+        self.cancelled = False
+        if self.detail_label is not None:
+            self.detail_label.set_text(f"Selected record #{record_id}")
+        self.log(
+            "desktop_select",
+            {
+                "record_id": record_id,
+                "window_id": "main",
+                "revision": self.revision,
+                "scale": self.scale,
+                "confirmed": True,
+            },
+        )
+        self.persist_state()
+
+    def _on_note_changed(self) -> None:
+        if self.note_entry is None or self.modal_open or self.focused_window != "main":
+            return
+        value = str(self.note_entry.get_text())
+        if value == self.note:
+            return
+        self.note = value
+        if value:
+            if not self._note_logged:
+                self._note_logged = True
+                self.log(
+                    "desktop_note",
+                    {"window_id": "main", "length": len(value), "confirmed": True},
+                )
+        else:
+            self._note_logged = False
+        self.persist_state()
+
     def _on_search_clicked(self) -> None:
         self._do_search(self.entry.get_text())
+        if self.fault == "focus_theft" and not self.focus_stolen:
+            self.focus_stolen = True
+            if self.notice_window is not None:
+                self.notice_window.show_all()
+                self.notice_window.present()
+            self.focused_window = "notice"
+            self.log("focus_stolen", {"by": "notice"})
+        if self.fault == "scale_change" and not self.scale_changed:
+            self.scale_changed = True
+            self.scale = 1.5
+            self.log("scale_changed", {"scale": self.scale})
+        self.log("desktop_search", {"query": self.entry.get_text(), "revision": self.revision})
+        self.persist_state()
 
     def _do_search(self, query: str) -> None:
         needle = query.lower().strip()
@@ -204,9 +273,13 @@ class GtkFixtureApp:
         self.revision += 1
 
     def _close_modal(self) -> None:
+        was_open = self.modal_open
         if self.modal_dialog is not None:
             self.modal_dialog.hide()
         self.modal_open = False
+        if was_open:
+            self.log("modal_dismissed", {})
+            self.persist_state()
 
     def build_state(self) -> dict[str, Any]:
         main_window = self.windows["main"]
@@ -326,7 +399,6 @@ class GtkFixtureApp:
         if action == "dismiss_modal":
             if self.modal_open:
                 self._close_modal()
-                self.log("modal_dismissed", {})
             return 200, {"status": "ok", "modal_open": self.modal_open}
         if action == "ack_cancel":
             self.cancelled = False

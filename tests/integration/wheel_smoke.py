@@ -14,6 +14,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import deskagent
 import deskagent.cli as cli_module
@@ -63,6 +64,10 @@ from deskagent.safety import (
 
 def _under(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
+
+
+def castAny(value: Any) -> Any:
+    return value
 
 
 def main(argv: list[str]) -> int:
@@ -377,6 +382,39 @@ def main(argv: list[str]) -> int:
     if "playwright" in sys.modules:
         raise AssertionError("importing operator CLI eagerly imported Playwright")
 
+    # Ticket 14 learning wiring and disposable replay backend are included in
+    # the installed wheel and stay lazy at import/parse time.
+    import deskagent.operator.learning as operator_learning
+    import deskagent.operator.learning_replay as operator_learning_replay
+    from deskagent.learning import commands as learning_commands
+
+    if not callable(learning_commands.register_commands):
+        raise AssertionError("learning command registration is missing from the wheel")
+    if not callable(
+        operator_learning_parse := getattr(operator_learning, "parse_learning_intent", None)
+    ):
+        raise AssertionError("learning worker intent parser is missing from the wheel")
+    if not callable(getattr(operator_learning_replay, "DisposableReplayBackend", None)):
+        raise AssertionError("disposable replay backend is missing from the wheel")
+    parser: Any = cli_module._build_parser()
+    top_sub = next(action for action in parser._actions if getattr(action, "dest", "") == "command")
+    top_choices = castAny(top_sub.choices)
+    if top_choices is None or "learn" not in top_choices:
+        raise AssertionError("learn command is not registered in the installed wheel CLI")
+    learn_parser: Any = top_choices["learn"]
+    learn_sub = next(
+        action for action in learn_parser._actions if getattr(action, "dest", "") == "learn_command"
+    )
+    subcommands = castAny(learn_sub.choices)
+    if subcommands is None:
+        raise AssertionError("learn subcommands are missing from the installed wheel CLI")
+    for required in ("capture", "candidates", "test", "approve", "disable", "rollback"):
+        if required not in subcommands:
+            raise AssertionError(f"learn subcommand missing from wheel: {required}")
+    if "playwright" in sys.modules:
+        raise AssertionError("building the learning CLI parser eagerly imported Playwright")
+    del operator_learning, operator_learning_replay, operator_learning_parse
+
     print(
         json.dumps(
             {
@@ -395,6 +433,7 @@ def main(argv: list[str]) -> int:
                 "knowledge_builtins": builtin_summary,
                 "operator_cli": str(cli_file),
                 "operator_examples": workspace,
+                "learning_commands": sorted(subcommands),
                 "credentials_used": False,
             },
             sort_keys=True,

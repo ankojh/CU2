@@ -494,6 +494,7 @@ class DesktopTarget:
     result_assertion: str | None
     tags: frozenset[str]
     display_label: str
+    name_regex: str | None = None
 
     def matches(self, handle: ElementHandle) -> bool:
         wanted_role = self.role.strip().lower()
@@ -507,6 +508,10 @@ class DesktopTarget:
         }:
             # CUA control types are role aliases; require the pinned role to match.
             return False
+        if self.name_regex:
+            return (
+                re.fullmatch(self.name_regex, handle.label.strip(), flags=re.IGNORECASE) is not None
+            )
         if self.name:
             return handle.label.strip().lower() == self.name.strip().lower()
         # Unlabelled controls must remain uniquely identified by role and actions.
@@ -566,6 +571,9 @@ class DesktopProfile:
 
     def trusted_target(self, handle: ElementHandle) -> DesktopTarget | None:
         matches = [target for target in self.targets if target.matches(handle)]
+        specific = [target for target in matches if target.name or target.name_regex is not None]
+        if specific:
+            matches = specific
         if len(matches) == 1:
             return matches[0]
         return None
@@ -919,6 +927,20 @@ def load_desktop_profile(path: Path | str | None = None) -> DesktopProfile:
         seen_target_ids.add(target_id)
         role = _require_str(item.get("role"), label="target.role")
         name = str(item.get("name", ""))
+        name_regex_raw = item.get("name_regex")
+        name_regex: str | None = None
+        if name_regex_raw is not None:
+            if (
+                not isinstance(name_regex_raw, str)
+                or not name_regex_raw
+                or len(name_regex_raw) > 256
+            ):
+                raise DesktopConfigurationError("target.name_regex must be bounded text or null")
+            try:
+                re.compile(name_regex_raw)
+            except re.error as exc:
+                raise DesktopConfigurationError("target.name_regex is invalid") from exc
+            name_regex = name_regex_raw
         control_type = str(item.get("control_type", "")).strip().lower()
         actions = _parse_str_list(item.get("actions"), label="target.actions")
         operation_id = item.get("operation")
@@ -968,6 +990,7 @@ def load_desktop_profile(path: Path | str | None = None) -> DesktopProfile:
                 result_assertion=result_assertion,
                 tags=frozenset(tag.strip().lower() for tag in tags_raw),
                 display_label=str(item.get("display_label", "")).strip(),
+                name_regex=name_regex,
             )
         )
     regions_raw = data.get("pixel_regions", [])
@@ -2020,9 +2043,12 @@ def _possible_result(intent: Intent, code: ErrorCode) -> Result:
 
 
 def _check_id(check: Check) -> str:
+    candidate = f"{check.reader}.{check.field}"
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", candidate):
+        return candidate
     payload = check.model_dump(mode="json")
     digest = canonical_digest(payload)[:16]
-    return f"desk-check-{digest}"
+    return "check." + digest
 
 
 def _evidence_ref(snapshot_id: str, field: str) -> str:
@@ -2259,6 +2285,7 @@ class CuaDriver:
         self._approved_point_anchors: set[str] = set()
         self._bound: dict[str, BoundIntent] = {}
         self._tool_issued: set[str] = set()
+        self._server_snapshot_refresh_required = False
         self._caps_cache: PlatformCapabilities | None = None
         self._caps_cache_ns: int = 0
         self._closed = False
@@ -2589,6 +2616,7 @@ class CuaDriver:
         layout: DisplayLayout,
         *,
         include_screenshot: bool,
+        mutate_handles: bool = True,
     ) -> ParsedWindowState:
         structured = result.structured
         snapshot_id = structured.get("snapshot_id")
@@ -2737,23 +2765,47 @@ class CuaDriver:
         truncated = structured.get("truncated") is True
         capture_raw = structured.get("capture_id")
         capture_id = capture_raw if isinstance(capture_raw, str) and capture_raw else None
-        snapshot = self._handles.issue_snapshot(
-            pid=window.pid,
-            window_id=window.window_id,
-            snapshot_id=snapshot_id,
-            elements=elements,
-            total_elements=total_elements,
-            truncated=truncated,
-            capture_id=capture_id,
-            title=state_title,
-            window_width=screenshot_width,
-            window_height=screenshot_height,
-            driver_width=driver_width,
-            driver_height=driver_height,
-            scale=layout.scale,
-            coordinate_frame=coordinate_frame,
-            screenshot_frame_valid=True,
-        )
+        if mutate_handles:
+            snapshot = self._handles.issue_snapshot(
+                pid=window.pid,
+                window_id=window.window_id,
+                snapshot_id=snapshot_id,
+                elements=elements,
+                total_elements=total_elements,
+                truncated=truncated,
+                capture_id=capture_id,
+                title=state_title,
+                window_width=screenshot_width,
+                window_height=screenshot_height,
+                driver_width=driver_width,
+                driver_height=driver_height,
+                scale=layout.scale,
+                coordinate_frame=coordinate_frame,
+                screenshot_frame_valid=True,
+            )
+        else:
+            # Trusted reads between observation and action must not invalidate
+            # the currently issued snapshot/handles in the handle store.
+            snapshot = Snapshot(
+                session_id=self._session_id,
+                pid=window.pid,
+                window_id=window.window_id,
+                snapshot_id=snapshot_id,
+                revision=0,
+                capture_id=capture_id,
+                title=state_title,
+                window_width=screenshot_width,
+                window_height=screenshot_height,
+                driver_width=driver_width,
+                driver_height=driver_height,
+                scale=layout.scale,
+                coordinate_frame=coordinate_frame,
+                screenshot_frame_valid=True,
+                handles=(),
+                total_elements=total_elements,
+                filtered_elements=len(elements),
+                truncated=truncated,
+            )
         transform: FrameTransform | None = None
         metrics: WindowMetrics | None = None
         if include_screenshot and raw_image is not None:
@@ -2904,6 +2956,7 @@ class CuaDriver:
             include_screenshot=True,
         )
         parsed = self._parse_state(result, front, layout, include_screenshot=True)
+        self._server_snapshot_refresh_required = False
         assert parsed.transform is not None and parsed.metrics is not None
         if parsed.snapshot.revision == 0 and self._last_window is not None:
             # Re-observe after invalidation resets revision only per store; keep monotonic
@@ -3414,6 +3467,42 @@ class CuaDriver:
             )
         return rebound
 
+    def _refresh_control_token(
+        self,
+        bound: BoundIntent,
+        handle: ElementHandle,
+        deadline_ns: int,
+    ) -> ElementHandle:
+        """Bind the freshest CUA element token for the same stable control.
+
+        A trusted read between planning and input refreshes the server-side
+        snapshot.  This re-reads the exact window and only accepts one unique
+        visible/enabled control with the same role, label and bounds.
+        """
+        self._current_observation = None
+        self._read_window_state(
+            bound.window,
+            bound.layout,
+            deadline_ns,
+            include_screenshot=True,
+        )
+        self._server_snapshot_refresh_required = False
+        rebound = self._handles.unique_stable_match(
+            pid=bound.window.pid,
+            window_id=bound.window.window_id,
+            role=handle.role,
+            label=handle.label,
+            screenshot_bounds=handle.screenshot_bounds,
+        )
+        if (
+            rebound is None
+            or not rebound.visible
+            or not rebound.enabled
+            or not rebound.element_token
+        ):
+            raise DesktopStaleError("control could not be uniquely rebound before desktop input")
+        return rebound
+
     def _child_timeout_s(self, deadline_ns: int) -> float:
         remaining_ms = self._remaining_ms(deadline_ns)
         if remaining_ms <= 0:
@@ -3787,9 +3876,21 @@ class CuaDriver:
             client = self._ready_client_for_input(intent)
             fresh_window = self._before_input_recheck(intent, bound)
             handle = self._fresh_fill_focus_handle(intent, bound, handle, fresh_window)
+            if self._server_snapshot_refresh_required:
+                handle = self._refresh_control_token(bound, handle, intent.deadline_ns)
+            if not handle.editable or (handle.focus_reported and not handle.focused):
+                raise DesktopBlockedError(
+                    "fresh CUA state did not preserve editable focus for text input"
+                )
             fresh_window = self._before_input_recheck(intent, bound)
             client = self._ready_client_for_input(intent)
         else:
+            if intent.op == StepOp.CLICK and self._server_snapshot_refresh_required:
+                # A trusted read between planning and input refreshed the CUA
+                # server snapshot.  Re-read the exact same stable control
+                # identity and bind only its freshest element token before
+                # delivering the click; never replay a stale token.
+                handle = self._refresh_control_token(bound, handle, intent.deadline_ns)
             client = self._ready_client_for_input(intent)
             fresh_window = self._before_input_recheck(intent, bound)
             self.controller.require_active(intent.epoch)
@@ -3903,7 +4004,12 @@ class CuaDriver:
                 fields = self._extract_fields(
                     parsed.structured, bound.window, parsed.snapshot.snapshot_id
                 )[0]
-                entry_text = fields.get("entry_text")
+                field_name = (
+                    "note"
+                    if bound.target_spec is not None and bound.target_spec.field_kind == "note"
+                    else "entry_text"
+                )
+                entry_text = fields.get(field_name)
                 if (
                     expected is None
                     or entry_text != expected
@@ -4066,6 +4172,7 @@ class CuaDriver:
             else []
         )
         entry_values: list[str] = []
+        note_values: list[str] = []
         for element in elements:
             role = normalize_role(element.get("role"))
             actions_raw = element.get("actions")
@@ -4074,17 +4181,23 @@ class CuaDriver:
                 if isinstance(actions_raw, list)
                 else set()
             )
+            label_raw = element.get("label")
+            label_text = label_raw.strip().lower() if isinstance(label_raw, str) else ""
+            is_note = label_text in ("note", "note:")
             if role in ("text", "entry", "textbox", "text_box", "text_field") and (
                 "activate" in actions or "press" in actions or "click" in actions
             ):
                 value = element.get("value")
-                label = element.get("label")
                 if isinstance(value, str):
-                    entry_values.append(value)
-                elif isinstance(label, str):
-                    entry_values.append(label)
+                    destination_value = value
+                elif isinstance(label_raw, str):
+                    destination_value = label_raw
                 else:
-                    entry_values.append("")
+                    destination_value = ""
+                if is_note:
+                    note_values.append(destination_value)
+                else:
+                    entry_values.append(destination_value)
         unknown: set[str] = set()
         entry_text: JsonScalar
         if len(set(entry_values)) == 1:
@@ -4094,6 +4207,11 @@ class CuaDriver:
             unknown.add("entry_text")
         else:
             entry_text = ""
+        note_value: JsonScalar = None
+        if len(note_values) == 1 or (len(note_values) > 1 and len(set(note_values)) == 1):
+            note_value = note_values[0]
+        else:
+            unknown.add("note")
         texts: list[str] = []
         for collection in (observations, elements):
             for item in collection:
@@ -4116,13 +4234,12 @@ class CuaDriver:
             "title": mask_text(window.title),
             "exists": True,
             "selected_record": (next(iter(selected)) if len(selected) == 1 else None),
-            "note": None,
+            "note": note_value,
             "modal_open": False,
             "focused_window": None,
         }
         if len(selected) > 1:
             unknown.add("selected_record")
-        unknown.add("note")
         try:
             if self.probe.locked():
                 unknown.add("modal_open")
@@ -4172,8 +4289,10 @@ class CuaDriver:
             deadline,
             include_screenshot=False,
         )
-        parsed = self._parse_state(result, window, layout, include_screenshot=False)
-        self._current_observation = None
+        parsed = self._parse_state(
+            result, window, layout, include_screenshot=False, mutate_handles=False
+        )
+        self._server_snapshot_refresh_required = True
         fields, unknown = self._extract_fields(
             parsed.structured, window, parsed.snapshot.snapshot_id
         )

@@ -78,6 +78,33 @@ uv build --wheel --clear --out-dir "$wheel_tmp/dist" --build-constraints tests/f
 uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file "$wheel_tmp/requirements.txt" >/dev/null
 uv pip install --python "$resources/python/bin/python3.12" --target "$resources/site-packages" --require-hashes --no-deps -r "$wheel_tmp/requirements.txt" >/dev/null
 uv pip install --python "$resources/python/bin/python3.12" --target "$resources/site-packages" --no-deps --offline "$wheel_tmp"/dist/deskagent-*.whl >/dev/null
+# Bundle the guarded evaluation harness and native disposable fixture for the
+# signed host worker's explicit live-qualification action (never a public CLI).
+cp -R bench "$resources/site-packages/bench"
+find "$resources/site-packages/bench" -type d -name '__pycache__' -prune -exec rm -rf {} +
+# Stage every manifest-pinned input (profiles, prompts, skills, lockfile,
+# manifests) and the clean git build identity for installed live evaluation.
+PYTHONPATH="$repo_root/src:$repo_root:$resources/site-packages" "$resources/python/bin/python3.12" \
+  scripts/stage_macos_bundle.py --destination "$resources/site-packages" \
+  || fail "failed to stage frozen build inputs and build identity"
+fixture_products="$build_root/fixture-products"
+rm -rf "$fixture_products"
+mkdir -p "$fixture_products"
+xcodebuild \
+  -project mac/DeskAgent.xcodeproj \
+  -scheme Fixture \
+  -configuration Release \
+  -derivedDataPath "$derived" \
+  -destination 'platform=macOS,arch=arm64' \
+  CONFIGURATION_BUILD_DIR="$fixture_products" \
+  CODE_SIGNING_ALLOWED=NO \
+  build
+fixture_src="$fixture_products/DeskAgentFixture.app"
+[ -d "$fixture_src" ] || fail "xcodebuild did not produce DeskAgentFixture.app"
+mkdir -p "$resources/site-packages/mac/Fixture"
+ditto "$fixture_src" "$resources/site-packages/mac/Fixture/DeskAgentFixture.app"
+cp mac/Fixture/run_fixture.sh "$resources/site-packages/mac/Fixture/run_fixture.sh"
+chmod 0755 "$resources/site-packages/mac/Fixture/run_fixture.sh"
 cp pyproject.toml "$wheel_tmp/" >/dev/null 2>&1 || true
 # Verify the installed locked Playwright package matches 1.66.1 / Chromium 1260.
 "$resources/python/bin/python3.12" - "$resources/site-packages/playwright/driver/package/browsers.json" <<'PY'

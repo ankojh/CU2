@@ -409,3 +409,24 @@ Accessibility/Screen Recording permissions is BLOCKED/NOT RUN on this Linux
 host; those checks are explicitly gated and never counted as passes. Static
 Swift/Xcode-project/internal-frame contracts and the Python/worker side are
 verified on Linux where executable.
+
+## Ticket 14 native learning controls and worker flow
+
+`App.swift` adds native menu items **Capture Learning Session…** and **Review
+Learning Procedures…** (enabled only for a live handshaken, non-stopped
+session). `SessionController.swift` presents native AppKit dialogs with hidden
+secure goal/body/query fields, validates allowlisted profile/account/loopback
+origin/workspace paths, and sends a bounded trusted JSON intent only over
+`Bridge.sendTrustedIntent` on the private fd2 `I` frame:
+`{v:1, purpose:"learn", command:"capture"|"candidates"|"test"|"approve"|
+"disable"|"rollback"|"reconcile"|"withdraw", ...}`. The worker detects learning
+intents before `parse_worker_intent`, validates them strictly with
+`parse_learning_intent`, publishes a `WorkerMacLearningOperator` through the
+same stop-fencing coordinator, routes capture/approval/rollback exclusively
+through the signed host's native `ApprovalController` sheet (nonce/prompt/
+display digest/epoch/expiry/approved exact bool validation, no TTY fallback),
+and emits `learn_output` / `learn_result` events that the host records for the
+Review window. The macOS CLI itself still permits only `status` and `stop`.
+Worker/fake-host parity and Python-side contracts execute on Linux; native
+Swift compilation, physical AppKit approval sheet, Xcode/notarization and live
+Mac capture/replay remain **BLOCKED/NOT RUN** on this host.

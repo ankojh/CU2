@@ -279,6 +279,42 @@
         "dialog",
         "read_only"
       ]
+    },
+    {
+      "id": "desktop_select_row",
+      "role": "button",
+      "name": "",
+      "name_regex": "^.+ \\(#[0-9]{1,12}\\)$",
+      "control_type": "button",
+      "actions": [
+        "click"
+      ],
+      "operation": "desktop.select",
+      "click_effect": "commit",
+      "field_kind": "record",
+      "tags": [
+        "record",
+        "row",
+        "commit"
+      ],
+      "display_label": "Record row"
+    },
+    {
+      "id": "desktop_note_input",
+      "role": "text",
+      "name": "Note",
+      "control_type": "text",
+      "actions": [
+        "fill"
+      ],
+      "operation": "desktop.note",
+      "fill_effect": "commit",
+      "field_kind": "note",
+      "result_assertion": "note",
+      "tags": [
+        "note",
+        "commit"
+      ]
     }
   ],
   "pixel_regions": [],

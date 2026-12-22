@@ -76,7 +76,7 @@ from .config import (
     escape_terminal_text,
     resolve_operator_paths,
     resolve_profile,
-    resolve_skill,
+    resolve_skill_or_learned,
     sanitize_json_value,
 )
 from .status import (
@@ -781,15 +781,23 @@ class OperatorSession:
         approval_timeout_ns: int = 30_000_000_000,
         hard_wall_ns: int = 600_000_000_000,
         status_callback: Callable[[dict[str, Any]], None] | None = None,
+        capture: Any | None = None,
+        capture_tags: tuple[str, ...] = (),
     ) -> None:
         self.paths = paths if paths is not None else resolve_operator_paths()
+        self.capture = capture
+        self.capture_tags = tuple(str(tag) for tag in capture_tags)
+        self.learned_skill = False
         if skill_name is not None:
+            profile, resolved_skill, learned = resolve_skill_or_learned(skill_name)
             if profile_name is not None:
-                expected, _ = resolve_skill(skill_name)
-                if profile_name != expected.id:
+                expected_profile = resolve_profile(profile_name)
+                if profile_name != expected_profile.id:
                     raise OperatorUsageError("profile and skill do not match")
-            profile, resolved_skill = resolve_skill(skill_name)
+                if expected_profile.id != profile.id:
+                    raise OperatorUsageError("profile and skill do not match")
             self.explicit_skill: str | None = resolved_skill
+            self.learned_skill = learned
         else:
             profile = resolve_profile(profile_name or "")
             self.explicit_skill = None
@@ -1069,6 +1077,8 @@ class OperatorSession:
         controller: StopController | None = None
         surface: OperatorApprovalSurface | None = None
         scope: Scope | None = None
+        learning_store: Any | None = None
+        effective_skill: str | None = self.explicit_skill
         run_id = new_uuid4()
         profile_id = self.profile.id
         try:
@@ -1160,6 +1170,17 @@ class OperatorSession:
                 self._current_status["run_id"] = run_id
             self._emit_state("observing", status="RUNNING")
 
+            knowledge = KnowledgeRegistry(knowledge_root=self.paths.knowledge_root)
+            from .learning import startup_enforced_store
+
+            learning_store, restart_actions = startup_enforced_store(self.paths, knowledge, scope)
+            for action in restart_actions:
+                self._write_line(
+                    "[deskagent] learning startup enforcement: "
+                    f"{escape_terminal_text(action.name, max_length=64)} "
+                    f"{escape_terminal_text(action.reason, max_length=64)}"
+                )
+
             # Credential presence is checked before launching a hard driver for
             # the natural-language path.  No key => local skills/diagnostics only.
             key: str | None = None
@@ -1173,14 +1194,33 @@ class OperatorSession:
                     return self._credential_blocked(profile_id, scope.id, run_id)
 
             driver, _registry = self._build_driver(controller, authority, journal, run_id)
-            knowledge = KnowledgeRegistry(knowledge_root=self.paths.knowledge_root)
-            self._ensure_builtin(knowledge, scope, driver.registry)
-            runtime = self._skill_runtime(scope, task.allow)
+            if self.learned_skill and self.explicit_skill is not None:
+                app = self.explicit_skill.split(".", 1)[0]
+                try:
+                    active_learned = knowledge.active(scope, app, self.explicit_skill)
+                except KnowledgeError as exc:
+                    raise OperatorBlockedError(
+                        "learned skill is disabled or quarantined for this scope",
+                        remediation="run deskagent learn candidates/rollback and review before use",
+                    ) from exc
+                if active_learned is None:
+                    raise OperatorBlockedError(
+                        "learned skill is not active for this scope",
+                        remediation="review and approve a READY candidate with deskagent learn approve",
+                    )
+                effective_skill = active_learned.name
+            else:
+                self._ensure_builtin(knowledge, scope, driver.registry)
+                effective_skill = (
+                    self.profile.skill_name if self.explicit_skill is not None else None
+                )
+            skill_runtime_name = effective_skill or self.profile.skill_name
+            runtime = self._skill_runtime(scope, task.allow, skill_name=skill_runtime_name)
             explicit = (
                 ExplicitSkillCommand(
-                    task_id=task.id, scope_id=scope.id, skill_name=self.explicit_skill
+                    task_id=task.id, scope_id=scope.id, skill_name=skill_runtime_name
                 )
-                if self.explicit_skill is not None
+                if effective_skill is not None
                 else None
             )
 
@@ -1240,7 +1280,7 @@ class OperatorSession:
             ports = RuntimePorts(
                 scope=scope,
                 driver=driver,
-                registry=_SkillContractRegistry(self.profile.skill_name),
+                registry=_SkillContractRegistry(skill_runtime_name),
                 journal=journal,
                 planner=planner,
                 planner_factory=self.planner_factory,
@@ -1256,11 +1296,20 @@ class OperatorSession:
                 capabilities_check=capabilities_check,
                 lease=lease,
                 run_id=run_id,
+                capture=self.capture,
+                capture_tags=self.capture_tags,
                 checkpoint=self._checkpoint,
                 approval_timeout_ns=self.approval_timeout_ns,
                 hard_wall_ns=self.hard_wall_ns,
             )
             run_report = await runtime_run(task, ports, controller)
+            self._handle_learned_failure(
+                run_report,
+                store=learning_store,
+                knowledge=knowledge,
+                scope=scope,
+                skill_name=effective_skill,
+            )
             report_dict = run_report.to_dict()
             report_dict["profile"] = profile_id
             report_dict["scope_id"] = scope.id
@@ -1386,6 +1435,9 @@ class OperatorSession:
                         maybe = closer()
                         if asyncio.iscoroutine(maybe):
                             await maybe
+            if learning_store is not None:
+                with contextlib.suppress(Exception):
+                    learning_store.close()
             if knowledge is not None:
                 with contextlib.suppress(Exception):
                     knowledge.close()
@@ -1399,6 +1451,64 @@ class OperatorSession:
                     lease.release()
             self.controller = None
             self.authority = None
+
+    def _handle_learned_failure(
+        self,
+        report: Any,
+        *,
+        store: Any | None,
+        knowledge: KnowledgeRegistry,
+        scope: Scope,
+        skill_name: str | None,
+    ) -> None:
+        if not self.learned_skill or skill_name is None or store is None:
+            return
+        status = str(
+            getattr(getattr(report, "status", None), "value", getattr(report, "status", ""))
+        )
+        if status == "VERIFIED" or status == "CANCELLED":
+            return
+        reason = str(getattr(report, "reason", "") or "")
+        try:
+            from types import SimpleNamespace
+
+            from ..learning.rollback import (
+                notify_failed_verification,
+                revoke_active_digest,
+            )
+
+            result = SimpleNamespace(
+                status=status,
+                diagnostic=SimpleNamespace(reason=reason or "verification_failed"),
+                skill_name=skill_name,
+            )
+            notice = notify_failed_verification(
+                result,
+                store=store,
+                registry=knowledge,
+                scope=scope,
+                name=skill_name,
+            )
+            if (
+                notice is None
+                and status in ("FAILED", "NEEDS_REVIEW")
+                and int(getattr(report, "dispatches", 0) or 0) > 0
+            ):
+                notice = revoke_active_digest(
+                    store,
+                    knowledge,
+                    scope,
+                    skill_name,
+                    reason="verification_failed",
+                    runtime_guard=knowledge.new_runtime_guard(scope),
+                )
+            if notice is not None:
+                self._write_line(
+                    "[deskagent] learned skill revoked pending operator reconciliation: "
+                    f"{escape_terminal_text(skill_name, max_length=64)}"
+                )
+        except Exception:
+            pass
 
     def _resolve_scope(self) -> Scope:
         from .config import ScopeStore
@@ -1483,8 +1593,10 @@ class OperatorSession:
                 remediation="verify profiles and skills resources are intact and state storage is writable",
             ) from exc
 
-    def _skill_runtime(self, scope: Scope, allow: Sequence[str]) -> SkillRuntimeContext:
-        skill = self.profile.skill_name
+    def _skill_runtime(
+        self, scope: Scope, allow: Sequence[str], *, skill_name: str | None = None
+    ) -> SkillRuntimeContext:
+        skill = skill_name or self.profile.skill_name
         if self.profile.id == "orders":
             return SkillRuntimeContext(
                 scope=scope,
@@ -1494,7 +1606,7 @@ class OperatorSession:
                 grant=Grant(
                     profile="orders.search",
                     account_scope=scope.account,
-                    allowed_operations=frozenset(allow),
+                    allowed_operations=frozenset(set(allow) | {skill}),
                     allowed_skills=frozenset({skill}),
                 ),
                 now_utc=lambda: datetime.datetime.now(datetime.UTC),
@@ -1507,7 +1619,7 @@ class OperatorSession:
             grant=Grant(
                 profile="workspace.draft",
                 account_scope=scope.account,
-                allowed_operations=frozenset(allow),
+                allowed_operations=frozenset(set(allow) | {skill}),
                 allowed_skills=frozenset({skill}),
             ),
             now_utc=lambda: datetime.datetime.now(datetime.UTC),

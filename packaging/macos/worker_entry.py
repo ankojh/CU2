@@ -337,6 +337,162 @@ def _safe_run_event(outcome: Any) -> dict[str, Any]:
     }
 
 
+def _is_learning_intent(payload: bytes) -> bool:
+    try:
+        from deskagent.contracts.types import strict_json_loads
+
+        raw = strict_json_loads(payload)
+    except Exception:
+        return False
+    return (
+        isinstance(raw, dict)
+        and isinstance(raw.get("purpose"), str)
+        and raw.get("purpose") in ("learn", "learn_capture")
+    )
+
+
+def _is_live_eval_intent(payload: bytes) -> bool:
+    try:
+        from deskagent.contracts.types import strict_json_loads
+
+        raw = strict_json_loads(payload)
+    except Exception:
+        return False
+    return (
+        isinstance(raw, dict)
+        and raw.get("purpose") == "live_eval"
+        and set(raw) == {"v", "purpose", "action", "platform", "spend_cap_usd"}
+    )
+
+
+def _run_live_eval_thread(
+    payload: bytes,
+    bridge: MacHostBridge,
+    paths: Any,
+    coordinator: _RunCoordinator,
+    notify: Any,
+    stop_event: threading.Event,
+) -> None:
+    try:
+        from deskagent.operator.config import OperatorError
+        from deskagent.operator.live_eval import parse_live_eval_intent, run_worker_live_eval
+
+        try:
+            intent = parse_live_eval_intent(payload)
+        except OperatorError as exc:
+            notify(
+                "event",
+                {
+                    "type": "live_eval_result",
+                    "ok": False,
+                    "status": "BLOCKED",
+                    "reason": exc.reason[:128],
+                },
+            )
+            return
+        if coordinator.fenced or stop_event.is_set():
+            return
+
+        def host_notify(kind: str, body: Any) -> None:
+            bridge.notify(kind, dict(body))
+
+        run_worker_live_eval(
+            intent=intent,
+            bridge=bridge,
+            paths=paths,
+            notify=host_notify,
+            stop_event=stop_event,
+            publish=coordinator.publish,
+            clear=coordinator.clear,
+        )
+    except Exception as exc:
+        notify(
+            "event",
+            {
+                "type": "live_eval_result",
+                "ok": False,
+                "status": "BLOCKED",
+                "reason": f"worker_live_eval_failed:{type(exc).__name__}"[:128],
+            },
+        )
+
+
+def _run_learning_thread(
+    payload: bytes,
+    bridge: MacHostBridge,
+    probe: MacOSProbe,
+    coordinator: _RunCoordinator,
+    notify: Any,
+    stop_event: threading.Event,
+) -> None:
+    del probe
+    operator: Any = None
+    try:
+        from deskagent.operator.config import OperatorError, resolve_operator_paths
+        from deskagent.operator.learning import (
+            WorkerMacLearningOperator,
+            parse_learning_intent,
+            run_worker_learning_command,
+        )
+
+        paths = resolve_operator_paths()
+        try:
+            intent = parse_learning_intent(payload)
+        except OperatorError as exc:
+            notify(
+                "event",
+                {
+                    "type": "learn_result",
+                    "ok": False,
+                    "exit_code": 3,
+                    "command": "",
+                    "reason": exc.reason[:128],
+                },
+            )
+            return
+        if coordinator.fenced or stop_event.is_set():
+            return
+
+        def host_notify(kind: str, body: Any) -> None:
+            bridge.notify(kind, dict(body))
+
+        operator = WorkerMacLearningOperator(
+            paths=paths,
+            intent=intent,
+            bridge=bridge,
+            notify=host_notify,
+        )
+        if not coordinator.publish(operator):
+            return
+        code = run_worker_learning_command(operator, intent)
+        notify(
+            "event",
+            {
+                "type": "learn_result",
+                "ok": code == 0,
+                "exit_code": int(code),
+                "command": intent.command,
+                "outputs": [str(item)[:256] for item in operator.outputs[-20:]],
+            },
+        )
+    except Exception as exc:
+        notify(
+            "event",
+            {
+                "type": "learn_result",
+                "ok": False,
+                "exit_code": 5,
+                "command": "",
+                "reason": f"worker_learning_failed:{type(exc).__name__}"[:128],
+            },
+        )
+    finally:
+        coordinator.clear(operator)
+        if operator is not None:
+            with contextlib.suppress(Exception):
+                operator.close()
+
+
 def _run_intent_thread(
     payload: bytes,
     bridge: MacHostBridge,
@@ -356,6 +512,12 @@ def _run_intent_thread(
         from deskagent.operator.session import OperatorSession
 
         paths: OperatorPaths = resolve_operator_paths()
+        if _is_learning_intent(payload):
+            _run_learning_thread(payload, bridge, probe, coordinator, notify, stop_event)
+            return
+        if _is_live_eval_intent(payload):
+            _run_live_eval_thread(payload, bridge, paths, coordinator, notify, stop_event)
+            return
         try:
             intent = parse_worker_intent(payload, default_workspace=paths.workspace_root)
         except OperatorError as exc:

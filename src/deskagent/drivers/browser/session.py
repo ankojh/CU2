@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -78,6 +79,7 @@ __all__ = [
     "parse_origin",
     "parse_site_profile",
     "site_profile_path",
+    "validate_upstream_overrides",
 ]
 
 DEFAULT_TARGET_WAIT_MS = 1500
@@ -405,9 +407,13 @@ def _rewrite_http_request(
     return origin, payload
 
 
-def _open_upstream(origin: Origin) -> socket.socket:
+def _open_upstream(
+    origin: Origin, *, host: str | None = None, port: int | None = None
+) -> socket.socket:
     # DNS is resolved only for origins the operator explicitly allowed.
-    return socket.create_connection((origin.host, origin.port), timeout=10.0)
+    target_host = host if host is not None else origin.host
+    target_port = port if port is not None else origin.port
+    return socket.create_connection((target_host, target_port), timeout=10.0)
 
 
 def _tunnel(
@@ -420,7 +426,8 @@ def _tunnel(
 ) -> None:
     upstream: socket.socket | None = None
     try:
-        upstream = _open_upstream(origin)
+        upstream_host, upstream_port = proxy.upstream_for(origin)
+        upstream = _open_upstream(origin, host=upstream_host, port=upstream_port)
         if connect:
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         elif initial:
@@ -472,13 +479,28 @@ class AllowlistProxy:
     be bypassed by browser internals.
     """
 
-    def __init__(self, allowlist: NetworkAllowlist) -> None:
+    def __init__(
+        self,
+        allowlist: NetworkAllowlist,
+        upstream_overrides: Mapping[str, str] | None = None,
+    ) -> None:
         self.allowlist = allowlist
+        validated = validate_upstream_overrides(upstream_overrides)
+        self._upstream_overrides: dict[str, tuple[str, int]] = {}
+        for key, value in validated.items():
+            host, _, port_text = value.rpartition(":")
+            self._upstream_overrides[key] = (host, int(port_text))
         self._lock = threading.Lock()
         self._blocked: list[BlockedProxyRequest] = []
         self._allowed = 0
         self._server = _ProxyTCPServer(("127.0.0.1", 0), self)
         self._thread: threading.Thread | None = None
+
+    def upstream_for(self, origin: Origin) -> tuple[str, int]:
+        override = self._upstream_overrides.get(origin.normalized())
+        if override is not None:
+            return override
+        return origin.host, origin.port
 
     def record_blocked(self, method: str, origin: str) -> None:
         with self._lock:
@@ -942,6 +964,37 @@ class _SearchRequestMeta:
     request_token: str | None
 
 
+@dataclass(frozen=True)
+class _SelectRequestMeta:
+    action_id: str
+    capture_epoch: int
+    context_id: str
+    tab_id: str
+    document_generation: int
+    origin: str
+    method: str
+    path: str
+    order_id: int
+    revision: int
+
+
+@dataclass(frozen=True)
+class _SelectResponseRecord:
+    seq: int
+    action_id: str
+    context_id: str
+    tab_id: str
+    document_generation: int
+    origin: str
+    method: str
+    path: str
+    request_order_id: int
+    request_revision: int
+    status_code: int
+    kind: str
+    response_code: str | None
+
+
 _SEARCH_RENDER_VERIFY_SCRIPT = r"""({query, ids}) => {
   const visible = (el) => {
     if (!el || typeof el.getBoundingClientRect !== 'function') return false;
@@ -984,6 +1037,53 @@ _SEARCH_RENDER_VERIFY_SCRIPT = r"""({query, ids}) => {
 }"""
 
 
+_UPSTREAM_LOOPBACK_ORIGIN_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})$")
+_UPSTREAM_ENDPOINT_RE = re.compile(r"^127\.0\.0\.1:([1-9][0-9]{0,4})$")
+
+
+def validate_upstream_overrides(overrides: Mapping[str, str] | None) -> dict[str, str]:
+    """Validate reviewed loopback browser request-routing overrides.
+
+    Only an explicit ``http://127.0.0.1:<port>`` fixture origin may be routed
+    to an owned ``127.0.0.1:<port>`` replay endpoint.  Invalid entries reject
+    the launch before any browser process starts; an override is never
+    ignored and there is no direct fallback to the original service.
+    """
+    if overrides is None:
+        return {}
+    if not isinstance(overrides, Mapping):
+        raise BrowserConfigurationError("upstream_overrides must be a mapping")
+    normalized: dict[str, str] = {}
+    for raw_origin, raw_endpoint in overrides.items():
+        if not isinstance(raw_origin, str) or not isinstance(raw_endpoint, str):
+            raise BrowserConfigurationError(
+                "upstream_overrides must map loopback HTTP origins to loopback endpoints"
+            )
+        origin_match = _UPSTREAM_LOOPBACK_ORIGIN_RE.fullmatch(raw_origin)
+        endpoint_match = _UPSTREAM_ENDPOINT_RE.fullmatch(raw_endpoint)
+        if origin_match is None or endpoint_match is None:
+            raise BrowserConfigurationError(
+                "upstream_overrides require http://127.0.0.1:<port> origins and "
+                "127.0.0.1:<port> owned replay endpoints"
+            )
+        origin_port = int(origin_match.group(1))
+        endpoint_port = int(endpoint_match.group(1))
+        if not (1 <= origin_port <= 65535 and 1 <= endpoint_port <= 65535):
+            raise BrowserConfigurationError("upstream_overrides ports must be 1..65535")
+        try:
+            parsed = parse_origin(raw_origin)
+        except ValueError as exc:
+            raise BrowserConfigurationError(
+                "upstream_overrides origin is not a loopback HTTP origin"
+            ) from exc
+        if parsed.scheme != "http" or parsed.host != "127.0.0.1" or parsed.port != origin_port:
+            raise BrowserConfigurationError(
+                "upstream_overrides origin is not a loopback HTTP origin"
+            )
+        normalized[f"http://127.0.0.1:{origin_port}"] = f"127.0.0.1:{endpoint_port}"
+    return normalized
+
+
 @dataclass(frozen=True)
 class BrowserSessionConfig:
     origins: tuple[str, ...]
@@ -997,6 +1097,14 @@ class BrowserSessionConfig:
     locale: str = "en-US"
     viewport_width: int = 1280
     viewport_height: int = 900
+    upstream_overrides: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "upstream_overrides",
+            validate_upstream_overrides(self.upstream_overrides),
+        )
 
 
 @dataclass(frozen=True)
@@ -1130,6 +1238,9 @@ class BrowserSession:
         self._search_requests: dict[int, _SearchRequestMeta] = {}
         self._search_records: list[SearchResponseRecord] = []
         self._search_capture_tasks: set[asyncio.Task[Any]] = set()
+        self._select_requests: dict[int, _SelectRequestMeta] = {}
+        self._select_records: list[_SelectResponseRecord] = []
+        self._select_request_count = 0
         self._profile_clean = False
         self._closed_pages = 0
         self._browser_env_snapshot: dict[str, str | float | bool] = {}
@@ -1367,6 +1478,9 @@ class BrowserSession:
             self._search_action_id = action_id
             self._search_requests.clear()
             self._search_records.clear()
+            self._select_requests.clear()
+            self._select_records.clear()
+            self._select_request_count = 0
 
     def _clear_search_capture(self) -> None:
         with self._search_capture_lock:
@@ -1374,8 +1488,11 @@ class BrowserSession:
             self._search_requests.clear()
             self._search_records.clear()
             self._search_action_id = None
+            self._select_requests.clear()
+            self._select_records.clear()
+            self._select_request_count = 0
 
-    def _search_meta_matches_current(self, meta: _SearchRequestMeta) -> bool:
+    def _search_meta_matches_current(self, meta: _SearchRequestMeta | _SelectRequestMeta) -> bool:
         if self._closed or self._page is None or self._page.is_closed():
             return False
         if self._current_origin is None:
@@ -1398,10 +1515,11 @@ class BrowserSession:
             url = str(request.url)
             parsed = urlsplit(url)
             path = parsed.path or "/"
-            if not (
-                (method == "POST" and path == "/api/search")
-                or (method == "GET" and path == "/api/search/status")
-            ):
+            is_search = (method == "POST" and path == "/api/search") or (
+                method == "GET" and path == "/api/search/status"
+            )
+            is_select = method == "POST" and path == "/api/select"
+            if not (is_search or is_select):
                 return
             origin = origin_of(url)
             if origin is None or not self._allowlist.allows_origin(origin):
@@ -1412,6 +1530,46 @@ class BrowserSession:
                     return
                 epoch = self._search_capture_epoch
             if self._current_origin is None or origin != self._current_origin:
+                return
+            if is_select:
+                raw_body = request.post_data
+                if not isinstance(raw_body, str):
+                    return
+                try:
+                    select_body = json.loads(raw_body)
+                except (TypeError, ValueError):
+                    return
+                if not isinstance(select_body, dict) or set(select_body) != {
+                    "order_id",
+                    "revision",
+                }:
+                    return
+                order_id = select_body.get("order_id")
+                revision = select_body.get("revision")
+                if (
+                    type(order_id) is not int
+                    or order_id <= 0
+                    or type(revision) is not int
+                    or revision < 0
+                ):
+                    return
+                select_meta = _SelectRequestMeta(
+                    action_id=action_id,
+                    capture_epoch=epoch,
+                    context_id=self.context_id,
+                    tab_id=self._tab_id or "",
+                    document_generation=self._main_generation,
+                    origin=origin.normalized(),
+                    method=method,
+                    path=path,
+                    order_id=order_id,
+                    revision=revision,
+                )
+                with self._search_capture_lock:
+                    if action_id != self._search_action_id or epoch != self._search_capture_epoch:
+                        return
+                    self._select_requests[id(request)] = select_meta
+                    self._select_request_count += 1
                 return
             request_query: str | None = None
             request_token: str | None = None
@@ -1462,9 +1620,11 @@ class BrowserSession:
             request = response.request
             with self._search_capture_lock:
                 meta = self._search_requests.pop(id(request), None)
-            if meta is None:
-                return
-            self._schedule_search_capture(meta, response)
+                select_meta = self._select_requests.pop(id(request), None)
+            if meta is not None:
+                self._schedule_search_capture(meta, response)
+            if select_meta is not None:
+                self._schedule_select_capture(select_meta, response)
         except Exception:
             return
 
@@ -1488,6 +1648,114 @@ class BrowserSession:
                 done.result()
 
         task.add_done_callback(_done)
+
+    def _schedule_select_capture(self, meta: _SelectRequestMeta, response: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _runner() -> None:
+            await self._capture_select_response(meta, response)
+
+        task: asyncio.Task[Any] = loop.create_task(_runner())
+        self._tasks.add(task)
+        self._search_capture_tasks.add(task)
+
+        def _done(done: asyncio.Task[Any]) -> None:
+            self._tasks.discard(done)
+            self._search_capture_tasks.discard(done)
+            with contextlib.suppress(Exception):
+                done.result()
+
+        task.add_done_callback(_done)
+
+    async def _capture_select_response(self, meta: _SelectRequestMeta, response: Any) -> None:
+        try:
+            status = int(response.status)
+            response_url = str(response.url)
+            parsed = urlsplit(response_url)
+            origin = origin_of(response_url)
+            if origin is None or origin.normalized() != meta.origin:
+                return
+            if (parsed.path or "/") != meta.path:
+                return
+            raw = await response.body()
+            if not isinstance(raw, (bytes, bytearray)) or len(raw) > 64 * 1024:
+                return
+            payload = json.loads(bytes(raw).decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        response_code = payload.get("code")
+        kind = "other"
+        safe_code: str | None = None
+        if isinstance(response_code, str) and len(response_code) <= 64:
+            safe_code = response_code
+        if status == 409 and response_code == "STALE":
+            kind = "stale"
+        with self._search_capture_lock:
+            if not self._search_meta_matches_current(meta):
+                return
+            if self._current_origin is None or self._current_origin.normalized() != meta.origin:
+                return
+            self._select_records.append(
+                _SelectResponseRecord(
+                    seq=len(self._select_records),
+                    action_id=meta.action_id,
+                    context_id=meta.context_id,
+                    tab_id=meta.tab_id,
+                    document_generation=meta.document_generation,
+                    origin=meta.origin,
+                    method=meta.method,
+                    path=meta.path,
+                    request_order_id=meta.order_id,
+                    request_revision=meta.revision,
+                    status_code=status,
+                    kind=kind,
+                    response_code=safe_code,
+                )
+            )
+
+    def has_definite_stale_select(self, *, action_id: str, expected_order_id: int) -> bool:
+        """Return True only for an action-correlated definite 409 STALE select.
+
+        Requires exactly one same-frame scoped POST /api/select for this action
+        with matching request order/revision and a fully parsed 409 STALE
+        response; any pending/missing/malformed/duplicate evidence is False.
+        """
+        if self._closed or self._page is None or self._page.is_closed():
+            return False
+        if self._current_origin is None:
+            return False
+        with self._search_capture_lock:
+            if self._search_action_id != action_id:
+                return False
+            if self._select_request_count != 1:
+                return False
+            if self._select_requests:
+                return False
+            if len(self._select_records) != 1:
+                return False
+            record = self._select_records[0]
+        if self._tab_id is None or self._current_origin is None:
+            return False
+        return bool(
+            record.action_id == action_id
+            and record.context_id == self.context_id
+            and record.tab_id == self._tab_id
+            and record.document_generation == self._main_generation
+            and record.origin == self._current_origin.normalized()
+            and record.method == "POST"
+            and record.path == "/api/select"
+            and record.request_order_id == expected_order_id
+            and type(record.request_revision) is int
+            and record.request_revision >= 0
+            and record.status_code == 409
+            and record.kind == "stale"
+            and record.response_code == "STALE"
+        )
 
     async def _capture_search_response(self, meta: _SearchRequestMeta, response: Any) -> None:
         try:
@@ -1841,6 +2109,57 @@ class BrowserSession:
             self._record_event("request_blocked_policy", origin=origin.normalized(), method=method)
             with contextlib.suppress(Exception):
                 await route.abort("blockedbyclient")
+            return
+        override = self.config.upstream_overrides.get(origin.normalized())
+        if override is not None:
+            parsed_url = urlsplit(url)
+            path_query = (parsed_url.path or "/") + (
+                f"?{parsed_url.query}" if parsed_url.query else ""
+            )
+            try:
+                body_bytes: bytes | None = None
+                if request.method.upper() not in ("GET", "HEAD"):
+                    post_data = request.post_data
+                    body_bytes = (
+                        post_data.encode("utf-8") if isinstance(post_data, str) else post_data
+                    )
+                headers_in = {
+                    key: value
+                    for key, value in request.headers.items()
+                    if key.lower()
+                    not in ("host", "content-length", "connection", "accept-encoding")
+                }
+
+                def _fetch_owned() -> tuple[int, dict[str, str], bytes]:
+                    host, _, port_text = override.rpartition(":")
+                    conn = http.client.HTTPConnection(host, int(port_text), timeout=15.0)
+                    try:
+                        conn.request(
+                            request.method.upper(),
+                            path_query,
+                            body=body_bytes,
+                            headers=headers_in,
+                        )
+                        resp = conn.getresponse()
+                        data = resp.read(8 * 1024 * 1024)
+                        response_headers = {
+                            k.lower(): v
+                            for k, v in resp.getheaders()
+                            if k.lower() not in ("transfer-encoding", "connection")
+                        }
+                        return int(resp.status), response_headers, data
+                    finally:
+                        conn.close()
+
+                status_code, response_headers, response_body = await asyncio.to_thread(_fetch_owned)
+                await route.fulfill(
+                    status=status_code,
+                    headers=response_headers,
+                    body=response_body,
+                )
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await route.abort("failed")
             return
         with contextlib.suppress(Exception):
             await route.continue_()

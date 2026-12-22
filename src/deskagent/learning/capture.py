@@ -1365,10 +1365,17 @@ class LearningStore:
         scope: Scope | None = None,
         operator: Any | None = None,
     ) -> WithdrawReport:
-        """Immediately purge every trace captured under one consent session."""
+        """Immediately purge every trace captured under one consent session.
+
+        When ``scope`` is supplied (production operator path) the consent,
+        traces, proposals and affected bundles must all belong to that exact
+        scope; a session from another account/scope is rejected before any
+        rows or files are modified.
+        """
         self._require_open()
         from .promote import _promotion_lock
 
+        scope_value = scope_hash(scope) if scope is not None else None
         with _promotion_lock(self.root):
             now = _now_utc(lambda: now_utc) if now_utc is not None else self._now()
             now_text = format_rfc3339_utc(now)
@@ -1377,20 +1384,53 @@ class LearningStore:
             affected: list[AffectedBundle] = []
             invalidated: list[str] = []
             with self._transaction() as conn:
-                rows = conn.execute(
-                    "SELECT trace_id, source_task_id FROM traces WHERE session_id = ?",
+                consent_row = conn.execute(
+                    "SELECT scope_hash, status FROM consents WHERE session_id = ?",
                     (session_id,),
-                ).fetchall()
+                ).fetchone()
+                if scope_value is not None:
+                    if consent_row is None:
+                        raise LearningNotFoundError("capture session does not exist")
+                    if str(consent_row["scope_hash"]) != scope_value:
+                        raise LearningPermissionError(
+                            "capture session belongs to another scope/account"
+                        )
+                if scope_value is not None:
+                    rows = conn.execute(
+                        "SELECT trace_id, source_task_id FROM traces "
+                        "WHERE session_id = ? AND scope_hash = ?",
+                        (session_id, scope_value),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT trace_id, source_task_id FROM traces WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchall()
                 trace_ids = [str(row["trace_id"]) for row in rows]
                 source_ids = sorted({str(row["source_task_id"]) for row in rows})
-                conn.execute("DELETE FROM traces WHERE session_id = ?", (session_id,))
-                conn.execute(
-                    "UPDATE consents SET status = 'withdrawn', withdrawn_utc = ? WHERE session_id = ?",
-                    (now_text, session_id),
-                )
+                if scope_value is not None:
+                    conn.execute(
+                        "DELETE FROM traces WHERE session_id = ? AND scope_hash = ?",
+                        (session_id, scope_value),
+                    )
+                    conn.execute(
+                        "UPDATE consents SET status = 'withdrawn', withdrawn_utc = ? "
+                        "WHERE session_id = ? AND scope_hash = ?",
+                        (now_text, session_id, scope_value),
+                    )
+                else:
+                    conn.execute("DELETE FROM traces WHERE session_id = ?", (session_id,))
+                    conn.execute(
+                        "UPDATE consents SET status = 'withdrawn', withdrawn_utc = ? WHERE session_id = ?",
+                        (now_text, session_id),
+                    )
                 if trace_ids:
-                    affected = self._mark_affected_bundles(conn, trace_ids, source_ids, now_text)
-                    invalidated = self._invalidate_proposals(conn, trace_ids, source_ids, now_text)
+                    affected = self._mark_affected_bundles(
+                        conn, trace_ids, source_ids, now_text, scope_value=scope_value
+                    )
+                    invalidated = self._invalidate_proposals(
+                        conn, trace_ids, source_ids, now_text, scope_value=scope_value
+                    )
                 self._audit(
                     conn,
                     "capture_consent_withdrawn",
@@ -1512,15 +1552,26 @@ class LearningStore:
         trace_ids: Sequence[str],
         source_task_ids: Sequence[str],
         now_text: str,
+        *,
+        scope_value: str | None = None,
     ) -> list[AffectedBundle]:
         trace_set = set(trace_ids)
         source_set = set(source_task_ids)
-        rows = conn.execute(
-            "SELECT app, name, scope_hash, digest, trace_ids_json, source_task_ids_json, status "
-            "FROM learned_bundles"
-        ).fetchall()
+        if scope_value is not None:
+            rows = conn.execute(
+                "SELECT app, name, scope_hash, digest, trace_ids_json, source_task_ids_json, status "
+                "FROM learned_bundles WHERE scope_hash = ?",
+                (scope_value,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT app, name, scope_hash, digest, trace_ids_json, source_task_ids_json, status "
+                "FROM learned_bundles"
+            ).fetchall()
         affected: list[AffectedBundle] = []
         for row in rows:
+            if scope_value is not None and str(row["scope_hash"]) != scope_value:
+                continue
             try:
                 bundle_traces = set(json.loads(str(row["trace_ids_json"])))
                 bundle_sources = set(json.loads(str(row["source_task_ids_json"])))
@@ -1567,13 +1618,23 @@ class LearningStore:
         removed_trace_ids: Sequence[str],
         removed_source_ids: Sequence[str],
         now_text: str,
+        *,
+        scope_value: str | None = None,
     ) -> list[str]:
         """Scrub deleted source refs and invalidate dependent drafts/reviews."""
         trace_set = set(removed_trace_ids)
         source_set = set(removed_source_ids)
-        rows = conn.execute("SELECT digest, status FROM proposals").fetchall()
+        if scope_value is not None:
+            rows = conn.execute(
+                "SELECT digest, status, scope_hash FROM proposals WHERE scope_hash = ?",
+                (scope_value,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT digest, status, scope_hash FROM proposals").fetchall()
         invalidated: list[str] = []
         for row in rows:
+            if scope_value is not None and str(row["scope_hash"]) != scope_value:
+                continue
             digest = str(row["digest"])
             try:
                 path = self._proposal_path(digest)
@@ -1582,6 +1643,8 @@ class LearningStore:
             except Exception:
                 continue
             if not isinstance(payload, dict):
+                continue
+            if scope_value is not None and str(payload.get("scope_hash")) != scope_value:
                 continue
             provenance = payload.get("provenance")
             if not isinstance(provenance, dict):
@@ -2397,7 +2460,36 @@ class LearningStore:
             for row in rows
         ]
 
-    def reconcile_revocation(self, revocation_id: int, *, reconciled_by: str) -> None:
+    def revocation_record(self, revocation_id: int) -> dict[str, Any]:
+        self._require_open()
+        if type(revocation_id) is not int or revocation_id < 1:
+            raise LearningValidationError("revocation id must be a positive integer")
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM revocations WHERE id = ?", (revocation_id,)
+            ).fetchone()
+        if row is None:
+            raise LearningNotFoundError("revocation record does not exist")
+        return {
+            "id": int(row["id"]),
+            "scope_hash": str(row["scope_hash"]),
+            "app": str(row["app"]),
+            "name": str(row["name"]),
+            "digest": str(row["digest"]),
+            "reason": str(row["reason"]),
+            "created_utc": str(row["created_utc"]),
+            "reconciled_utc": row["reconciled_utc"],
+            "reconciled_by": row["reconciled_by"],
+        }
+
+    def reconcile_revocation(
+        self,
+        revocation_id: int,
+        *,
+        reconciled_by: str,
+        scope_value: str | None = None,
+        expected_digest: str | None = None,
+    ) -> None:
         self._require_open()
         if type(revocation_id) is not int or revocation_id < 1:
             raise LearningValidationError("revocation id must be a positive integer")
@@ -2409,8 +2501,33 @@ class LearningStore:
             ).fetchone()
             if row is None:
                 raise LearningNotFoundError("revocation record does not exist")
+            if scope_value is not None and str(row["scope_hash"]) != scope_value:
+                raise LearningPermissionError("revocation record belongs to another scope")
+            if expected_digest is not None and str(row["digest"]) != expected_digest:
+                raise LearningValidationError("revocation digest evidence mismatch")
             if row["reconciled_utc"] is not None:
                 raise LearningConflictError("revocation record is already reconciled")
+            # Require actual persisted evidence: the disabled/revoked learned
+            # bundle row and its revocation audit row must both exist in scope.
+            bundle_row = conn.execute(
+                "SELECT status FROM learned_bundles WHERE scope_hash = ? AND app = ? "
+                "AND name = ? AND digest = ?",
+                (
+                    str(row["scope_hash"]),
+                    str(row["app"]),
+                    str(row["name"]),
+                    str(row["digest"]),
+                ),
+            ).fetchone()
+            if bundle_row is None:
+                raise LearningValidationError("no matching learned bundle evidence exists")
+            audit_row = conn.execute(
+                "SELECT 1 FROM audit WHERE kind = 'active_digest_revoked' AND scope_hash = ? "
+                "AND ref = ?",
+                (str(row["scope_hash"]), str(row["digest"])),
+            ).fetchone()
+            if audit_row is None:
+                raise LearningValidationError("no matching revocation audit evidence exists")
             conn.execute(
                 "UPDATE revocations SET reconciled_utc = ?, reconciled_by = ? WHERE id = ?",
                 (now_text, safe_by, revocation_id),

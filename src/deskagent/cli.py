@@ -26,7 +26,6 @@ from .operator.config import (
     EXIT_CANCELLED,
     EXIT_FAILURE,
     PROFILE_NAMES,
-    SKILL_NAMES,
     OperatorBlockedError,
     OperatorError,
     OperatorUsageError,
@@ -519,7 +518,7 @@ def _build_parser() -> _Parser:
     skill = sub.add_parser("skill", help="run a reviewed local skill")
     skill_sub = skill.add_subparsers(dest="skill_command", required=True, parser_class=_Parser)
     skill_run = skill_sub.add_parser("run", help="run one reviewed skill explicitly")
-    skill_run.add_argument("name", choices=SKILL_NAMES)
+    skill_run.add_argument("name")
     skill_run.add_argument("--account", default=DEFAULT_ACCOUNT)
     skill_run.add_argument("--workspace", default=None)
     skill_run.add_argument("--origin", default=None)
@@ -540,6 +539,15 @@ def _build_parser() -> _Parser:
     purge.add_argument("--scope", required=True)
     purge.add_argument("--review-unresolved", action="store_true")
     purge.set_defaults(handler=_cmd_purge)
+
+    # Ticket 14: register ticketed ``learn ...`` commands on the same parser.
+    # The operator is lazy: nothing opens storage, a TTY, display or credential
+    # until a learn handler actually runs.  On macOS main() still rejects every
+    # learn command before its handler (CLI remains stop/status only).
+    from .learning.commands import register_commands
+    from .operator.learning import LinuxLearningOperator
+
+    register_commands(parser, LinuxLearningOperator())
     return parser
 
 

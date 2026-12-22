@@ -200,3 +200,56 @@ Mac execution are **BLOCKED/NOT RUN** here (no macOS host); the bridge contract
 and approval-body validation are exercised on Linux with a fake host bridge.
 Live provider planner cost measurements are not part of ticket 13’s offline
 replay; no paid/provider calls or real user data are used.
+
+## Ticket 14 wiring (real operator surface)
+
+Ticket 14 connects the ticket-13 registration to the ticket-12 Linux CLI and
+the signed macOS worker host; no capture or storage opens on import or parse.
+
+```sh
+deskagent learn capture --profile orders --origin http://127.0.0.1:<port> [--account NAME] [--headless]
+deskagent learn candidates [--profile NAME] [--origin URL] [--workspace DIR]
+deskagent learn test DIGEST
+deskagent learn approve DIGEST
+deskagent learn disable NAME [--reason TOKEN]
+deskagent learn rollback NAME [--to DIGEST]
+deskagent learn reconcile REVOCATION_ID
+deskagent learn withdraw --session SESSION_ID
+```
+
+- Linux consent/promotion/rollback prompts use a fresh foreground-TTY raw
+  challenge (`capture <6 hex>` / `approve <6 hex>`, Enter alone never confirms,
+  Escape/Ctrl+C denies, 30 s expiry, queued input flushed); piped stdin/files/
+  web/model approval is never read. Capture runs the reviewed local profile
+  skill through the real `OperatorSession`/`RuntimePorts.capture=session` path
+  (zero provider calls), writes only value-free traces and prints the CAPTURE
+  ON/OFF indicator. Normal completion closes the session and keeps 7-day
+  traces; interruption withdraws consent immediately and disables affected
+  bundles. `candidates` mines captured traces before listing DRAFT/READY
+  proposals.
+- Replay backend `operator/learning_replay.py` is an in-package disposable
+  loopback orders fixture (no test/bench imports) using real Chromium through
+  the guarded `SkillExecutor`: 10 disjoint positives, 5 negative mutations and
+  5 dry comparisons on the operator-reviewed loopback origin; no real accounts,
+  evaluation/holdout traces or candidate values are stored. If the reviewed
+  origin is occupied by a compatible disposable loopback orders fixture it is
+  reused read-only without selection writes; otherwise a fresh local fixture
+  is started and torn down per case.
+- Promotion/rollback/disable/reconcile/withdraw are bound to the operator
+  scope; startup enforcement (`enforce_on_restart`) runs at learn-command and
+  ordinary operator-session startup; failed learned-skill verification revokes
+  the active digest pending explicit reconciliation. Exact local invocation
+  `deskagent skill run <learned-name>` loads the active learned bundle with zero
+  planner/provider calls and re-verifies the original task checks (the CLI
+  accepts reviewed builtin names or app-qualified active learned names; paths/
+  arbitrary names are rejected).
+- The macOS CLI remains stop/status only. Native AppKit menu items **Capture
+  Learning Session…** and **Review Learning Procedures…** collect bounded
+  trusted intents in native dialogs and send them over the private fd2 `I`
+  frame; the worker parses them strictly (`parse_learning_intent`) and runs
+  `WorkerMacLearningOperator`, routing every consent, promotion and rollback
+  through the signed host approval sheet (`MacHostLearningApprover` validates
+  nonce/prompt/display digest/epoch/expiry/approved exact bool over the
+  verified host bridge). Native Swift compile/live Mac approval sheet remain
+  **BLOCKED/NOT RUN** on this Debian host; worker/fake-host parity is tested on
+  Linux.

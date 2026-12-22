@@ -8180,3 +8180,110 @@ async def test_concrete_browser_and_desktop_driver_pause_extends_bound_deadline_
         assert driver.intents[0].deadline_ns > clock.now_ns()
         assert _journal_states(journal) == ["VERIFIED"]
     _assert_lease_reacquirable(_lock_path(tmp_path, f"{driver_kind}-pause.lock"))
+
+
+@pytest.mark.asyncio
+async def test_unknown_readback_never_marks_draft_or_unproven_read_verified(
+    tmp_path: Path,
+) -> None:
+    """Regression: OK draft (even with ref) or read without driver evidence stays failed."""
+    for label, action, effects, driver_ref in (
+        (
+            "draft",
+            _fill_action("n1", "value"),
+            {StepOp.FILL: Effect.DRAFT},
+            "driver:evidence:draft",
+        ),
+        (
+            "read-no-evidence",
+            _click_action("n2"),
+            {StepOp.CLICK: Effect.READ},
+            None,
+        ),
+    ):
+        clock = FakeClock(CLOCK_START)
+        scope = _scope()
+        registry = _registry()
+        task = _task(scope, allow=("inspect", "fill", "click", "invoke", "run_skill"))
+        controller = StopController(clock=clock)
+        authority = PermitAuthority(controller, clock=clock)
+
+        def read_unknown(
+            driver: _TestDriver,
+            check: Check,
+            call_index: int,
+            *,
+            _clock: FakeClock = clock,
+        ) -> Verdict:
+            del driver, call_index
+            return Verdict(
+                state=VerdictState.UNKNOWN,
+                check_id=expected_check_id(check),
+                evidence_ref=None,
+                observed_ns=_clock.now_ns(),
+            )
+
+        def dispatch_ok(
+            driver: _TestDriver,
+            intent: Intent,
+            *,
+            _driver_ref: str | None = driver_ref,
+        ) -> Result:
+            del driver
+            return Result(
+                action_id=intent.action_id,
+                status=ResultStatus.OK,
+                code=ErrorCode.OK,
+                effect=(
+                    ResultEffect.CONFIRMED if intent.effect == Effect.DRAFT else ResultEffect.NONE
+                ),
+                evidence_ref=_driver_ref,
+            )
+
+        driver = _TestDriver(
+            scope,
+            clock,
+            controller=controller,
+            authority=authority,
+            registry=registry,
+            read_fn=read_unknown,
+            dispatch_fn=dispatch_ok,
+            effects=effects,
+        )
+        planner = _ScriptedPlanner(default=action)
+        case_dir = tmp_path / label
+        case_dir.mkdir(parents=True, exist_ok=True)
+        journal = _journal(case_dir, clock)
+        with journal:
+            report = await run(
+                task,
+                RuntimePorts(
+                    scope=scope,
+                    driver=driver,
+                    registry=registry,
+                    journal=journal,
+                    planner=planner,
+                    clock=clock,
+                    controller=controller,
+                    authority=authority,
+                    lease_path=_lock_path(tmp_path, f"{label}-session.lock"),
+                    sleep=_no_sleep,
+                ),
+                controller,
+            )
+            states = _journal_states(journal)
+        assert report.status != TerminalStatus.VERIFIED, (label, report.status, report.reason)
+        assert driver.dispatch_count >= 1, (
+            label,
+            report.status,
+            report.reason,
+            driver.calls,
+            states,
+        )
+        assert "VERIFIED" not in states, (label, states, report.reason)
+        assert report.receipts and all(receipt.state == "FAILED" for receipt in report.receipts), (
+            label,
+            report.status,
+            report.reason,
+            states,
+        )

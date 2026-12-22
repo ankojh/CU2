@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,7 +28,7 @@ from .capture import (
     LearningValidationError,
     mint_capture_consent,
 )
-from .mine import load_proposal
+from .mine import load_proposal, mine_candidates
 from .promote import (
     LearningApproval,
     MacHostLearningApprover,
@@ -41,8 +41,10 @@ from .rollback import (
     RollbackApproval,
     RollbackReview,
     build_rollback_review,
+    disable_affected_bundles,
     disable_learned_skill,
     mint_rollback_approval,
+    reconcile_revocation,
     rollback_learned_skill,
 )
 
@@ -111,6 +113,14 @@ class LearningOperator:
             self._store = LearningStore(self.store_root, clock=self._clock)
         return self._store
 
+    def set_invocation(self, args: argparse.Namespace) -> None:
+        """Hook for the ticket-14 operator to read optional invocation context."""
+        del args
+
+    def canonical_capture_profile(self, profile: str) -> str:
+        """Allow the ticket-14 operator to map CLI profile names to task families."""
+        return profile
+
     def display(self, text: str) -> None:
         self.outputs.append(text)
         print(text)
@@ -164,6 +174,11 @@ class LearningOperator:
         """Trusted rollback approval; default denies until a channel overrides."""
         del review
         return None
+
+    def request_reconcile(self, record: Mapping[str, Any]) -> bool:
+        """Trusted deliberate reconciliation confirmation; default denies."""
+        del record
+        return False
 
     def close(self) -> None:
         if self._store is not None:
@@ -262,6 +277,43 @@ class MacHostLearningOperator(LearningOperator):
             return None
         return mint_rollback_approval(review, channel=self.channel)
 
+    def request_reconcile(self, record: Mapping[str, Any]) -> bool:
+        revocation_id = int(record["id"])
+        digest = str(record["digest"])
+        scope_value = str(record["scope_hash"])
+        diff_lines = [
+            "Deliberate native AppKit confirmation to reconcile a pending revocation",
+            f"Revocation id: {revocation_id}",
+            f"Scope hash: {scope_value}",
+            f"Account: {self.scope.account}",
+            f"App/name: {record['app']}/{record['name']}",
+            f"Digest: {digest}",
+            f"Reason: {record['reason']}",
+            "Effect: mark this revocation reviewed so a different approved digest may be promoted later.",
+        ]
+        body = self.approver._request(
+            operation="learn.reconcile",
+            account=self.scope.account,
+            target=f"revocation:{revocation_id}",
+            diff="\n".join(diff_lines),
+            resolved_values={
+                "scope_hash": scope_value,
+                "revocation_id": str(revocation_id),
+                "digest": digest,
+                "app": str(record["app"]),
+                "name": str(record["name"]),
+            },
+            resource_version="learning-v1",
+            task_id=f"reconcile-{revocation_id}",
+            operation_digest=hashlib.sha256(
+                f"learn.reconcile\x00{scope_value}\x00{revocation_id}\x00{digest}".encode()
+            ).hexdigest(),
+            intent_digest=hashlib.sha256(
+                f"reconcile-intent\x00{scope_value}\x00{revocation_id}\x00{digest}".encode()
+            ).hexdigest(),
+        )
+        return body is not None
+
 
 def _emit(operator: LearningOperator, lines: Sequence[str]) -> None:
     for line in _safe_lines(lines):
@@ -269,11 +321,13 @@ def _emit(operator: LearningOperator, lines: Sequence[str]) -> None:
 
 
 def _handle_capture(args: argparse.Namespace, operator: LearningOperator) -> int:
+    operator.set_invocation(args)
     profile = str(getattr(args, "profile", ""))
     if not profile:
         _emit(operator, ["capture refused: --profile is required"])
         return EXIT_INVALID
     try:
+        profile = operator.canonical_capture_profile(profile)
         consent = operator.begin_capture(profile)
         if not isinstance(consent, CaptureConsent):
             _emit(operator, ["capture refused: explicit local consent was not granted"])
@@ -302,10 +356,19 @@ def _handle_capture(args: argparse.Namespace, operator: LearningOperator) -> int
 
 
 def _handle_candidates(args: argparse.Namespace, operator: LearningOperator) -> int:
-    del args
+    operator.set_invocation(args)
     try:
         store = operator.store()
         scope = operator.scope
+        try:
+            mine_candidates(
+                store,
+                scope=scope,
+                registry=operator.knowledge,
+                now_utc=operator._clock(),
+            )
+        except LearningError:
+            _emit(operator, ["candidates mining blocked by learning policy"])
         proposals = store.list_proposals(scope_hash=scope_hash(scope))
         if not proposals:
             _emit(operator, ["no learning candidates"])
@@ -324,6 +387,7 @@ def _handle_candidates(args: argparse.Namespace, operator: LearningOperator) -> 
 
 
 def _handle_test(args: argparse.Namespace, operator: LearningOperator) -> int:
+    operator.set_invocation(args)
     digest = str(getattr(args, "digest", ""))
     try:
         store = operator.store()
@@ -373,6 +437,7 @@ def _handle_test(args: argparse.Namespace, operator: LearningOperator) -> int:
 
 
 def _handle_approve(args: argparse.Namespace, operator: LearningOperator) -> int:
+    operator.set_invocation(args)
     digest = str(getattr(args, "digest", ""))
     try:
         store = operator.store()
@@ -411,6 +476,7 @@ def _handle_approve(args: argparse.Namespace, operator: LearningOperator) -> int
 
 
 def _handle_disable(args: argparse.Namespace, operator: LearningOperator) -> int:
+    operator.set_invocation(args)
     name = str(getattr(args, "name", ""))
     reason = str(getattr(args, "reason", None) or "operator_disabled")
     try:
@@ -440,6 +506,7 @@ def _handle_disable(args: argparse.Namespace, operator: LearningOperator) -> int
 
 
 def _handle_rollback(args: argparse.Namespace, operator: LearningOperator) -> int:
+    operator.set_invocation(args)
     name = str(getattr(args, "name", ""))
     to_digest = getattr(args, "to", None)
     try:
@@ -478,6 +545,120 @@ def _handle_rollback(args: argparse.Namespace, operator: LearningOperator) -> in
         return EXIT_FAILURE
 
 
+def _handle_reconcile(args: argparse.Namespace, operator: LearningOperator) -> int:
+    operator.set_invocation(args)
+    raw_id = getattr(args, "revocation_id", None)
+    try:
+        if not isinstance(raw_id, (int, str)) or isinstance(raw_id, bool):
+            raise ValueError("revocation id")
+        if isinstance(raw_id, str) and not raw_id.strip().lstrip("+").isdigit():
+            raise ValueError("revocation id")
+        revocation_id = int(raw_id)
+    except (TypeError, ValueError):
+        _emit(operator, ["reconcile refused: revocation id must be an integer"])
+        return EXIT_INVALID
+    try:
+        store = operator.store()
+        record = store.revocation_record(revocation_id)
+        scope_value = scope_hash(operator.scope)
+        if record["scope_hash"] != scope_value:
+            _emit(operator, ["reconcile blocked: revocation belongs to another scope/account"])
+            return EXIT_BLOCKED
+        if record["reconciled_utc"] is not None:
+            _emit(operator, ["reconcile blocked: revocation is already reconciled (stale request)"])
+            return EXIT_BLOCKED
+        matching_bundles = [
+            row
+            for row in store.learned_bundles(
+                scope_hash=scope_value,
+                app=str(record["app"]),
+                name=str(record["name"]),
+            )
+            if str(row.get("digest")) == str(record["digest"])
+        ]
+        if not matching_bundles or all(
+            str(row.get("status")) not in ("DISABLED_PENDING_REVIEW", "REVOKED")
+            for row in matching_bundles
+        ):
+            _emit(
+                operator, ["reconcile blocked: matching disabled learned bundle evidence missing"]
+            )
+            return EXIT_BLOCKED
+        if not any(
+            row.get("kind") == "active_digest_revoked"
+            and row.get("scope_hash") == scope_value
+            and row.get("ref") == record["digest"]
+            for row in store.audit_rows(limit=500)
+        ):
+            _emit(operator, ["reconcile blocked: revocation audit evidence missing"])
+            return EXIT_BLOCKED
+        if not operator.request_reconcile(record):
+            _emit(
+                operator,
+                [
+                    "reconcile blocked: deliberate trusted confirmation was not granted "
+                    "(foreground TTY/AppKit required)"
+                ],
+            )
+            return EXIT_BLOCKED
+        reconcile_revocation(
+            store,
+            revocation_id,
+            operator=operator.operator_capability(),
+            reconciled_by="operator",
+            scope=operator.scope,
+            expected_digest=str(record["digest"]),
+        )
+        _emit(operator, [f"reconciled revocation {revocation_id} scope={scope_value[:12]}"])
+        return EXIT_VERIFIED
+    except LearningError as exc:
+        _emit(operator, [f"reconcile blocked: {type(exc).__name__}"])
+        return EXIT_BLOCKED
+    except Exception as exc:
+        _emit(operator, [f"reconcile failed: {type(exc).__name__}"])
+        return EXIT_FAILURE
+
+
+def _handle_withdraw(args: argparse.Namespace, operator: LearningOperator) -> int:
+    operator.set_invocation(args)
+    session_id = str(getattr(args, "session", ""))
+    if not session_id:
+        _emit(operator, ["withdraw refused: --session SESSION_ID is required"])
+        return EXIT_INVALID
+    try:
+        store = operator.store()
+        report = store.withdraw_session(
+            session_id,
+            reason="consent_withdrawn",
+            registry=operator.knowledge,
+            scope=operator.scope,
+            operator=operator.operator_capability(),
+        )
+        if report.affected_bundles:
+            disable_affected_bundles(
+                store,
+                operator.knowledge,
+                operator.scope,
+                list(report.affected_bundles),
+                operator=operator.operator_capability(),
+                reason="source_withdrawn_pending_review",
+            )
+        _emit(
+            operator,
+            [
+                f"withdrawn session={report.session_id} traces={len(report.trace_ids)} "
+                f"affected_bundles={len(report.affected_bundles)}"
+            ],
+        )
+        return EXIT_VERIFIED
+    except LearningError as exc:
+        _emit(operator, [f"withdraw blocked: {type(exc).__name__}"])
+        return EXIT_BLOCKED
+    except Exception as exc:
+        _emit(operator, [f"withdraw failed: {type(exc).__name__}"])
+        return EXIT_FAILURE
+
+
 def register_commands(parser: argparse.ArgumentParser, operator: LearningOperator) -> None:
     """Register ``learn capture/candidates/test/approve/disable/rollback``.
 
@@ -497,27 +678,56 @@ def register_commands(parser: argparse.ArgumentParser, operator: LearningOperato
     learn = sub.add_parser("learn", help="capture and review verified learned procedures")
     learn_sub = learn.add_subparsers(dest="learn_command", required=True)
 
+    def add_scope_options(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--origin", default=None, help="reviewed loopback origin")
+        subparser.add_argument("--workspace", default=None, help="owner-only workspace root")
+        subparser.add_argument("--account", default=None, help="trusted account label")
+        subparser.add_argument("--headless", action="store_true", default=None)
+
     capture = learn_sub.add_parser("capture", help="start one consented capture session")
     capture.add_argument("--profile", required=True, help="allowlisted operator profile name")
+    add_scope_options(capture)
     capture.set_defaults(handler=lambda args, **_: _handle_capture(args, operator))
 
     candidates = learn_sub.add_parser("candidates", help="list DRAFT/READY candidates")
+    candidates.add_argument("--profile", default=None, help="allowlisted operator profile name")
+    add_scope_options(candidates)
     candidates.set_defaults(handler=lambda args, **_: _handle_candidates(args, operator))
 
     test = learn_sub.add_parser("test", help="run 10/5/5 guarded local replay for a digest")
     test.add_argument("digest")
+    test.add_argument("--profile", default=None, help="allowlisted operator profile name")
+    add_scope_options(test)
     test.set_defaults(handler=lambda args, **_: _handle_test(args, operator))
 
     approve = learn_sub.add_parser("approve", help="approve and publish a READY digest")
     approve.add_argument("digest")
+    approve.add_argument("--profile", default=None, help="allowlisted operator profile name")
+    add_scope_options(approve)
     approve.set_defaults(handler=lambda args, **_: _handle_approve(args, operator))
 
     disable = learn_sub.add_parser("disable", help="disable the active learned skill")
     disable.add_argument("name")
     disable.add_argument("--reason", default="operator_disabled")
+    disable.add_argument("--profile", default=None, help="allowlisted operator profile name")
+    add_scope_options(disable)
     disable.set_defaults(handler=lambda args, **_: _handle_disable(args, operator))
 
     rollback = learn_sub.add_parser("rollback", help="restore a reviewed compatible digest")
     rollback.add_argument("name")
     rollback.add_argument("--to", default=None)
+    rollback.add_argument("--profile", default=None, help="allowlisted operator profile name")
+    add_scope_options(rollback)
     rollback.set_defaults(handler=lambda args, **_: _handle_rollback(args, operator))
+
+    reconcile = learn_sub.add_parser("reconcile", help="reconcile a pending revocation")
+    reconcile.add_argument("revocation_id")
+    reconcile.add_argument("--profile", default=None, help="allowlisted operator profile name")
+    add_scope_options(reconcile)
+    reconcile.set_defaults(handler=lambda args, **_: _handle_reconcile(args, operator))
+
+    withdraw = learn_sub.add_parser("withdraw", help="withdraw a capture session and purge")
+    withdraw.add_argument("--session", required=True, help="capture session id")
+    withdraw.add_argument("--profile", default=None, help="allowlisted operator profile name")
+    add_scope_options(withdraw)
+    withdraw.set_defaults(handler=lambda args, **_: _handle_withdraw(args, operator))

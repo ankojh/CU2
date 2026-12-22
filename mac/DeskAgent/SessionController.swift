@@ -69,6 +69,24 @@ final class SessionController {
     private var workspaceRow: NSView?
     private var ordersRow: NSView?
     private var promptErrorLabel: NSTextField?
+    private var learningWindow: NSWindow?
+    private var learningProfilePopup: NSPopUpButton?
+    private var learningActionPopup: NSPopUpButton?
+    private var learningGoalField: NSSecureTextField?
+    private var learningAccountField: NSTextField?
+    private var learningWorkspaceField: NSTextField?
+    private var learningDestField: NSTextField?
+    private var learningBodyField: NSSecureTextField?
+    private var learningOriginField: NSTextField?
+    private var learningQueryField: NSSecureTextField?
+    private var learningDigestField: NSTextField?
+    private var learningNameField: NSTextField?
+    private var learningToField: NSTextField?
+    private var learningSessionField: NSTextField?
+    private var learningRevocationField: NSTextField?
+    private var learningErrorLabel: NSTextField?
+    private var lastLearnLines: [String] = []
+    private var lastLearnExit: Int?
 
     init() {
         _ = SessionController.states
@@ -327,6 +345,37 @@ final class SessionController {
             publish()
             return
         }
+        if type == "learn_output" {
+            let text = SessionController.sanitize(body["text"] as? String ?? "", maxLength: 900)
+            lock.lock()
+            lastLearnLines.append(text)
+            if lastLearnLines.count > 200 {
+                lastLearnLines.removeFirst(lastLearnLines.count - 200)
+            }
+            operationTextValue = "Learning: \(body["command"] as? String ?? "capture")"
+            statusTextValue = "Learning capture/review output"
+            lock.unlock()
+            publish()
+            return
+        }
+        if type == "learn_result" {
+            let ok = (body["ok"] as? Bool) ?? false
+            let code = (body["exit_code"] as? NSNumber)?.intValue ?? (ok ? 0 : 5)
+            let command = SessionController.sanitize(body["command"] as? String ?? "", maxLength: 64)
+            let reason = SessionController.sanitize(body["reason"] as? String ?? "", maxLength: 128)
+            lock.lock()
+            lastLearnExit = code
+            let line = "learning result command=\(command) ok=\(ok ? "yes" : "no") exit=\(code)\(reason.isEmpty ? "" : " reason=\(reason)")"
+            lastLearnLines.append(SessionController.sanitize(line, maxLength: 256))
+            if lastLearnLines.count > 200 {
+                lastLearnLines.removeFirst(lastLearnLines.count - 200)
+            }
+            operationTextValue = ok ? "Learning procedure ready" : "Learning procedure blocked"
+            statusTextValue = ok ? "Learning command completed" : "Learning command blocked (exit \(code))"
+            lock.unlock()
+            publish()
+            return
+        }
         if type == "priority_stop_ack" {
             lock.lock()
             stopLatchedValue = true
@@ -394,6 +443,7 @@ final class SessionController {
         executionPopup.addItems(withTitles: [
             "reviewed local skill (no provider key)",
             "natural-language planner",
+            "approved learned orders skill (no provider key)",
         ])
         stack.addArrangedSubview(makeRow(label: "Execution", control: executionPopup))
         self.executionPopup = executionPopup
@@ -756,10 +806,19 @@ final class SessionController {
             "account": account,
             "headless": false,
         ]
-        let localExecution = (executionPopup?.indexOfSelectedItem ?? 0) == 0
-        let localSkill: String? = localExecution
-            ? (profile == "workspace" ? "workspace.create_draft" : "orders.search")
-            : nil
+        let executionIndex = executionPopup?.indexOfSelectedItem ?? 0
+        let localSkill: String?
+        if executionIndex == 2 {
+            if profile != "orders" {
+                promptError("The approved learned orders skill is available only for the orders profile.")
+                return
+            }
+            localSkill = "orders.learned_search"
+        } else if executionIndex == 0 {
+            localSkill = profile == "workspace" ? "workspace.create_draft" : "orders.search"
+        } else {
+            localSkill = nil
+        }
         if let localSkill {
             intent["skill"] = localSkill
         }
@@ -891,6 +950,391 @@ final class SessionController {
         }
     }
 
+    // MARK: - Native learning capture and review controls (ticket 14)
+
+    private func closeLearningPrompt() {
+        if let panel = learningWindow {
+            panel.orderOut(nil)
+            panel.close()
+        }
+        learningWindow = nil
+        learningProfilePopup = nil
+        learningActionPopup = nil
+        learningGoalField = nil
+        learningAccountField = nil
+        learningWorkspaceField = nil
+        learningDestField = nil
+        learningBodyField = nil
+        learningOriginField = nil
+        learningQueryField = nil
+        learningDigestField = nil
+        learningNameField = nil
+        learningToField = nil
+        learningSessionField = nil
+        learningRevocationField = nil
+        learningErrorLabel = nil
+    }
+
+    private func learningError(_ message: String) {
+        learningErrorLabel?.stringValue = SessionController.sanitize(message, maxLength: 320)
+    }
+
+    private func learningOriginValue(_ raw: String) -> String? {
+        let origin = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: origin),
+              components.scheme == "http",
+              components.host == "127.0.0.1",
+              let port = components.port,
+              (1...65535).contains(port),
+              components.user == nil,
+              components.password == nil,
+              (components.path.isEmpty || components.path == "/"),
+              components.query == nil,
+              components.fragment == nil else { return nil }
+        return "http://127.0.0.1:\(port)"
+    }
+
+    func presentCaptureLearningPrompt() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.presentCaptureLearningPrompt() }
+            return
+        }
+        guard let bridge, bridge.isHandshakeComplete, !bridge.isStopped, !bridge.isFenced, !isStopLatched else {
+            showSimpleAlert(title: "Session not ready", text: "Start the secure session and wait for the verified worker handshake before requesting learning capture.")
+            return
+        }
+        if learningWindow != nil {
+            learningWindow?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let panel = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 560),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "DeskAgent · Learning Capture Consent (Trusted AppKit)"
+        panel.isReleasedWhenClosed = false
+        panel.center()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView(frame: panel.contentView?.bounds ?? .zero)
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+        ])
+        let note = NSTextField(labelWithString: "Capture is OFF by default. One session only: value-free traces (no values, screenshots, DOM copies, coordinates, typed text or secrets); private 0700/0600 store; 7-day expiry; evaluation traces rejected. The signed host approval sheet will request fresh deliberate consent.")
+        note.maximumNumberOfLines = 4
+        note.lineBreakMode = .byWordWrapping
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(note)
+
+        let profilePopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 26), pullsDown: false)
+        profilePopup.addItems(withTitles: ["workspace", "orders"])
+        stack.addArrangedSubview(makeRow(label: "Profile", control: profilePopup))
+        self.learningProfilePopup = profilePopup
+
+        let goal = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        goal.placeholderString = "Goal (hidden)"
+        stack.addArrangedSubview(makeRow(label: "Goal", control: goal))
+        self.learningGoalField = goal
+        let account = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        account.stringValue = "operator-local"
+        stack.addArrangedSubview(makeRow(label: "Account", control: account))
+        self.learningAccountField = account
+        let workspace = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        workspace.stringValue = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("DeskAgentWorkspace").path
+        stack.addArrangedSubview(makeRow(label: "Workspace", control: workspace))
+        self.learningWorkspaceField = workspace
+        let dest = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        dest.placeholderString = "drafts/note.txt"
+        stack.addArrangedSubview(makeRow(label: "Draft path", control: dest))
+        self.learningDestField = dest
+        let body = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        body.placeholderString = "Draft body (hidden)"
+        stack.addArrangedSubview(makeRow(label: "Draft body", control: body))
+        self.learningBodyField = body
+        let origin = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        origin.placeholderString = "http://127.0.0.1:8123"
+        stack.addArrangedSubview(makeRow(label: "Loopback origin", control: origin))
+        self.learningOriginField = origin
+        let query = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        query.placeholderString = "Order query (hidden)"
+        stack.addArrangedSubview(makeRow(label: "Query", control: query))
+        self.learningQueryField = query
+        let error = NSTextField(labelWithString: "")
+        error.textColor = .systemRed
+        stack.addArrangedSubview(error)
+        self.learningErrorLabel = error
+        let buttons = NSStackView()
+        buttons.orientation = .horizontal
+        buttons.spacing = 12
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelLearningPrompt))
+        cancel.keyEquivalent = ""
+        let send = NSButton(title: "Send Capture Consent", target: self, action: #selector(sendCaptureLearningIntent))
+        send.keyEquivalent = ""
+        buttons.addArrangedSubview(cancel)
+        buttons.addArrangedSubview(send)
+        stack.addArrangedSubview(buttons)
+        panel.contentView = content
+        panel.defaultButtonCell = nil
+        panel.initialFirstResponder = nil
+        learningWindow = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func presentLearningProceduresPrompt() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.presentLearningProceduresPrompt() }
+            return
+        }
+        guard let bridge, bridge.isHandshakeComplete, !bridge.isStopped, !bridge.isFenced, !isStopLatched else {
+            showSimpleAlert(title: "Session not ready", text: "Start the secure session and wait for the verified worker handshake before reviewing learning procedures.")
+            return
+        }
+        if learningWindow != nil {
+            learningWindow?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let panel = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 520),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "DeskAgent · Review Learning Procedures"
+        panel.isReleasedWhenClosed = false
+        panel.center()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView(frame: panel.contentView?.bounds ?? .zero)
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+        ])
+        let note = NSTextField(labelWithString: "Native AppKit learning controls: candidates, test DIGEST (10/5/5 disposable replay), approve DIGEST (native host approval sheet), disable NAME, rollback NAME [--to DIGEST], reconcile ID and withdraw SESSION. No web or file approval path exists.")
+        note.maximumNumberOfLines = 4
+        note.lineBreakMode = .byWordWrapping
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(note)
+        let actionPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 26), pullsDown: false)
+        actionPopup.addItems(withTitles: ["candidates", "test", "approve", "disable", "rollback", "reconcile", "withdraw"])
+        stack.addArrangedSubview(makeRow(label: "Action", control: actionPopup))
+        self.learningActionPopup = actionPopup
+        let profilePopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 26), pullsDown: false)
+        profilePopup.addItems(withTitles: ["workspace", "orders"])
+        stack.addArrangedSubview(makeRow(label: "Profile", control: profilePopup))
+        self.learningProfilePopup = profilePopup
+        let account = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        account.stringValue = "operator-local"
+        stack.addArrangedSubview(makeRow(label: "Account", control: account))
+        self.learningAccountField = account
+        let workspace = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        workspace.stringValue = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("DeskAgentWorkspace").path
+        stack.addArrangedSubview(makeRow(label: "Workspace", control: workspace))
+        self.learningWorkspaceField = workspace
+        let origin = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        origin.placeholderString = "http://127.0.0.1:8123"
+        stack.addArrangedSubview(makeRow(label: "Loopback origin", control: origin))
+        self.learningOriginField = origin
+        let digest = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        digest.placeholderString = "proposal digest (for test/approve)"
+        stack.addArrangedSubview(makeRow(label: "Digest", control: digest))
+        self.learningDigestField = digest
+        let name = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        name.placeholderString = "orders.learned_search"
+        stack.addArrangedSubview(makeRow(label: "Skill name", control: name))
+        self.learningNameField = name
+        let to = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        to.placeholderString = "rollback target digest (optional)"
+        stack.addArrangedSubview(makeRow(label: "Rollback to", control: to))
+        self.learningToField = to
+        let session = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        session.placeholderString = "capture session id (withdraw)"
+        stack.addArrangedSubview(makeRow(label: "Session", control: session))
+        self.learningSessionField = session
+        let revocation = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        revocation.placeholderString = "revocation id (reconcile)"
+        stack.addArrangedSubview(makeRow(label: "Revocation", control: revocation))
+        self.learningRevocationField = revocation
+        let error = NSTextField(labelWithString: "")
+        error.textColor = .systemRed
+        stack.addArrangedSubview(error)
+        self.learningErrorLabel = error
+        let buttons = NSStackView()
+        buttons.orientation = .horizontal
+        buttons.spacing = 12
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelLearningPrompt))
+        cancel.keyEquivalent = ""
+        let send = NSButton(title: "Send Learning Request", target: self, action: #selector(sendLearningProcedureIntent))
+        send.keyEquivalent = ""
+        buttons.addArrangedSubview(cancel)
+        buttons.addArrangedSubview(send)
+        stack.addArrangedSubview(buttons)
+        panel.contentView = content
+        panel.defaultButtonCell = nil
+        panel.initialFirstResponder = nil
+        learningWindow = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func cancelLearningPrompt() {
+        closeLearningPrompt()
+    }
+
+    private func sendLearningIntent(_ intent: [String: Any]) -> Bool {
+        guard let bridge, bridge.isHandshakeComplete, !bridge.isStopped, !bridge.isFenced, !isStopLatched else {
+            learningError("Session is not ready or has been stopped; start a fresh session.")
+            return false
+        }
+        guard JSONSerialization.isValidJSONObject(intent),
+              let encoded = try? JSONSerialization.data(withJSONObject: intent, options: [.sortedKeys]),
+              encoded.count <= SessionController.maxIntentBytes else {
+            learningError("Trusted learning intent exceeds the private control frame limit.")
+            return false
+        }
+        do {
+            try bridge.sendTrustedIntent(intent)
+        } catch {
+            learningError("Could not send trusted learning intent to the verified worker.")
+            return false
+        }
+        closeLearningPrompt()
+        lock.lock()
+        lastLearnLines = []
+        operationTextValue = "Learning request sent to verified worker"
+        statusTextValue = "Waiting for native approval / learning result"
+        lock.unlock()
+        publish()
+        return true
+    }
+
+    @objc private func sendCaptureLearningIntent() {
+        let profile = learningProfilePopup?.titleOfSelectedItem ?? "workspace"
+        let goal = learningGoalField?.stringValue ?? ""
+        let account = (learningAccountField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            learningError("Goal is required.")
+            return
+        }
+        if account.isEmpty || account.count > 128 {
+            learningError("Account must be non-empty text up to 128 bytes.")
+            return
+        }
+        var intent: [String: Any] = [
+            "v": 1,
+            "purpose": "learn",
+            "command": "capture",
+            "profile": profile,
+            "goal": goal,
+            "account": account,
+            "headless": false,
+        ]
+        var slots: [String: String] = [:]
+        if profile == "workspace" {
+            let workspace = (learningWorkspaceField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let dest = (learningDestField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = learningBodyField?.stringValue ?? ""
+            if !workspace.hasPrefix("/") || workspace.contains("..") {
+                learningError("Workspace must be an absolute owner-only path without '..'.")
+                return
+            }
+            if !dest.hasPrefix("drafts/") || dest.contains("..") || dest.contains("\\") {
+                learningError("Draft path must stay below drafts/.")
+                return
+            }
+            if body.isEmpty || body.utf8.count > 4096 {
+                learningError("Draft body must be 1..4096 UTF-8 bytes.")
+                return
+            }
+            slots = ["dest": dest, "body": body]
+            intent["workspace"] = workspace
+        } else {
+            guard let normalized = learningOriginValue(learningOriginField?.stringValue ?? "") else {
+                learningError("Orders profile requires http://127.0.0.1:<port> with no path/query/credentials.")
+                return
+            }
+            let query = learningQueryField?.stringValue ?? ""
+            if query.isEmpty || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                learningError("Order query is required.")
+                return
+            }
+            slots = ["query": query]
+            intent["origin"] = normalized
+        }
+        intent["slots"] = slots
+        _ = sendLearningIntent(intent)
+    }
+
+    @objc private func sendLearningProcedureIntent() {
+        let action = learningActionPopup?.titleOfSelectedItem ?? "candidates"
+        let profile = learningProfilePopup?.titleOfSelectedItem ?? "workspace"
+        let account = (learningAccountField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if account.isEmpty || account.count > 128 {
+            learningError("Account must be non-empty text up to 128 bytes.")
+            return
+        }
+        var intent: [String: Any] = [
+            "v": 1,
+            "purpose": "learn",
+            "command": action,
+            "profile": profile,
+            "account": account,
+            "headless": false,
+        ]
+        let workspace = (learningWorkspaceField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if profile == "workspace" {
+            if !workspace.hasPrefix("/") || workspace.contains("..") {
+                learningError("Workspace must be an absolute owner-only path without '..'.")
+                return
+            }
+            intent["workspace"] = workspace
+        } else {
+            guard let normalized = learningOriginValue(learningOriginField?.stringValue ?? "") else {
+                learningError("Orders profile requires http://127.0.0.1:<port> with no path/query/credentials.")
+                return
+            }
+            intent["origin"] = normalized
+        }
+        let digest = (learningDigestField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (learningNameField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let to = (learningToField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let session = (learningSessionField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let revocation = (learningRevocationField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        switch action {
+        case "test", "approve":
+            if digest.isEmpty { learningError("Digest is required."); return }
+            intent["digest"] = digest
+        case "disable", "rollback":
+            if name.isEmpty { learningError("Skill name is required."); return }
+            intent["name"] = name
+            if action == "rollback" && !to.isEmpty { intent["to"] = to }
+        case "reconcile":
+            if revocation.isEmpty { learningError("Revocation id is required."); return }
+            intent["revocation_id"] = revocation
+        case "withdraw":
+            if session.isEmpty { learningError("Session id is required."); return }
+            intent["session"] = session
+        default:
+            break
+        }
+        _ = sendLearningIntent(intent)
+    }
+
     // MARK: - Review
 
     func reviewLines(approvalActive: Bool, currentApp: String) -> [String] {
@@ -930,6 +1374,21 @@ final class SessionController {
             lines.append("Completed checks: \(snapshot.11.isEmpty ? "none" : snapshot.11.joined(separator: ", "))")
             lines.append("Pending uncertain effects: \(snapshot.12.isEmpty ? "none" : snapshot.12.joined(separator: ", "))")
             lines.append("Cost estimated: \(snapshot.13) micro-USD; actual: \(snapshot.14) micro-USD")
+        }
+        lock.lock()
+        let learnLines = lastLearnLines
+        let learnExit = lastLearnExit
+        lock.unlock()
+        if !learnLines.isEmpty {
+            lines.append("Learning procedures (native capture/review, value-free):")
+            for item in learnLines.suffix(20) {
+                lines.append("  \(item)")
+            }
+            if let learnExit {
+                lines.append("Last learning command exit: \(learnExit)")
+            }
+        } else {
+            lines.append("Learning capture is off by default; no learning session is active.")
         }
         lines.append("States: \(SessionController.states.joined(separator: ", "))")
         lines.append("Exit codes: verified=0 invalid=2 blocked=3 needs_review=4 failure=5 cancelled=130")

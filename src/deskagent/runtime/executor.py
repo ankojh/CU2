@@ -24,6 +24,7 @@ from ..contracts.actions import (
     Effect,
     Intent,
     Result,
+    ResultEffect,
     ResultStatus,
     Step,
     StepOp,
@@ -2265,6 +2266,57 @@ class Executor:
                 )
                 finalized.append(replace(outcome, verification=verification, evidence_ref=fail_ref))
                 continue
+            if (
+                item.decision.effect == Effect.READ
+                and item.intent.effect == Effect.READ
+                and verification.state != "fail"
+                and item.result is not None
+                and item.result.status == ResultStatus.OK
+                and item.result.code == ErrorCode.OK
+                and item.result.effect == ResultEffect.NONE
+                and item.result.evidence_ref is not None
+                and is_resource_ref(item.result.evidence_ref)
+            ):
+                # A pure READ action with positive, action-specific driver
+                # evidence (for example a captured same-action search/paging
+                # response) may proceed while the task-level postcondition is
+                # still unknown.  Drafts/commits never enter this branch, and
+                # no evidence ref is ever synthesized here: absent driver
+                # evidence keeps the existing failed/review behavior.
+                driver_evidence = item.result.evidence_ref
+                if self._journal_advance(
+                    item,
+                    "ACK",
+                    "VERIFIED",
+                    {
+                        "read_back": True,
+                        "evidence_ref": driver_evidence,
+                        "code": "OK",
+                        "effect": ResultEffect.NONE.value,
+                        "outcome": "verified",
+                    },
+                ):
+                    synced = self._sync_receipt_state(item.intent.action_id)
+                    state = "VERIFIED" if synced in (None, "VERIFIED") else str(synced)
+                    if state == "VERIFIED":
+                        finalized.append(
+                            DispatchOutcome(
+                                receipt=self._receipt_for(
+                                    item,
+                                    "VERIFIED",
+                                    result=item.result,
+                                    effect=item.decision.effect.value,
+                                    evidence_ref=driver_evidence,
+                                    check_ref=driver_evidence,
+                                ),
+                                result=item.result,
+                                reason="ok_read_action_with_driver_evidence",
+                                evidence_ref=driver_evidence,
+                                verification=verification,
+                            )
+                        )
+                        self.controller.reconcile_issued(item.intent.action_id, outcome="verified")
+                        continue
             # Reversible draft or read-only action: terminal failed receipt with
             # the fresh failing read-back proof; the controller may replan once
             # before pausing.  Irreversible commits above always need review.
