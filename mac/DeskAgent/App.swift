@@ -1,0 +1,839 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Darwin
+import Foundation
+import Security
+
+func canonicalDiagnosticJSON(_ value: [String: Any]) -> String {
+    if let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+       let text = String(data: data, encoding: .utf8) {
+        return text
+    }
+    return "{}"
+}
+
+@main
+enum DeskAgentHost {
+    static func main() {
+        signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments.contains("--bridge-selftest") {
+            let resources = Bundle.main.resourceURL ?? URL(fileURLWithPath: ".")
+            var python = resources.appendingPathComponent("python/bin/python3.12").path
+            var worker = resources.appendingPathComponent("worker/worker.py").path
+            var site = resources.appendingPathComponent("site-packages").path
+            #if DEBUG
+            // Test-only path overrides exist solely in Debug builds; Release
+            // always launches the bundled worker and never an external path.
+            let environment = ProcessInfo.processInfo.environment
+            python = environment["DESKAGENT_SELFTEST_PYTHON"] ?? python
+            worker = environment["DESKAGENT_SELFTEST_WORKER"] ?? worker
+            site = environment["DESKAGENT_SELFTEST_SITE"] ?? site
+            #else
+            if ProcessInfo.processInfo.environment.keys.contains(where: { $0.hasPrefix("DESKAGENT_SELFTEST_") }) {
+                print("{\"selftest\":\"refused\",\"error\":\"external_overrides_disabled_in_release\"}")
+                Darwin.exit(3)
+            }
+            #endif
+            let code = BridgeSelfTest.run(pythonPath: python, workerScript: worker, sitePackages: site)
+            Darwin.exit(code)
+        }
+        if CommandLine.arguments.contains("--probe-selftest") {
+            let permissions = PermissionsController()
+            let probe = WindowProbe()
+            let report: [String: Any] = [
+                "permissions": permissions.permissionReportSnapshot(),
+                "displays": probe.displaysPayload(),
+                "front": probe.frontWindowPayload(),
+                "session": probe.sessionPayload(),
+                "cua": PermissionsController.verifyCuaInstallation().dictionary,
+            ]
+            print(canonicalDiagnosticJSON(report))
+            Darwin.exit(0)
+        }
+        let application = NSApplication.shared
+        let delegate = AppDelegate()
+        application.delegate = delegate
+        application.setActivationPolicy(.accessory)
+        application.run()
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let permissions = PermissionsController()
+    private let windowProbe = WindowProbe()
+    private let inputWatch = InputWatch()
+    private let approvalController = ApprovalController()
+    private let keyStore = KeyStore()
+    private var bridge: StrictBridge?
+    private var statusItem: NSStatusItem?
+    private var statusMenuItem: NSMenuItem?
+    private var currentAppMenuItem: NSMenuItem?
+    private var operationMenuItem: NSMenuItem?
+    private var stopMenuItem: NSMenuItem?
+    private var startMenuItem: NSMenuItem?
+    private var reviewWindow: NSWindow?
+    private var operationText = "Idle"
+    private var statusText = "Ready"
+    private var lastPermissions: [String: Bool] = [:]
+    private var sessionStarted = false
+    private var stopLatched = false
+    private var stopReason: String?
+    private let stopLock = NSLock()
+    private var heartbeatTimer: Timer?
+    private var currentFrontmostApp = "—"
+    private var setupWindow: NSWindow?
+    private var desktopLaneBlockedReason: String?
+    private var cuaWindowStateStatus = "not_run"
+    private var heartbeatCounter = 0
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = notification
+        do {
+            _ = try ApplicationSupportDirectory.ensure()
+        } catch {
+            statusText = "Blocked: unsafe Application Support directory"
+        }
+        buildMenu()
+        wireCallbacks()
+        installObservers()
+        refreshPermissionBaseline()
+        permissions.recheckCuaIdentity()
+        updateMenuPresentation()
+        let timer = Timer(timeInterval: DeskAgentHostConstants.heartbeatInterval,
+                          repeats: true) { [weak self] _ in self?.heartbeatTick() }
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeatTimer = timer
+        DispatchQueue.main.async { [weak self] in self?.refreshFrontmostApp() }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        _ = notification
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+        approvalController.invalidate(reason: "shutdown")
+        inputWatch.stop()
+        bridge?.shutdown()
+        bridge = nil
+    }
+
+    // MARK: - Menu bar host
+
+    private func buildMenu() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "DA"
+        item.button?.toolTip = "DeskAgent macOS host"
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        item.menu = menu
+        statusItem = item
+
+        let status = NSMenuItem(title: "Status: Ready", action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        statusMenuItem = status
+        menu.addItem(status)
+        let current = NSMenuItem(title: "Current app: —", action: nil, keyEquivalent: "")
+        current.isEnabled = false
+        currentAppMenuItem = current
+        menu.addItem(current)
+        let operation = NSMenuItem(title: "Operation: Idle", action: nil, keyEquivalent: "")
+        operation.isEnabled = false
+        operationMenuItem = operation
+        menu.addItem(operation)
+        menu.addItem(.separator())
+
+        let stop = NSMenuItem(title: "Stop", action: #selector(stopMenuClicked), keyEquivalent: "")
+        stop.target = self
+        stop.isEnabled = true
+        stopMenuItem = stop
+        menu.addItem(stop)
+        menu.addItem(.separator())
+
+        let start = NSMenuItem(title: "Start Secure Session…", action: #selector(startMenuClicked), keyEquivalent: "")
+        start.target = self
+        start.isEnabled = true
+        startMenuItem = start
+        menu.addItem(start)
+        let review = NSMenuItem(title: "Review Current Run", action: #selector(reviewMenuClicked), keyEquivalent: "")
+        review.target = self
+        menu.addItem(review)
+        let setup = NSMenuItem(title: "Setup Permissions and Cua Driver…", action: #selector(setupMenuClicked), keyEquivalent: "")
+        setup.target = self
+        menu.addItem(setup)
+        let verify = NSMenuItem(title: "Verify Setup After Relaunch…", action: #selector(verifySetupMenuClicked), keyEquivalent: "")
+        verify.target = self
+        menu.addItem(verify)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit DeskAgent", action: #selector(quitMenuClicked), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+    }
+
+    private func updateMenuPresentation() {
+        statusMenuItem?.title = "Status: \(statusText)"
+        currentAppMenuItem?.title = "Current app: \(currentFrontmostApp)"
+        operationMenuItem?.title = "Operation: \(operationText)"
+        stopMenuItem?.isEnabled = true
+        startMenuItem?.title = sessionStarted ? "Restart Secure Session…" : "Start Secure Session…"
+        statusItem?.button?.title = stopLatched ? "DA!" : (sessionStarted ? "DA•" : "DA")
+    }
+
+    private func refreshFrontmostApp() {
+        if let app = NSWorkspace.shared.frontmostApplication {
+            let name = app.localizedName ?? app.bundleIdentifier ?? "Unknown"
+            let bundle = app.bundleIdentifier ?? ""
+            currentFrontmostApp = bundle.isEmpty ? name : "\(name) (\(bundle))"
+        } else {
+            currentFrontmostApp = "None"
+        }
+        updateMenuPresentation()
+    }
+
+    // MARK: - Callbacks and observers
+
+    private func wireCallbacks() {
+        inputWatch.onPriorityStop = { [weak self] reason in
+            self?.signalStopImmediately(reason: reason)
+        }
+        inputWatch.onEvent = { [weak self] body in
+            self?.bridge?.sendEvent(body)
+        }
+        inputWatch.onTapDisconnected = { [weak self] in
+            self?.statusText = "Input tap disconnected"
+            DispatchQueue.main.async { self?.updateMenuPresentation() }
+        }
+        approvalController.onFenceChanged = { [weak self] fenced in
+            self?.inputWatch.setApprovalModeFenced(fenced)
+        }
+        approvalController.onStopRequested = { [weak self] in
+            self?.signalStopImmediately(reason: "operator_denied_or_escape")
+        }
+    }
+
+    private func installObservers() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        let appCenter = NotificationCenter.default
+        let distributed = DistributedNotificationCenter.default()
+        let stopNames: [(NotificationCenter, Notification.Name, String)] = [
+            (workspace, NSWorkspace.sessionDidResignActiveNotification, "lock"),
+            (workspace, NSWorkspace.willSleepNotification, "sleep"),
+            (workspace, NSWorkspace.willPowerOffNotification, "app_exit"),
+            (workspace, NSWorkspace.activeSpaceDidChangeNotification, "space_switch"),
+            (appCenter, NSApplication.didChangeScreenParametersNotification, "display_change"),
+        ]
+        for (center, name, reason) in stopNames {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.signalStopImmediately(reason: reason)
+            }
+        }
+        workspace.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.sessionStarted, !self.stopLatched else { return }
+            self.signalStopImmediately(reason: "app_exit")
+        }
+        for name in ["com.apple.screenIsLocked", "com.apple.screensaver.didstart"] {
+            distributed.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                self?.signalStopImmediately(reason: "lock")
+            }
+        }
+        workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.statusText = "Resumed: fresh observation required"
+            self?.refreshPermissionBaseline()
+            self?.updateMenuPresentation()
+        }
+    }
+
+    private func refreshPermissionBaseline() {
+        let snapshot = permissions.permissionReportSnapshot()
+        lastPermissions = [
+            "accessibility": snapshot["accessibility_trusted"] as? Bool ?? false,
+            "screen_recording": snapshot["screen_recording"] as? Bool ?? false,
+            "listen_access": snapshot["listen_access"] as? Bool ?? false,
+        ]
+    }
+
+    // MARK: - Heartbeat, permission loss and session lifecycle
+
+    private func heartbeatTick() {
+        let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
+        let unlocked = session["unlocked"] as? Bool ?? false
+        let tap = inputWatch.heartbeatSnapshot(sessionUnlocked: unlocked)
+        let snapshot = permissions.permissionReportSnapshot()
+        let now = [
+            "accessibility": snapshot["accessibility_trusted"] as? Bool ?? false,
+            "screen_recording": snapshot["screen_recording"] as? Bool ?? false,
+            "listen_access": snapshot["listen_access"] as? Bool ?? false,
+        ]
+        var lost: [String] = []
+        for (key, wasGranted) in lastPermissions where wasGranted && now[key] == false {
+            lost.append(key)
+        }
+        if !lost.isEmpty {
+            lastPermissions = now
+            statusText = "Permission lost: \(lost.joined(separator: ","))"
+            signalStopImmediately(reason: "permission_lost")
+        } else {
+            lastPermissions = now
+        }
+        heartbeatCounter += 1
+        if heartbeatCounter % 4 == 0 {
+            inputWatch.setVerifiedAgentPIDs(permissions.verifiedCuaProcessIdentities())
+        }
+        if !unlocked && sessionStarted && !stopLatched {
+            signalStopImmediately(reason: "lock")
+        }
+        if desktopLaneBlockedReason == nil && (tap["healthy"] as? Bool) == false && sessionStarted && !stopLatched {
+            inputWatch.onPriorityStop?("tap_unhealthy")
+        }
+        if !sessionStarted {
+            refreshFrontmostApp()
+        }
+    }
+
+    private func makeBridge() throws -> StrictBridge {
+        let root = try ApplicationSupportDirectory.ensure()
+        let sessionDirectory = try ApplicationSupportDirectory.sessionDirectory(under: root)
+        let resources = Bundle.main.resourceURL ?? URL(fileURLWithPath: ".")
+        let python = resources.appendingPathComponent("python/bin/python3.12").path
+        let worker = resources.appendingPathComponent("worker/worker.py").path
+        let site = resources.appendingPathComponent("site-packages").path
+        let candidate = StrictBridge()
+        let nonce = Data((0..<DeskAgentHostConstants.nonceBytes).map { _ in UInt8.random(in: 0...255) })
+        try candidate.configure(
+            pythonPath: python,
+            workerScript: worker,
+            sitePackages: site,
+            homeDirectory: sessionDirectory.path,
+            nonce: nonce,
+            heartbeatProvider: { [weak self] in self?.heartbeatBody() ?? [:] }
+        )
+        candidate.setOnStopped { [weak self] reason in
+            self?.sessionEnded(reason: reason)
+        }
+        candidate.setOnMessage { [weak self] message in
+            self?.handleWorkerMessage(message)
+        }
+        candidate.setOnReady { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.operationText = "Session ready"
+                if let blocked = self.desktopLaneBlockedReason {
+                    self.statusText = "Worker connected; desktop blocked (\(blocked)); browser/tools lanes available"
+                } else {
+                    self.statusText = "Worker connected (handshake verified)"
+                }
+                self.updateMenuPresentation()
+            }
+        }
+        candidate.setOnRequest { [weak self] message, reply in
+            self?.handleWorkerRequest(message, reply: reply)
+        }
+        return candidate
+    }
+
+    private func heartbeatBody() -> [String: Any] {
+        let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
+        let unlocked = session["unlocked"] as? Bool ?? false
+        let tap = inputWatch.heartbeatSnapshot(sessionUnlocked: unlocked)
+        let perms = permissions.permissionReportSnapshot()
+        var body: [String: Any] = [
+            "tap_healthy": tap["healthy"] as? Bool ?? false,
+            "tap_enabled": tap["enabled"] as? Bool ?? false,
+            "listen_access": tap["listen_access"] as? Bool ?? false,
+            "session_unlocked": tap["session_unlocked"] as? Bool ?? false,
+            "injection_separable": tap["injection_separable"] as? Bool ?? false,
+            "accessibility_trusted": perms["accessibility_trusted"] as? Bool ?? false,
+            "screen_recording": perms["screen_recording"] as? Bool ?? false,
+            "permissions": perms,
+        ]
+        return body
+    }
+
+    @objc private func startMenuClicked() {
+        let alert = NSAlert()
+        alert.messageText = "Start a fresh DeskAgent session?"
+        alert.informativeText = "This launches the bundled arm64 Python 3.12 worker inside the signed native host. Stop is always available and starting again always uses a fresh session and epoch."
+        alert.addButton(withTitle: "Start")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        startSession()
+    }
+
+    private func startSession() {
+        if let existing = bridge {
+            existing.shutdown()
+            bridge = nil
+        }
+        stopLatched = false
+        stopReason = nil
+        desktopLaneBlockedReason = nil
+        cuaWindowStateStatus = "not_run"
+        sessionStarted = true
+        operationText = "Starting secure session"
+        statusText = "Launching bundled worker"
+        updateMenuPresentation()
+        do {
+            try inputWatch.start()
+        } catch {
+            // Desktop input monitoring denied: keep the independent browser and
+            // workspace/tool lanes available with explicit desktop-disabled status.
+            desktopLaneBlockedReason = "input_tap_unavailable"
+            statusText = "Desktop input monitoring unavailable; launching browser/tools lanes"
+        }
+        do {
+            let created = try makeBridge()
+            bridge = created
+            try created.launch()
+        } catch {
+            sessionStarted = false
+            operationText = "Not started"
+            statusText = "Blocked: \(error)"
+            if let failed = bridge {
+                failed.shutdown()
+            }
+            bridge = nil
+            updateMenuPresentation()
+        }
+    }
+
+    private func sessionEnded(reason: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.sessionStarted = false
+            self.operationText = "Stopped"
+            self.statusText = "Stopped: \(reason)"
+            self.approvalController.invalidate(reason: reason)
+            self.inputWatch.setApprovalModeFenced(false)
+            self.refreshFrontmostApp()
+            self.updateMenuPresentation()
+        }
+    }
+
+    /// Callable from the CGEvent-tap thread: fence and signal the priority stop
+    /// pipe immediately, then update UI after the signal.
+    private func signalStopImmediately(reason: String) {
+        stopLock.lock()
+        let already = stopLatched
+        stopLatched = true
+        stopReason = reason
+        let activeBridge = bridge
+        stopLock.unlock()
+        activeBridge?.signalPriorityStop(reason: reason)
+        if already { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.finishStop(reason: reason)
+        }
+    }
+
+    private func finishStop(reason: String) {
+        approvalController.invalidate(reason: reason)
+        inputWatch.setApprovalModeFenced(false)
+        operationText = "Stopped"
+        statusText = "Stopped: \(reason)"
+        refreshFrontmostApp()
+        updateMenuPresentation()
+        if let activeBridge = bridge {
+            activeBridge.stop(reason: reason, terminateAfter: 1.0)
+        }
+        sessionStarted = false
+        updateMenuPresentation()
+    }
+
+    @objc private func stopMenuClicked() {
+        signalStopImmediately(reason: "operator_stop")
+    }
+
+    @objc private func reviewMenuClicked() {
+        showReviewWindow()
+    }
+
+    private func showReviewWindow() {
+        if let existing = reviewWindow {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let panel = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 260),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "DeskAgent · Review"
+        panel.center()
+        panel.isReleasedWhenClosed = false
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let lines = [
+            "Status: \(statusText)",
+            "Current app: \(currentFrontmostApp)",
+            "Active operation: \(operationText)",
+            "Session active: \(sessionStarted ? "yes" : "no")",
+            "Stop latch: \(stopLatched ? (stopReason ?? "stopped") : "clear")",
+            "Approval sheet active: \(approvalController.isActive ? "yes" : "no")",
+            "No web-based approval surface is used; approvals are native AppKit only.",
+        ]
+        for line in lines {
+            let label = NSTextField(labelWithString: line)
+            label.maximumNumberOfLines = 2
+            label.lineBreakMode = .byTruncatingTail
+            stack.addArrangedSubview(label)
+        }
+        let close = NSButton(title: "Close", target: self, action: #selector(closeReviewWindow))
+        close.keyEquivalent = ""
+        stack.addArrangedSubview(close)
+        let content = NSView(frame: panel.contentView?.bounds ?? .zero)
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
+        ])
+        panel.contentView = content
+        reviewWindow = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func closeReviewWindow() {
+        reviewWindow?.orderOut(nil)
+        reviewWindow?.close()
+        reviewWindow = nil
+    }
+
+    @objc private func setupMenuClicked() {
+        permissions.beginExplicitSetup()
+        defer { permissions.endExplicitSetup() }
+        let verification = permissions.recheckCuaIdentity()
+        var lines = permissions.setupExplanations()
+        lines.append("CuaDriver verification: \(verification.detail)")
+        if verification.signatureValid && verification.releaseIdentity {
+            _ = permissions.accessibilityTrusted(prompt: true)
+            _ = try? permissions.requestScreenRecordingDuringSetup()
+            if let doctor = try? permissions.runCuaDoctorDuringSetup(configuration: verification) {
+                lines.append("cua-driver doctor exit code: \(doctor.0)")
+            } else {
+                lines.append("cua-driver doctor could not run.")
+            }
+            if let grant = try? permissions.offerCuaPermissionsGrantDuringSetup(configuration: verification) {
+                lines.append("cua-driver permissions grant exit code: \(grant.0)")
+            } else {
+                lines.append("cua-driver permissions grant could not run.")
+            }
+            _ = try? permissions.requestInputMonitoringDuringSetup()
+            lines.append("System Settings will require you to enable Accessibility and Screen & System Audio Recording for CuaDriver yourself. After changes, fully quit and relaunch DeskAgent, then use Verify Setup After Relaunch.")
+        } else {
+            lines.append("CuaDriver.app is missing, unsigned or has an unexpected identity. Install the pinned official arm64 release into /Applications/CuaDriver.app; DeskAgent will not start an unverified driver.")
+        }
+        showSetupText(title: "DeskAgent · Explicit Setup", text: lines.joined(separator: "\n\n"))
+    }
+
+    @objc private func verifySetupMenuClicked() {
+        var lines: [String] = []
+        let verification = permissions.recheckCuaIdentity()
+        let caps = buildCapabilitiesReport()
+        let checks = caps["checks"] as? [String: Bool] ?? [:]
+        for key in checks.keys.sorted() {
+            lines.append("\(key): \((checks[key] ?? false) ? "ready" : "blocked")")
+        }
+        lines.append("CuaDriver: \(verification.detail)")
+        let window = windowProbe.frontWindowPayload()
+        let matches = window["matches"] as? [[String: Any]] ?? []
+        let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
+        if matches.count == 1, (session["unlocked"] as? Bool ?? false), !(window["protected_surface"] as? Bool ?? false) {
+            lines.append("Host AX/CG foreground window read (WindowProbe, NOT Cua get_window_state): verified 1 unique window frame.")
+        } else {
+            lines.append("Host AX/CG foreground window read (WindowProbe, NOT Cua get_window_state): blocked (no unique, unlocked, non-protected foreground window).")
+        }
+        lines.append("Cua get_window_state verification: \(cuaWindowStateStatus) (an AX/CG read never substitutes for the CuaDriver window-state read).")
+        if let active = bridge, active.isHandshakeComplete {
+            lines.append("Requested Cua get_window_state verification from the bundled worker; status updates on completion.")
+            active.sendTask(["action": "verify_cua_window_state"]) { _ in }
+        }
+        lines.append("Accessibility permission is checked only for DeskAgent itself; grants are never inferred for another process.")
+        showSetupText(title: "DeskAgent · Setup Verification", text: lines.joined(separator: "\n"))
+    }
+
+    private func showSetupText(title: String, text: String) {
+        if let existing = setupWindow {
+            existing.orderOut(nil)
+            existing.close()
+            setupWindow = nil
+        }
+        let panel = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: 420),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = title
+        panel.center()
+        panel.isReleasedWhenClosed = false
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 58, width: 588, height: 346))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let textView = NSTextView(frame: scroll.bounds)
+        textView.isEditable = false
+        textView.string = text
+        textView.font = NSFont.systemFont(ofSize: 12)
+        textView.textContainerInset = NSSize(width: 8, height: 8)
+        scroll.documentView = textView
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 620, height: 420))
+        content.addSubview(scroll)
+        let close = NSButton(title: "Close", target: self, action: #selector(closeSetupWindow))
+        close.keyEquivalent = ""
+        close.frame = NSRect(x: 526, y: 14, width: 78, height: 30)
+        content.addSubview(close)
+        panel.contentView = content
+        setupWindow = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func closeSetupWindow() {
+        setupWindow?.orderOut(nil)
+        setupWindow?.close()
+        setupWindow = nil
+    }
+
+    @objc private func quitMenuClicked() {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Worker bridge requests
+
+    func handleWorkerMessage(_ message: BridgeMessage) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if message.kind == "event" {
+                if let operation = message.body["active_operation"] as? String, !operation.isEmpty {
+                    self.operationText = String(operation.prefix(120))
+                }
+                if let status = message.body["status"] as? String, !status.isEmpty {
+                    self.statusText = String(status.prefix(120))
+                }
+                if message.body["type"] as? String == "cua_window_state" {
+                    let ok = message.body["ok"] as? Bool ?? false
+                    let snapshot = message.body["snapshot_id"] as? String ?? ""
+                    self.cuaWindowStateStatus = ok && !snapshot.isEmpty
+                        ? "verified snapshot \(snapshot.prefix(48))"
+                        : "blocked (\(message.body["error"] as? String ?? "unavailable"))"
+                }
+                self.updateMenuPresentation()
+            } else if message.kind == "stopped" {
+                let reason = message.body["reason"] as? String ?? "stopped"
+                self.sessionEnded(reason: reason)
+            }
+        }
+    }
+
+    private func handleWorkerRequest(_ message: BridgeMessage, reply: @escaping ([String: Any]) -> Void) {
+        switch message.kind {
+        case "status":
+            handleStatusRequest(message.body, reply: reply)
+        case "front_window":
+            let action = message.body["action"] as? String ?? "current"
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if action == "list" {
+                    reply(self.windowProbe.listWindowsPayload())
+                } else {
+                    reply(self.windowProbe.frontWindowPayload())
+                }
+            }
+        case "approve":
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    reply(["ok": false, "error": "host_unavailable"])
+                    return
+                }
+                self.approvalController.present(prompt: message.body, reply: reply)
+            }
+        case "task":
+            DispatchQueue.main.async { [weak self] in
+                if let operation = message.body["operation"] as? String, !operation.isEmpty {
+                    self?.operationText = String(operation.prefix(120))
+                }
+                self?.updateMenuPresentation()
+            }
+            reply(["ok": true, "accepted": true])
+        case "cancel", "shutdown":
+            reply(["ok": true, "received": true])
+            DispatchQueue.main.async { [weak self] in
+                self?.signalStopImmediately(reason: message.kind)
+            }
+        default:
+            reply(["ok": false, "error": "unsupported_request"])
+        }
+    }
+
+    private func handleStatusRequest(_ body: [String: Any], reply: @escaping ([String: Any]) -> Void) {
+        let action = body["action"] as? String ?? ""
+        switch action {
+        case "capabilities":
+            reply(buildCapabilitiesReport())
+        case "session":
+            reply(windowProbe.sessionPayload())
+        case "displays":
+            reply(windowProbe.displaysPayload())
+        case "focused_control":
+            let pid = (body["pid"] as? NSNumber)?.int32Value ?? 0
+            var bounds: CGRect? = nil
+            if let raw = body["bounds"] as? [String: Any],
+               let x = (raw["x"] as? NSNumber)?.doubleValue,
+               let y = (raw["y"] as? NSNumber)?.doubleValue,
+               let width = (raw["width"] as? NSNumber)?.doubleValue,
+               let height = (raw["height"] as? NSNumber)?.doubleValue {
+                bounds = CGRect(x: x, y: y, width: width, height: height)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    reply(["ok": false, "error": "host_unavailable"])
+                    return
+                }
+                reply(self.windowProbe.focusedControlPayload(pid: pid, bounds: bounds))
+            }
+        case "workspace":
+            let path = body["path"] as? String ?? ""
+            if let report = WorkspaceCapabilities.inspect(path: path) {
+                reply(["ok": true, "volume": report.dictionary])
+            } else {
+                reply(["ok": false, "error": "workspace_unavailable"])
+            }
+        case "watch_start":
+            do {
+                try inputWatch.start()
+                inputWatch.setVerifiedAgentPIDs(permissions.verifiedCuaProcessIdentities())
+                let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
+                reply(["ok": true, "input_tap": inputWatch.heartbeatSnapshot(sessionUnlocked: session["unlocked"] as? Bool ?? false)])
+            } catch {
+                reply(["ok": false, "error": "tap_unavailable"])
+            }
+        case "watch_stop":
+            inputWatch.stop()
+            reply(["ok": true])
+        case "watch_health":
+            let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
+            reply(["ok": true, "input_tap": inputWatch.heartbeatSnapshot(sessionUnlocked: session["unlocked"] as? Bool ?? false)])
+        case "permissions":
+            guard permissions.isExplicitSetupActive else {
+                reply(["ok": false, "error": "setup_required"])
+                return
+            }
+            let permission = body["permission"] as? String ?? ""
+            var granted = false
+            switch permission {
+            case "accessibility":
+                granted = permissions.accessibilityTrusted(prompt: true)
+            case "screen_recording":
+                granted = (try? permissions.requestScreenRecordingDuringSetup()) ?? false
+            case "input_monitoring":
+                granted = (try? permissions.requestInputMonitoringDuringSetup()) ?? false
+            default:
+                reply(["ok": false, "error": "unknown_permission"])
+                return
+            }
+            reply(["ok": true, "permission": permission, "granted": granted,
+                   "explanation": permissions.explanation(for: permission)])
+        case "request_credential":
+            let keyId = body["key_id"] as? String ?? ""
+            guard !keyId.isEmpty, keyId.count <= 128, let active = bridge else {
+                reply(["ok": false, "error": "invalid_credential_request"])
+                return
+            }
+            do {
+                try keyStore.releaseCredential(keyId: keyId, bridge: active)
+                reply(["ok": true, "released": true])
+            } catch {
+                reply(["ok": false, "error": "credential_unavailable"])
+            }
+        case "cua_setup":
+            guard permissions.isExplicitSetupActive else {
+                reply(["ok": false, "error": "setup_required"])
+                return
+            }
+            let verification = permissions.recheckCuaIdentity()
+            let step = body["step"] as? String ?? "doctor"
+            var result: (Int32, String) = (127, "")
+            if step == "permissions_grant" {
+                result = (try? permissions.offerCuaPermissionsGrantDuringSetup(configuration: verification)) ?? (127, "")
+            } else {
+                result = (try? permissions.runCuaDoctorDuringSetup(configuration: verification)) ?? (127, "")
+            }
+            reply(["ok": result.0 == 0, "exit_code": Int(result.0), "explanation": permissions.setupExplanations()])
+        case "fixture_anchor":
+            let verified = body["verified"] as? Bool ?? false
+            reply(["ok": verified, "verified": verified])
+        default:
+            reply(["ok": false, "error": "unsupported_action"])
+        }
+    }
+
+    private func buildCapabilitiesReport() -> [String: Any] {
+        let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
+        let perms = permissions.permissionReportSnapshot()
+        let displays = windowProbe.displaysPayload()["displays"] ?? []
+        let verification = permissions.lastCuaVerification ?? permissions.recheckCuaIdentity()
+        let unlocked = session["unlocked"] as? Bool ?? false
+        let input = inputWatch.heartbeatSnapshot(sessionUnlocked: unlocked)
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let machine = withUnsafeBytes(of: &systemInfo.machine) { raw -> String in
+            let bytes = raw.bindMemory(to: CChar.self)
+            guard let base = bytes.baseAddress else { return "unknown" }
+            return String(cString: base)
+        }
+        var cua = verification.dictionary
+        cua["app_present"] = FileManager.default.fileExists(atPath: CuaPin.appPath)
+        let displayCount = (displays as? [[String: Any]])?.count ?? 0
+        var report: [String: Any] = [
+            "ok": true,
+            "platform": "macos",
+            "os_version": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)",
+            "os_major": version.majorVersion,
+            "os_minor": version.minorVersion,
+            "arch": machine,
+            "hardware": hardwareModel(),
+            "window_server": displayCount > 0 && !(session.isEmpty),
+            "permissions": perms,
+            "session": session,
+            "input_tap": input,
+            "cua": cua,
+            "displays": displays,
+        ]
+        var checks: [String: Bool] = [
+            "os_version": version.majorVersion >= 14,
+            "arch_arm64": machine == "arm64",
+            "window_server": report["window_server"] as? Bool ?? false,
+            "session_unlocked": unlocked,
+            "accessibility_trusted": perms["accessibility_trusted"] as? Bool ?? false,
+            "screen_recording": perms["screen_recording"] as? Bool ?? false,
+            "listen_access": perms["listen_access"] as? Bool ?? false,
+            "input_tap": input["healthy"] as? Bool ?? false,
+        ]
+        report["checks"] = checks
+        // Explicit lane status: a denied desktop permission never blocks the
+        // managed Chromium browser or workspace/tool lanes.
+        report["lanes"] = [
+            "desktop": ["status": checks.values.allSatisfy { $0 } ? "available" : "blocked"],
+            "browser": ["status": "available", "note": "independent of desktop permissions"],
+            "tools": ["status": "available", "note": "workspace/file lane remains independent"],
+        ]
+        return report
+    }
+
+    private func hardwareModel() -> String {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        guard size > 0 else { return "unknown" }
+        var buffer = [CChar](repeating: 0, count: size)
+        if sysctlbyname("hw.model", &buffer, &size, nil, 0) == 0 {
+            return String(cString: buffer)
+        }
+        return "unknown"
+    }
+}

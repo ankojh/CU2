@@ -63,3 +63,27 @@ jobs:
         run: uv run --no-sync playwright install chromium
       - name: Ticket 06 browser suite (sandboxed headless Chromium, loopback fixtures only)
         run: make browser-test
+      - name: Build AppKit host and Fixture with xcodebuild
+        run: |
+          xcodebuild -project mac/DeskAgent.xcodeproj -scheme DeskAgent \
+            -configuration Debug -derivedDataPath build/ci-derived \
+            -destination 'platform=macOS,arch=arm64' build
+          xcodebuild -project mac/DeskAgent.xcodeproj -scheme Fixture \
+            -configuration Debug -derivedDataPath build/ci-fixture-derived \
+            -destination 'platform=macOS,arch=arm64' build
+      - name: Bridge self-test on real macOS Process/private descriptors
+        env:
+          DESKAGENT_SELFTEST_PYTHON: ${{ github.workspace }}/.venv/bin/python
+          DESKAGENT_SELFTEST_WORKER: ${{ github.workspace }}/packaging/macos/worker_entry.py
+          DESKAGENT_SELFTEST_SITE: ${{ github.workspace }}/src
+        run: |
+          build/ci-derived/Build/Products/Debug/DeskAgent.app/Contents/MacOS/DeskAgent --bridge-selftest | tee bridge-selftest.json
+          python3 -c "import json; d=json.loads(open('bridge-selftest.json').read().splitlines()[-1]); assert d['selftest']=='ok' and d['nonce'] and d['task_ack'] and d['stop_pipe'] and d['closed_descriptor_failure']"
+      - name: AppKit fixture launch smoke (reports BLOCKED without WindowServer)
+        env:
+          DESKAGENT_MAC_FIXTURE_APP: build/ci-fixture-derived/Build/Products/Debug/DeskAgentFixture.app
+        run: |
+          python3 -c "import os, plistlib, pathlib; p=pathlib.Path(os.environ['DESKAGENT_MAC_FIXTURE_APP'])/'Contents'/'Info.plist'; d=plistlib.loads(p.read_bytes()); assert d['CFBundleIdentifier']=='local.deskagent.fixture'"
+          uv run --no-sync pytest tests/desktop/test_macos.py::test_real_mac_fixture_launch_and_state_smoke -m "not live" -q
+      - name: Ticket 09 macOS tests (Linux-executable contracts + gated real Mac checks)
+        run: make mac-test

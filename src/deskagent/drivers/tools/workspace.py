@@ -22,7 +22,7 @@ import stat
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ...contracts.errors import ContractError, ErrorCode
 
@@ -47,6 +47,7 @@ __all__ = [
     "WorkspaceTooLargeError",
     "WorkspaceUncertainError",
     "WorkspaceUnsafeFileError",
+    "open_workspace",
     "validate_relative_path",
 ]
 
@@ -167,6 +168,16 @@ def _parse_relative_path(value: object, *, label: str, allow_root: bool = False)
         if part in ("", ".", ".."):
             raise WorkspacePathError(f"{label} must not contain empty, '.' or '..' components")
     return tuple(parts)
+
+
+def open_workspace(descriptor: WorkspaceDescriptor) -> Workspace:
+    """Open the platform-appropriate workspace; macOS always hardens via APFS."""
+    workspace = Workspace(descriptor)
+    if os.uname().sysname == "Darwin":
+        from ..desktop.macos import open_hardened_workspace
+
+        return cast(Workspace, open_hardened_workspace(workspace))
+    return workspace
 
 
 def validate_relative_path(

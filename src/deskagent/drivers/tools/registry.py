@@ -76,6 +76,7 @@ from .workspace import (
     WorkspaceDescriptor,
     WorkspacePublishedError,
     WorkspaceUncertainError,
+    open_workspace,
     validate_relative_path,
 )
 
@@ -1076,7 +1077,7 @@ class Toolkit:
             for descriptor in self.profile.config.workspaces:
                 if descriptor.id in self._workspaces:
                     raise ToolPolicyError("duplicate workspace descriptor id")
-                self._workspaces[descriptor.id] = Workspace(descriptor)
+                self._workspaces[descriptor.id] = open_workspace(descriptor)
         except BaseException:
             for workspace in self._workspaces.values():
                 workspace.close()

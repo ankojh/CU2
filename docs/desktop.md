@@ -3,8 +3,10 @@
 Ticket 08 adds the shared desktop adapter boundary and a working Linux X11
 implementation under `src/deskagent/drivers/desktop/`, the reviewed
 `profiles/desktop.json` profile/manifest, and the named desktop acceptance test
-file `tests/desktop/test_x11.py` (run via `make desktop-test`).  The macOS
-native backend is owned by ticket 09; Windows and Wayland are out of scope.
+file `tests/desktop/test_x11.py` (run via `make desktop-test`).  The macOS native backend is owned by ticket 09; Windows and Wayland are out
+of scope.  Ticket 09 documents `MacOSProbe`/`MacOSWatchdog`, the strict
+AppKit-host IPC and permissions/Retina/APFS release flow in `docs/macos.md`.
+`create_platform_probe()` returns `MacOSProbe` on Darwin.
 
 Importing `deskagent.drivers.desktop` opens no display, spawns no process,
 reads no credential and touches no user profile.  The platform probe, watcher

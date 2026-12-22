@@ -1,0 +1,28 @@
+DeskAgent for Apple silicon (macOS 14 or newer)
+
+Install
+1. Open DeskAgent-<version>-arm64.dmg and run packaging/macos/install.sh
+   /Volumes/DeskAgent/DeskAgent.app (or drag DeskAgent.app to /Applications).
+2. Install the official pinned arm64 Cua Driver release into
+   /Applications/CuaDriver.app (cua-driver-rs-v0.55.0 darwin arm64 asset).
+3. Launch DeskAgent, then use "Setup Permissions and Cua Driver…" in the
+   menu bar. Enable Accessibility and Screen & System Audio Recording for
+   CuaDriver yourself in System Settings; enable Accessibility for DeskAgent
+   (bundle local.deskagent.host) and Input Monitoring only if setup requests it.
+4. Fully quit and relaunch DeskAgent, then use "Verify Setup After Relaunch…".
+   The host AX/CG window read is shown separately from the Cua get_window_state
+   verification; an AX read never substitutes for Cua's window-state read.
+5. If desktop permissions are denied, DeskAgent keeps the managed browser and
+   workspace/tool lanes available with explicit desktop-disabled status.
+
+Update
+Quit DeskAgent, install the new verified DMG over /Applications/DeskAgent.app,
+and relaunch. Existing local data remains in
+~/Library/Application Support/DeskAgent. Re-verify permissions if macOS asks.
+
+Uninstall / privacy
+Run packaging/macos/uninstall.sh (add --purge-data to remove
+~/Library/Application Support/DeskAgent). Credentials remain in macOS Keychain
+under service local.deskagent.host until removed in Keychain Access.
+Revoke permissions manually in System Settings > Privacy & Security; DeskAgent
+never edits TCC.

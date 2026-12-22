@@ -62,6 +62,7 @@ addopts = "-ra --strict-markers --strict-config"
 markers = [
     "live: requires a live provider or external service; excluded from make check",
     "desktop: requires a real desktop display or input stack; excluded from make check",
+    "macos: exercises the Apple silicon macOS 14+ native host/fixture path",
     "browser: requires local Playwright Chromium; run via make browser-test (excluded from make check)",
     "allow_loopback: permits only explicit numeric loopback sockets for fixture tests",
 ]

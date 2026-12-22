@@ -972,8 +972,38 @@
     "production": true,
     "requires_live_capability_checks": true,
     "platforms": [
-      "linux-x11"
+      "linux-x11",
+      "macos-arm64"
     ],
-    "macos_backend": "ticket-09"
+    "macos_backend": "ticket-09",
+    "macos": {
+      "min_os_major": 14,
+      "arch": "arm64",
+      "app_path": "/Applications/CuaDriver.app",
+      "app_bundle_id": "com.trycua.driver",
+      "app_name": "Cua Driver",
+      "app_version": "0.55.0",
+      "app_executable": "cua-driver",
+      "signing_identifier": "com.trycua.driver",
+      "team_id": "YCK386LBJ7",
+      "release_tag": "cua-driver-rs-v0.55.0",
+      "asset": "cua-driver-rs-0.55.0-darwin-arm64.tar.gz",
+      "asset_sha256": "2749dfbc95d5735fd848926725bb8dae137a3526c239e1ef2cd7ae0767956878",
+      "asset_size": 70055788,
+      "app_executable_sha256": "cfcbf081f6aece19c723eb9b83b20ef94fcbf477ba5df33a9b35ff9f7fb6e250",
+      "app_executable_size": 53103856,
+      "standalone_cli_name": "cua-driver",
+      "standalone_cli_sha256": "eebc22cb1251d9546ee6417eaa74dcf77899810c9dfe8f6dac60617bfa0ca451",
+      "standalone_cli_size": 53103536,
+      "mcp_argv": [
+        "mcp"
+      ],
+      "protocol_version": "2024-11-05",
+      "permissions": {
+        "accessibility": "Accessibility",
+        "screen_recording": "Screen & System Audio Recording",
+        "input_monitoring": "Input Monitoring"
+      }
+    }
   }
 }

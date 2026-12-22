@@ -218,6 +218,10 @@ class DisplayLayout:
     def known_units(self) -> bool:
         return self.units in {"x11_pixels", "macos_points", "windows_physical_pixels"}
 
+    @property
+    def mixed_scale(self) -> bool:
+        return len({float(monitor.scale) for monitor in self.monitors}) > 1
+
     def monitor_at(self, x: int, y: int) -> DisplayMonitor | None:
         for monitor in self.monitors:
             if (
@@ -225,6 +229,41 @@ class DisplayLayout:
                 and monitor.y <= y < monitor.y + monitor.height
             ):
                 return monitor
+        return None
+
+    def monitors_for_bounds(self, bounds: Rect) -> tuple[DisplayMonitor, ...]:
+        """Monitors intersecting *bounds* in Quartz/global layout coordinates."""
+        if bounds.width <= 0 or bounds.height <= 0:
+            return ()
+        hits: list[DisplayMonitor] = []
+        right = bounds.x + bounds.width
+        bottom = bounds.y + bounds.height
+        for monitor in self.monitors:
+            if (
+                bounds.x < monitor.x + monitor.width
+                and right > monitor.x
+                and bounds.y < monitor.y + monitor.height
+                and bottom > monitor.y
+            ):
+                hits.append(monitor)
+        return tuple(hits)
+
+    def unique_monitor_for_bounds(self, bounds: Rect) -> DisplayMonitor | None:
+        """Return the one monitor fully containing *bounds*, or None when spanning/outside."""
+        if bounds.width <= 0 or bounds.height <= 0:
+            return None
+        right = bounds.x + bounds.width
+        bottom = bounds.y + bounds.height
+        containing = [
+            monitor
+            for monitor in self.monitors
+            if bounds.x >= monitor.x
+            and bounds.y >= monitor.y
+            and right <= monitor.x + monitor.width
+            and bottom <= monitor.y + monitor.height
+        ]
+        if len(containing) == 1:
+            return containing[0]
         return None
 
     def to_dict(self) -> dict[str, Any]:
@@ -274,6 +313,13 @@ class WindowInfo:
     boot_id: str | None = None
     display_fingerprint: str = ""
     scale: float = 1.0
+    bundle_id: str | None = None
+    launch_time_ns: int | None = None
+    cua_window_id: int | None = None
+    cua_pid: int | None = None
+    display_id: int | None = None
+    ax_role: str | None = None
+    secure_input: bool = False
 
     def __post_init__(self) -> None:
         _require_int(self.window_id, label="window_id")
@@ -307,6 +353,13 @@ class WindowInfo:
             and self.title_fingerprint == other.title_fingerprint
             and self.bounds == other.bounds
             and self.boot_id == other.boot_id
+            and self.bundle_id == other.bundle_id
+            and self.launch_time_ns == other.launch_time_ns
+            and self.cua_window_id == other.cua_window_id
+            and self.cua_pid == other.cua_pid
+            and self.display_id == other.display_id
+            and self.ax_role == other.ax_role
+            and self.secure_input == other.secure_input
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -326,6 +379,13 @@ class WindowInfo:
             "boot_id": self.boot_id,
             "display_fingerprint": self.display_fingerprint,
             "scale": float(self.scale),
+            "bundle_id": self.bundle_id,
+            "launch_time_ns": self.launch_time_ns,
+            "cua_window_id": self.cua_window_id,
+            "cua_pid": self.cua_pid,
+            "display_id": self.display_id,
+            "ax_role": self.ax_role,
+            "secure_input": self.secure_input,
         }
 
 
@@ -481,13 +541,9 @@ def create_platform_probe(**kwargs: Any) -> PlatformProbe:
     if factory is not None:
         return factory(**kwargs)
     if system == "darwin":
-        return UnavailablePlatformProbe(
-            platform="darwin",
-            backend="macos",
-            reason=(
-                "macOS native backend is supplied by ticket 09 after its own fixture suite passes"
-            ),
-        )
+        from .macos import MacOSProbe
+
+        return MacOSProbe(**kwargs)
     if system == "windows":
         return UnavailablePlatformProbe(
             platform="windows",

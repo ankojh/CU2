@@ -129,6 +129,7 @@ __all__ = [
     "CuaDriver",
     "CuaImage",
     "CuaIntegrityError",
+    "CuaMacOSPin",
     "CuaManifest",
     "CuaProtocolError",
     "CuaRpcError",
@@ -342,6 +343,58 @@ class ToolSchemaPin:
 
 
 @dataclass(frozen=True)
+class CuaMacOSPin:
+    """Pinned official Apple-silicon Cua Driver release, app and CLI identities."""
+
+    min_os_major: int
+    arch: str
+    app_path: str
+    app_bundle_id: str
+    app_name: str
+    app_version: str
+    app_executable: str
+    signing_identifier: str
+    team_id: str
+    release_tag: str
+    asset: str
+    asset_sha256: str
+    asset_size: int
+    app_executable_sha256: str
+    app_executable_size: int
+    standalone_cli_name: str
+    standalone_cli_sha256: str
+    standalone_cli_size: int
+    mcp_argv: tuple[str, ...]
+    protocol_version: str
+    permissions: Mapping[str, str]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "min_os_major": self.min_os_major,
+            "arch": self.arch,
+            "app_path": self.app_path,
+            "app_bundle_id": self.app_bundle_id,
+            "app_name": self.app_name,
+            "app_version": self.app_version,
+            "app_executable": self.app_executable,
+            "signing_identifier": self.signing_identifier,
+            "team_id": self.team_id,
+            "release_tag": self.release_tag,
+            "asset": self.asset,
+            "asset_sha256": self.asset_sha256,
+            "asset_size": self.asset_size,
+            "app_executable_sha256": self.app_executable_sha256,
+            "app_executable_size": self.app_executable_size,
+            "standalone_cli_name": self.standalone_cli_name,
+            "standalone_cli_sha256": self.standalone_cli_sha256,
+            "standalone_cli_size": self.standalone_cli_size,
+            "mcp_argv": list(self.mcp_argv),
+            "protocol_version": self.protocol_version,
+            "permissions": dict(self.permissions),
+        }
+
+
+@dataclass(frozen=True)
 class CuaManifest:
     """Pinned official Cua Driver release, executable digest and tool schemas."""
 
@@ -366,6 +419,7 @@ class CuaManifest:
     requires_live_capability_checks: bool = True
     platforms: tuple[str, ...] = ("linux-x11",)
     macos_backend: str = "ticket-09"
+    macos: CuaMacOSPin | None = None
 
     def schema_for(self, tool: str) -> ToolSchemaPin | None:
         return self.tool_schemas.get(tool)
@@ -395,6 +449,7 @@ class CuaManifest:
             "requires_live_capability_checks": self.requires_live_capability_checks,
             "platforms": list(self.platforms),
             "macos_backend": self.macos_backend,
+            "macos": self.macos.as_dict() if self.macos is not None else None,
         }
 
 
@@ -659,6 +714,7 @@ def _parse_manifest(data: Any) -> CuaManifest:
     macos_backend = _require_str(
         data.get("macos_backend", "ticket-09"), label="cua_driver.macos_backend"
     )
+    macos = _parse_macos_pin(data.get("macos"), version=version, release_tag=release_tag)
     return CuaManifest(
         name=name,
         release_tag=release_tag,
@@ -681,6 +737,114 @@ def _parse_manifest(data: Any) -> CuaManifest:
         requires_live_capability_checks=requires_checks,
         platforms=platforms,
         macos_backend=macos_backend,
+        macos=macos,
+    )
+
+
+def _parse_macos_pin(
+    raw: Any,
+    *,
+    version: str,
+    release_tag: str,
+) -> CuaMacOSPin:
+    """Strictly validate the checked-in official arm64 macOS Cua Driver pin."""
+    if not isinstance(raw, Mapping):
+        raise DesktopConfigurationError("cua_driver.macos must be an object")
+    if raw.get("arch") != "arm64":
+        raise DesktopConfigurationError("cua_driver.macos.arch must be arm64")
+    min_os_major = _require_int(
+        raw.get("min_os_major"), label="cua_driver.macos.min_os_major", minimum=14
+    )
+    app_path = _require_str(raw.get("app_path"), label="cua_driver.macos.app_path")
+    if app_path != "/Applications/CuaDriver.app":
+        raise DesktopConfigurationError(
+            "cua_driver.macos.app_path must be /Applications/CuaDriver.app"
+        )
+    if raw.get("app_bundle_id") != "com.trycua.driver":
+        raise DesktopConfigurationError("cua_driver.macos.app_bundle_id must be com.trycua.driver")
+    app_version = _require_str(raw.get("app_version"), label="cua_driver.macos.app_version")
+    if app_version != version:
+        raise DesktopConfigurationError("cua_driver.macos.app_version must match the release")
+    app_executable = _require_str(
+        raw.get("app_executable"), label="cua_driver.macos.app_executable"
+    )
+    if app_executable != "cua-driver":
+        raise DesktopConfigurationError("cua_driver.macos.app_executable must be cua-driver")
+    signing_identifier = _require_str(
+        raw.get("signing_identifier"), label="cua_driver.macos.signing_identifier"
+    )
+    if signing_identifier != "com.trycua.driver":
+        raise DesktopConfigurationError(
+            "cua_driver.macos.signing_identifier must be com.trycua.driver"
+        )
+    team_id = _require_str(raw.get("team_id"), label="cua_driver.macos.team_id")
+    if re.fullmatch(r"[A-Z0-9]{10}", team_id) is None:
+        raise DesktopConfigurationError(
+            "cua_driver.macos.team_id must be a 10-character Apple team identifier"
+        )
+    mac_release_tag = _require_str(raw.get("release_tag"), label="cua_driver.macos.release_tag")
+    if mac_release_tag != release_tag:
+        raise DesktopConfigurationError("cua_driver.macos.release_tag must match the release")
+    asset = _require_str(raw.get("asset"), label="cua_driver.macos.asset")
+    if asset != f"cua-driver-rs-{version}-darwin-arm64.tar.gz":
+        raise DesktopConfigurationError("cua_driver.macos.asset is not the official arm64 asset")
+    digests: dict[str, str] = {}
+    sizes: dict[str, int] = {}
+    for key in ("asset", "app_executable", "standalone_cli"):
+        digest = _require_str(raw.get(f"{key}_sha256"), label=f"cua_driver.macos.{key}_sha256")
+        if _HEX64_RE.fullmatch(digest) is None:
+            raise DesktopConfigurationError(
+                f"cua_driver.macos.{key}_sha256 must be a SHA-256 hex digest"
+            )
+        digests[key] = digest
+        sizes[key] = _require_int(
+            raw.get(f"{key}_size"), label=f"cua_driver.macos.{key}_size", minimum=1
+        )
+    standalone_cli_name = _require_str(
+        raw.get("standalone_cli_name"), label="cua_driver.macos.standalone_cli_name"
+    )
+    if standalone_cli_name != "cua-driver":
+        raise DesktopConfigurationError("cua_driver.macos.standalone_cli_name must be cua-driver")
+    mcp_argv = _parse_str_list(raw.get("mcp_argv"), label="cua_driver.macos.mcp_argv")
+    if mcp_argv != ("mcp",):
+        raise DesktopConfigurationError("cua_driver.macos.mcp_argv must be exactly ['mcp']")
+    protocol_version = _require_str(
+        raw.get("protocol_version"), label="cua_driver.macos.protocol_version"
+    )
+    if protocol_version != "2024-11-05":
+        raise DesktopConfigurationError("cua_driver.macos.protocol_version is not supported")
+    permissions_raw = raw.get("permissions")
+    if not isinstance(permissions_raw, Mapping):
+        raise DesktopConfigurationError("cua_driver.macos.permissions must be an object")
+    expected_permissions = {"accessibility", "screen_recording", "input_monitoring"}
+    if set(permissions_raw) != expected_permissions:
+        raise DesktopConfigurationError("cua_driver.macos.permissions has unexpected keys")
+    permissions = {
+        key: _require_str(permissions_raw[key], label=f"cua_driver.macos.permissions.{key}")
+        for key in sorted(expected_permissions)
+    }
+    return CuaMacOSPin(
+        min_os_major=min_os_major,
+        arch="arm64",
+        app_path=app_path,
+        app_bundle_id="com.trycua.driver",
+        app_name="Cua Driver",
+        app_version=app_version,
+        app_executable=app_executable,
+        signing_identifier=signing_identifier,
+        team_id=team_id,
+        release_tag=mac_release_tag,
+        asset=asset,
+        asset_sha256=digests["asset"],
+        asset_size=sizes["asset"],
+        app_executable_sha256=digests["app_executable"],
+        app_executable_size=sizes["app_executable"],
+        standalone_cli_name=standalone_cli_name,
+        standalone_cli_sha256=digests["standalone_cli"],
+        standalone_cli_size=sizes["standalone_cli"],
+        mcp_argv=mcp_argv,
+        protocol_version=protocol_version,
+        permissions=permissions,
     )
 
 
@@ -1059,6 +1223,28 @@ class CuaClient:
         return self._all_tools
 
     def _resolve_executable(self) -> Path:
+        if os.uname().sysname == "Darwin":
+            from .macos import verify_cua_installation
+
+            pin = self.manifest.macos
+            if pin is None:
+                raise CuaIntegrityError("macOS Cua Driver pin is missing from the manifest")
+            candidate = self._explicit_executable
+            if not candidate:
+                env_candidate = os.environ.get("DESKAGENT_CUA_DRIVER", "").strip()
+                if env_candidate:
+                    candidate = env_candidate
+            if not candidate:
+                candidate = str(Path(pin.app_path) / "Contents" / "MacOS" / pin.app_executable)
+            try:
+                installation = verify_cua_installation(
+                    pin,
+                    app_path=pin.app_path,
+                    cli_path=candidate,
+                )
+            except Exception as exc:
+                raise CuaIntegrityError(str(exc)) from exc
+            return Path(installation.cli_path)
         candidate = self._explicit_executable
         if not candidate:
             env_candidate = os.environ.get("DESKAGENT_CUA_DRIVER", "").strip()
@@ -2433,20 +2619,27 @@ class CuaDriver:
         )
         if state_bounds != window.bounds:
             raise DesktopMismatchError("window frame changed since foreground verification")
-        coordinate_frame = structured.get("coordinate_frame")
-        if coordinate_frame != "window":
-            raise DesktopBlockedError("CUA driver coordinate frame/units are unknown")
-        frame_scale = structured.get("frame_scale")
-        if frame_scale is not None and (
-            isinstance(frame_scale, bool)
-            or not isinstance(frame_scale, (int, float))
-            or not math.isfinite(float(frame_scale))
-            or abs(float(frame_scale) - 1.0) > 1e-6
-        ):
-            raise DesktopBlockedError("resized CUA screenshot has unknown driver scale")
-        valid_flag = structured.get("screenshot_frame_valid")
-        if valid_flag is False or (include_screenshot and valid_flag is not True):
-            raise DesktopBlockedError("CUA screenshot frame validity could not be established")
+        probe_object = self._probe
+        geometry_hook = (
+            getattr(probe_object, "snapshot_geometry", None) if probe_object is not None else None
+        )
+        use_geometry_hook = callable(geometry_hook)
+        coordinate_frame: Any = "window"
+        if not use_geometry_hook:
+            coordinate_frame = structured.get("coordinate_frame")
+            if coordinate_frame != "window":
+                raise DesktopBlockedError("CUA driver coordinate frame/units are unknown")
+            frame_scale = structured.get("frame_scale")
+            if frame_scale is not None and (
+                isinstance(frame_scale, bool)
+                or not isinstance(frame_scale, (int, float))
+                or not math.isfinite(float(frame_scale))
+                or abs(float(frame_scale) - 1.0) > 1e-6
+            ):
+                raise DesktopBlockedError("resized CUA screenshot has unknown driver scale")
+            valid_flag = structured.get("screenshot_frame_valid")
+            if valid_flag is False or (include_screenshot and valid_flag is not True):
+                raise DesktopBlockedError("CUA screenshot frame validity could not be established")
         elements_raw = structured.get("elements")
         if elements_raw is None:
             elements_raw = []
@@ -2493,16 +2686,52 @@ class CuaDriver:
             raise DesktopBlockedError("CUA screenshot dimensions are invalid")
         driver_width = state_bounds.width
         driver_height = state_bounds.height
-        if screenshot_width != driver_width or screenshot_height != driver_height:
-            raise DesktopBlockedError(
-                "screenshot pixels and driver coordinate extent differ; unknown driver units"
-            )
-        if (
-            include_screenshot
-            and raw_image is not None
-            and (raw_image.width != driver_width or raw_image.height != driver_height)
-        ):
-            raise DesktopBlockedError("screenshot extent differs from window driver extent")
+        if use_geometry_hook:
+            assert geometry_hook is not None
+            try:
+                geometry = geometry_hook(
+                    structured=structured,
+                    window=window,
+                    layout=layout,
+                    raw_image=raw_image,
+                    include_screenshot=include_screenshot,
+                )
+            except PlatformBlockedError as exc:
+                raise DesktopBlockedError(str(exc)) from exc
+            except PlatformMismatchError as exc:
+                raise DesktopMismatchError(str(exc)) from exc
+            except PlatformUnavailable as exc:
+                raise DesktopUnavailable(str(exc)) from exc
+            if not isinstance(geometry, Mapping):
+                raise DesktopUnavailable("platform snapshot geometry hook returned no geometry")
+            geometry_values = [
+                geometry.get("screenshot_width"),
+                geometry.get("screenshot_height"),
+                geometry.get("driver_width"),
+                geometry.get("driver_height"),
+            ]
+            if any(type(value) is not int or value <= 0 for value in geometry_values):
+                raise DesktopBlockedError("platform snapshot geometry is malformed")
+            screenshot_width = cast(int, geometry_values[0])
+            screenshot_height = cast(int, geometry_values[1])
+            driver_width = cast(int, geometry_values[2])
+            driver_height = cast(int, geometry_values[3])
+            if geometry.get("coordinate_frame") != "window" or (
+                geometry.get("screenshot_frame_valid") is not True
+            ):
+                raise DesktopBlockedError("platform snapshot coordinate frame is unverified")
+            coordinate_frame = "window"
+        else:
+            if screenshot_width != driver_width or screenshot_height != driver_height:
+                raise DesktopBlockedError(
+                    "screenshot pixels and driver coordinate extent differ; unknown driver units"
+                )
+            if (
+                include_screenshot
+                and raw_image is not None
+                and (raw_image.width != driver_width or raw_image.height != driver_height)
+            ):
+                raise DesktopBlockedError("screenshot extent differs from window driver extent")
         total_raw = structured.get("total_element_count", len(elements))
         total_elements = total_raw if type(total_raw) is int and total_raw >= 0 else len(elements)
         truncated = structured.get("truncated") is True
@@ -2741,6 +2970,31 @@ class CuaDriver:
         self._current_observation = None
         self._bound.clear()
 
+    def invalidate_session_state(self) -> int:
+        """Public stop-boundary hook: invalidate handles/frames and require fresh session."""
+        invalidated = int(self._handles.invalidate_all())
+        self._frames.clear()
+        self._approved_point_anchors.clear()
+        self._current_observation = None
+        self._bound.clear()
+        self._last_window = None
+        self._last_layout = None
+        self._last_session_fingerprint = None
+        self._session_scale = None
+        self._scope = None
+        self._task = None
+        self._caps_cache = None
+        self._started = False
+        self._session_id = new_uuid4()
+        self._handles = HandleStore(
+            self._session_id,
+            max_handles=MAX_HANDLES,
+            blocked_field_kinds=self.policy_profile.blocked_field_kinds,
+            blocked_roles=self.policy_profile.blocked_roles,
+            blocked_surface_tags=self.policy_profile.blocked_surface_tags,
+        )
+        return invalidated
+
     # -- resolve and policy --------------------------------------------------
     def _effect_for_bound(
         self,
@@ -2837,6 +3091,23 @@ class CuaDriver:
                 raise DesktopBlockedError(
                     "point input requires a validated fixture anchor before enabling"
                 )
+            probe_object = self._probe
+            point_allowed = (
+                getattr(probe_object, "point_input_allowed", None)
+                if probe_object is not None
+                else None
+            )
+            if callable(point_allowed):
+                try:
+                    allowed = bool(point_allowed())
+                except Exception as exc:
+                    raise DesktopBlockedError(
+                        "coordinate input capability could not be verified"
+                    ) from exc
+                if not allowed:
+                    raise DesktopBlockedError(
+                        "coordinate clicks require verified injection separation and fixture anchor"
+                    )
             if step.x is None or step.y is None:
                 raise DesktopActionError("point requires integer x and y")
             try:
@@ -3348,8 +3619,10 @@ class CuaDriver:
             or transform.crop_height != transform.window_height
             or transform.encoded_width != transform.window_width
             or transform.encoded_height != transform.window_height
-            or transform.driver_width != transform.window_width
-            or transform.driver_height != transform.window_height
+            or transform.driver_width <= 0
+            or transform.driver_height <= 0
+            or transform.window_width * transform.driver_height
+            != transform.window_height * transform.driver_width
             or transform.rotation != 0
             or transform.driver_units != "window_pixels"
         ):
@@ -3391,8 +3664,8 @@ class CuaDriver:
         if (
             region.x < 0
             or region.y < 0
-            or region.right > fresh_transform.window_width
-            or region.bottom > fresh_transform.window_height
+            or region.right > fresh_transform.driver_width
+            or region.bottom > fresh_transform.driver_height
             or region.width <= 0
             or region.height <= 0
         ):
@@ -3401,6 +3674,19 @@ class CuaDriver:
         if not region.contains(bound.driver_point[0], bound.driver_point[1]):
             self._invalidate_uncertain_state(bound.window)
             raise DesktopBlockedError("mapped point lies outside the authorized target patch")
+        probe_object = self._probe
+        region_mapper = (
+            getattr(probe_object, "point_image_region", None) if probe_object is not None else None
+        )
+        if callable(region_mapper):
+            try:
+                image_region = region_mapper(fresh_transform, region)
+            except Exception as exc:
+                raise DesktopBlockedError("authorized patch could not be mapped to pixels") from exc
+            if not isinstance(image_region, Rect):
+                raise DesktopBlockedError("authorized patch mapping is malformed")
+        else:
+            image_region = region
         old_image = stored.raw_image
         fresh_image = fresh_parsed.raw_image
         if (
@@ -3412,11 +3698,19 @@ class CuaDriver:
         ):
             self._invalidate_uncertain_state(bound.window)
             raise DesktopBlockedError("fresh patch geometry or pixel format differs")
+        if (
+            image_region.x < 0
+            or image_region.y < 0
+            or image_region.right > old_image.width
+            or image_region.bottom > old_image.height
+        ):
+            self._invalidate_uncertain_state(bound.window)
+            raise DesktopBlockedError("authorized patch mapping lies outside the screenshot")
         channels = old_image.channels
         stride = old_image.width * channels
-        for row in range(region.y, region.y + region.height):
-            start_offset = row * stride + region.x * channels
-            end_offset = start_offset + region.width * channels
+        for row in range(image_region.y, image_region.y + image_region.height):
+            start_offset = row * stride + image_region.x * channels
+            end_offset = start_offset + image_region.width * channels
             if (
                 old_image.pixels[start_offset:end_offset]
                 != fresh_image.pixels[start_offset:end_offset]
@@ -3926,6 +4220,17 @@ class CuaDriver:
         stored = self._frames.get(frame_id)
         if stored is None:
             return False
+        probe_object = self._probe
+        point_allowed = (
+            getattr(probe_object, "point_input_allowed", None) if probe_object is not None else None
+        )
+        if callable(point_allowed):
+            try:
+                allowed = bool(point_allowed())
+            except Exception:
+                allowed = False
+            if not allowed:
+                return False
         try:
             mapped = stored.transform.map_pixel(image_point[0], image_point[1])
         except FrameError:
