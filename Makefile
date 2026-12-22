@@ -4,7 +4,7 @@ PYTEST := uv run --no-sync pytest
 MYPY := uv run --no-sync mypy
 RUFF := uv run --no-sync ruff
 
-.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test
+.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test fixtures-test
 
 sync:
 	uv sync --locked --python 3.12
@@ -19,7 +19,7 @@ format-check: sync
 	$(RUFF) format --check .
 
 typecheck: sync
-	$(MYPY) src tests
+	$(MYPY) src tests bench
 
 schemas: sync
 	$(PYTHON) -m deskagent.contracts.export
@@ -32,5 +32,8 @@ test: sync
 
 contracts-test: sync
 	$(PYTEST) tests/unit/test_contracts.py -m "not live and not desktop"
+
+fixtures-test: sync
+	$(PYTEST) tests/integration/test_oracles.py -m "not live"
 
 check: sync lint format-check typecheck schemas-check test

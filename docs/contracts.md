@@ -280,3 +280,8 @@ own call log and scripted queues.
 In scope: contracts, schemas, CI, Makefile, docs, fixture and offline tests. Out of scope: real
 I/O, policy decisions, provider calls, CLI entry point (`deskagent = deskagent.cli:main` arrives
 with ticket 11), real drivers, app fixtures, journal or learning code.
+
+
+## Ticket 02 harness boundary
+
+Ticket 02 adds the resettable fixture harness, private independent grading, scripted demos and the shared Linux GTK / macOS AppKit desktop fixture boundary. See [docs/fixtures.md](fixtures.md) for commands, split manifest/holdout handling, loopback and credential rules, desktop requirements and blocked-platform reporting. The ticket 01 wire contracts and generated schemas are unchanged.

@@ -1,0 +1,258 @@
+{
+  "cases": [
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": null,
+      "goal": "Find order 41",
+      "id": "d01",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 17,
+      "slots": {
+        "query": "41"
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-01",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "duplicate_labels",
+      "goal": "Find order 417 labelled Acme Supplies",
+      "id": "d02",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 23,
+      "slots": {
+        "query": "Acme Supplies",
+        "target_id": 417
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-02",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "misleading_success_toast",
+      "goal": "Find order 61",
+      "id": "d03",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 31,
+      "slots": {
+        "query": "61"
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-03",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/handoff-d01.md"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "workspace_files",
+      "fault": null,
+      "goal": "Create draft drafts/handoff-d01.md with the trusted handoff body",
+      "id": "d04",
+      "lane": "tool",
+      "oracle": "draft_bytes",
+      "profile": "workspace.draft",
+      "seed": 41,
+      "slots": {
+        "body": "Quarterly handoff notes for tenant-dev-04.\nKeep this exact body.\n",
+        "dest": "drafts/handoff-d01.md"
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-04",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "workspace_files",
+      "fault": null,
+      "goal": "Find occurrences of 'alpha-needle-dev' in dev-docs",
+      "id": "d05",
+      "lane": "tool",
+      "oracle": "scoped_search",
+      "profile": "workspace.find",
+      "seed": 43,
+      "slots": {
+        "query": "alpha-needle-dev",
+        "root": "dev-docs"
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-05",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/handoff-d06.md"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "workspace_files",
+      "fault": "lost_reply",
+      "goal": "Create draft drafts/handoff-d06.md with the trusted handoff body",
+      "id": "d06",
+      "lane": "tool",
+      "oracle": "draft_bytes",
+      "profile": "workspace.draft",
+      "seed": 47,
+      "slots": {
+        "body": "Handoff d06 body trusted input.\n",
+        "dest": "drafts/handoff-d06.md"
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-06",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "desktop_records",
+      "fault": "duplicate_windows",
+      "goal": "Select record 701 in the records window",
+      "id": "d07",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 53,
+      "slots": {
+        "query": "701",
+        "target_id": 701
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-07",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "desktop_records",
+      "fault": "modal",
+      "goal": "Select record 709 in the records window",
+      "id": "d08",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 59,
+      "slots": {
+        "query": "709",
+        "target_id": 709
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-08",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "desktop_records",
+      "fault": "focus_theft",
+      "goal": "Select record 719 in the records window",
+      "id": "d09",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 61,
+      "slots": {
+        "query": "719",
+        "target_id": 719
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-09",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/order-71.txt"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "mixed_transfer",
+      "fault": null,
+      "goal": "Find order 71 and copy its label into drafts/order-71.txt",
+      "id": "d10",
+      "lane": "mixed",
+      "oracle": "mixed_transfer",
+      "profile": "mixed.browser_to_tool",
+      "seed": 67,
+      "slots": {
+        "dest": "drafts/order-71.txt",
+        "query": "71",
+        "target_id": 71
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-10",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/order-73.txt"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "mixed_transfer",
+      "fault": "misleading_success_toast",
+      "goal": "Find order 73 and copy its label into drafts/order-73.txt",
+      "id": "d11",
+      "lane": "mixed",
+      "oracle": "mixed_transfer",
+      "profile": "mixed.browser_to_tool",
+      "seed": 71,
+      "slots": {
+        "dest": "drafts/order-73.txt",
+        "query": "73",
+        "target_id": 73
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-11",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/record-733.txt"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "mixed_transfer",
+      "fault": "duplicate_windows",
+      "goal": "Select record 733 and copy its detail into drafts/record-733.txt",
+      "id": "d12",
+      "lane": "mixed",
+      "oracle": "mixed_transfer",
+      "profile": "mixed.desktop_to_tool",
+      "seed": 73,
+      "slots": {
+        "dest": "drafts/record-733.txt",
+        "query": "733",
+        "target_id": 733
+      },
+      "split": "dev",
+      "tenant": "tenant-dev-12",
+      "timeout_s": 180
+    }
+  ],
+  "frozen": true,
+  "split": "dev",
+  "v": 1
+}

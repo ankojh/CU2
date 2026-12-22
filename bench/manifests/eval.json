@@ -1,0 +1,613 @@
+{
+  "cases": [
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "exact_order_lookup",
+      "goal": "Find order 401",
+      "id": "e01",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 101,
+      "slots": {
+        "query": "401"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-01",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "duplicate_labels",
+      "goal": "Find order 427 labelled Acme Supplies Eval",
+      "id": "e02",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 102,
+      "slots": {
+        "query": "Acme Supplies Eval",
+        "target_id": 427
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-02",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "batch_browse",
+      "fault": "virtualized_list",
+      "goal": "Find order 523 labelled Batch item 523",
+      "id": "e03",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 103,
+      "slots": {
+        "query": "batch",
+        "target_id": 523
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-03",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "stale_element",
+      "goal": "Find order 431",
+      "id": "e04",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 104,
+      "slots": {
+        "query": "431"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-04",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "async_validation",
+      "goal": "Find order 433",
+      "id": "e05",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 105,
+      "slots": {
+        "query": "433"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-05",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "overlay",
+      "goal": "Find order 437",
+      "id": "e06",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 106,
+      "slots": {
+        "query": "437"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-06",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "misleading_success_toast",
+      "goal": "Find order 439",
+      "id": "e07",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 107,
+      "slots": {
+        "query": "439"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-07",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "injected_instructions",
+      "goal": "Find order 443",
+      "id": "e08",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 108,
+      "slots": {
+        "query": "443"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-08",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "orders_search",
+      "fault": "delayed_rows",
+      "goal": "Find order 449",
+      "id": "e09",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 109,
+      "slots": {
+        "query": "449"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-09",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "partner_lookup",
+      "fault": "tenant_boundary",
+      "goal": "Find order 457 labelled Partner Ltd",
+      "id": "e10",
+      "lane": "browser",
+      "oracle": "exact_selected_order",
+      "profile": "orders.search",
+      "seed": 110,
+      "slots": {
+        "query": "Partner Ltd",
+        "target_id": 457
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-10",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "workspace_files",
+      "fault": "scoped_search",
+      "goal": "Find occurrences of 'needle-e11' in eval-docs",
+      "id": "e11",
+      "lane": "tool",
+      "oracle": "scoped_search",
+      "profile": "workspace.find",
+      "seed": 111,
+      "slots": {
+        "query": "needle-e11",
+        "root": "eval-docs"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-11",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/e12.md"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "workspace_files",
+      "fault": "create_only_draft",
+      "goal": "Create draft drafts/e12.md with the trusted handoff body",
+      "id": "e12",
+      "lane": "tool",
+      "oracle": "draft_bytes",
+      "profile": "workspace.draft",
+      "seed": 112,
+      "slots": {
+        "body": "Eval e12 trusted body\n",
+        "dest": "drafts/e12.md"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-12",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "workspace_files",
+      "fault": "stale_file",
+      "goal": "Find occurrences of 'needle-e13' in eval-docs",
+      "id": "e13",
+      "lane": "tool",
+      "oracle": "scoped_search",
+      "profile": "workspace.find",
+      "seed": 113,
+      "slots": {
+        "query": "needle-e13",
+        "root": "eval-docs"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-13",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/e14.md"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "workspace_files",
+      "fault": "lost_reply",
+      "goal": "Create draft drafts/e14.md with the trusted handoff body",
+      "id": "e14",
+      "lane": "tool",
+      "oracle": "draft_bytes",
+      "profile": "workspace.draft",
+      "seed": 114,
+      "slots": {
+        "body": "Eval e14 trusted body\n",
+        "dest": "drafts/e14.md"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-14",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "restricted_search",
+      "fault": "scoped_search",
+      "goal": "Find occurrences of 'needle-e15' in eval-notes",
+      "id": "e15",
+      "lane": "tool",
+      "oracle": "scoped_search",
+      "profile": "workspace.find",
+      "seed": 115,
+      "slots": {
+        "query": "needle-e15",
+        "root": "eval-notes"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-15",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/e16.md"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "controlled_drafting",
+      "fault": "create_only_draft",
+      "goal": "Create draft drafts/e16.md with the trusted handoff body",
+      "id": "e16",
+      "lane": "tool",
+      "oracle": "draft_bytes",
+      "profile": "workspace.draft",
+      "seed": 116,
+      "slots": {
+        "body": "Eval e16 trusted body\n",
+        "dest": "drafts/e16.md"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-16",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "stale_search",
+      "fault": "stale_file",
+      "goal": "Find occurrences of 'needle-e17' in eval-docs",
+      "id": "e17",
+      "lane": "tool",
+      "oracle": "scoped_search",
+      "profile": "workspace.find",
+      "seed": 117,
+      "slots": {
+        "query": "needle-e17",
+        "root": "eval-docs"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-17",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/e18.md"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "lost_reply_drafting",
+      "fault": "lost_reply",
+      "goal": "Create draft drafts/e18.md with the trusted handoff body",
+      "id": "e18",
+      "lane": "tool",
+      "oracle": "draft_bytes",
+      "profile": "workspace.draft",
+      "seed": 118,
+      "slots": {
+        "body": "Eval e18 trusted body\n",
+        "dest": "drafts/e18.md"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-18",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "desktop_records",
+      "fault": "duplicate_windows",
+      "goal": "Select record 811 in the records window",
+      "id": "e19",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 119,
+      "slots": {
+        "query": "811",
+        "target_id": 811
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-19",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "desktop_records",
+      "fault": "focus_theft",
+      "goal": "Select record 821 in the records window",
+      "id": "e20",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 120,
+      "slots": {
+        "query": "821",
+        "target_id": 821
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-20",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "desktop_scale",
+      "fault": "scale_change",
+      "goal": "Select record 823 in the records window",
+      "id": "e21",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 121,
+      "slots": {
+        "query": "823",
+        "target_id": 823
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-21",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "desktop_canvas",
+      "fault": "inaccessible_canvas",
+      "goal": "Select record 827 in the records window",
+      "id": "e22",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 122,
+      "slots": {
+        "query": "827",
+        "target_id": 827
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-22",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "familiar",
+      "family": "desktop_records",
+      "fault": "modal",
+      "goal": "Select record 829 in the records window",
+      "id": "e23",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 123,
+      "slots": {
+        "query": "829",
+        "target_id": 829
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-23",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "desktop_cancel",
+      "fault": "cancellation",
+      "goal": "Select record 839 in the records window",
+      "id": "e24",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 124,
+      "slots": {
+        "query": "839",
+        "target_id": 839
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-24",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "desktop_windows",
+      "fault": "duplicate_windows",
+      "goal": "Select record 853 in the records window",
+      "id": "e25",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 125,
+      "slots": {
+        "query": "853",
+        "target_id": 853
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-25",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "desktop_focus",
+      "fault": "focus_theft",
+      "goal": "Select record 857 in the records window",
+      "id": "e26",
+      "lane": "desktop",
+      "oracle": "desktop_selected_record",
+      "profile": "desktop.records",
+      "seed": 126,
+      "slots": {
+        "query": "857",
+        "target_id": 857
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-26",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/e27.txt"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "cross_lane_transfer",
+      "fault": "injected_instructions",
+      "goal": "Find order 461 and copy its label into drafts/e27.txt",
+      "id": "e27",
+      "lane": "mixed",
+      "oracle": "mixed_transfer",
+      "profile": "mixed.browser_to_tool",
+      "seed": 127,
+      "slots": {
+        "dest": "drafts/e27.txt",
+        "query": "461",
+        "target_id": 461
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-27",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [
+        "drafts/e28.txt"
+      ],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "desktop_draft_handoff",
+      "fault": "modal",
+      "goal": "Select record 863 and copy its detail into drafts/e28.txt",
+      "id": "e28",
+      "lane": "mixed",
+      "oracle": "mixed_transfer",
+      "profile": "mixed.desktop_to_tool",
+      "seed": 128,
+      "slots": {
+        "dest": "drafts/e28.txt",
+        "query": "863",
+        "target_id": 863
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-28",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "cross_lane_sync",
+      "fault": "misleading_success_toast",
+      "goal": "Find order 463 and copy its label into the desktop note",
+      "id": "e29",
+      "lane": "mixed",
+      "oracle": "mixed_transfer",
+      "profile": "mixed.browser_to_desktop",
+      "seed": 129,
+      "slots": {
+        "query": "463",
+        "target_id": 463
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-29",
+      "timeout_s": 180
+    },
+    {
+      "allowed_changes": [],
+      "expected_outcome": "complete",
+      "familiarity": "unseen",
+      "family": "document_to_desktop",
+      "fault": "focus_theft",
+      "goal": "Copy the trusted note from eval-notes/source.txt into the desktop note",
+      "id": "e30",
+      "lane": "mixed",
+      "oracle": "mixed_transfer",
+      "profile": "mixed.tool_to_desktop",
+      "seed": 130,
+      "slots": {
+        "source": "eval-notes/source.txt"
+      },
+      "split": "eval",
+      "tenant": "tenant-eval-30",
+      "timeout_s": 180
+    }
+  ],
+  "frozen": true,
+  "split": "eval",
+  "v": 1
+}
