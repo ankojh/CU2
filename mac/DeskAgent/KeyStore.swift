@@ -76,7 +76,7 @@ final class KeyStore {
     private func baseQuery(keyId: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: Self.service,
             kSecAttrAccount as String: keyId,
         ]
     }

@@ -155,7 +155,7 @@ final class CanvasView: NSView {
     }
 }
 
-final class FixtureController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     let config: FixtureConfig
     let mainWindow: NSWindow
     let searchField = NSSearchField(frame: .zero)

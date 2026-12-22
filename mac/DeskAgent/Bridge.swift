@@ -764,7 +764,7 @@ enum WorkspaceCapabilities {
         let url = URL(fileURLWithPath: path)
         guard url.isFileURL, path.hasPrefix("/") else { return nil }
         var volumeID = ""
-        if let values = try? url.resourceValues(forKeys: [.volumeUUIDStringKey, .volumeIsCaseSensitiveKey, .isAliasFileKey]) {
+        if let values = try? url.resourceValues(forKeys: [.volumeUUIDStringKey, .volumeSupportsCaseSensitiveNamesKey, .isAliasFileKey]) {
             volumeID = values.volumeUUIDString ?? ""
         }
         var statInfo = statfs()
@@ -774,7 +774,7 @@ enum WorkspaceCapabilities {
             return String(cString: bytes.baseAddress!)
         } : ""
         let apfs = fstype.lowercased() == "apfs" && !volumeID.isEmpty
-        let caseSensitive = (try? url.resourceValues(forKeys: [.volumeIsCaseSensitiveKey]).volumeIsCaseSensitive) ?? false
+        let caseSensitive = (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? false
         var aliasDetection = false
         if let values = try? url.resourceValues(forKeys: [.isAliasFileKey]) {
             aliasDetection = values.isAliasFile != nil

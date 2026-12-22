@@ -269,10 +269,10 @@ final class WindowProbe {
 
     func sessionPayload() -> [String: Any] {
         let dictionary = (CGSessionCopyCurrentDictionary() as? [String: Any]) ?? [:]
-        let onConsole = boolValue(dictionary["kCGSSessionOnConsoleKey"] ?? dictionary["kCGSessionOnConsoleKey"])
-        let loginDone = boolValue(dictionary["kCGSessionLoginDoneKey"] ?? dictionary["kCGSSessionLoginDoneKey"])
-        let screenLocked = boolValue(dictionary["CGSSessionScreenIsLocked"])
-        let safeLogin = boolValue(dictionary["kCGSSessionLoginwindowSafeLogin"])
+        let onConsole = Self.boolValue(dictionary["kCGSSessionOnConsoleKey"] ?? dictionary["kCGSessionOnConsoleKey"])
+        let loginDone = Self.boolValue(dictionary["kCGSessionLoginDoneKey"] ?? dictionary["kCGSSessionLoginDoneKey"])
+        let screenLocked = Self.boolValue(dictionary["CGSSessionScreenIsLocked"])
+        let safeLogin = Self.boolValue(dictionary["kCGSSessionLoginwindowSafeLogin"])
         let uid = (dictionary["kCGSSessionUIDKey"] as? NSNumber)?.intValue
             ?? (dictionary["kCGSessionUIDKey"] as? NSNumber)?.intValue ?? -1
         let user = (dictionary["kCGSSessionUserNameKey"] as? String)
@@ -590,7 +590,7 @@ final class WindowProbe {
         let role = Self.axString(element, kAXRoleAttribute as String) ?? ""
         let name = Self.axString(element, kAXTitleAttribute as String)
             ?? Self.axString(element, kAXDescriptionAttribute as String) ?? ""
-        guard let frame = Self.axRect(element) else { return ["ok": true, "controls": [] }
+        guard let frame = Self.axRect(element) else { return ["ok": true, "controls": []] }
         let enabled = Self.axBool(element, kAXEnabledAttribute as String) ?? true
         let hidden = Self.axBool(element, "AXHidden") ?? false
         let showing = !hidden && (bounds == nil || bounds!.intersects(frame))
