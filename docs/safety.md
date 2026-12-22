@@ -41,6 +41,12 @@ The watchdog requires an explicit isolated display string (for example `:99`); i
 the ambient `DISPLAY` on its own. Only isolated Xvfb/fixture displays are used by tests; no test
 or tool in this repository monitors the operator's real desktop or touches private apps.
 
+The default `profiles/base.json` path is resolved through
+`deskagent.resources.resource_path()`: source checkouts use the canonical root
+file and installed wheels use the Hatch-bundled package copy under
+`deskagent/_resources/profiles/base.json`. `make wheel-smoke` verifies the
+wheel loads the reviewed policy outside the checkout without credentials.
+
 ## Policy classification
 
 `classify(intent, task, surface)` is deny-by-default and intersects:

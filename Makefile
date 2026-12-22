@@ -3,8 +3,9 @@ PYTHON := uv run --no-sync python
 PYTEST := uv run --no-sync pytest
 MYPY := uv run --no-sync mypy
 RUFF := uv run --no-sync ruff
+BUILD_CONSTRAINTS := tests/fixtures/build-constraints.txt
 
-.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test fixtures-test
+.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test fixtures-test wheel-smoke
 
 sync:
 	uv sync --locked --python 3.12
@@ -35,5 +36,18 @@ contracts-test: sync
 
 fixtures-test: sync
 	$(PYTEST) tests/integration/test_oracles.py -m "not live"
+
+wheel-smoke: sync
+	@set -eu; \
+	tmp="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	uv build --wheel --clear --out-dir "$$tmp/dist" --build-constraints $(BUILD_CONSTRAINTS) .; \
+	uv pip install --python "$(CURDIR)/.venv/bin/python" --target "$$tmp/site" --no-deps --offline --link-mode=copy "$$tmp"/dist/deskagent-*.whl; \
+	cd "$$tmp"; \
+	env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL \
+		-u ANTHROPIC_CUSTOM_HEADERS -u ANTHROPIC_PROFILE -u ANTHROPIC_WEBHOOK_SIGNING_KEY \
+		-u ANTHROPIC_IDENTITY_TOKEN -u ANTHROPIC_IDENTITY_TOKEN_FILE \
+		-u ANTHROPIC_FEDERATION_RULE_ID -u ANTHROPIC_ORGANIZATION_ID \
+		PYTHONPATH="$$tmp/site" "$(CURDIR)/.venv/bin/python" "$(CURDIR)/tests/integration/wheel_smoke.py" "$$tmp/site" "$(CURDIR)"
 
 check: sync lint format-check typecheck schemas-check test

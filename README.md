@@ -10,6 +10,7 @@ Typed, versioned contracts, runtime ports, resettable verification harness, the 
 - Operator notes and the contract reference are in `docs/contracts.md`; fixture, split-manifest and desktop-boundary instructions are in `docs/fixtures.md`.
 - `make fixtures-test` runs the ticket 02 independent-grading suite; `bench/run.py` provides scripted demos and split checks.
 - Ticket 04 recovery journal, budget, metrics and privacy live in `src/deskagent/state/`; operator notes, rate source and named test command are in `docs/journal.md` and named tests are `tests/integration/test_crash_recovery.py`.
+- Ticket 05 cached Haiku planner lives in `src/deskagent/planner/` with static instructions in `prompts/v1.txt`; operator notes, resource packaging, live-test opt-in and the blocked live-verification note are in `docs/planner.md`, with named tests `tests/unit/test_planner.py` and `tests/live/test_haiku.py`. Built wheels bundle `prompts/v1.txt` and `profiles/base.json` under `deskagent/_resources/`; run `make wheel-smoke` to verify an installed wheel outside the checkout.
 
 No display server, model provider, credentials or user profile are touched at import time.
 Optional drivers and watchdogs are imported/created lazily behind explicit factories or constructors.

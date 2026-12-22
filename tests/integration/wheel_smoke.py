@@ -1,0 +1,159 @@
+"""Out-of-checkout smoke check for a built deskagent wheel.
+
+Run by ``make wheel-smoke`` with the extracted/installed wheel first on
+``sys.path`` from a temporary working directory outside the source checkout.
+It loads the bundled prompt, strict tool schema and reviewed policy with no
+provider credentials and no network, and verifies the loaded paths come from
+the installed wheel package rather than the repository.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import deskagent
+from deskagent.planner import (
+    STANDARD_API_BASE_URL,
+    TOOL_DESCRIPTION,
+    TOOL_NAME,
+    build_stream_params,
+    load_system_prompt,
+    propose_tool,
+    stable_prefix_fingerprint,
+    verify_provider_schema,
+)
+from deskagent.planner.prompt import SYSTEM_PROMPT_PATH
+from deskagent.resources import PROFILE_BASE_RESOURCE, PROMPT_V1_RESOURCE, resource_path
+from deskagent.safety import (
+    IMMUTABLE_PROHIBITIONS,
+    default_profile_path,
+    load_profile,
+)
+
+
+def _under(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        print("usage: wheel_smoke.py <installed-site-root> <repo-root>", file=sys.stderr)
+        return 2
+    site_root = Path(argv[1]).resolve()
+    repo_root = Path(argv[2]).resolve()
+
+    # This smoke check must not need provider credentials.
+    for key in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_PROFILE",
+    ):
+        if os.environ.get(key):
+            raise AssertionError(f"credential/override environment present: {key}")
+
+    module_file = Path(str(deskagent.__file__)).resolve()
+    if not _under(module_file, site_root) or _under(module_file, repo_root):
+        raise AssertionError(f"deskagent imported outside installed wheel: {module_file}")
+
+    # Prompt resource is loaded from installed wheel package data, matching the
+    # canonical source bytes that Hatch included.
+    resolved_prompt = Path(SYSTEM_PROMPT_PATH).resolve()
+    resolved_prompt = Path(SYSTEM_PROMPT_PATH).resolve()
+    expected_prompt_path = (site_root / "deskagent" / "_resources" / "prompts" / "v1.txt").resolve()
+    if resolved_prompt != expected_prompt_path:
+        raise AssertionError(f"prompt path is not bundled wheel data: {resolved_prompt}")
+    if _under(resolved_prompt, repo_root):
+        raise AssertionError("prompt resolved inside the source checkout")
+    prompt_text = load_system_prompt()
+    canonical_prompt = (repo_root / PROMPT_V1_RESOURCE).read_text(encoding="utf-8")
+    if prompt_text != canonical_prompt:
+        raise AssertionError("bundled prompt bytes differ from canonical source")
+    if len(prompt_text.split()) < 512:
+        raise AssertionError("prompt is unexpectedly short")
+
+    # Tool schema loads and request shaping works with bundled prompt bytes.
+    tool = verify_provider_schema()
+    fixture = json.loads(
+        (repo_root / "tests" / "fixtures" / "provider_propose_tool.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    if tool != fixture or propose_tool() != fixture:
+        raise AssertionError("strict tool definition differs from fixture")
+    if (
+        tool["name"] != TOOL_NAME
+        or tool["description"] != TOOL_DESCRIPTION
+        or tool["strict"] is not True
+    ):
+        raise AssertionError("strict tool metadata is invalid")
+    schema = tool["input_schema"]
+    if schema.get("additionalProperties") is not False or schema.get("type") != "object":
+        raise AssertionError("strict schema root is not closed")
+    params = build_stream_params(
+        system_text=prompt_text,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "smoke"}]}],
+        effort="low",
+    )
+    if (
+        params["model"] != "claude-haiku-5-5"
+        or STANDARD_API_BASE_URL != "https://api.anthropic.com"
+    ):
+        raise AssertionError("provider request defaults changed")
+    fingerprint = stable_prefix_fingerprint(prompt_text)
+
+    # Reviewed policy is loaded from bundled wheel package data, matching the
+    # canonical profile bytes.
+    resolved_profile = Path(default_profile_path()).resolve()
+    expected_profile_path = (
+        site_root / "deskagent" / "_resources" / "profiles" / "base.json"
+    ).resolve()
+    if resolved_profile != expected_profile_path:
+        raise AssertionError(f"profile path is not bundled wheel data: {resolved_profile}")
+    if _under(resolved_profile, repo_root):
+        raise AssertionError("profile resolved inside the source checkout")
+    profile_text = resolved_profile.read_text(encoding="utf-8")
+    canonical_profile = (repo_root / PROFILE_BASE_RESOURCE).read_text(encoding="utf-8")
+    if profile_text != canonical_profile:
+        raise AssertionError("bundled policy bytes differ from canonical source")
+    profile = load_profile()
+    if profile.id != "base" or profile.policy_revision != 1 or profile.default != "deny":
+        raise AssertionError("bundled base profile metadata is wrong")
+    if not profile.immutable_prohibitions >= IMMUTABLE_PROHIBITIONS:
+        raise AssertionError("bundled profile lost immutable prohibitions")
+    if profile.path is None or Path(profile.path).resolve() != resolved_profile:
+        raise AssertionError("loaded policy path does not match bundled resource")
+    if "secrets_entry_by_model" not in profile.immutable_prohibitions:
+        raise AssertionError("bundled policy is missing an immutable prohibition")
+
+    for bad in ("../profiles/base.json", "/etc/passwd", "prompts/../../x"):
+        try:
+            resource_path(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"resource traversal was not rejected: {bad}")
+
+    print(
+        json.dumps(
+            {
+                "module": str(module_file),
+                "prompt_path": str(resolved_prompt),
+                "profile_path": str(resolved_profile),
+                "prompt_sha_fingerprint": fingerprint,
+                "tool": tool["name"],
+                "profile": profile.id,
+                "credentials_used": False,
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

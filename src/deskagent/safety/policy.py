@@ -28,6 +28,7 @@ from ..contracts.types import (
     SlotOrigin,
     Task,
 )
+from ..resources import PROFILE_BASE_RESOURCE, resource_path
 from .scope import (
     DECISIONS,
     ContentSink,
@@ -282,8 +283,11 @@ _LABEL_WORDS_RE = re.compile(
 
 
 def default_profile_path() -> Path:
-    """Location of ``profiles/base.json`` in a source checkout."""
-    return Path(__file__).resolve().parents[3] / "profiles" / "base.json"
+    """Location of ``profiles/base.json`` in a checkout or bundled wheel data."""
+    try:
+        return resource_path(PROFILE_BASE_RESOURCE)
+    except (OSError, ValueError) as exc:
+        raise ProfileError("safety profile is unavailable") from exc
 
 
 @dataclass(frozen=True)
