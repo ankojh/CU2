@@ -2078,6 +2078,56 @@ class Executor:
         )
         return result
 
+    def _reviewed_orders_intermediate_evidence(self, item: _PreparedStep) -> tuple[str, str] | None:
+        """Positive action evidence for reviewed orders search intermediates only.
+
+        Final task checks remain mandatory at finish/commit verification.  This
+        narrow path avoids polling an impossible final selection postcondition
+        after an unrelated reviewed orders query fill or rendered search action;
+        uncertain/refused/commit results never qualify.
+        """
+        operation = item.surface.operations.get(item.intent.target) or item.surface.operation
+        if (
+            self.task.profile != "orders.search"
+            or item.intent.lane != Lane.BROWSER
+            or operation is None
+            or operation.id != "orders.search"
+            or any(
+                check.reader != "orders_reader" or check.subject != "orders:selection"
+                for check in (*item.template.after_checks, *item.intent.after)
+            )
+        ):
+            return None
+        result = item.result
+        if result is None or result.status != ResultStatus.OK or result.code != ErrorCode.OK:
+            return None
+        evidence_ref = result.evidence_ref
+        if not isinstance(evidence_ref, str) or not is_resource_ref(evidence_ref):
+            return None
+        decision = item.decision
+        if not getattr(decision, "allowed", False) or not getattr(
+            decision, "registered_operation", False
+        ):
+            return None
+        if (
+            item.intent.op == StepOp.FILL
+            and item.intent.effect == Effect.DRAFT
+            and decision.effect == Effect.DRAFT
+            and getattr(decision, "reversible", False) is True
+            and result.effect == ResultEffect.CONFIRMED
+            and evidence_ref == f"orders:field:search:{item.intent.action_id}"
+        ):
+            return evidence_ref, "ok_reviewed_orders_field_readback"
+        if (
+            item.intent.op == StepOp.CLICK
+            and item.intent.effect == Effect.READ
+            and decision.effect == Effect.READ
+            and result.effect == ResultEffect.NONE
+            and evidence_ref == f"orders:search:{item.intent.action_id}"
+        ):
+            return evidence_ref, "ok_read_action_with_driver_evidence"
+        return None
+
     async def _verify_and_finalize(
         self,
         items: Sequence[_PreparedStep],
@@ -2163,6 +2213,73 @@ class Executor:
                 self.controller.reconcile_issued(item.intent.action_id, outcome="verified")
                 self._publish("action_verified", {"action_id": item.intent.action_id})
             return _merge_outcomes(items, outcomes, pending, finalized)
+        fast_pairs: list[tuple[_PreparedStep, tuple[str, str]]] = []
+        for candidate in pending:
+            recognized = self._reviewed_orders_intermediate_evidence(candidate)
+            if recognized is None:
+                fast_pairs = []
+                break
+            fast_pairs.append((candidate, recognized))
+        if fast_pairs:
+            fast_finalized: list[DispatchOutcome] = []
+            for fast_item, (fast_ref, fast_reason) in fast_pairs:
+                if not self._journal_advance(
+                    fast_item,
+                    "ACK",
+                    "VERIFIED",
+                    {
+                        "read_back": True,
+                        "evidence_ref": fast_ref,
+                        "code": "OK",
+                        "effect": (
+                            fast_item.result.effect.value
+                            if fast_item.result is not None
+                            else "none"
+                        ),
+                        "outcome": "verified",
+                    },
+                ):
+                    fast_finalized.append(
+                        self._mark_review(
+                            fast_item,
+                            result=fast_item.result,
+                            reason="durable_verification_failed",
+                            code=ErrorCode.UNCERTAIN,
+                            driver_manages=False,
+                        )
+                    )
+                    continue
+                synced = self._sync_receipt_state(fast_item.intent.action_id)
+                state = "VERIFIED" if synced in (None, "VERIFIED") else str(synced)
+                if state != "VERIFIED":
+                    fast_finalized.append(
+                        self._mark_review(
+                            fast_item,
+                            result=fast_item.result,
+                            reason="durable_verification_failed",
+                            code=ErrorCode.UNCERTAIN,
+                            driver_manages=False,
+                        )
+                    )
+                    continue
+                fast_finalized.append(
+                    DispatchOutcome(
+                        receipt=self._receipt_for(
+                            fast_item,
+                            "VERIFIED",
+                            result=fast_item.result,
+                            effect=fast_item.decision.effect.value,
+                            evidence_ref=fast_ref,
+                            check_ref=fast_ref,
+                        ),
+                        result=fast_item.result,
+                        reason=fast_reason,
+                        evidence_ref=fast_ref,
+                    )
+                )
+                self.controller.reconcile_issued(fast_item.intent.action_id, outcome="verified")
+                self._publish("action_verified", {"action_id": fast_item.intent.action_id})
+            return _merge_outcomes(items, outcomes, pending, fast_finalized)
         verification = await self._verify_items(
             pending,
             not_before_ns=not_before,

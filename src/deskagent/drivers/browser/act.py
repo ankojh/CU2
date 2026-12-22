@@ -41,6 +41,7 @@ from ...contracts.errors import (
 from ...contracts.ports import Clock, Permit
 from ...contracts.types import (
     Check,
+    CheckOp,
     JsonScalar,
     Lane,
     Observation,
@@ -80,6 +81,7 @@ from .readers import (
     OrdersReader,
     OrdersSearchReader,
     ReadContext,
+    check_id_for,
 )
 from .resolve import ResolutionError, TargetResolver
 from .session import (
@@ -873,6 +875,31 @@ class BrowserDriver:
                 return False, None
             await asyncio.sleep(min(0.05, max(0.0, (assertion_deadline_ns - now) / 1e9)))
 
+    def _orders_field_evidence(
+        self,
+        *,
+        spec: TargetDefinition,
+        operation_id: str | None,
+        operation_read_only: bool,
+        intent: Intent,
+        expected: str,
+        actual: str,
+    ) -> str | None:
+        """Exact read-back evidence for the reviewed orders search field only."""
+        if actual != expected:
+            return None
+        if not (
+            self.site_profile is not None
+            and self.site_profile.id == "orders"
+            and operation_id == "orders.search"
+            and spec.field_kind == "search"
+            and operation_read_only
+            and intent.effect == Effect.DRAFT
+        ):
+            return None
+        # The request already binds the value. Keep low-entropy queries out of receipts.
+        return f"orders:field:search:{intent.action_id}"
+
     async def _after_click(
         self,
         intent: Intent,
@@ -944,18 +971,48 @@ class BrowserDriver:
         del recipe
         evidence_ref: str | None = None
         snapshot = self.session.search_evidence_snapshot()
-        if snapshot is not None and snapshot.action_id == intent.action_id:
-            action_suffix = intent.action_id.replace("-", "")[:8]
-            for record in snapshot.records:
+        if (
+            self.site_profile is not None
+            and self.site_profile.id == "orders"
+            and self._task is not None
+            and snapshot is not None
+            and snapshot.action_id == intent.action_id
+        ):
+            reader = self.readers.get("orders_search_reader")
+            if reader is not None:
+                check = Check(
+                    reader="orders_search_reader",
+                    subject="orders:search",
+                    field="result_ids",
+                    op=CheckOp.EXISTS,
+                    expected_slot=None,
+                )
+                origin = self.session.current_origin
+                if self._scope is None:
+                    return _ok(intent, effect=ResultEffect.NONE, evidence_ref=None)
+                context = ReadContext(
+                    scope=self._scope,
+                    task=self._task,
+                    origin=origin.normalized() if origin is not None else "",
+                    session=self.session,
+                    expected_record_id=bound.expected_record_id,
+                    expected_tenant=bound.expected_tenant,
+                    clock_ns=self._now_ns,
+                )
+                started_ns = self._now_ns()
+                verdict = await reader.read(check, context, intent.deadline_ns)
+                current = self.session.search_evidence_snapshot()
                 if (
-                    record.action_id == intent.action_id
-                    and record.kind == "ready"
-                    and record.result_ids
+                    verdict.state == VerdictState.PASS
+                    and verdict.check_id == check_id_for(check)
+                    and started_ns <= verdict.observed_ns <= self._now_ns() <= intent.deadline_ns
+                    and verdict.evidence_ref
+                    and current is not None
+                    and current.action_id == intent.action_id
+                    and bound.operation_id == "orders.search"
+                    and bound.operation_read_only
                 ):
-                    candidate = f"orders:search:{record.result_ids[0]}:{record.seq}:{action_suffix}"
-                    if re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", candidate):
-                        evidence_ref = candidate
-                        break
+                    evidence_ref = f"orders:search:{intent.action_id}"
         return _ok(intent, effect=ResultEffect.NONE, evidence_ref=evidence_ref)
 
     async def _execute(self, intent: Intent, bound: BoundIntent) -> Result:
@@ -1114,7 +1171,15 @@ class BrowserDriver:
                 if not verified:
                     return _possible(intent, ErrorCode.TIMEOUT)
                 return _ok(intent, effect=ResultEffect.CONFIRMED, evidence_ref=evidence)
-            return _ok(intent, effect=ResultEffect.CONFIRMED)
+            evidence_ref = self._orders_field_evidence(
+                spec=spec,
+                operation_id=bound.operation_id,
+                operation_read_only=bound.operation_read_only,
+                intent=intent,
+                expected=value,
+                actual=actual,
+            )
+            return _ok(intent, effect=ResultEffect.CONFIRMED, evidence_ref=evidence_ref)
         if intent.op == StepOp.PRESS:
             key_value = intent.bindings.get("key")
             if not isinstance(key_value, str) or key_value not in ("Tab", "Escape", "Enter"):

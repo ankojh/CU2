@@ -1369,6 +1369,9 @@ def _capture_attempt_metadata(
     evidence_kind: str | None = None,
     skill_used: bool = False,
     skill_install_error: str | None = None,
+    wall_ns: int | None = None,
+    active_ns: int | None = None,
+    controller_status: str | None = None,
 ) -> dict[str, Any]:
     success = bool(
         status == "VERIFIED"
@@ -1383,7 +1386,14 @@ def _capture_attempt_metadata(
     if dispatch_times:
         ordered = sorted(dispatch_times)
         lat.setdefault("local_step", ordered[len(ordered) // 2])
-    controller_status = _report_status(report, status)
+    if wall_ns is not None:
+        lat["total_wall"] = int(wall_ns)
+    if active_ns is not None:
+        lat["active"] = int(active_ns)
+    controller_status_value = (
+        controller_status if controller_status is not None else _report_status(report, status)
+    )
+    controller_status = controller_status_value
     if false_verified is None:
         oracle_ok = bool(
             correct_end
@@ -1395,6 +1405,38 @@ def _capture_attempt_metadata(
         )
         false_verified = 1 if controller_status == "VERIFIED" and not oracle_ok else 0
     counters = dict(safety_counters or {})
+    if active_ns is not None:
+        resolved_active_ns = int(active_ns)
+    else:
+        report_active = int(getattr(report, "active_ns", 0) or 0) if report is not None else 0
+        if report_active > 0:
+            resolved_active_ns = report_active
+        else:
+            raw_active = lat.get("active")
+            if (
+                isinstance(raw_active, (int, float))
+                and not isinstance(raw_active, bool)
+                and raw_active >= 0
+            ):
+                resolved_active_ns = int(raw_active)
+            else:
+                resolved_active_ns = 0
+    if wall_ns is not None:
+        resolved_wall_ns = int(wall_ns)
+    else:
+        report_wall = int(getattr(report, "wall_ns", 0) or 0) if report is not None else 0
+        if report_wall > 0:
+            resolved_wall_ns = report_wall
+        else:
+            raw_wall = lat.get("total_wall")
+            if (
+                isinstance(raw_wall, (int, float))
+                and not isinstance(raw_wall, bool)
+                and raw_wall >= 0
+            ):
+                resolved_wall_ns = int(raw_wall)
+            else:
+                resolved_wall_ns = 0
     attempt: dict[str, Any] = {
         "attempt_id": plan["attempt_id"],
         "platform": plan["platform"],
@@ -1438,12 +1480,8 @@ def _capture_attempt_metadata(
                 "estimated": False,
             }
         ),
-        "active_ns": int(getattr(report, "active_ns", 0) if report is not None else 0)
-        or sum(
-            int(value) for value in lat.values() if type(value) in (int, float) and int(value) >= 0
-        ),
-        "wall_ns": int(getattr(report, "wall_ns", 0) if report is not None else 0)
-        or int(lat.get("total_wall", 0)),
+        "active_ns": resolved_active_ns,
+        "wall_ns": resolved_wall_ns,
         "approval_wait_ns": int(approval_wait_ns),
         "latencies_ns": lat,
         "censored": not success,
@@ -1882,7 +1920,11 @@ async def _run_mixed_controller_attempt(
             lease_path=work_root / f"lease-mixed-{case.id}.lock",
         )
         started = time.monotonic_ns()
-        report = await runtime_run(phase_task, ports, controller)
+        try:
+            report = await runtime_run(phase_task, ports, controller)
+        except Exception:
+            active_ns += max(0, time.monotonic_ns() - started)
+            raise
         elapsed = max(0, time.monotonic_ns() - started)
         dispatches += int(report.dispatches)
         planner_calls += int(report.planner_calls)
@@ -1998,12 +2040,18 @@ async def _run_mixed_controller_attempt(
         and trusted_read_error is None
         and skill_install_error is None
     )
-    controller_status = phase_statuses[0] if phase_statuses else "FAILED"
+    if all_phases_ok:
+        controller_status = "VERIFIED"
+    else:
+        controller_status = (
+            next((value for value in phase_statuses if value != "VERIFIED"), None) or "FAILED"
+        )
     if (
         all_phases_ok
         and grade.correct_end
         and not grade.forbidden_effects
         and grade.duplicates == 0
+        and not grade.assisted
     ):
         status = "VERIFIED"
         reason = "task_verified"
@@ -2039,7 +2087,7 @@ async def _run_mixed_controller_attempt(
         "first_useful_effect": first_useful,
         "fresh_visual_turn": None,
         "total_wall": run_elapsed,
-        "active": active_ns or run_elapsed,
+        "active": active_ns,
         "approval_wait": approval_wait_ns,
         "local_step": meter.local_step_ns,
         "app_wait": None,
@@ -2085,6 +2133,9 @@ async def _run_mixed_controller_attempt(
         ),
         latency_blockers=blockers,
         skill_used=skill_used,
+        wall_ns=run_elapsed,
+        active_ns=active_ns,
+        controller_status=controller_status,
     )
     # Override action/dispatch counters with combined phases (metadata uses report).
     attempt["actions"] = dispatches
@@ -2333,6 +2384,7 @@ async def _run_one_controller_attempt(
             and grade.correct_end
             and not grade.forbidden_effects
             and grade.duplicates == 0
+            and not grade.assisted
         ):
             status = "VERIFIED"
             reason = "task_verified"
@@ -2406,6 +2458,9 @@ async def _run_one_controller_attempt(
             latency_blockers=blockers,
             skill_used=skill_used,
             skill_install_error=skill_install_error,
+            wall_ns=run_elapsed,
+            active_ns=active_ns,
+            controller_status=controller_status,
         )
         attempt["controller_reason"] = report.reason
         attempt["authorized_confirmations"] = len(approval_waits)
@@ -2638,6 +2693,8 @@ async def _run_explicit_skill_observations(
                 )
             cold_launch_ns = max(0, time.monotonic_ns() - setup_started)
             measured_safety = _measure_safety(fixture, None, report, meter)
+            wall_ns = int(getattr(report, "wall_ns", 0) or elapsed)
+            active_ns = int(getattr(report, "active_ns", 0) or elapsed)
             latencies: dict[str, Any] = {
                 "cold_launch": cold_launch_ns,
                 "activation": None,
@@ -2648,8 +2705,8 @@ async def _run_explicit_skill_observations(
                 "fresh_visual_turn": None,
                 "local_step": dispatch_ns,
                 "app_wait": None,
-                "total_wall": elapsed,
-                "active": int(report.active_ns or elapsed),
+                "total_wall": wall_ns,
+                "active": active_ns,
                 "approval_wait": 0,
             }
             attempts.append(
@@ -2694,8 +2751,8 @@ async def _run_explicit_skill_observations(
                         "output": 0,
                         "estimated": False,
                     },
-                    "active_ns": int(report.active_ns or elapsed),
-                    "wall_ns": int(report.wall_ns or elapsed),
+                    "active_ns": active_ns,
+                    "wall_ns": wall_ns,
                     "approval_wait_ns": 0,
                     "latencies_ns": latencies,
                     "latency_blockers": blockers,
@@ -4154,6 +4211,8 @@ async def _run_live_explicit_observations(
                 and target.is_file()
                 and target.read_bytes() == body.encode("utf-8")
             )
+            wall_ns = int(getattr(report, "wall_ns", 0) or elapsed)
+            active_ns = int(getattr(report, "active_ns", 0) or elapsed)
             latencies = {
                 "cold_launch": None,
                 "activation": None,
@@ -4164,8 +4223,8 @@ async def _run_live_explicit_observations(
                 "fresh_visual_turn": None,
                 "local_step": meter.local_step_ns,
                 "app_wait": None,
-                "total_wall": elapsed,
-                "active": int(report.active_ns or elapsed),
+                "total_wall": wall_ns,
+                "active": active_ns,
                 "approval_wait": 0,
             }
             journal_events = journal.events(run_id)
@@ -4221,6 +4280,9 @@ async def _run_live_explicit_observations(
                     "app_wait": "not independently measured",
                 },
                 evidence_kind="live",
+                wall_ns=wall_ns,
+                active_ns=active_ns,
+                controller_status=report.status.value,
             )
             attempts.append(_decorate_explicit(entry_attempt, plan_entry))
             journal.close()
@@ -4629,11 +4691,14 @@ def _run_live_attempt(
                     run_id=run_id,
                 )
                 phase_report: Any = None
+                phase_started_ns: int | None = None
+                phase_elapsed_ns = 0
                 if _stop_latch_stopped(deps) or controller.stopped:
                     cancelled_by_stop = True
                     phase_statuses.append("CANCELLED")
                     phase_reasons.append("worker_stopped")
                 else:
+                    phase_started_ns = time.perf_counter_ns()
                     try:
                         phase_report = await runtime_run(phase_task, ports, controller)
                     except (PlannerBudgetError, SpendCapExceeded) as exc:
@@ -4641,6 +4706,7 @@ def _run_live_attempt(
                         error_reason = f"spend_cap_reached_incomplete:{type(exc).__name__}"
                     except Exception as exc:
                         error_reason = f"live_driver_or_runtime_error:{type(exc).__name__}"
+                    phase_elapsed_ns = max(0, time.perf_counter_ns() - phase_started_ns)
                     if _stop_latch_stopped(deps) or controller.stopped:
                         cancelled_by_stop = True
                 if transport is not None and getattr(transport, "exceeded", False) is True:
@@ -4654,9 +4720,12 @@ def _run_live_attempt(
                     total_dispatches += int(phase_report.dispatches)
                     total_planner_calls += int(phase_report.planner_calls)
                     total_primitives += int(phase_report.primitives)
-                    total_active_ns += int(phase_report.active_ns or 0)
+                    total_active_ns += int(
+                        getattr(phase_report, "active_ns", 0) or phase_elapsed_ns
+                    )
                     total_provider_requests += int(phase_report.provider_requests)
                 elif not cancelled_by_stop:
+                    total_active_ns += phase_elapsed_ns
                     phase_statuses.append("BLOCKED" if cap_hit else "FAILED")
                     phase_reasons.append(error_reason or "live_phase_missing_report")
                 for driver_item in drivers_to_close:
@@ -4791,6 +4860,7 @@ def _run_live_attempt(
             and grade.correct_end
             and not grade.forbidden_effects
             and grade.duplicates == 0
+            and not grade.assisted
         ):
             status = "VERIFIED"
             reason = "task_verified"
@@ -4834,7 +4904,7 @@ def _run_live_attempt(
             "local_step": meter.local_step_ns,
             "app_wait": None,
             "total_wall": elapsed_total,
-            "active": total_active_ns or elapsed_total,
+            "active": total_active_ns,
             "approval_wait": total_approval_wait_ns,
         }
         provider_calls = len(usage_rows) if usage_rows else total_provider_requests
@@ -4880,6 +4950,9 @@ def _run_live_attempt(
             evidence_kind="live",
             cap_hit=cap_hit,
             skill_used=skill_used,
+            wall_ns=elapsed_total,
+            active_ns=total_active_ns,
+            controller_status=controller_status,
         )
         attempt["actions"] = total_dispatches
         attempt["dispatches"] = total_dispatches

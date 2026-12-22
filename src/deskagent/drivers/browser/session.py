@@ -1644,8 +1644,9 @@ class BrowserSession:
         def _done(done: asyncio.Task[Any]) -> None:
             self._tasks.discard(done)
             self._search_capture_tasks.discard(done)
-            with contextlib.suppress(Exception):
-                done.result()
+            if not done.cancelled():
+                with contextlib.suppress(Exception):
+                    done.result()
 
         task.add_done_callback(_done)
 
@@ -1665,8 +1666,9 @@ class BrowserSession:
         def _done(done: asyncio.Task[Any]) -> None:
             self._tasks.discard(done)
             self._search_capture_tasks.discard(done)
-            with contextlib.suppress(Exception):
-                done.result()
+            if not done.cancelled():
+                with contextlib.suppress(Exception):
+                    done.result()
 
         task.add_done_callback(_done)
 
@@ -1938,8 +1940,9 @@ class BrowserSession:
 
         def _done(done: asyncio.Task[Any]) -> None:
             self._tasks.discard(done)
-            with contextlib.suppress(Exception):
-                done.result()
+            if not done.cancelled():
+                with contextlib.suppress(Exception):
+                    done.result()
 
         task.add_done_callback(_done)
 
