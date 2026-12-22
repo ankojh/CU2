@@ -753,6 +753,10 @@ class WatchdogSupervisor:
         self._source_last_heartbeat: dict[str, int] = {}
         self._fault: StopReason | None = None
         self._fault_reason: str | None = None
+        self._fault_token = 0
+        self._fault_pending_trips = 0
+        self._fault_condition = threading.Condition(self._lock)
+        self._revalidation_generation = 0
         self._closing = False
         self._started = False
         self._thread: threading.Thread | None = None
@@ -797,6 +801,39 @@ class WatchdogSupervisor:
     def report_event(self, reason: StopReason | str, *, input_ns: int | None = None) -> None:
         self.controller.trip(StopReason.coerce(reason), input_ns=input_ns)
 
+    def _begin_fault_trip(
+        self,
+        reason: StopReason,
+        detail: str | None,
+        *,
+        generation: int | None = None,
+        skip_if_faulted: bool = False,
+    ) -> bool:
+        """Claim a fault and register an in-flight trip under the state lock only.
+
+        The controller trip (which takes controller locks and runs callbacks)
+        is always executed outside ``self._lock`` so the lock order with
+        ``StopController.resume`` (controller locks -> supervisor lock) is
+        never inverted. Revalidation waits for in-flight trips on the
+        condition without holding the lock across the wait.
+        """
+        with self._lock:
+            if generation is not None and generation != self._revalidation_generation:
+                return False
+            if skip_if_faulted and self._fault is not None:
+                return False
+            if self._fault is None:
+                self._fault = reason
+                self._fault_reason = detail
+            self._fault_token += 1
+            self._fault_pending_trips += 1
+            return True
+
+    def _finish_fault_trip(self) -> None:
+        with self._lock:
+            self._fault_pending_trips -= 1
+            self._fault_condition.notify_all()
+
     def report_fault(
         self,
         reason: StopReason | str,
@@ -805,11 +842,11 @@ class WatchdogSupervisor:
         input_ns: int | None = None,
     ) -> None:
         normalized = StopReason.coerce(reason)
-        with self._lock:
-            if self._fault is None:
-                self._fault = normalized
-                self._fault_reason = detail
-        self.controller.trip(normalized, input_ns=input_ns)
+        self._begin_fault_trip(normalized, detail)
+        try:
+            self.controller.trip(normalized, input_ns=input_ns)
+        finally:
+            self._finish_fault_trip()
 
     def report_lock(self) -> None:
         self.report_fault(StopReason.DISPLAY_LOCK)
@@ -820,45 +857,83 @@ class WatchdogSupervisor:
     def report_ipc_disconnect(self) -> None:
         self.report_fault(StopReason.IPC_DISCONNECT)
 
+    def _report_fault_at_generation(
+        self,
+        generation: int,
+        reason: StopReason,
+        *,
+        detail: str,
+    ) -> None:
+        """Trip once per fault while keeping the supervisor thread available.
+
+        The thread must remain alive after a fault so an explicit operator
+        ``revalidate()`` can clear the fault and resume only when every source
+        is healthy again. A poll that started before a successful revalidation
+        is discarded via the generation check so a stale observation cannot
+        re-trip the controller after revalidation. The supervisor lock is not
+        held across the controller trip callbacks; revalidation waits for this
+        in-flight trip before clearing the fault.
+        """
+        if not self._begin_fault_trip(reason, detail, generation=generation, skip_if_faulted=True):
+            return
+        try:
+            self.controller.trip(reason)
+        finally:
+            self._finish_fault_trip()
+
+    def _poll_sources(self) -> None:
+        with self._lock:
+            sources = list(self._sources)
+            generation = self._revalidation_generation
+        now = time.monotonic_ns()
+        for source in sources:
+            try:
+                health = source.health()
+            except Exception:
+                self._report_fault_at_generation(
+                    generation, StopReason.WATCHDOG_LOST, detail="source_health_failed"
+                )
+                return
+            if not health.healthy:
+                reason = (
+                    StopReason.coerce(health.reason) if health.reason else StopReason.WATCHDOG_LOST
+                )
+                self._report_fault_at_generation(generation, reason, detail="source_unhealthy")
+                return
+            if source.name == "heartbeat":
+                with self._lock:
+                    last = self._source_last_heartbeat.get(source.name, now)
+                if now - last > self.heartbeat_timeout_ns:
+                    self._report_fault_at_generation(
+                        generation, StopReason.WATCHDOG_TIMEOUT, detail="heartbeat_timeout"
+                    )
+                    return
+        if self.suspend_detector is not None:
+            delta = self.suspend_detector.delta_ns()
+            if delta is not None and delta > self.suspend_detector.threshold_ns:
+                self._report_fault_at_generation(
+                    generation, StopReason.SYSTEM_SUSPEND, detail="suspend_gap"
+                )
+
     def _run(self) -> None:
         try:
             while not self._stop.is_set():
-                with self._lock:
-                    sources = list(self._sources)
-                now = time.monotonic_ns()
-                for source in sources:
-                    try:
-                        health = source.health()
-                    except Exception:
-                        self.report_fault(StopReason.WATCHDOG_LOST, detail="source_health_failed")
-                        return
-                    if not health.healthy:
-                        self.report_fault(
-                            StopReason.coerce(health.reason or StopReason.WATCHDOG_LOST)
-                            if health.reason
-                            else StopReason.WATCHDOG_LOST,
-                            detail="source_unhealthy",
-                        )
-                        return
-                    if source.name == "heartbeat":
-                        with self._lock:
-                            last = self._source_last_heartbeat.get(source.name, now)
-                        if now - last > self.heartbeat_timeout_ns:
-                            self.report_fault(
-                                StopReason.WATCHDOG_TIMEOUT, detail="heartbeat_timeout"
-                            )
-                            return
-                if self.suspend_detector is not None:
-                    delta = self.suspend_detector.delta_ns()
-                    if delta is not None and delta > self.suspend_detector.threshold_ns:
-                        self.report_fault(StopReason.SYSTEM_SUSPEND, detail="suspend_gap")
-                        return
+                try:
+                    self._poll_sources()
+                except Exception:
+                    with self._lock:
+                        generation = self._revalidation_generation
+                    self._report_fault_at_generation(
+                        generation, StopReason.WATCHDOG_LOST, detail="supervisor_exception"
+                    )
                 self._stop.wait(self.poll_interval_s)
-        except Exception:
-            self.report_fault(StopReason.WATCHDOG_LOST, detail="supervisor_exception")
         finally:
             if not self._closing and not self.controller.stopped:
-                self.report_fault(StopReason.WATCHDOG_LOST, detail="supervisor_exit")
+                with self._lock:
+                    generation = self._revalidation_generation
+                self._report_fault_at_generation(
+                    generation, StopReason.WATCHDOG_LOST, detail="supervisor_exit"
+                )
 
     def health(self, mode: str | None = None) -> WatchdogHealth:
         with self._lock:
@@ -903,9 +978,16 @@ class WatchdogSupervisor:
     def ready_for_resume(self) -> bool:
         with self._lock:
             fault = self._fault
+            pending_trips = self._fault_pending_trips
             thread = self._thread
             started = self._started
-        if fault is not None or not started or thread is None or not thread.is_alive():
+        if (
+            fault is not None
+            or pending_trips > 0
+            or not started
+            or thread is None
+            or not thread.is_alive()
+        ):
             return False
         with self._lock:
             sources = list(self._sources)
@@ -917,6 +999,7 @@ class WatchdogSupervisor:
     def revalidate(self) -> bool:
         with self._lock:
             sources = list(self._sources)
+            starting_fault_token = self._fault_token
         if not sources:
             return False
         ok = True
@@ -925,14 +1008,27 @@ class WatchdogSupervisor:
                 ok = bool(source.revalidate()) and ok
             except Exception:
                 ok = False
-        if ok:
-            now = time.monotonic_ns()
-            with self._lock:
-                self._fault = None
-                self._fault_reason = None
-                for source in sources:
-                    self._source_last_heartbeat[source.name] = now
-        return ok
+        if not ok:
+            return False
+        now = time.monotonic_ns()
+        deadline = time.monotonic() + 5.0
+        with self._lock:
+            # Wait without holding the lock for any fault trip already claimed;
+            # a fresh fault arriving during revalidation changes the token and
+            # wins (revalidate fails closed instead of clearing it).
+            while self._fault_pending_trips > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._fault_condition.wait(remaining)
+            if self._fault_token != starting_fault_token:
+                return False
+            self._fault = None
+            self._fault_reason = None
+            self._revalidation_generation += 1
+            for source in sources:
+                self._source_last_heartbeat[source.name] = now
+        return True
 
     def close(self, *, trip_on_close: bool = True) -> None:
         with self._lock:

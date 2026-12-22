@@ -2558,6 +2558,70 @@ def test_watchdog_supervisor_fault_hooks_and_suspend_detection() -> None:
         supervisor.close(trip_on_close=False)
 
 
+def test_supervisor_fault_and_resume_overlap_no_deadlock_fresh_fault_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = StopController()
+    supervisor = WatchdogSupervisor(
+        controller,
+        heartbeat_timeout_ms=5000.0,
+        poll_interval_ms=1.0,
+        check_suspend=False,
+    )
+    source = HeartbeatSource("heartbeat")
+    supervisor.register(source)
+    supervisor.start()
+    try:
+        assert _wait_until(lambda: supervisor.ready_for_resume())
+        controller.trip(StopReason.USER_ESCAPE)
+        command = controller.issue_resume_command()
+        observation = _observation(id="oracefaultresume", observed_ns=controller.now_ns())
+        fault_in_trip = threading.Event()
+        resume_started = threading.Event()
+        real_trip = controller.trip
+
+        def _hooked_trip(
+            reason: StopReason | str, *, input_ns: int | None = None
+        ) -> int:
+            if threading.current_thread().name == "deskagent-watchdog":
+                fault_in_trip.set()
+                assert resume_started.wait(timeout=2.0)
+                # Give a resume thread time to acquire controller locks and
+                # enter supervisor.ready_for_resume before this trip runs.
+                time.sleep(0.1)
+            return real_trip(reason, input_ns=input_ns)
+
+        monkeypatch.setattr(controller, "trip", _hooked_trip)
+        resume_results: list[object] = []
+
+        def _resume_worker() -> None:
+            resume_started.set()
+            try:
+                resume_results.append(controller.resume(command, observation))
+            except BaseException as exc:
+                resume_results.append(exc)
+
+        resume_thread = threading.Thread(
+            target=_resume_worker,
+            name="test-supervisor-resume-race",
+            daemon=True,
+        )
+        source.fail(StopReason.DEVICE_HOTPLUG)
+        assert fault_in_trip.wait(timeout=2.0), "supervisor did not report fault"
+        resume_thread.start()
+        resume_thread.join(timeout=2.0)
+        assert not resume_thread.is_alive(), "fault/resume deadlock detected"
+        assert _wait_until(
+            lambda: controller.reason == StopReason.DEVICE_HOTPLUG, timeout_s=2.0
+        )
+        assert controller.stopped is True
+        assert len(resume_results) == 1
+        assert isinstance(resume_results[0], ResumeRejected)
+        assert supervisor.ready_for_resume() is False
+    finally:
+        supervisor.close(trip_on_close=False)
+
+
 _FAKE_NATIVE_MONITOR = """
 import json
 import os

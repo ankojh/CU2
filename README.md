@@ -1,6 +1,6 @@
 # desktop-agent
 
-Typed, versioned contracts, runtime ports, resettable verification harness and the safety boundary for the desktop agent (tickets 01–03).
+Typed, versioned contracts, runtime ports, resettable verification harness, the safety boundary and the recovery journal for the desktop agent (tickets 01–04).
 
 - Python 3.12 via `uv`, Pydantic 2, jsonschema and platformdirs.
 - Wire contracts live in `src/deskagent/contracts/` and are versioned `v=1`.
@@ -9,6 +9,7 @@ Typed, versioned contracts, runtime ports, resettable verification harness and t
 - Run `make check` for locked sync, Ruff, strict mypy, schema verification and offline unit tests.
 - Operator notes and the contract reference are in `docs/contracts.md`; fixture, split-manifest and desktop-boundary instructions are in `docs/fixtures.md`.
 - `make fixtures-test` runs the ticket 02 independent-grading suite; `bench/run.py` provides scripted demos and split checks.
+- Ticket 04 recovery journal, budget, metrics and privacy live in `src/deskagent/state/`; operator notes, rate source and named test command are in `docs/journal.md` and named tests are `tests/integration/test_crash_recovery.py`.
 
 No display server, model provider, credentials or user profile are touched at import time.
 Optional drivers and watchdogs are imported/created lazily behind explicit factories or constructors.
