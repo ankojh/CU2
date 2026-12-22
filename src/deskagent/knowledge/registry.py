@@ -45,6 +45,7 @@ from .schema import (
     canonical_json_bytes,
 )
 from .validate import (
+    KnowledgeConflictError,
     KnowledgeDisabledError,
     KnowledgeError,
     KnowledgeIntegrityError,
@@ -87,6 +88,13 @@ BUNDLE_FILES = ("map.json", "rules.json", "skill.json", "manifest.json")
 BUNDLED_SKILL_NAMES = ("orders.search", "workspace.create_draft")
 _SCOPE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
+
+
+class _UnsetActive:
+    """Sentinel for activation calls that do not request compare-and-swap."""
+
+
+_UNSET_ACTIVE = _UnsetActive()
 
 
 class BundleStatus(StrEnum):
@@ -1053,6 +1061,7 @@ class KnowledgeRegistry:
         *,
         scope: Scope,
         operator: KnowledgeOperator,
+        expected_active: str | _UnsetActive | None = _UNSET_ACTIVE,
     ) -> LoadedBundle:
         self._require_open()
         if not isinstance(operator, KnowledgeOperator):
@@ -1061,6 +1070,15 @@ class KnowledgeRegistry:
             raise KnowledgeScopeError("bundle activation requires a validated Scope")
         if not isinstance(digest, str) or _SCOPE_HASH_RE.fullmatch(digest) is None:
             raise KnowledgeValidationError("bundle digest must be lowercase sha256")
+        if (
+            not isinstance(expected_active, _UnsetActive)
+            and expected_active is not None
+            and (
+                not isinstance(expected_active, str)
+                or _SCOPE_HASH_RE.fullmatch(expected_active) is None
+            )
+        ):
+            raise KnowledgeValidationError("expected_active must be lowercase sha256 or null")
         scope_value = scope_hash(scope)
         with self._transaction() as conn:
             row = self._select_row(digest, scope_value, conn=conn)
@@ -1080,6 +1098,11 @@ class KnowledgeRegistry:
                 "SELECT digest FROM active WHERE scope = ? AND app = ? AND name = ?",
                 (scope_value, row.app, loaded.name),
             ).fetchone()
+            current_active = None if current_row is None else str(current_row["digest"])
+            if not isinstance(expected_active, _UnsetActive) and current_active != expected_active:
+                raise KnowledgeConflictError(
+                    "active pointer changed concurrently before activation"
+                )
             if current_row is not None and str(current_row["digest"]) != digest:
                 old_digest = str(current_row["digest"])
                 conn.execute(

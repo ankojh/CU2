@@ -41,6 +41,7 @@ from .schema import (
 __all__ = [
     "MAX_SKILL_OPERATIONS",
     "MAX_STEP_TIMEOUT_MS",
+    "KnowledgeConflictError",
     "KnowledgeDisabledError",
     "KnowledgeError",
     "KnowledgeIntegrityError",
@@ -209,6 +210,12 @@ class KnowledgeRuleError(KnowledgeError):
     """A local rule blocked, expired or could not be evaluated safely."""
 
     code = ErrorCode.REFUSAL
+
+
+class KnowledgeConflictError(KnowledgeError):
+    """Compare-and-swap activation observed a concurrent pointer change."""
+
+    code = ErrorCode.STALE
 
 
 @dataclass(frozen=True)

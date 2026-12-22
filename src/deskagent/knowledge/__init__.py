@@ -82,6 +82,7 @@ from .schema import (
 from .validate import (
     MAX_SKILL_OPERATIONS,
     MAX_STEP_TIMEOUT_MS,
+    KnowledgeConflictError,
     KnowledgeDisabledError,
     KnowledgeError,
     KnowledgeIntegrityError,
@@ -118,6 +119,7 @@ __all__ = [
     "ExplicitSkillCommand",
     "Fingerprint",
     "Grant",
+    "KnowledgeConflictError",
     "KnowledgeDisabledError",
     "KnowledgeError",
     "KnowledgeIntegrityError",

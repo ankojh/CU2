@@ -42,6 +42,8 @@ from ..contracts.types import (
     Lane,
     Observation,
     Scope,
+    SlotKind,
+    SlotOrigin,
     Task,
     Verdict,
     is_resource_ref,
@@ -239,6 +241,8 @@ class RuntimePorts:
     knowledge: KnowledgeRegistry | None = None
     skill_runtime: SkillRuntimeContext | None = None
     explicit_skill: ExplicitSkillCommand | None = None
+    capture: Any | None = None
+    capture_tags: tuple[str, ...] = ()
     direct_step: Step | None = None
     direct_steps: Sequence[Step] | None = None
     lane_drivers: Mapping[Lane | str, Any] | None = None
@@ -686,6 +690,12 @@ class _RunState:
     budget_expired: bool = False
     skill_wait_error: str | None = None
     skill_wait_credit_ns: int = 0
+    capture_entry_signature: str | None = None
+    capture_steps: list[dict[str, Any]] = field(default_factory=list)
+    capture_emitted: bool = False
+    capture_human_correction: bool = False
+    capture_ineligible_reason: str | None = None
+    capture_expected_steps: int = 0
 
     def now_ns(self) -> int:
         value = self.clock.now_ns()
@@ -1422,7 +1432,7 @@ def _report_from_state(
     state.terminal_status = status
     state.terminal_code = terminal_code
     state.terminal_run_state = run_state
-    return RunReport(
+    report = RunReport(
         run_id=state.run_id,
         task_id=str(state.task.id),
         status=status,
@@ -1448,6 +1458,9 @@ def _report_from_state(
         issues=tuple(issues),
         guard_trace=tuple(state.guard_trace),
     )
+    if status == TerminalStatus.VERIFIED:
+        _emit_capture_event(state, report)
+    return report
 
 
 def _safe_clarification(message: str | None) -> str | None:
@@ -1545,6 +1558,13 @@ async def _observe_primary(state: _RunState, *, reason: str = "observe") -> Obse
         state.executor.run_id = observation.run_id
         state.guard.run_id = observation.run_id
         state.timings.set_run(observation.run_id)
+    if state.capture_entry_signature is None and _capture_session(state) is not None:
+        try:
+            from ..learning.capture import capture_entry_signature
+
+            state.capture_entry_signature = capture_entry_signature(observation)
+        except Exception:
+            pass
     return observation
 
 
@@ -1851,6 +1871,362 @@ async def _verify_after_skill_or_direct(
         verification.evidence_refs,
         verification.verdicts,
     )
+
+
+def _capture_session(state: _RunState) -> Any | None:
+    session = getattr(state.ports, "capture", None)
+    if session is None:
+        return None
+    try:
+        if getattr(session, "active", False) is not True:
+            return None
+    except Exception:
+        return None
+    return session
+
+
+def _capture_mark_ineligible(state: _RunState, reason: str) -> None:
+    if _capture_session(state) is None:
+        return
+    if state.capture_ineligible_reason is None:
+        state.capture_ineligible_reason = reason
+
+
+def _capture_maps(state: _RunState) -> list[Any]:
+    knowledge = getattr(state.ports, "knowledge", None)
+    if not isinstance(knowledge, KnowledgeRegistry):
+        return []
+    try:
+        return [bundle.map for bundle in knowledge.active_bundles(state.scope)]
+    except Exception:
+        return []
+
+
+def _capture_profile_rev(state: _RunState) -> str | None:
+    runtime = getattr(state.ports, "skill_runtime", None)
+    if isinstance(runtime, SkillRuntimeContext):
+        return str(runtime.profile_version)
+    for map_doc in _capture_maps(state):
+        version = str(map_doc.fingerprint.profile_version)
+        if version.startswith(state.task.profile + "@"):
+            return version
+    return None
+
+
+_KNOWN_CAPTURE_EFFECTS = frozenset({"read", "draft", "commit"})
+_CAPTURE_DESTINATION_ARGS = frozenset(
+    {
+        "dest",
+        "destination",
+        "path",
+        "file",
+        "filename",
+        "resource",
+        "root",
+        "source",
+        "recipient",
+        "to",
+        "cc",
+        "bcc",
+        "email",
+        "account",
+        "domain",
+        "url",
+        "uri",
+        "tool",
+        "operation",
+        "rule",
+    }
+)
+
+
+def _capture_record_step(
+    state: _RunState,
+    step: Step,
+    observation: Observation,
+    effect: str,
+) -> None:
+    if _capture_session(state) is None or state.capture_ineligible_reason is not None:
+        return
+    maps = _capture_maps(state)
+    if not maps:
+        _capture_mark_ineligible(state, "missing_reviewed_map")
+        return
+    if not isinstance(effect, str) or effect not in _KNOWN_CAPTURE_EFFECTS:
+        _capture_mark_ineligible(state, "unknown_effect")
+        return
+    try:
+        from ..learning.capture import build_capture_step
+
+        meta = build_capture_step(
+            step,
+            observation,
+            state.task,
+            maps,
+            effect=effect,
+        )
+    except Exception:
+        _capture_mark_ineligible(state, "unrecordable_step")
+        return
+    if meta.semantic_anchor_id.startswith("unmapped-"):
+        _capture_mark_ineligible(state, "unregistered_anchor")
+        return
+    if meta.tainted_controls:
+        _capture_mark_ineligible(state, "tainted_control")
+        return
+    if meta.effect not in _KNOWN_CAPTURE_EFFECTS:
+        _capture_mark_ineligible(state, "unknown_effect")
+        return
+    state.capture_steps.append(
+        {
+            "op": meta.op,
+            "semantic_anchor_id": meta.semantic_anchor_id,
+            "slot_names": list(meta.slot_names),
+            "slot_types": list(meta.slot_types),
+            "transition_keys": list(meta.transition_keys),
+            "effect": meta.effect,
+            "tainted_controls": list(meta.tainted_controls),
+        }
+    )
+
+
+def _capture_record_batch(
+    state: _RunState,
+    steps: Sequence[Step],
+    observation: Observation,
+    outcomes: Sequence[Any],
+) -> None:
+    if _capture_session(state) is None:
+        return
+    if state.capture_ineligible_reason is not None:
+        return
+    state.capture_expected_steps += len(steps)
+    if len(steps) != len(outcomes):
+        _capture_mark_ineligible(state, "incomplete_step_set")
+        return
+    for step, outcome in zip(steps, outcomes, strict=True):
+        receipt = getattr(outcome, "receipt", None)
+        if receipt is None or getattr(receipt, "state", None) != "VERIFIED":
+            _capture_mark_ineligible(state, "unverified_step")
+            return
+        effect = getattr(receipt, "effect", None)
+        if not isinstance(effect, str) or effect not in _KNOWN_CAPTURE_EFFECTS:
+            _capture_mark_ineligible(state, "unknown_effect")
+            return
+        _capture_record_step(state, step, observation, effect)
+
+
+def _capture_slot_type(kind: SlotKind) -> str | None:
+    return {
+        SlotKind.TEXT: "text",
+        SlotKind.INT: "int",
+        SlotKind.BOOL: "bool",
+        SlotKind.RESOURCE: "resource",
+    }.get(kind)
+
+
+def _capture_record_skill_result(state: _RunState, result: Any) -> None:
+    if _capture_session(state) is None or state.capture_ineligible_reason is not None:
+        return
+    status_value = str(
+        getattr(getattr(result, "status", None), "value", getattr(result, "status", ""))
+    )
+    if status_value != "verified":
+        _capture_mark_ineligible(state, "skill_not_verified")
+        return
+    digest = getattr(result, "digest", None)
+    if not isinstance(digest, str):
+        _capture_mark_ineligible(state, "missing_bundle_digest")
+        return
+    knowledge = getattr(state.ports, "knowledge", None)
+    if not isinstance(knowledge, KnowledgeRegistry):
+        _capture_mark_ineligible(state, "missing_knowledge_registry")
+        return
+    try:
+        bundle = knowledge.load(digest, state.scope)
+    except Exception:
+        _capture_mark_ineligible(state, "bundle_load_failed")
+        return
+    receipts = list(getattr(result, "receipts", ()))
+    steps = list(bundle.skill.steps)
+    state.capture_expected_steps += len(steps)
+    if len(receipts) != len(steps):
+        _capture_mark_ineligible(state, "incomplete_skill_receipts")
+        return
+    if [int(getattr(item, "step_index", -1)) for item in receipts] != list(range(len(steps))):
+        _capture_mark_ineligible(state, "skill_receipt_order_mismatch")
+        return
+    if any(str(getattr(item, "state", "")) != "VERIFIED" for item in receipts):
+        _capture_mark_ineligible(state, "unverified_skill_step")
+        return
+    anchors = {item.id: item for screen in bundle.map.screens for item in screen.anchors}
+    screen_by_anchor: dict[str, str] = {}
+    for map_screen in bundle.map.screens:
+        for map_anchor in map_screen.anchors:
+            screen_by_anchor.setdefault(map_anchor.id, map_screen.id)
+    for index, step in enumerate(steps):
+        step_anchor = anchors.get(step.anchor)
+        if step_anchor is None:
+            _capture_mark_ineligible(state, "missing_skill_anchor")
+            return
+        bound_args: list[tuple[str, str]] = []
+        if step_anchor.operation is not None:
+            for param in step_anchor.params or []:
+                slot_name = step.bind.get(param)
+                if slot_name is None:
+                    _capture_mark_ineligible(state, "missing_skill_binding")
+                    return
+                bound_args.append((param, slot_name))
+        elif step.op in ("fill", "press", "scroll"):
+            arg_name = {"fill": "value", "press": "key", "scroll": "delta"}[step.op]
+            slot_name = step.bind.get(arg_name)
+            if slot_name is None:
+                _capture_mark_ineligible(state, "missing_skill_binding")
+                return
+            bound_args.append((arg_name, slot_name))
+        elif step.bind:
+            _capture_mark_ineligible(state, "unexpected_skill_binding")
+            return
+        slot_names: list[str] = []
+        slot_types: list[str] = []
+        for arg_name, slot_name in bound_args:
+            slot = state.task.slots.get(slot_name)
+            if slot is None:
+                _capture_mark_ineligible(state, "missing_task_slot")
+                return
+            slot_type = _capture_slot_type(slot.kind)
+            if slot_type is None or slot.kind == SlotKind.SECRET_REF:
+                _capture_mark_ineligible(state, "unsupported_task_slot")
+                return
+            slot_type = str(slot_type)
+            declared = bundle.skill.inputs.get(slot_name)
+            if declared != slot_type:
+                _capture_mark_ineligible(state, "task_slot_type_mismatch")
+                return
+            if slot.origin == SlotOrigin.UNTRUSTED and (
+                arg_name.lower() in _CAPTURE_DESTINATION_ARGS or step_anchor.operation is not None
+            ):
+                _capture_mark_ineligible(state, "tainted_control")
+                return
+            slot_names.append(slot_name)
+            slot_types.append(str(slot_type))
+        transitions: list[str] = []
+        screen_id = screen_by_anchor.get(step.anchor, bundle.skill.entry)
+        owning_screen = next((item for item in bundle.map.screens if item.id == screen_id), None)
+        if owning_screen is not None:
+            for transition in owning_screen.allowed_transitions:
+                if transition.via == step.anchor:
+                    transitions.append(
+                        f"{owning_screen.id}->{transition.to}:{transition.via}:"
+                        f"{transition.destination or ''}"
+                    )
+        effect = str(getattr(receipts[index], "effect", ""))
+        if effect not in _KNOWN_CAPTURE_EFFECTS:
+            _capture_mark_ineligible(state, "unknown_effect")
+            return
+        state.capture_steps.append(
+            {
+                "op": step.op,
+                "semantic_anchor_id": step.anchor,
+                "slot_names": slot_names,
+                "slot_types": slot_types,
+                "transition_keys": list(dict.fromkeys(transitions)),
+                "effect": effect,
+                "tainted_controls": [],
+            }
+        )
+
+
+def _emit_capture_event(state: _RunState, report: RunReport) -> None:
+    if state.capture_emitted or report.noop:
+        return
+    session = _capture_session(state)
+    if session is None:
+        return
+    state.capture_emitted = True
+    if state.capture_ineligible_reason is not None:
+        return
+    if not state.capture_steps:
+        return
+    if len(state.capture_steps) != state.capture_expected_steps:
+        state.capture_ineligible_reason = "incomplete_capture_steps"
+        return
+    if state.capture_entry_signature is None:
+        state.capture_ineligible_reason = "missing_entry_signature"
+        return
+    profile_rev = _capture_profile_rev(state)
+    if profile_rev is None:
+        state.capture_ineligible_reason = "missing_profile_revision"
+        return
+    if state.capture_human_correction:
+        state.capture_ineligible_reason = "human_correction"
+        return
+    try:
+        from ..knowledge.registry import scope_hash as knowledge_scope_hash
+        from ..learning.capture import VerifiedRunEvent
+        from .verify import expected_check_id
+
+        check_ids: list[str] = []
+        for check in state.task.checks:
+            check_id = expected_check_id(check)
+            if check_id not in check_ids:
+                check_ids.append(check_id)
+        ordered_ops = tuple(str(item["op"]) for item in state.capture_steps)
+        anchors = tuple(str(item["semantic_anchor_id"]) for item in state.capture_steps)
+        slot_names: list[str] = []
+        slot_types: list[str] = []
+        transition_keys: list[str] = []
+        effects: list[str] = []
+        tainted: list[str] = []
+        for item in state.capture_steps:
+            effect = str(item["effect"])
+            if effect not in _KNOWN_CAPTURE_EFFECTS:
+                state.capture_ineligible_reason = "unknown_effect"
+                return
+            slot_names.extend(str(name) for name in item["slot_names"])
+            slot_types.extend(str(kind) for kind in item["slot_types"])
+            for key in item["transition_keys"]:
+                if key not in transition_keys:
+                    transition_keys.append(str(key))
+            effects.append(effect)
+            for name in item["tainted_controls"]:
+                if name not in tainted:
+                    tainted.append(str(name))
+        if tainted:
+            state.capture_ineligible_reason = "tainted_control"
+            return
+        failed_checks = tuple(
+            verdict.check_id
+            for verdict in report.verdicts
+            if getattr(getattr(verdict, "state", None), "value", verdict.state) != "pass"
+        )
+        if failed_checks:
+            state.capture_ineligible_reason = "failed_check"
+            return
+        event = VerifiedRunEvent(
+            scope_hash=knowledge_scope_hash(state.scope),
+            family=state.task.profile,
+            profile_rev=profile_rev,
+            entry_signature=state.capture_entry_signature,
+            ordered_op_ids=ordered_ops,
+            semantic_anchor_ids=anchors,
+            slot_names=tuple(slot_names),
+            slot_types=tuple(slot_types),
+            check_ids=tuple(check_ids),
+            transition_keys=tuple(transition_keys),
+            source_task_id=state.task.id,
+            effects=tuple(effects),
+            failed_checks=(),
+            human_correction=False,
+            tainted_controls=(),
+            evaluation_tags=tuple(str(tag) for tag in getattr(state.ports, "capture_tags", ())),
+            dataset_split="dev",
+            cost_micro_usd=report.cost_micro_usd,
+            duration_ns=report.wall_ns,
+        )
+        session.observe_verified(event)
+    except Exception:
+        return
 
 
 def _sync_receipts_from_journal(
@@ -2169,6 +2545,7 @@ async def _route_skill_result(
             state, not_before_ns=before_skill_ns, skill_name=skill_name
         )
         if status_t == TerminalStatus.VERIFIED:
+            _capture_record_skill_result(state, result)
             return TerminalStatus.VERIFIED, "task_verified", refs, verdicts
         return status_t, reason, refs, verdicts
     if status in (SkillRunStatus.QUARANTINED, SkillRunStatus.RECONCILIATION_REQUIRED):
@@ -2272,6 +2649,7 @@ async def _run_direct_route(
             state.last_dispatch_started_ns = max(
                 state.last_dispatch_started_ns, outcome.receipt.started_ns
             )
+        _capture_record_batch(state, [step], current, outcomes)
     verdicts = tuple(state.verdicts)
     if not state.task.checks:
         return TerminalStatus.BLOCKED, "missing_verifiable_goal", (), verdicts
@@ -2542,7 +2920,9 @@ async def _run_planner_loop(
                 return TerminalStatus.CANCELLED, exc.reason, (), (), None, None
             status, reason, replan = _batch_terminal(state, outcomes, surface=observation.surface)
             if status == TerminalStatus.VERIFIED:
+                _capture_record_batch(state, [proposal.steps[0]], observation, outcomes)
                 continue
+            _capture_mark_ineligible(state, "batch_not_verified")
             if replan:
                 continue
             return status, reason, (), tuple(state.verdicts), None, None
@@ -2589,8 +2969,11 @@ async def _run_planner_loop(
                 state, result, before_skill_ns=before_skill, skill_name=candidate.name
             )
             if routed is None:
+                _capture_mark_ineligible(state, "skill_not_verified")
                 continue
             status, reason, refs, verdicts = routed
+            if status != TerminalStatus.VERIFIED:
+                _capture_mark_ineligible(state, "skill_not_verified")
             return status, reason, refs, verdicts, None, result
         if mode.value == "act":
             templates = [
@@ -2630,7 +3013,9 @@ async def _run_planner_loop(
                 return TerminalStatus.CANCELLED, exc.reason, (), (), None, None
             status, reason, replan = _batch_terminal(state, outcomes, surface=surface_key)
             if status == TerminalStatus.VERIFIED:
+                _capture_record_batch(state, proposal.steps, observation, outcomes)
                 continue
+            _capture_mark_ineligible(state, "batch_not_verified")
             if replan:
                 continue
             return status, reason, (), tuple(state.verdicts), None, None
