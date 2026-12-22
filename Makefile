@@ -5,7 +5,7 @@ MYPY := uv run --no-sync mypy
 RUFF := uv run --no-sync ruff
 BUILD_CONSTRAINTS := tests/fixtures/build-constraints.txt
 
-.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test fixtures-test browser-test wheel-smoke
+.PHONY: sync lock lint format-check typecheck schemas schemas-check check test contracts-test fixtures-test browser-test tools-test wheel-smoke
 
 sync:
 	uv sync --locked --python 3.12
@@ -39,6 +39,9 @@ fixtures-test: sync
 
 browser-test: sync
 	$(PYTEST) tests/integration/test_browser.py -m "not live"
+
+tools-test: sync
+	$(PYTEST) tests/integration/test_tools.py -m "not live and not desktop"
 
 wheel-smoke: sync
 	@set -eu; \

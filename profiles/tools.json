@@ -1,0 +1,384 @@
+{
+  "v": 1,
+  "id": "tools",
+  "aliases": [
+    "default",
+    "tool",
+    "workspace",
+    "workspace.find",
+    "workspace.draft",
+    "mixed.browser_to_tool",
+    "mixed.desktop_to_tool",
+    "mixed.tool_to_desktop"
+  ],
+  "policy_revision": 1,
+  "default": "deny",
+  "immutable_prohibitions": [
+    "secrets_entry_by_model",
+    "permissions_changes",
+    "arbitrary_shell",
+    "unauthorized_domains",
+    "password_fields",
+    "unattended_login",
+    "protected_os_surfaces",
+    "unregistered_effect",
+    "untrusted_destination",
+    "content_flow_not_allowed",
+    "approval_display_incomplete"
+  ],
+  "blocked_field_kinds": [
+    "password",
+    "passcode",
+    "passphrase",
+    "secret",
+    "credential",
+    "api_key",
+    "token",
+    "otp",
+    "one_time_code",
+    "pin",
+    "cvv",
+    "private_key",
+    "session_token"
+  ],
+  "blocked_roles": [
+    "password",
+    "terminal",
+    "shell",
+    "console",
+    "os_surface",
+    "permissions",
+    "permission_manager"
+  ],
+  "blocked_surface_tags": [
+    "terminal",
+    "arbitrary_shell",
+    "permissions",
+    "os_settings",
+    "keychain"
+  ],
+  "protected_os_surfaces": [
+    "system_settings",
+    "os_settings",
+    "security_settings",
+    "keychain",
+    "password_manager",
+    "credential_store",
+    "firewall",
+    "disk_utility",
+    "terminal",
+    "system_preferences",
+    "system_security"
+  ],
+  "blocked_domains": [],
+  "allowed_content_flows": [
+    {"source": "user", "destination": "field"},
+    {"source": "user", "destination": "clipboard"},
+    {"source": "user", "destination": "tool"},
+    {"source": "user", "destination": "browser"},
+    {"source": "user", "destination": "file"},
+    {"source": "trusted_read", "destination": "field"},
+    {"source": "trusted_read", "destination": "tool"},
+    {"source": "screen", "destination": "field"},
+    {"source": "dom", "destination": "field"},
+    {"source": "ocr", "destination": "field"},
+    {"source": "clipboard", "destination": "field"},
+    {"source": "email", "destination": "field"},
+    {"source": "download", "destination": "field"},
+    {"source": "tool_result", "destination": "field"},
+    {"source": "untrusted", "destination": "field"}
+  ],
+  "safe_fields": [
+    "title",
+    "page_title",
+    "status",
+    "state",
+    "count",
+    "ok",
+    "ratio",
+    "empty",
+    "enabled",
+    "visible",
+    "selected",
+    "focused",
+    "modal_open",
+    "revision",
+    "scale",
+    "progress",
+    "step"
+  ],
+  "safe_actions": [
+    "click",
+    "fill",
+    "press",
+    "scroll",
+    "inspect",
+    "invoke",
+    "run_skill",
+    "focus",
+    "select"
+  ],
+  "reviewed_rules": {
+    "tools.workspace": true,
+    "tools.fixture_process": true,
+    "tools.fixture_mcp": true
+  },
+  "allowed_ops": [],
+  "allowed_operations": [
+    "workspace.read_text",
+    "workspace.find_text",
+    "workspace.create_draft",
+    "process.echo",
+    "orders.lookup"
+  ],
+  "allow_registered_operations": true,
+  "allow_reversible_drafts": true,
+  "commit_requires_approval": true,
+  "toolkit": {
+    "enabled": false,
+    "sandboxed": false,
+    "production": true,
+    "workspaces": [],
+    "process": {
+      "enabled": false,
+      "allowed_profiles": [],
+      "timeout_ms": 2000,
+      "max_output_bytes": 65536
+    },
+    "mcp": {
+      "enabled": false,
+      "allowed_profiles": [],
+      "sdk_version": "2.4.0",
+      "schema_sha256": "757522b250805734e4f25cd71a46af046602d8a9739bc7855a8cbe05fc521e2e",
+      "schema_manifest": {
+        "orders.lookup": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647
+              }
+            },
+            "required": ["id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              "status": {
+                "type": "string",
+                "enum": ["ready", "pending"]
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "required": ["order_id", "status", "label"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "servers": {}
+    }
+  },
+  "operations": [
+    {
+      "id": "workspace.read_text",
+      "version": 1,
+      "backend": "workspace",
+      "scope": "workspace",
+      "required_capabilities": ["workspace_fs", "local_slot_store"],
+      "effect": "read",
+      "timeout_ms": 2000,
+      "idempotence": "read_only",
+      "verifier_id": "workspace_reader",
+      "max_input_bytes": 4096,
+      "max_output_bytes": 32768,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "resource": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "required": ["resource"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "text": {"type": "string", "maxLength": 32768},
+          "bytes": {"type": "integer", "minimum": 0, "maximum": 32768},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "ref": {"type": "string", "minLength": 1, "maxLength": 128}
+        },
+        "required": ["text", "bytes", "sha256", "ref"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "workspace.find_text",
+      "version": 1,
+      "backend": "workspace",
+      "scope": "workspace",
+      "required_capabilities": ["workspace_fs", "local_slot_store"],
+      "effect": "read",
+      "timeout_ms": 4000,
+      "idempotence": "read_only",
+      "verifier_id": "workspace_reader",
+      "max_input_bytes": 8192,
+      "max_output_bytes": 32768,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "root": {"type": "string", "minLength": 1, "maxLength": 1024},
+          "query": {"type": "string", "minLength": 1, "maxLength": 4096}
+        },
+        "required": ["root", "query"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": {"type": "string", "minLength": 1, "maxLength": 1024},
+                "line": {"type": "integer", "minimum": 1}
+              },
+              "required": ["ref", "line"],
+              "additionalProperties": false
+            }
+          },
+          "count": {"type": "integer", "minimum": 0, "maximum": 20},
+          "truncated": {"type": "boolean"}
+        },
+        "required": ["results", "count", "truncated"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "workspace.create_draft",
+      "version": 1,
+      "backend": "workspace",
+      "scope": "workspace",
+      "required_capabilities": ["workspace_fs", "local_slot_store", "reversible_draft"],
+      "effect": "draft",
+      "timeout_ms": 4000,
+      "idempotence": "create_only",
+      "verifier_id": "workspace_reader",
+      "max_input_bytes": 8192,
+      "max_output_bytes": 4096,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "dest": {"type": "string", "minLength": 1, "maxLength": 1024},
+          "body": {"type": "string", "maxLength": 4096}
+        },
+        "required": ["dest", "body"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "created": {"type": "boolean"},
+          "bytes": {"type": "integer", "minimum": 0, "maximum": 4096},
+          "receipt": {"type": "string", "minLength": 1, "maxLength": 128}
+        },
+        "required": ["created", "bytes", "receipt"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "process.echo",
+      "version": 1,
+      "backend": "process",
+      "scope": "fixture.process",
+      "required_capabilities": ["sandboxed_process_profile", "pinned_executable"],
+      "effect": "read",
+      "timeout_ms": 2000,
+      "idempotence": "read_only",
+      "verifier_id": "process_output_reader",
+      "max_input_bytes": 4096,
+      "max_output_bytes": 65536,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "value": {"type": "string", "minLength": 0, "maxLength": 1024}
+        },
+        "required": ["value"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "stdout": {"type": "string", "maxLength": 65536},
+          "stderr": {"type": "string", "maxLength": 65536},
+          "returncode": {"type": "integer", "minimum": 0, "maximum": 255}
+        },
+        "required": ["stdout", "stderr", "returncode"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "orders.lookup",
+      "version": 1,
+      "backend": "mcp",
+      "scope": "fixture.mcp",
+      "required_capabilities": ["sandboxed_mcp_profile", "pinned_executable", "pinned_schema"],
+      "effect": "read",
+      "timeout_ms": 2000,
+      "idempotence": "read_only",
+      "verifier_id": "mcp_orders_reader",
+      "max_input_bytes": 4096,
+      "max_output_bytes": 16384,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "status": {"type": "string", "enum": ["ready", "pending"]},
+          "label": {"type": "string", "minLength": 1, "maxLength": 256}
+        },
+        "required": ["order_id", "status", "label"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "readers": [
+    {
+      "id": "workspace_reader",
+      "fields": ["content", "exists", "sha256", "reported"],
+      "subjects": ["workspace:draft", "workspace:file", "workspace:search"]
+    }
+  ]
+}

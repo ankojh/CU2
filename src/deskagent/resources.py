@@ -19,6 +19,7 @@ __all__ = [
     "ORDERS_PROFILE_RESOURCE",
     "PROFILE_BASE_RESOURCE",
     "PROFILE_ORDERS_RESOURCE",
+    "PROFILE_TOOLS_RESOURCE",
     "PROMPT_V1_RESOURCE",
     "resource_path",
     "source_checkout_root",
@@ -27,6 +28,7 @@ __all__ = [
 PROMPT_V1_RESOURCE = "prompts/v1.txt"
 PROFILE_BASE_RESOURCE = "profiles/base.json"
 PROFILE_ORDERS_RESOURCE = "profiles/orders.json"
+PROFILE_TOOLS_RESOURCE = "profiles/tools.json"
 ORDERS_PROFILE_RESOURCE = PROFILE_ORDERS_RESOURCE
 BUNDLED_RESOURCE_DIR = "_resources"
 _PACKAGE_NAME = "deskagent"

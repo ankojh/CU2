@@ -19,6 +19,12 @@ from deskagent.drivers.browser import (
     load_orders_profile,
     site_profile_path,
 )
+from deskagent.drivers.tools import (
+    PINNED_MCP_SDK,
+    default_tools_profile_path,
+    load_tools_profile,
+    mcp_schema_digest,
+)
 from deskagent.planner import (
     STANDARD_API_BASE_URL,
     TOOL_DESCRIPTION,
@@ -33,6 +39,7 @@ from deskagent.planner.prompt import SYSTEM_PROMPT_PATH
 from deskagent.resources import (
     PROFILE_BASE_RESOURCE,
     PROFILE_ORDERS_RESOURCE,
+    PROFILE_TOOLS_RESOURCE,
     PROMPT_V1_RESOURCE,
     resource_path,
 )
@@ -170,6 +177,45 @@ def main(argv: list[str]) -> int:
     if "playwright" in sys.modules:
         raise AssertionError("loading the orders profile imported playwright")
 
+    # Ticket 07 tools profile is bundled wheel data, disabled by default and
+    # pinned to the reviewed operations and local MCP schema manifest.
+    resolved_tools = Path(default_tools_profile_path()).resolve()
+    expected_tools_path = (
+        site_root / "deskagent" / "_resources" / "profiles" / "tools.json"
+    ).resolve()
+    if resolved_tools != expected_tools_path:
+        raise AssertionError(f"tools profile path is not bundled wheel data: {resolved_tools}")
+    if _under(resolved_tools, repo_root):
+        raise AssertionError("tools profile resolved inside the source checkout")
+    canonical_tools = (repo_root / PROFILE_TOOLS_RESOURCE).read_text(encoding="utf-8")
+    if resolved_tools.read_text(encoding="utf-8") != canonical_tools:
+        raise AssertionError("bundled tools profile bytes differ from canonical source")
+    if "playwright" in sys.modules or "mcp" in sys.modules:
+        raise AssertionError("loading the tools profile imported optional SDK modules")
+    tools_profile = load_tools_profile()
+    if tools_profile.enabled or not tools_profile.production:
+        raise AssertionError("production tools profile must be disabled by default")
+    if tools_profile.config.process.enabled or tools_profile.config.mcp.enabled:
+        raise AssertionError("production process and MCP backends must be disabled")
+    expected_operations = {
+        "workspace.read_text",
+        "workspace.find_text",
+        "workspace.create_draft",
+        "process.echo",
+        "orders.lookup",
+    }
+    if set(tools_profile.operations) != expected_operations:
+        raise AssertionError("bundled tools profile lost reviewed operations")
+    if "workspace_reader" not in tools_profile.readers:
+        raise AssertionError("bundled tools profile lost workspace reader")
+    if tools_profile.config.mcp.sdk_version != PINNED_MCP_SDK:
+        raise AssertionError("bundled tools profile lost pinned MCP SDK version")
+    if (
+        mcp_schema_digest(tools_profile.config.mcp.schema_manifest)
+        != tools_profile.config.mcp.schema_sha256
+    ):
+        raise AssertionError("bundled tools profile MCP schema digest does not match manifest")
+
     for bad in (
         "../profiles/base.json",
         "../profiles/orders.json",
@@ -193,6 +239,8 @@ def main(argv: list[str]) -> int:
                 "tool": tool["name"],
                 "profile": profile.id,
                 "orders_profile": str(resolved_orders),
+                "tools_profile": str(resolved_tools),
+                "tools_enabled": tools_profile.enabled,
                 "credentials_used": False,
             },
             sort_keys=True,
