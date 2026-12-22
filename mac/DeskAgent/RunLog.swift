@@ -1,0 +1,649 @@
+import AppKit
+import Darwin
+import Foundation
+
+/// One JSON line per event, one file per prompt run, under
+/// `~/Library/Application Support/DeskAgent/runs/`.
+///
+/// Writes happen on a private serial queue. The file for a run is complete
+/// (closed, result written) before `endRun` returns, and `flush()` waits for
+/// everything queued. A logging failure is swallowed: a run must never break
+/// because its log could not be written.
+final class RunLog {
+    typealias Clock = () -> Double
+
+    static let retentionLimit = 50
+
+    struct Step: Equatable {
+        let index: Int
+        let tool: String
+        let app: String?
+        let start: Double
+        let duration: Double
+    }
+
+    struct Summary: Equatable {
+        let file: String
+        let runID: String
+        let outcome: String?
+        let total: Double
+        let firstAction: Double?
+        let steps: [Step]
+        let modelTime: Double
+        let actionTime: Double
+        let roundTrips: Int
+    }
+
+    private struct OpenAction {
+        let tool: String
+        let app: String?
+        let at: Double
+    }
+
+    private struct ActiveRun {
+        let id: String
+        let file: URL
+        let startAt: Double
+        var model: String
+        var firstOutputLogged = false
+        var seenMessageIDs: Set<String> = []
+        var openActions: [String: OpenAction] = [:]
+        var autoID = 0
+    }
+
+    /// The file is opened, written and closed on `queue` only.
+    private final class FileSink {
+        let url: URL
+        var fd: Int32 = -1
+
+        init(url: URL) { self.url = url }
+
+        func open() {
+            guard fd < 0 else { return }
+            fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+            if fd >= 0 {
+                // Umask can only narrow permissions; make sure the file is 0600
+                // even if it already existed.
+                _ = fchmod(fd, 0o600)
+            }
+        }
+
+        func write(_ line: Data) {
+            open()
+            guard fd >= 0 else { return }
+            line.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let written = Darwin.write(fd, base + offset, raw.count - offset)
+                    if written <= 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    offset += written
+                }
+            }
+        }
+
+        func close() {
+            if fd >= 0 {
+                _ = Darwin.close(fd)
+                fd = -1
+            }
+        }
+    }
+
+    static let defaultDirectory: URL = {
+        let base: URL
+        if let support = try? ApplicationSupportDirectory.ensure() {
+            base = support
+        } else {
+            base = URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent("Library/Application Support/DeskAgent", isDirectory: true)
+        }
+        return base.appendingPathComponent("runs", isDirectory: true)
+    }()
+
+    static var stateDir: URL {
+        defaultDirectory.deletingLastPathComponent().appendingPathComponent("run", isDirectory: true)
+    }
+
+    let directory: URL
+    private let clock: Clock
+    private let queue = DispatchQueue(label: "local.deskagent.runlog", qos: .utility)
+    private let lock = NSLock()
+    private var active: ActiveRun?
+    private var sink: FileSink?
+    private let stateDirURL: URL
+
+    init(directory: URL? = nil, clock: @escaping Clock = { ProcessInfo.processInfo.systemUptime }) {
+        let dir = directory ?? Self.defaultDirectory
+        self.directory = dir
+        self.clock = clock
+        self.stateDirURL = dir.deletingLastPathComponent().appendingPathComponent("run", isDirectory: true)
+    }
+
+    /// Monotonic now, for callers that must stamp an event before acting.
+    func now() -> Double { clock() }
+
+    // MARK: - Events
+
+    func startRun(input: String, chars: Int, model: String, text: String? = nil) {
+        let at = clock()
+        let id = UUID().uuidString.lowercased()
+        let day = Self.dayString()
+        let url = directory.appendingPathComponent("\(day)-\(id).jsonl")
+        lock.lock()
+        if active != nil { lock.unlock(); return }
+        active = ActiveRun(id: id, file: url, startAt: at, model: model)
+        lock.unlock()
+
+        var start: [String: Any] = [
+            "event": "run_start", "at": at, "run": id, "input": input,
+            "chars": chars, "model": model,
+        ]
+        if Self.logTextEnabled, let text {
+            start["text"] = Self.sanitize(text)
+        }
+        let newSink = FileSink(url: url)
+        lock.lock()
+        if active?.id == id { sink = newSink }
+        lock.unlock()
+
+        let stateURL = stateDirURL.appendingPathComponent("prompt-state-\(getpid()).json")
+        queue.async { [weak self] in
+            self?.prepareDirectory()
+            newSink.write(Self.encode(start))
+            Self.writeStateFile(stateURL, runID: id)
+        }
+    }
+
+    func modelChanged(_ model: String) {
+        let at = clock()
+        lock.lock()
+        guard var run = active else { lock.unlock(); return }
+        let previous = run.model
+        if previous == model { lock.unlock(); return }
+        run.model = model
+        active = run
+        let currentSink = sink
+        lock.unlock()
+        let entry: [String: Any] = [
+            "event": "model_change", "at": at, "model": model, "from": previous,
+        ]
+        queue.async { currentSink?.write(Self.encode(entry)) }
+    }
+
+    func messageSent(chars: Int, text: String? = nil) {
+        let at = clock()
+        emit { _ in
+            var entry: [String: Any] = ["event": "message", "at": at, "chars": chars]
+            if Self.logTextEnabled, let text { entry["text"] = Self.sanitize(text) }
+            return entry
+        }
+    }
+
+    /// Called for every assistant event from the CLI. One model reply can
+    /// arrive as several assistant events (one per content block) sharing a
+    /// message.id; those count as one round trip. An event without an id
+    /// counts as its own trip. The first event records "first model output".
+    func modelOutput(messageID: String?, toolCalls: Int) {
+        let at = clock()
+        var first = false
+        var newTrip = true
+        lock.lock()
+        if var run = active {
+            if !run.firstOutputLogged {
+                run.firstOutputLogged = true
+                first = true
+            }
+            if let messageID, !messageID.isEmpty {
+                if run.seenMessageIDs.contains(messageID) {
+                    newTrip = false
+                } else {
+                    run.seenMessageIDs.insert(messageID)
+                }
+            }
+            active = run
+        }
+        let currentSink = sink
+        lock.unlock()
+        guard first || newTrip, currentSink != nil else { return }
+        queue.async {
+            if first {
+                currentSink?.write(Self.encode(["event": "first_output", "at": at]))
+            }
+            if newTrip {
+                currentSink?.write(Self.encode(["event": "round_trip", "at": at, "tools": toolCalls]))
+            }
+        }
+    }
+
+    @discardableResult
+    func actionStart(id: String?, tool: String, app: String?) -> String {
+        let at = clock()
+        lock.lock()
+        guard var run = active else { lock.unlock(); return "" }
+        var key = id ?? ""
+        if key.isEmpty {
+            run.autoID += 1
+            key = "local-\(run.autoID)"
+        }
+        run.openActions[key] = OpenAction(tool: tool, app: app, at: at)
+        active = run
+        let currentSink = sink
+        lock.unlock()
+        let entry: [String: Any] = [
+            "event": "action_start", "at": at, "id": key, "tool": tool,
+            "app": app ?? NSNull(),
+        ]
+        queue.async { currentSink?.write(Self.encode(entry)) }
+        return key
+    }
+
+    func actionEnd(id: String, ok: Bool, errorChars: Int) {
+        let at = clock()
+        lock.lock()
+        guard var run = active, let action = run.openActions.removeValue(forKey: id) else {
+            lock.unlock()
+            return
+        }
+        active = run
+        let currentSink = sink
+        lock.unlock()
+        let entry: [String: Any] = [
+            "event": "action_end", "at": at, "id": id, "tool": action.tool,
+            "app": action.app ?? NSNull(), "ok": ok, "error_chars": errorChars,
+        ]
+        queue.async { currentSink?.write(Self.encode(entry)) }
+    }
+
+    func interrupt(at: Double? = nil) {
+        let time = at ?? clock()
+        emit { _ in ["event": "interrupt", "at": time] }
+    }
+
+    /// Ends the active run and waits until its file is complete on disk.
+    func endRun(outcome: String, ok: Bool, messageChars: Int, message: String? = nil) {
+        let at = clock()
+        lock.lock()
+        guard let run = active else { lock.unlock(); return }
+        active = nil
+        let currentSink = sink
+        sink = nil
+        let runID = run.id
+        lock.unlock()
+
+        var entry: [String: Any] = [
+            "event": "result", "at": at, "ok": ok, "outcome": outcome,
+            "message_chars": messageChars, "run": runID,
+        ]
+        if Self.logTextEnabled, let message { entry["message"] = Self.sanitize(message) }
+        let line = Self.encode(entry)
+        let dir = directory
+        let state = stateDirURL.appendingPathComponent("prompt-state-\(getpid()).json")
+        queue.async {
+            currentSink?.write(line)
+            currentSink?.close()
+            Self.prune(in: dir)
+            try? FileManager.default.removeItem(at: state)
+        }
+        // The result line and the idle state must be on disk before the run is
+        // reported as finished, and before the app quits.
+        queue.sync {}
+    }
+
+    /// Waits for queued writes. Call when the app is about to quit.
+    func flush() {
+        queue.sync {}
+    }
+
+    private func emit(_ build: @escaping (ActiveRun) -> [String: Any]?) {
+        lock.lock()
+        guard let run = active, let currentSink = sink else { lock.unlock(); return }
+        let entry = build(run)
+        lock.unlock()
+        guard let entry else { return }
+        queue.async { currentSink.write(Self.encode(entry)) }
+    }
+
+    private func prepareDirectory() {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir) {
+            if isDir.boolValue { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+            return
+        }
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+    }
+
+    private static func writeStateFile(_ url: URL, runID: String) {
+        let now = Date().timeIntervalSince1970
+        let text = "{\"pid\":\(getpid()),\"running\":true,"
+            + "\"run\":\"\(runID)\",\"updated\":\(now)}\n"
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.deletingLastPathComponent().path)
+            try Data(text.utf8).write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            // A state file failure never breaks a run.
+        }
+    }
+
+    private static func prune(in directory: URL) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return }
+        let files: [(URL, Date, String)] = names.filter { $0.hasSuffix(".jsonl") }.compactMap { name in
+            let url = directory.appendingPathComponent(name)
+            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                ?? (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+                ?? Date.distantPast
+            return (url, date, name)
+        }
+        guard files.count > retentionLimit else { return }
+        let sorted = files.sorted {
+            if $0.1 != $1.1 { return $0.1 > $1.1 }
+            return $0.2 > $1.2
+        }
+        for extra in sorted.dropFirst(retentionLimit) {
+            try? fm.removeItem(at: extra.0)
+        }
+    }
+
+    private static func encode(_ entry: [String: Any]) -> Data {
+        var data = (try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]))
+            ?? Data("{\"event\":\"log_error\"}".utf8)
+        data.append(0x0A)
+        return data
+    }
+
+    static var logTextEnabled: Bool {
+        ProcessInfo.processInfo.environment["DESKAGENT_LOG_TEXT"] == "1"
+    }
+
+    private static func dayString() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date())
+    }
+
+    // MARK: - Privacy helpers
+
+    /// URLs are reduced to scheme and host, so query strings and paths are
+    /// never written to a log.
+    static func sanitize(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "[A-Za-z][A-Za-z0-9+.-]*://[^\\s\"'<>]+")
+        else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var result = text
+        for match in matches.reversed() {
+            let found = ns.substring(with: match.range)
+            let replacement: String
+            if let components = URLComponents(string: found), let scheme = components.scheme,
+               let host = components.host {
+                replacement = "\(scheme)://\(host)"
+            } else if let scheme = found.split(separator: ":", maxSplits: 1).first {
+                replacement = "\(scheme)://"
+            } else {
+                replacement = "url"
+            }
+            if let range = Range(match.range, in: result) {
+                result.replaceSubrange(range, with: replacement)
+            }
+        }
+        return result
+    }
+
+    private static let appNameLock = NSLock()
+    private static var installedNamesCache: [String: String]?
+
+    /// Case-insensitive map of lowercased app name -> canonical app name for
+    /// apps installed in the usual places and currently running.
+    private static func knownAppNames() -> [String: String] {
+        var names: [String: String] = [:]
+        let fm = FileManager.default
+        let directories = [
+            "/Applications", "/System/Applications", "/System/Applications/Utilities",
+            "/System/Library/CoreServices", "\(NSHomeDirectory())/Applications",
+        ]
+        for directory in directories {
+            guard let items = try? fm.contentsOfDirectory(atPath: directory) else { continue }
+            for item in items where item.hasSuffix(".app") {
+                let name = String(item.dropLast(4))
+                if !name.isEmpty { names[name.lowercased()] = name }
+            }
+        }
+        for app in NSWorkspace.shared.runningApplications {
+            if let name = app.localizedName, !name.isEmpty, names[name.lowercased()] == nil {
+                names[name.lowercased()] = name
+            }
+        }
+        return names
+    }
+
+    private static func validInstalledApp(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") || trimmed.hasSuffix(".app") else { return nil }
+        var name = (trimmed as NSString).lastPathComponent
+        if name.hasSuffix(".app") { name = String(name.dropLast(4)) }
+        guard !name.isEmpty else { return nil }
+        appNameLock.lock()
+        defer { appNameLock.unlock() }
+        if installedNamesCache == nil { installedNamesCache = knownAppNames() }
+        var table = installedNamesCache ?? [:]
+        // Running apps can change during the process lifetime; refresh them.
+        for app in NSWorkspace.shared.runningApplications {
+            if let running = app.localizedName, !running.isEmpty { table[running.lowercased()] = running }
+        }
+        installedNamesCache = table
+        return table[name.lowercased()]
+    }
+
+    private static func runningApp(pid: pid_t) -> String? {
+        guard let app = NSRunningApplication(processIdentifier: pid), let name = app.localizedName,
+              !name.isEmpty else { return nil }
+        return validInstalledApp(name)
+    }
+
+    /// A safe app name for an action, or nil. The name comes from model-written
+    /// tool input, so it is logged only when it matches a running or installed
+    /// app; a window or document title therefore never reaches the log.
+    static func appName(tool: String, input: [String: Any]) -> String? {
+        if let app = input["app"] as? String {
+            return validInstalledApp(app)
+        }
+        if tool == "launch_app" {
+            if let name = input["name"] as? String, let matched = validInstalledApp(name) {
+                return matched
+            }
+            if let bundleID = input["bundle_id"] as? String, !bundleID.isEmpty {
+                for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
+                    if let name = app.localizedName, let matched = validInstalledApp(name) {
+                        return matched
+                    }
+                }
+                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+                   let matched = validInstalledApp(url.lastPathComponent) {
+                    return matched
+                }
+                return nil
+            }
+        }
+        if let pid = input["pid"] as? Int {
+            return runningApp(pid: pid_t(pid))
+        }
+        if let number = input["pid"] as? NSNumber {
+            return runningApp(pid: pid_t(number.intValue))
+        }
+        return nil
+    }
+
+    // MARK: - Last-run report
+
+    static func latestRunFile(in directory: URL) -> URL? {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return nil }
+        let files: [(URL, Date, String)] = names.filter { $0.hasSuffix(".jsonl") }.compactMap { name in
+            let url = directory.appendingPathComponent(name)
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile != false else {
+                return nil
+            }
+            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                ?? Date.distantPast
+            return (url, date, name)
+        }
+        return files.sorted {
+            if $0.1 != $1.1 { return $0.1 > $1.1 }
+            return $0.2 > $1.2
+        }.first?.0
+    }
+
+    static func summarize(file url: URL) -> Summary? {
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var events: [[String: Any]] = []
+        for line in content.split(whereSeparator: \.isNewline) {
+            guard let data = line.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+            events.append(object)
+        }
+        guard !events.isEmpty else { return nil }
+        func at(_ event: [String: Any]) -> Double? { (event["at"] as? NSNumber)?.doubleValue }
+        let timed = events.compactMap(at)
+        let startEvent = events.first { $0["event"] as? String == "run_start" }
+        let t0 = startEvent.flatMap(at) ?? timed.first ?? 0
+        let maxAt = timed.max() ?? t0
+        let total = max(0, maxAt - t0)
+
+        struct RawAction {
+            let id: String
+            let tool: String
+            let app: String?
+            let start: Double
+            var end: Double?
+        }
+        var actions: [RawAction] = []
+        var indexByID: [String: Int] = [:]
+        var roundTrips = 0
+        var sawRoundTrip = false
+        var sawFirstOutput = false
+        var outcome: String?
+        for event in events {
+            let kind = event["event"] as? String ?? ""
+            let time = at(event) ?? t0
+            switch kind {
+            case "action_start":
+                let id = event["id"] as? String ?? "step-\(actions.count)"
+                let action = RawAction(
+                    id: id, tool: event["tool"] as? String ?? "unknown",
+                    app: event["app"] as? String, start: time, end: nil)
+                indexByID[id] = actions.count
+                actions.append(action)
+            case "action_end":
+                if let id = event["id"] as? String, let index = indexByID[id] {
+                    actions[index].end = time
+                }
+            case "round_trip":
+                sawRoundTrip = true
+                roundTrips += 1
+            case "first_output":
+                sawFirstOutput = true
+            case "result":
+                outcome = event["outcome"] as? String
+            default:
+                break
+            }
+        }
+
+        if !sawRoundTrip && sawFirstOutput { roundTrips = 1 }
+        let startOffset = actions.map { max(0, $0.start - t0) }
+        let sortedOrder = actions.indices.sorted {
+            if startOffset[$0] != startOffset[$1] { return startOffset[$0] < startOffset[$1] }
+            return $0 < $1
+        }
+        var steps: [Step] = []
+        var intervals: [(Double, Double)] = []
+        for (position, index) in sortedOrder.enumerated() {
+            let action = actions[index]
+            let start = min(max(0, action.start - t0), total)
+            let rawEnd = (action.end ?? maxAt) - t0
+            let end = min(max(start, min(rawEnd, total)), total)
+            steps.append(Step(index: position + 1, tool: action.tool, app: action.app,
+                              start: start, duration: max(0, end - start)))
+            intervals.append((start, end))
+        }
+        let merged = intervals.sorted { $0.0 < $1.0 }.reduce(into: [(Double, Double)]()) { acc, item in
+            if let last = acc.last, item.0 <= last.1 {
+                acc[acc.count - 1].1 = max(last.1, item.1)
+            } else {
+                acc.append(item)
+            }
+        }
+        let actionTime = min(total, merged.reduce(0) { $0 + ($1.1 - $1.0) })
+        let modelTime = max(0, total - actionTime)
+        let firstAction = steps.map(\.start).min()
+        let runID = startEvent?["run"] as? String
+            ?? url.deletingPathExtension().lastPathComponent
+        return Summary(
+            file: url.lastPathComponent, runID: runID, outcome: outcome, total: total,
+            firstAction: firstAction, steps: steps, modelTime: modelTime,
+            actionTime: actionTime, roundTrips: roundTrips)
+    }
+
+    static func table(for summary: Summary) -> String {
+        var lines: [String] = []
+        lines.append("Last run: \(summary.file)")
+        lines.append("Outcome: \(summary.outcome ?? "unknown")")
+        lines.append(String(format: "Total: %.3f s", summary.total))
+        if let first = summary.firstAction {
+            lines.append(String(format: "Time to first action: %.3f s", first))
+        } else {
+            lines.append("Time to first action: none")
+        }
+        if summary.steps.isEmpty {
+            lines.append("Steps: none")
+        } else {
+            lines.append("Steps:")
+            let toolWidth = max(4, summary.steps.map(\.tool.count).max() ?? 4)
+            let appWidth = max(3, summary.steps.map { $0.app?.count ?? 1 }.max() ?? 3)
+            lines.append("  #  " + "Tool".padding(toLength: toolWidth, withPad: " ", startingAt: 0)
+                + "  " + "App".padding(toLength: appWidth, withPad: " ", startingAt: 0)
+                + "  Start     Duration")
+            for step in summary.steps {
+                let number = String(step.index).padding(toLength: 2, withPad: " ", startingAt: 0)
+                let tool = step.tool.padding(toLength: toolWidth, withPad: " ", startingAt: 0)
+                let app = (step.app ?? "-").padding(toLength: appWidth, withPad: " ", startingAt: 0)
+                lines.append(String(format: "  %@  %@  %@  %.3f s  %.3f s",
+                                    number, tool, app, step.start, step.duration))
+            }
+        }
+        let total = summary.total > 0 ? summary.total : 1
+        let modelShare = summary.total > 0 ? summary.modelTime / total * 100 : 0
+        let actionShare = summary.total > 0 ? summary.actionTime / total * 100 : 0
+        lines.append(String(format: "Model time: %.3f s (%.1f%%)", summary.modelTime, modelShare))
+        lines.append(String(format: "Action time: %.3f s (%.1f%%)", summary.actionTime, actionShare))
+        lines.append("Model round trips: \(summary.roundTrips)")
+        return lines.joined(separator: "\n")
+    }
+
+    static func lastRunTable(in directory: URL = RunLog.defaultDirectory) -> String {
+        guard let file = latestRunFile(in: directory), let summary = summarize(file: file) else {
+            return "No runs recorded."
+        }
+        return table(for: summary)
+    }
+
+    static func printLastRun() {
+        print(lastRunTable(in: RunLog.defaultDirectory))
+    }
+}

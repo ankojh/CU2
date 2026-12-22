@@ -28,6 +28,13 @@ final class PromptAgent: ObservableObject {
     var onPhaseChanged: ((Phase) -> Void)?
     var onStep: ((String) -> Void)?
 
+    private let log: RunLog
+    private var runLogged = false
+
+    init(runLog: RunLog? = nil) {
+        self.log = runLog ?? RunLog()
+    }
+
     static let models = [("haiku", "Fast"), ("sonnet", "Smart")]
     var model: String {
         get {
@@ -35,7 +42,9 @@ final class PromptAgent: ObservableObject {
             return Self.models.contains { $0.0 == stored } ? stored : "haiku"
         }
         set {
+            let previous = model
             UserDefaults.standard.set(newValue, forKey: "promptModel")
+            if previous != newValue { log.modelChanged(newValue) }
             objectWillChange.send()
             if phase != .running { newConversation() }
         }
@@ -106,6 +115,7 @@ final class PromptAgent: ObservableObject {
         prompt = text
         steps = []
         message = ""
+        beginLog(text)
         guard driverVerified != false else {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
@@ -135,6 +145,7 @@ final class PromptAgent: ObservableObject {
             discardProcess()
             fail("Claude Code stopped unexpectedly. Try again.")
         }
+        log.messageSent(chars: content.count, text: content)
     }
 
     /// Ends the model process and the driver, which cancels a batch in progress.
@@ -142,8 +153,11 @@ final class PromptAgent: ObservableObject {
         guard phase == .running else { return }
         interrupted = prompt
         queued = nil
+        let interruptedAt = log.now()
         discardProcess()
+        log.interrupt(at: interruptedAt)
         message = reason
+        finishLog(outcome: "stopped", ok: false)
         setPhase(.stopped)
         guard !driverStopping else { return }
         driverStopping = true
@@ -164,6 +178,8 @@ final class PromptAgent: ObservableObject {
         prompt = ""
         steps = []
         message = ""
+        finishLog(outcome: "stopped", ok: false)
+        log.flush()
         setPhase(.idle)
         prewarm()
     }
@@ -171,7 +187,13 @@ final class PromptAgent: ObservableObject {
     func shutdown() {
         accessTimer?.invalidate()
         let running = phase == .running
+        let interruptedAt = runLogged ? log.now() : nil
         discardProcess()
+        if runLogged {
+            if let interruptedAt { log.interrupt(at: interruptedAt) }
+            finishLog(outcome: "stopped", ok: false)
+        }
+        log.flush()
         guard running else { return }
         // The app is quitting, so do not leave a batch of actions running.
         let child = Process()
@@ -252,18 +274,44 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Events
 
+    private func beginLog(_ text: String) {
+        guard !runLogged else { return }
+        log.startRun(input: "typed", chars: text.count, model: model, text: text)
+        runLogged = true
+    }
+
+    private func finishLog(outcome: String, ok: Bool) {
+        guard runLogged else { return }
+        log.endRun(outcome: outcome, ok: ok, messageChars: message.count, message: message)
+        runLogged = false
+    }
+
     private func handle(_ event: [String: Any], generation current: Int) {
         guard current == generation, phase == .running else { return }
         switch event["type"] as? String {
         case "assistant":
-            let content = (event["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            let messageObject = event["message"] as? [String: Any]
+            let content = messageObject?["content"] as? [[String: Any]] ?? []
+            let toolCalls = content.filter { $0["type"] as? String == "tool_use" }.count
+            log.modelOutput(messageID: messageObject?["id"] as? String, toolCalls: toolCalls)
             for block in content {
                 if block["type"] as? String == "text", let text = block["text"] as? String {
                     message = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 } else if block["type"] as? String == "tool_use" {
                     let name = (block["name"] as? String ?? "").replacingOccurrences(of: "mcp__cua__", with: "")
-                    for label in Self.describe(name, block["input"] as? [String: Any] ?? [:]) { addStep(label) }
+                    let input = block["input"] as? [String: Any] ?? [:]
+                    let app = RunLog.appName(tool: name, input: input)
+                    log.actionStart(id: block["id"] as? String, tool: name, app: app)
+                    for label in Self.describe(name, input) { addStep(label) }
                 }
+            }
+        case "user":
+            let content = (event["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            for block in content where block["type"] as? String == "tool_result" {
+                guard let id = block["tool_use_id"] as? String else { continue }
+                let isError = block["is_error"] as? Bool == true
+                let length = isError ? Self.contentLength(block["content"]) : 0
+                log.actionEnd(id: id, ok: !isError, errorChars: length)
             }
         case "result":
             let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -273,11 +321,25 @@ final class PromptAgent: ObservableObject {
                 prewarm()
             } else {
                 message = text.isEmpty ? "Finished." : text
+                finishLog(outcome: "done", ok: true)
                 setPhase(.done)
             }
         default:
             break
         }
+    }
+
+    private static func contentLength(_ content: Any?) -> Int {
+        if let text = content as? String { return text.count }
+        if let blocks = content as? [[String: Any]] {
+            return blocks.reduce(0) { total, block in
+                total + ((block["text"] as? String)?.count ?? 0)
+            }
+        }
+        if let block = content as? [String: Any], let text = block["text"] as? String {
+            return text.count
+        }
+        return 0
     }
 
     private func addStep(_ text: String) {
@@ -289,6 +351,7 @@ final class PromptAgent: ObservableObject {
 
     private func fail(_ text: String) {
         message = text
+        finishLog(outcome: "failed", ok: false)
         setPhase(.failed)
     }
 

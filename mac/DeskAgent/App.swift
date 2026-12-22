@@ -59,6 +59,10 @@ enum DeskAgentHost {
         if let index = CommandLine.arguments.firstIndex(of: "--ask") {
             PromptCommand.run(CommandLine.arguments.dropFirst(index + 1).joined(separator: " "))
         }
+        if CommandLine.arguments.contains("--last-run") {
+            RunLog.printLastRun()
+            return
+        }
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate
