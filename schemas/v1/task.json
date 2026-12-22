@@ -1,0 +1,190 @@
+{
+  "$defs": {
+    "Check": {
+      "additionalProperties": false,
+      "description": "Trusted outcome check supplied by the profile or operator.",
+      "properties": {
+        "expected_slot": {
+          "anyOf": [
+            {
+              "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expected Slot"
+        },
+        "field": {
+          "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Field",
+          "type": "string"
+        },
+        "op": {
+          "$ref": "#/$defs/CheckOp"
+        },
+        "reader": {
+          "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Reader",
+          "type": "string"
+        },
+        "subject": {
+          "pattern": "^(?!.*\\.\\.)(?!.*://)[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+          "title": "Subject",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reader",
+        "subject",
+        "field",
+        "op",
+        "expected_slot"
+      ],
+      "title": "Check",
+      "type": "object"
+    },
+    "CheckOp": {
+      "enum": [
+        "eq",
+        "exists",
+        "absent",
+        "contains"
+      ],
+      "title": "CheckOp",
+      "type": "string"
+    },
+    "Slot": {
+      "additionalProperties": false,
+      "description": "Typed task input. Secret slots persist references only, never raw secrets.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/SlotKind"
+        },
+        "origin": {
+          "$ref": "#/$defs/SlotOrigin"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Value"
+        }
+      },
+      "required": [
+        "kind",
+        "value",
+        "origin"
+      ],
+      "title": "Slot",
+      "type": "object"
+    },
+    "SlotKind": {
+      "enum": [
+        "text",
+        "int",
+        "bool",
+        "resource",
+        "secret_ref"
+      ],
+      "title": "SlotKind",
+      "type": "string"
+    },
+    "SlotOrigin": {
+      "enum": [
+        "user",
+        "trusted_read",
+        "untrusted"
+      ],
+      "title": "SlotOrigin",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Authorized task envelope with typed slots, checks and operation allowlist.",
+  "properties": {
+    "allow": {
+      "items": {
+        "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+        "type": "string"
+      },
+      "title": "Allow",
+      "type": "array"
+    },
+    "checks": {
+      "items": {
+        "$ref": "#/$defs/Check"
+      },
+      "title": "Checks",
+      "type": "array"
+    },
+    "deadline_ms": {
+      "minimum": 1,
+      "title": "Deadline Ms",
+      "type": "integer"
+    },
+    "goal": {
+      "title": "Goal",
+      "type": "string"
+    },
+    "id": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "profile": {
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Profile",
+      "type": "string"
+    },
+    "scope_id": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "title": "Scope Id",
+      "type": "string"
+    },
+    "slots": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$": {
+          "$ref": "#/$defs/Slot"
+        }
+      },
+      "title": "Slots",
+      "type": "object"
+    },
+    "v": {
+      "const": 1,
+      "title": "V",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "v",
+    "id",
+    "profile",
+    "goal",
+    "scope_id",
+    "slots",
+    "checks",
+    "allow",
+    "deadline_ms"
+  ],
+  "title": "Task",
+  "type": "object"
+}

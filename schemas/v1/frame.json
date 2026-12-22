@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Frame metadata for an encoded image, crop, source and window transform.",
+  "properties": {
+    "crop_origin": {
+      "items": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "title": "Crop Origin",
+      "type": "array"
+    },
+    "encoded_height": {
+      "minimum": 1,
+      "title": "Encoded Height",
+      "type": "integer"
+    },
+    "encoded_width": {
+      "minimum": 1,
+      "title": "Encoded Width",
+      "type": "integer"
+    },
+    "id": {
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "scale": {
+      "exclusiveMinimum": 0,
+      "title": "Scale",
+      "type": "number"
+    },
+    "source_height": {
+      "minimum": 1,
+      "title": "Source Height",
+      "type": "integer"
+    },
+    "source_width": {
+      "minimum": 1,
+      "title": "Source Width",
+      "type": "integer"
+    },
+    "v": {
+      "const": 1,
+      "title": "V",
+      "type": "integer"
+    },
+    "window_id": {
+      "pattern": "^(?!.*\\.\\.)(?!.*://)[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+      "title": "Window Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "v",
+    "id",
+    "encoded_width",
+    "encoded_height",
+    "crop_origin",
+    "source_width",
+    "source_height",
+    "window_id",
+    "scale"
+  ],
+  "title": "Frame",
+  "type": "object"
+}

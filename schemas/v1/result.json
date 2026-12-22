@@ -1,0 +1,81 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "description": "Closed error vocabulary for Result.code and runtime failures.",
+      "enum": [
+        "OK",
+        "INVALID",
+        "STALE",
+        "AMBIGUOUS",
+        "BLOCKED",
+        "UNAVAILABLE",
+        "TIMEOUT",
+        "INTERRUPTED",
+        "MISMATCH",
+        "UNCERTAIN",
+        "BUDGET",
+        "REFUSAL"
+      ],
+      "title": "ErrorCode",
+      "type": "string"
+    },
+    "ResultEffect": {
+      "enum": [
+        "none",
+        "possible",
+        "confirmed"
+      ],
+      "title": "ResultEffect",
+      "type": "string"
+    },
+    "ResultStatus": {
+      "enum": [
+        "ok",
+        "refused",
+        "unknown"
+      ],
+      "title": "ResultStatus",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Driver outcome for one dispatched intent.",
+  "properties": {
+    "action_id": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "title": "Action Id",
+      "type": "string"
+    },
+    "code": {
+      "$ref": "#/$defs/ErrorCode"
+    },
+    "effect": {
+      "$ref": "#/$defs/ResultEffect"
+    },
+    "evidence_ref": {
+      "anyOf": [
+        {
+          "pattern": "^(?!.*\\.\\.)(?!.*://)[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Evidence Ref"
+    },
+    "status": {
+      "$ref": "#/$defs/ResultStatus"
+    }
+  },
+  "required": [
+    "action_id",
+    "status",
+    "code",
+    "effect",
+    "evidence_ref"
+  ],
+  "title": "Result",
+  "type": "object"
+}

@@ -1,0 +1,51 @@
+{
+  "$defs": {
+    "VerdictState": {
+      "enum": [
+        "pass",
+        "fail",
+        "unknown"
+      ],
+      "title": "VerdictState",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Outcome reported by a trusted registered reader for one check.",
+  "properties": {
+    "check_id": {
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Check Id",
+      "type": "string"
+    },
+    "evidence_ref": {
+      "anyOf": [
+        {
+          "pattern": "^(?!.*\\.\\.)(?!.*://)[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Evidence Ref"
+    },
+    "observed_ns": {
+      "minimum": 0,
+      "title": "Observed Ns",
+      "type": "integer"
+    },
+    "state": {
+      "$ref": "#/$defs/VerdictState"
+    }
+  },
+  "required": [
+    "state",
+    "check_id",
+    "evidence_ref",
+    "observed_ns"
+  ],
+  "title": "Verdict",
+  "type": "object"
+}

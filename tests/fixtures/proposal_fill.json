@@ -1,0 +1,1 @@
+{"v":1,"observation":"o7","mode":"act","message":null,"steps":[{"op":"fill","target":"n4","args":[{"name":"value","slot":"query"}],"x":null,"y":null}]}

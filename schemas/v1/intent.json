@@ -1,0 +1,198 @@
+{
+  "$defs": {
+    "Check": {
+      "additionalProperties": false,
+      "description": "Trusted outcome check supplied by the profile or operator.",
+      "properties": {
+        "expected_slot": {
+          "anyOf": [
+            {
+              "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expected Slot"
+        },
+        "field": {
+          "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Field",
+          "type": "string"
+        },
+        "op": {
+          "$ref": "#/$defs/CheckOp"
+        },
+        "reader": {
+          "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "title": "Reader",
+          "type": "string"
+        },
+        "subject": {
+          "pattern": "^(?!.*\\.\\.)(?!.*://)[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+          "title": "Subject",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reader",
+        "subject",
+        "field",
+        "op",
+        "expected_slot"
+      ],
+      "title": "Check",
+      "type": "object"
+    },
+    "CheckOp": {
+      "enum": [
+        "eq",
+        "exists",
+        "absent",
+        "contains"
+      ],
+      "title": "CheckOp",
+      "type": "string"
+    },
+    "Effect": {
+      "enum": [
+        "read",
+        "draft",
+        "commit",
+        "deny"
+      ],
+      "title": "Effect",
+      "type": "string"
+    },
+    "Lane": {
+      "enum": [
+        "browser",
+        "tool",
+        "desktop"
+      ],
+      "title": "Lane",
+      "type": "string"
+    },
+    "StepOp": {
+      "enum": [
+        "click",
+        "fill",
+        "press",
+        "scroll",
+        "point",
+        "invoke",
+        "inspect",
+        "run_skill"
+      ],
+      "title": "StepOp",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Locally resolved action authority and bindings for one step.",
+  "properties": {
+    "action_id": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "title": "Action Id",
+      "type": "string"
+    },
+    "after": {
+      "items": {
+        "$ref": "#/$defs/Check"
+      },
+      "title": "After",
+      "type": "array"
+    },
+    "before": {
+      "items": {
+        "$ref": "#/$defs/Check"
+      },
+      "title": "Before",
+      "type": "array"
+    },
+    "bindings": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "title": "Bindings",
+      "type": "object"
+    },
+    "deadline_ns": {
+      "minimum": 0,
+      "title": "Deadline Ns",
+      "type": "integer"
+    },
+    "effect": {
+      "$ref": "#/$defs/Effect"
+    },
+    "epoch": {
+      "minimum": 0,
+      "title": "Epoch",
+      "type": "integer"
+    },
+    "lane": {
+      "$ref": "#/$defs/Lane"
+    },
+    "op": {
+      "$ref": "#/$defs/StepOp"
+    },
+    "revision": {
+      "minimum": 0,
+      "title": "Revision",
+      "type": "integer"
+    },
+    "run_id": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "scope_id": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "title": "Scope Id",
+      "type": "string"
+    },
+    "target": {
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Target",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "action_id",
+    "epoch",
+    "lane",
+    "op",
+    "target",
+    "bindings",
+    "scope_id",
+    "revision",
+    "before",
+    "after",
+    "effect",
+    "deadline_ns"
+  ],
+  "title": "Intent",
+  "type": "object"
+}

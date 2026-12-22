@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One semantic control reference issued for a single observation revision.",
+  "properties": {
+    "actions": {
+      "items": {
+        "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+        "type": "string"
+      },
+      "title": "Actions",
+      "type": "array"
+    },
+    "bounds": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Bounds"
+    },
+    "enabled": {
+      "title": "Enabled",
+      "type": "boolean"
+    },
+    "label": {
+      "title": "Label",
+      "type": "string"
+    },
+    "ref": {
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Ref",
+      "type": "string"
+    },
+    "role": {
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Role",
+      "type": "string"
+    },
+    "visible": {
+      "title": "Visible",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "ref",
+    "role",
+    "label",
+    "enabled",
+    "visible",
+    "bounds",
+    "actions"
+  ],
+  "title": "Node",
+  "type": "object"
+}

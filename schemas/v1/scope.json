@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Local authority scope binding account, destinations and policy revision.",
+  "properties": {
+    "account": {
+      "title": "Account",
+      "type": "string"
+    },
+    "id": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "origins": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Origins",
+      "type": "array"
+    },
+    "policy_rev": {
+      "minimum": 0,
+      "title": "Policy Rev",
+      "type": "integer"
+    },
+    "roots": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Roots",
+      "type": "array"
+    },
+    "v": {
+      "const": 1,
+      "title": "V",
+      "type": "integer"
+    },
+    "windows": {
+      "items": {
+        "pattern": "^(?!.*\\.\\.)(?!.*://)[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "type": "string"
+      },
+      "title": "Windows",
+      "type": "array"
+    }
+  },
+  "required": [
+    "v",
+    "id",
+    "account",
+    "roots",
+    "origins",
+    "windows",
+    "policy_rev"
+  ],
+  "title": "Scope",
+  "type": "object"
+}

@@ -1,0 +1,154 @@
+{
+  "description": "Return exactly one JSON proposal object for the current observation. Use JSON null explicitly for unused nullable fields.",
+  "input_schema": {
+    "$defs": {
+      "Mode": {
+        "enum": [
+          "act",
+          "observe",
+          "skill",
+          "clarify",
+          "finish"
+        ],
+        "title": "Mode",
+        "type": "string"
+      },
+      "Step": {
+        "additionalProperties": false,
+        "description": "One proposed action step. Coordinates are only valid for ``point``.",
+        "properties": {
+          "args": {
+            "items": {
+              "$ref": "#/$defs/StepArg"
+            },
+            "title": "Args",
+            "type": "array"
+          },
+          "op": {
+            "$ref": "#/$defs/StepOp"
+          },
+          "target": {
+            "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "title": "Target",
+            "type": "string"
+          },
+          "x": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "X"
+          },
+          "y": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Y"
+          }
+        },
+        "required": [
+          "op",
+          "target",
+          "args",
+          "x",
+          "y"
+        ],
+        "title": "Step",
+        "type": "object"
+      },
+      "StepArg": {
+        "additionalProperties": false,
+        "description": "One named binding from a step argument to an authorized task slot.",
+        "properties": {
+          "name": {
+            "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "title": "Name",
+            "type": "string"
+          },
+          "slot": {
+            "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "title": "Slot",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "slot"
+        ],
+        "title": "StepArg",
+        "type": "object"
+      },
+      "StepOp": {
+        "enum": [
+          "click",
+          "fill",
+          "press",
+          "scroll",
+          "point",
+          "invoke",
+          "inspect",
+          "run_skill"
+        ],
+        "title": "StepOp",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "The single ``propose`` tool response returned by a planner.",
+    "properties": {
+      "message": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Message"
+      },
+      "mode": {
+        "$ref": "#/$defs/Mode"
+      },
+      "observation": {
+        "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+        "title": "Observation",
+        "type": "string"
+      },
+      "steps": {
+        "items": {
+          "$ref": "#/$defs/Step"
+        },
+        "title": "Steps",
+        "type": "array"
+      },
+      "v": {
+        "const": 1,
+        "title": "V",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "v",
+      "observation",
+      "mode",
+      "message",
+      "steps"
+    ],
+    "title": "Proposal",
+    "type": "object"
+  },
+  "name": "propose"
+}

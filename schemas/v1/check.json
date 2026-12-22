@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "CheckOp": {
+      "enum": [
+        "eq",
+        "exists",
+        "absent",
+        "contains"
+      ],
+      "title": "CheckOp",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Trusted outcome check supplied by the profile or operator.",
+  "properties": {
+    "expected_slot": {
+      "anyOf": [
+        {
+          "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Expected Slot"
+    },
+    "field": {
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Field",
+      "type": "string"
+    },
+    "op": {
+      "$ref": "#/$defs/CheckOp"
+    },
+    "reader": {
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "title": "Reader",
+      "type": "string"
+    },
+    "subject": {
+      "pattern": "^(?!.*\\.\\.)(?!.*://)[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+      "title": "Subject",
+      "type": "string"
+    }
+  },
+  "required": [
+    "reader",
+    "subject",
+    "field",
+    "op",
+    "expected_slot"
+  ],
+  "title": "Check",
+  "type": "object"
+}

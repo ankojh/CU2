@@ -1,0 +1,62 @@
+{
+  "$defs": {
+    "SlotKind": {
+      "enum": [
+        "text",
+        "int",
+        "bool",
+        "resource",
+        "secret_ref"
+      ],
+      "title": "SlotKind",
+      "type": "string"
+    },
+    "SlotOrigin": {
+      "enum": [
+        "user",
+        "trusted_read",
+        "untrusted"
+      ],
+      "title": "SlotOrigin",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Typed task input. Secret slots persist references only, never raw secrets.",
+  "properties": {
+    "kind": {
+      "$ref": "#/$defs/SlotKind"
+    },
+    "origin": {
+      "$ref": "#/$defs/SlotOrigin"
+    },
+    "value": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Value"
+    }
+  },
+  "required": [
+    "kind",
+    "value",
+    "origin"
+  ],
+  "title": "Slot",
+  "type": "object"
+}
