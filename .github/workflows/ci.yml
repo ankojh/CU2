@@ -24,14 +24,16 @@ jobs:
           uname -m
           test "$(uname -s)" = "Linux"
           test "$(uname -m)" = "x86_64"
-      - name: Install Xvfb and GTK fixture dependencies
+      - name: Install Xvfb, GTK fixture, XI2 and XTest dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb python3-gi python3-gi-cairo gir1.2-gtk-3.0
+          sudo apt-get install -y --no-install-recommends xvfb python3-gi python3-gi-cairo gir1.2-gtk-3.0 libxi6 libxtst6
       - name: Locked sync, lint, types, schemas and offline tests
         run: make check
       - name: Ticket 02 fixture tests (Xvfb + GTK desktop fixture)
         run: make fixtures-test
+      - name: Ticket 03 safety suite (offline + isolated Xvfb XI2/XTest desktop)
+        run: uv run --no-sync pytest tests/unit/test_safety.py -m "not live" -q
 
   macos-arm64:
     name: macOS 14+ arm64

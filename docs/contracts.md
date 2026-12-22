@@ -241,7 +241,10 @@ class Registry(Protocol):
     def has_field(self, field_id: str) -> bool: ...
 ```
 
-`Permit` is an opaque placeholder (`object`) in ticket 01; ticket 03 owns the one-shot permit.
+`Permit` is an opaque placeholder (`object`) in ticket 01; ticket 03 owns the one-shot permit in
+`deskagent.safety` and keeps the ticket-01 `contracts.ports.Permit` alias unchanged for wire and
+fake compatibility. The safety policy, approval, redaction and watchdog operator notes are in
+[docs/safety.md](safety.md).
 `Clock.now_ns` and `StopToken.check` are synchronous; driver/planner methods are async.
 
 In-memory fakes (no display, network, credentials or real time):
