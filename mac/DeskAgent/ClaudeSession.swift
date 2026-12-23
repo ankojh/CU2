@@ -181,15 +181,19 @@ final class ClaudeSession {
         try? input?.write(contentsOf: data + Data([0x0A]))
     }
 
-    /// Acknowledges a PostToolUse hook. The tool already ran; nothing here can
-    /// change its result.
-    func replyPostHook(requestId: String) {
+    /// Acknowledges a PostToolUse hook, optionally appending guidance for the
+    /// model next to the tool result via hookSpecificOutput.additionalContext.
+    func replyPostHook(requestId: String, additionalContext: String? = nil) {
+        var output: [String: Any] = ["hookEventName": "PostToolUse"]
+        if let additionalContext, !additionalContext.isEmpty {
+            output["additionalContext"] = additionalContext
+        }
         let body: [String: Any] = [
             "type": "control_response",
             "response": [
                 "subtype": "success",
                 "request_id": requestId,
-                "response": ["hookSpecificOutput": ["hookEventName": "PostToolUse"]],
+                "response": ["hookSpecificOutput": output],
             ],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }

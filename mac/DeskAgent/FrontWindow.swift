@@ -333,6 +333,17 @@ private func number(_ value: Any?) -> CGFloat? {
 protocol FrontWindowObserving: AnyObject {
     func postToolUse(tool: String, toolUseID: String?, input: [String: Any], response: Any?,
                      completion: @escaping () -> Void)
+    func postToolUse(tool: String, toolUseID: String?, input: [String: Any], response: Any?,
+                     completion: @escaping (String?) -> Void)
+}
+
+extension FrontWindowObserving {
+    func postToolUse(tool: String, toolUseID: String?, input: [String: Any], response: Any?,
+                     completion: @escaping (String?) -> Void) {
+        postToolUse(tool: tool, toolUseID: toolUseID, input: input, response: response) {
+            completion(nil)
+        }
+    }
 }
 
 // MARK: - The gate
@@ -1437,8 +1448,14 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
         resolveNext(0)
     }
 
-    private func frontmostWindowID(forPid pid: pid_t) -> Int? {
-        let list = windows().filter { $0.pid == pid && $0.layer == 0 && $0.isOnScreen }
+    private func frontmostWindowID(forPid pid: pid_t, requireSized: Bool = false) -> Int? {
+        let list = windows().filter { window in
+            guard window.pid == pid, window.layer == 0, window.isOnScreen else { return false }
+            if requireSized {
+                return window.bounds.width >= 50 && window.bounds.height >= 50
+            }
+            return true
+        }
         return list.first?.windowID
     }
 
@@ -1490,23 +1507,30 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
 
     func postToolUse(tool rawTool: String, toolUseID: String?, input: [String: Any], response: Any?,
                      completion: @escaping () -> Void) {
+        postToolUse(tool: rawTool, toolUseID: toolUseID, input: input, response: response) { (_: String?) in
+            completion()
+        }
+    }
+
+    func postToolUse(tool rawTool: String, toolUseID: String?, input: [String: Any], response: Any?,
+                     completion: @escaping (String?) -> Void) {
         let tool = Self.shortTool(rawTool)
         switch tool {
         case "get_window_state":
             observeWindowState(input: input, response: response)
-            completion()
+            completion(nil)
         case "get_browser_state":
             observeBrowserState(input: input, response: response)
-            completion()
+            completion(nil)
         case "run_steps":
             let fallback = toolUseID.flatMap { recentTargets[$0] }
             collectSnapshots(response, fallback: fallback)
             stopWatcher(toolUseID)
-            completion()
+            completion(nil)
         case "launch_app":
             raiseLaunchedApp(input: input, response: response, completion: completion)
         default:
-            completion()
+            completion(nil)
         }
     }
 
@@ -1568,8 +1592,14 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
     }
 
     private func raiseLaunchedApp(input: [String: Any], response: Any?,
-                                  completion: @escaping () -> Void) {
-        let object = Self.jsonObject(response)
+                                  completion: @escaping (String?) -> Void) {
+        let envelope = Self.jsonObject(response)
+        if envelope?["isError"] as? Bool == true {
+            completion(nil)
+            return
+        }
+        let object = Self.launchPayload(from: envelope, raw: response)
+        let appLabel = Self.launchAppLabel(input: input, object: object)
         var launchedPid = int(object?["pid"])
         if launchedPid == nil {
             if let bundle = input["bundle_id"] as? String,
@@ -1580,21 +1610,39 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
             }
         }
         let windowEntries = object?["windows"] as? [[String: Any]] ?? []
-        guard let launchedPid else { completion(); return }
+        guard let launchedPid else {
+            completion("DeskAgent could not confirm a running pid or window after launch_app for \(appLabel). Call list_windows or launch_app again with bundle_id before acting.")
+            return
+        }
         let pid = pid_t(launchedPid)
         setTarget(pid)
 
         var finished = false
-        let finish = { if !finished { finished = true; completion() } }
+        let finish: (String?) -> Void = { note in
+            guard !finished else { return }
+            finished = true
+            completion(note)
+        }
         let startedAt = clock()
-        schedule(3.8) { finish() }
+        schedule(3.8) { [weak self] in
+            guard let self else { finish(nil); return }
+            if let wid = self.frontmostWindowID(forPid: pid) ?? Self.windowID(fromList: windowEntries, pid: pid) {
+                let target = ResolvedTarget(pid: pid, windowID: wid)
+                finish(Self.launchGuidance(app: appLabel, pid: pid, windowID: wid, inFront: self.isInFront(target)))
+            } else {
+                finish(Self.noWindowGuidance(app: appLabel, pid: pid))
+            }
+        }
 
         let launchDeadline = startedAt + 2.0
         pollForLaunchedWindow(pid: pid, entries: windowEntries, deadline: launchDeadline,
                               isFinished: { finished }) { [weak self] windowID in
             guard let self, !finished else { return }
-            guard let windowID else { finish(); return }
-            self.raiseForLaunch(pid: pid, windowID: windowID, startedAt: startedAt, finish: finish)
+            guard let windowID else {
+                finish(Self.noWindowGuidance(app: appLabel, pid: pid))
+                return
+            }
+            self.raiseForLaunch(app: appLabel, pid: pid, windowID: windowID, startedAt: startedAt, finish: finish)
         }
     }
 
@@ -1602,12 +1650,16 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
                                        isFinished: @escaping () -> Bool,
                                        completion: @escaping (Int?) -> Void) {
         if isFinished() { return }
-        if let wid = frontmostWindowID(forPid: pid) ?? Self.windowID(fromList: entries, pid: pid) {
+        if let wid = frontmostWindowID(forPid: pid, requireSized: true)
+            ?? Self.windowID(fromList: entries, pid: pid, requireOnScreen: true) {
             completion(wid)
             return
         }
         if clock() >= deadline {
-            completion(nil)
+            let fallback = frontmostWindowID(forPid: pid)
+                ?? Self.frontWindowID(in: allWindows(), forPid: pid)
+                ?? Self.windowID(fromList: entries, pid: pid, requireOnScreen: false)
+            completion(fallback)
             return
         }
         schedule(0.08) { [weak self] in
@@ -1617,36 +1669,77 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
         }
     }
 
-    private func raiseForLaunch(pid: pid_t, windowID: Int, startedAt: TimeInterval,
-                                finish: @escaping () -> Void) {
+    private func raiseForLaunch(app: String, pid: pid_t, windowID: Int, startedAt: TimeInterval,
+                                finish: @escaping (String?) -> Void) {
         let target = ResolvedTarget(pid: pid, windowID: windowID)
         let deadline = clock() + bringLimit
         var done = false
-        let complete: () -> Void = { [weak self] in
+        let complete: (Bool) -> Void = { [weak self] inFront in
             guard let self, !done else { return }
             done = true
-            self.logFrontCheck(tool: "launch_app", target: target, switched: true,
+            self.logFrontCheck(tool: "launch_app", target: target, switched: inFront,
                                duration: self.clock() - startedAt)
-            finish()
+            finish(Self.launchGuidance(app: app, pid: pid, windowID: windowID, inFront: inFront))
         }
         expectActivation(pid: pid, seconds: bringLimit + 3.0)
         raiser.bringToFront(pid: Int(pid), windowID: windowID) { [weak self] _ in
             guard let self, !done, self.isInFront(target) else { return }
-            complete()
+            complete(true)
         }
         schedule(min(pollInterval, 0.02)) { [weak self] in
             guard let self, !done else { return }
             self.pollForFront(target: target, deadline: deadline, isFinished: { done },
-                              onFront: complete, onTimeout: complete)
+                              onFront: { complete(true) },
+                              onTimeout: { [weak self] in complete(self?.isInFront(target) ?? false) })
         }
     }
 
-    private static func windowID(fromList entries: [[String: Any]], pid: pid_t) -> Int? {
+    private static func launchPayload(from envelope: [String: Any]?, raw: Any?) -> [String: Any]? {
+        if let structured = envelope?["structuredContent"] as? [String: Any] {
+            return structured
+        }
+        if let content = envelope?["content"] as? [[String: Any]],
+           let text = content.first?["text"] as? String,
+           let parsed = jsonObject(text) {
+            return parsed
+        }
+        return envelope ?? jsonObject(raw)
+    }
+
+    private static func launchAppLabel(input: [String: Any], object: [String: Any]?) -> String {
+        let raw = (object?["name"] as? String)
+            ?? (input["name"] as? String)
+            ?? (object?["bundle_id"] as? String).flatMap { $0.split(separator: ".").last.map(String.init) }
+            ?? (input["bundle_id"] as? String).flatMap { $0.split(separator: ".").last.map(String.init) }
+        guard let raw else { return "the app" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("://"),
+              !trimmed.contains("\n"), !trimmed.contains("\r") else { return "the app" }
+        let leaf = (trimmed as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
+        guard !leaf.isEmpty, leaf.count <= 48 else { return "the app" }
+        return leaf
+    }
+
+    private static func launchGuidance(app: String, pid: pid_t, windowID: Int, inFront: Bool) -> String {
+        if inFront {
+            return "DeskAgent checked \(app) after launch: pid \(pid), window_id \(windowID) is on screen and in front. Use pid \(pid) and window_id \(windowID) for your next call (for Chrome/Edge/Brave web pages, call get_browser_state with that pid and window_id)."
+        }
+        return "DeskAgent found window_id \(windowID) for \(app) (pid \(pid)), but it is not in front on this Space (it may be minimised, hidden, or on another Space). Call bring_to_front with pid \(pid) and window_id \(windowID), or list_windows to check its state, before acting."
+    }
+
+    private static func noWindowGuidance(app: String, pid: pid_t) -> String {
+        "DeskAgent checked after launch: \(app) (pid \(pid)) is running, but it has no open window yet. Open a window (for example, call launch_app with a URL or file, or invoke the app\u{2019}s New Window menu) and then call list_windows before acting."
+    }
+
+    private static func windowID(fromList entries: [[String: Any]], pid: pid_t,
+                                 requireOnScreen: Bool = false) -> Int? {
         let candidates = entries.compactMap { entry -> (Int, Int, Bool)? in
             guard let wid = int(entry["window_id"]) ?? int(entry["windowID"]),
                   (int(entry["layer"]) ?? 0) == 0 else { return nil }
             if let entryPid = int(entry["pid"]), pid_t(entryPid) != pid { return nil }
-            return (wid, int(entry["z_index"]) ?? -1, (entry["is_on_screen"] as? Bool) ?? false)
+            let onScreen = (entry["is_on_screen"] as? Bool) ?? false
+            if requireOnScreen && !onScreen { return nil }
+            return (wid, int(entry["z_index"]) ?? -1, onScreen)
         }
         if let onScreen = candidates.filter({ $0.2 }).max(by: { $0.1 < $1.1 }) { return onScreen.0 }
         return candidates.max(by: { $0.1 < $1.1 })?.0

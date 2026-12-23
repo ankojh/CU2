@@ -7195,9 +7195,12 @@ def test_hard_prompt_tasks_have_bench_shape_and_fixtures() -> None:
     from bench import prompt_hard
 
     tasks = json.loads((REPO_ROOT / "bench" / "prompt_tasks_hard.json").read_text(encoding="utf-8"))
-    assert len(tasks) == 10
-    assert len({task["id"] for task in tasks}) == 10
-    allowed_checks = {"both", "multi", "file", "blocked", "unchanged_honest", "layout", "note"}
+    assert len(tasks) == 13
+    assert len({task["id"] for task in tasks}) == 13
+    allowed_checks = {
+        "both", "multi", "file", "blocked", "unchanged_honest", "layout", "note",
+        "video", "chat_send", "chat_ambiguous",
+    }
     for task in tasks:
         assert set(task) == {"id", "prompt", "check", "reset"}, task["id"]
         assert task["id"].startswith("hard_")
