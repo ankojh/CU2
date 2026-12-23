@@ -206,13 +206,25 @@ final class DrawMCPServer {
         if current === job { pending.removeValue(forKey: job.idKey) }
         lock.unlock()
         if cancelled || job.isCancelled { return }
-        let final = response ?? DrawTool.errorDictionary(code: "cancelled", message: "Drawing was cancelled.")
+        let final = response ?? DrawTool.errorDictionary(code: "cancelled", message: DrawEngineText.cancelledMessage)
         let ok = (final["ok"] as? Bool) == true && (final["status"] as? String) == "completed"
         let result: [String: Any] = [
-            "content": [["type": "text", "text": DrawWire.compactJSON(final)]],
+            "content": [["type": "text", "text": Self.toolText(final, ok: ok)]],
             "isError": !ok,
         ]
         respond(id: id, result: result)
+    }
+
+    /// Completed calls carry their structured JSON result. Failed calls keep
+    /// only a short fixed code and one corrective sentence (under 150 chars),
+    /// never a plan dump, coordinates or a duplicated message.
+    static func toolText(_ final: [String: Any], ok: Bool) -> String {
+        if ok { return DrawWire.compactJSON(final) }
+        let code = (final["code"] as? String) ?? (final["status"] as? String) ?? "draw_failed"
+        let message = (final["error"] as? String) ?? (final["message"] as? String) ?? "Drawing failed."
+        var text = "\(code): \(message)"
+        if text.count > 145 { text = String(text.prefix(142)) + "..." }
+        return text
     }
 
     private func respond(id: Any, result: [String: Any]) {

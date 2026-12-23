@@ -319,7 +319,7 @@ final class RunLog {
         return key
     }
 
-    func actionEnd(id: String, ok: Bool, errorChars: Int) {
+    func actionEnd(id: String, ok: Bool, errorChars: Int, errorCode: String? = nil) {
         let at = clock()
         lock.lock()
         guard var run = active, let action = run.openActions.removeValue(forKey: id) else {
@@ -329,10 +329,11 @@ final class RunLog {
         active = run
         let currentSink = sink
         lock.unlock()
-        let entry: [String: Any] = [
+        var entry: [String: Any] = [
             "event": "action_end", "at": at, "id": id, "tool": action.tool,
             "app": action.app ?? NSNull(), "ok": ok, "error_chars": errorChars,
         ]
+        if let errorCode { entry["error_code"] = errorCode }
         queue.async { currentSink?.write(Self.encode(entry)) }
     }
 

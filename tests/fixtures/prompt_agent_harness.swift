@@ -1311,13 +1311,21 @@ enum Harness {
                 return ["done": false, "running": drawState.isRunning]
             case "drawHookState":
                 return ["calls": drawState.cancelCalls]
+            case "drawToolText":
+                let response = command["response"] as? [String: Any] ?? [:]
+                let ok = (response["ok"] as? Bool) == true
+                    && (response["status"] as? String) == "completed"
+                let text = DrawMCPServer.toolText(response, ok: ok)
+                return ["text": text, "length": text.count]
             case "drawPermitState":
                 let snapshot = drawPermits.snapshot().map { permit -> [String: Any] in
                     var item: [String: Any] = [
                         "pid": Int(permit.pid),
                         "window_id": permit.windowID,
-                        "canvas": fixtureDrawRect(permit.canvas),
                     ]
+                    if let canvas = permit.canvas {
+                        item["canvas"] = fixtureDrawRect(canvas)
+                    }
                     if let size = permit.imageSize {
                         item["image_size"] = [Double(size.width), Double(size.height)]
                     }
