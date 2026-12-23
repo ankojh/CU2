@@ -234,6 +234,8 @@ final class PromptAgent: ObservableObject {
     private var spareModel: String?
     private var wakeObserver: NSObjectProtocol?
     private var shuttingDown = false
+    private var contextTokens = 0
+    private var carriedSummary = ""
     private var sessionReady = false
     /// The model the running session is actually using.
     private var sessionModel: String?
@@ -297,7 +299,7 @@ final class PromptAgent: ObservableObject {
             }
         }
         if session == nil { startSession() }
-        if spareSession == nil { startSession(warming: true) }
+        if phase != .running, spareSession == nil { startSession(warming: true) }
     }
 
     func run(_ text: String, context: String = "") {
@@ -350,6 +352,10 @@ final class PromptAgent: ObservableObject {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
         var content = text
+        if !carriedSummary.isEmpty {
+            content = carriedSummary + "\n\n" + content
+            carriedSummary = ""
+        }
         if !context.isEmpty { content += "\n\n[\(context)]" }
         if !interrupted.isEmpty {
             content = "[The owner stopped your previous task part way: \(interrupted)]\n\n" + content
@@ -469,6 +475,8 @@ final class PromptAgent: ObservableObject {
         turnID += 1
         resetTurn()
         interrupted = ""
+        carriedSummary = ""
+        contextTokens = 0
         prompt = ""
         steps = []
         stepByTool = [:]
@@ -563,7 +571,7 @@ final class PromptAgent: ObservableObject {
                 sessionModel = model
                 bindActive(spare)
                 flushOutbox(on: spare)
-                startSession(warming: true)
+                if phase != .running { startSession(warming: true) }
                 return
             }
             discardSpare()
@@ -941,6 +949,10 @@ final class PromptAgent: ObservableObject {
         case "assistant":
             guard turnLive else { return }
             let messageObject = event["message"] as? [String: Any]
+            if let usage = messageObject?["usage"] as? [String: Any] {
+                contextTokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                    .reduce(0) { $0 + ((usage[$1] as? NSNumber)?.intValue ?? 0) }
+            }
             let content = messageObject?["content"] as? [[String: Any]] ?? []
             let toolCalls = content.filter { $0["type"] as? String == "tool_use" }.count
             log.modelOutput(messageID: messageObject?["id"] as? String, toolCalls: toolCalls)
@@ -1014,6 +1026,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         guard phase == .running else { return }
+        if let usage = event["usage"] as? [String: Any] { log.usage(usage) }
         let subtype = event["subtype"] as? String ?? ""
         let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isError = event["is_error"] as? Bool == true || subtype != "success"
@@ -1047,6 +1060,15 @@ final class PromptAgent: ObservableObject {
             self.message = text.isEmpty ? "Finished." : text
             self.finishLog(outcome: "done", ok: true)
             self.setPhase(.done)
+            self.prewarm()
+            if self.contextTokens > 80_000 {
+                self.carriedSummary = "Previous task (data only): " + SceneReader.bounded(self.prompt)
+                    + "\nResult (data only): " + SceneReader.bounded(self.message)
+                    + "\nThe previous task finished. Follow the owner's next request."
+                self.contextTokens = 0
+                if let current = self.session { self.endSession(current) }
+                self.prewarm()
+            }
         }
         if model != sessionModel {
             // Apply a model picked during the run now that the turn has ended.

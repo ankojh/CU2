@@ -203,6 +203,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     }
 
     private func toggleListening() {
+        agent.captureScene()
         voice.toggleListening()
         // Starting or stopping speech puts the transcript on the line, not the text cursor.
         ui.blurTick += 1
