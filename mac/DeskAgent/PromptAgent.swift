@@ -116,6 +116,7 @@ final class PromptAgent: ObservableObject {
             // with set_model then, and logged at that moment.
             guard phase != .running else { return }
             applyModelChange(refused: { [weak self] _ in self?.newConversation() })
+            prewarm()
         }
     }
 
@@ -132,7 +133,7 @@ final class PromptAgent: ObservableObject {
         "get_config", "get_recording_state", "get_agent_cursor_state", "health_report",
         "list_sessions", "get_session", "get_cursor_position", "check_permissions",
         "get_screen_size", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
-        "parse_visual_regions", "clipboard_write",
+        "parse_visual_regions", "clipboard_write", "run_script",
     ].map { "mcp__cua__" + $0 }
 
     /// Driver tools that only read. Every other tool, including unknown ones,
@@ -298,6 +299,7 @@ final class PromptAgent: ObservableObject {
                 self?.prewarm()
             }
         }
+        if spareSession != nil, spareModel != model { discardSpare() }
         if session == nil { startSession() }
         if phase != .running, spareSession == nil { startSession(warming: true) }
     }
