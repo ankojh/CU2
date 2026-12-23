@@ -711,6 +711,72 @@ enum DrawWindowHitTest {
     }
 }
 
+/// Reads the page content frame (AXWebArea) of a browser window, in
+/// window-local screen points. This lets draw keep every stroke below the
+/// browser's tabs, address bar and page chrome. Never prompts or changes UI.
+enum DrawWebArea {
+    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+
+    private static func frame(_ element: AXUIElement) -> CGRect? {
+        guard let position = attribute(element, kAXPositionAttribute),
+              let size = attribute(element, kAXSizeAttribute),
+              CFGetTypeID(position) == AXValueGetTypeID(),
+              CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero
+        var sizeValue = CGSize.zero
+        AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &point)
+        AXValueGetValue(unsafeBitCast(size, to: AXValue.self), .cgSize, &sizeValue)
+        guard point.x.isFinite, point.y.isFinite, sizeValue.width.isFinite, sizeValue.height.isFinite else { return nil }
+        return CGRect(origin: point, size: sizeValue)
+    }
+
+    static func contentFrame(pid: pid_t, windowID: Int, windowFrame: CGRect) -> CGRect? {
+        _ = windowID
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        // Chromium exposes AXWebArea only after an assistive client asks for
+        // its manual accessibility tree.
+        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        usleep(150_000)
+        guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement], !windows.isEmpty else { return nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.6
+        var target: AXUIElement?
+        for window in windows {
+            guard let rect = frame(window) else { continue }
+            if abs(rect.minX - windowFrame.minX) <= 8 && abs(rect.minY - windowFrame.minY) <= 8
+                && abs(rect.width - windowFrame.width) <= 10 && abs(rect.height - windowFrame.height) <= 10 {
+                target = window
+                break
+            }
+        }
+        guard let target else { return nil }
+        let windowLocal = CGRect(origin: .zero, size: windowFrame.size)
+        var pending: [(AXUIElement, Int)] = [(target, 0)]
+        var visited = 0
+        while let (element, depth) = pending.first, !pending.isEmpty,
+              visited < 800, ProcessInfo.processInfo.systemUptime < deadline {
+            pending.removeFirst()
+            visited += 1
+            let role = attribute(element, kAXRoleAttribute) as? String ?? ""
+            let children = (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+            if role == "AXWebArea" {
+                guard let rect = frame(element) else { continue }
+                let local = CGRect(x: rect.minX - windowFrame.minX, y: rect.minY - windowFrame.minY,
+                                   width: rect.width, height: rect.height).intersection(windowLocal)
+                if local.width >= 50 && local.height >= 50 { return local }
+                continue
+            }
+            guard depth < 12 else { continue }
+            for child in children.prefix(80) { pending.append((child, depth + 1)) }
+        }
+        return nil
+    }
+}
+
 /// Everything the executor touches outside the draw geometry, injectable for tests.
 struct DrawRuntime {
     var executablePath: String
@@ -721,6 +787,9 @@ struct DrawRuntime {
     var pointerLocation: () -> CGPoint? = { CGEvent(source: nil)?.location }
     /// Topmost normal window under a point (skipping DeskAgent's own panel).
     var windowAtPoint: (CGPoint) -> Int? = { DrawWindowHitTest.topWindowID(at: $0) }
+    /// Window-local screen points of the page's web content (AXWebArea), when
+    /// the target is a browser page. Used only as a safety boundary/clamp.
+    var webContentFrame: (pid_t, Int, CGRect) -> CGRect? = { _, _, _ in nil }
     var makeMonitor: () -> DrawOwnerMonitoring = { OwnerInputMonitor() }
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     /// Reports the system left button state (used if a press may have landed).

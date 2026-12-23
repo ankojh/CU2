@@ -245,6 +245,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     $0.pid == pid && $0.windowID == windowID && $0.layer == 0
                 }) else { return nil }
                 return DrawWindowSnapshot(bounds: window.bounds, onScreen: window.isOnScreen)
+            },
+            webContentFrame: { pid, windowID, windowFrame in
+                DrawWebArea.contentFrame(pid: pid, windowID: windowID, windowFrame: windowFrame)
             })
         let permits = DrawPermitStore()
         do {

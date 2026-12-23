@@ -132,29 +132,36 @@ enum DrawTool {
         throw DrawError("bad_canvas", "Use canvas {x,y,w,h} of the drawing area in screenshot pixels.")
     }
 
-    /// Fills missing geometry from the live window without ever mapping outside
-    /// that window. An explicit image_size with the right proportions is kept;
-    /// a mismatched one is rescaled to the window's aspect, and a slightly
-    /// oversized canvas is clamped to the image/window.
+    static let canvasCorrection = "Use canvas {x,y,w,h} of the white drawing area from get_window_state."
+    static let imageShapeCorrection = "image_size doesn't match the window shape. Use the screenshot size from get_window_state."
+
+    /// Fills a missing image_size only when the canvas gives a safe, uniform
+    /// scale; clamps only small overshoots; and intersects with the page's web
+    /// content area when known. A missing/unsafe canvas is never guessed: it
+    /// must come from the screenshot's white drawing area so no press lands in
+    /// a browser tab, address bar or page toolbar.
     static func resolveGeometry(rawImageSize: CGSize?, rawCanvas: CGRect?,
-                                windowFrame: CGRect) throws -> (imageSize: CGSize, canvas: CGRect) {
+                                windowFrame: CGRect, webContentFrame: CGRect? = nil)
+        throws -> (imageSize: CGSize, canvas: CGRect) {
         guard windowFrame.width > 0, windowFrame.height > 0,
               windowFrame.width.isFinite, windowFrame.height.isFinite else {
             throw DrawError("window_lost", "Target window has no drawable size.")
         }
         let aspect = windowFrame.width / windowFrame.height
         let imageSize: CGSize
-        if let raw = rawImageSize, raw.width > 0, raw.height > 0,
-           raw.width.isFinite, raw.height.isFinite {
+        if let raw = rawImageSize {
+            guard raw.width > 0, raw.height > 0,
+                  raw.width.isFinite, raw.height.isFinite else {
+                throw DrawError("bad_image_size", imageShapeCorrection)
+            }
             let rawAspect = raw.width / raw.height
             let mismatch = abs(rawAspect - aspect) / max(rawAspect, aspect)
-            if mismatch <= 0.03 {
-                imageSize = raw
-            } else {
-                let scale = max(raw.width / windowFrame.width, raw.height / windowFrame.height)
-                imageSize = CGSize(width: windowFrame.width * scale, height: windowFrame.height * scale)
+            guard mismatch <= 0.03 else {
+                throw DrawError("bad_image_size", imageShapeCorrection)
             }
+            imageSize = raw
         } else if let raw = rawCanvas {
+            // A uniform scale fits the measured canvas inside the window.
             let scale = max(1.0, raw.maxX / windowFrame.width, raw.maxY / windowFrame.height)
             imageSize = CGSize(width: windowFrame.width * scale, height: windowFrame.height * scale)
         } else {
@@ -162,20 +169,49 @@ enum DrawTool {
         }
         guard imageSize.width > 0, imageSize.height > 0,
               imageSize.width.isFinite, imageSize.height.isFinite else {
-            throw DrawError("bad_image_size",
-                            "Use image_size [screenshot_width, screenshot_height] from get_window_state.")
+            throw DrawError("bad_image_size", imageShapeCorrection)
         }
         let imageRect = CGRect(origin: .zero, size: imageSize)
-        guard let raw = rawCanvas else { return (imageSize, imageRect) }
-        let clamped = raw.intersection(imageRect)
-        guard !clamped.isNull, clamped.width >= 1, clamped.height >= 1 else {
-            throw DrawError("canvas_outside_image",
-                            "Canvas is outside the screenshot. Use canvas {x,y,w,h} inside image_size.")
+        guard let raw = rawCanvas else {
+            throw DrawError("bad_canvas", canvasCorrection)
         }
-        return (imageSize, clamped)
+        let tolX = imageSize.width * 0.05
+        let tolY = imageSize.height * 0.05
+        guard raw.minX >= -tolX, raw.minY >= -tolY,
+              raw.maxX <= imageSize.width + tolX, raw.maxY <= imageSize.height + tolY else {
+            throw DrawError("bad_canvas", canvasCorrection)
+        }
+        var canvas = raw.intersection(imageRect)
+        guard !canvas.isNull, canvas.width >= 1, canvas.height >= 1 else {
+            throw DrawError("bad_canvas", canvasCorrection)
+        }
+        if let web = webContentFrame, web.width > 0, web.height > 0,
+           web.width.isFinite, web.height.isFinite {
+            let scaleX = imageSize.width / windowFrame.width
+            let scaleY = imageSize.height / windowFrame.height
+            let webPixels = CGRect(x: web.minX * scaleX, y: web.minY * scaleY,
+                                   width: web.width * scaleX, height: web.height * scaleY)
+                .intersection(imageRect)
+            if webPixels.width >= 1, webPixels.height >= 1 {
+                let webTolX = imageSize.width * 0.02
+                let webTolY = imageSize.height * 0.02
+                guard raw.minX >= webPixels.minX - webTolX,
+                      raw.maxX <= webPixels.maxX + webTolX,
+                      raw.minY >= webPixels.minY - webTolY,
+                      raw.maxY <= webPixels.maxY + webTolY else {
+                    throw DrawError("bad_canvas", canvasCorrection)
+                }
+                canvas = canvas.intersection(webPixels)
+                guard !canvas.isNull, canvas.width >= 1, canvas.height >= 1 else {
+                    throw DrawError("bad_canvas", canvasCorrection)
+                }
+            }
+        }
+        return (imageSize, canvas)
     }
 
-    static func parse(_ arguments: [String: Any], windowFrame: CGRect? = nil) throws -> DrawRequest {
+    static func parse(_ arguments: [String: Any], windowFrame: CGRect? = nil,
+                      webContentFrame: CGRect? = nil) throws -> DrawRequest {
         let (pid, windowID) = try target(arguments)
         let rawSize = try rawImageSize(arguments)
         let rawCanvas = try rawCanvas(arguments)
@@ -183,7 +219,7 @@ enum DrawTool {
         let canvas: CGRect
         if let frame = windowFrame {
             (imageSize, canvas) = try resolveGeometry(rawImageSize: rawSize, rawCanvas: rawCanvas,
-                                                      windowFrame: frame)
+                                                      windowFrame: frame, webContentFrame: webContentFrame)
         } else {
             guard let size = rawSize else {
                 throw DrawError("bad_image_size",
@@ -331,8 +367,10 @@ enum DrawTool {
 
     // MARK: - Plan
 
-    static func buildPlan(arguments: [String: Any], windowFrame: CGRect) throws -> DrawPlan {
-        try buildPlan(try parse(arguments, windowFrame: windowFrame), windowFrame: windowFrame)
+    static func buildPlan(arguments: [String: Any], windowFrame: CGRect,
+                          webContentFrame: CGRect? = nil) throws -> DrawPlan {
+        try buildPlan(try parse(arguments, windowFrame: windowFrame,
+                                webContentFrame: webContentFrame), windowFrame: windowFrame)
     }
 
     static func buildPlan(_ request: DrawRequest, windowFrame: CGRect) throws -> DrawPlan {
@@ -485,13 +523,7 @@ struct DrawPermit: Equatable {
     /// service; malformed provided geometry does not issue a permit.
     static func from(arguments: [String: Any]) -> DrawPermit? {
         guard let target = try? DrawTool.target(arguments) else { return nil }
-        let canvas: CGRect?
-        if arguments["canvas"] == nil || arguments["canvas"] is NSNull {
-            canvas = nil
-        } else {
-            guard let parsed = try? DrawTool.rawCanvas(arguments) else { return nil }
-            canvas = parsed
-        }
+        guard let canvas = try? DrawTool.rawCanvas(arguments) else { return nil }
         let imageSize: CGSize?
         if arguments["image_size"] == nil || arguments["image_size"] is NSNull {
             imageSize = nil
@@ -503,10 +535,11 @@ struct DrawPermit: Equatable {
                           canvas: canvas, imageSize: imageSize)
     }
 
-    func matches(_ request: DrawRequest, windowFrame: CGRect) -> Bool {
+    func matches(_ request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil) -> Bool {
         guard pid == request.pid, windowID == request.windowID,
               let resolved = try? DrawTool.resolveGeometry(rawImageSize: imageSize, rawCanvas: canvas,
-                                                           windowFrame: windowFrame) else { return false }
+                                                           windowFrame: windowFrame,
+                                                           webContentFrame: webContentFrame) else { return false }
         let tolerance: CGFloat = 1e-6
         return abs(resolved.canvas.minX - request.canvas.minX) <= tolerance
             && abs(resolved.canvas.minY - request.canvas.minY) <= tolerance
@@ -532,10 +565,11 @@ final class DrawPermitStore {
     }
 
     /// Uses up one permit matching this request. True only when one was waiting.
-    func consume(for request: DrawRequest, windowFrame: CGRect) -> Bool {
+    func consume(for request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let index = permits.firstIndex(where: { $0.matches(request, windowFrame: windowFrame) }) else { return false }
+        guard let index = permits.firstIndex(where: { $0.matches(request, windowFrame: windowFrame,
+                                                                  webContentFrame: webContentFrame) }) else { return false }
         permits.remove(at: index)
         return true
     }
