@@ -37,6 +37,8 @@ final class PromptAgent: ObservableObject {
     /// The side panel, so the click gate can make it ignore the mouse while a
     /// pointer action runs under it.
     weak var panelShield: PanelMouseShield?
+    let speakingGate = SpeakingGate()
+    lazy var liveRequestDriver = LiveRequestDriver(agent: self)
     private let log: RunLog
     private var runLogged = false
 
@@ -45,7 +47,8 @@ final class PromptAgent: ObservableObject {
         self.log = log
         let gate = FrontWindowGate(log: log)
         let clickGate = PanelClickGate()
-        self.gates = gates ?? [gate, clickGate]
+        self.gates = gates ?? [speakingGate, gate, clickGate]
+        speakingGate.budget = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
         gate.onPause = { [weak self] in self?.pause() }
         gate.isPaused = { [weak self] in self?.paused ?? false }
         gate.onInterruptBatch = { [weak self] in self?.batchWasInterrupted() }
@@ -170,6 +173,7 @@ final class PromptAgent: ObservableObject {
     private struct Outgoing {
         let uuid: String
         let text: String
+        var finishSpeechGeneration: Int? = nil
         /// When the message was written to the CLI.
         var sentAt: TimeInterval?
         /// When the CLI proved receipt with a `command_lifecycle` event.
@@ -266,6 +270,22 @@ final class PromptAgent: ObservableObject {
     /// Adds a message to the current turn while running, or starts a new run
     /// when idle. This is what `run` and the mid-turn path both use.
     func add(_ text: String, context: String = "") {
+        enqueue(LiveRequest.sanitize(text), context: LiveRequest.sanitize(context))
+    }
+
+    /// Internal transport for state-machine generated markers, never raw input.
+    var speechGeneration = 0
+    func addLiveMessage(_ text: String) {
+        enqueue(text, context: "", finishSpeechGeneration: text.hasPrefix("[finished speaking]") ? speechGeneration : nil)
+    }
+
+    func interruptSpeechBatch() {
+        guard phase == .running else { return }
+        gateRunner.cancelAll(reason: "The owner is correcting the request. Read the new words before continuing.")
+        beginDriverReset()
+    }
+
+    private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let resuming = paused
@@ -273,7 +293,7 @@ final class PromptAgent: ObservableObject {
         if phase == .running {
             var content = text
             if !context.isEmpty { content += "\n\n[\(context)]" }
-            let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content)
+            let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content, finishSpeechGeneration: finishSpeechGeneration)
             if sessionReady, let current = session {
                 send(item, on: current)
             } else {
@@ -300,7 +320,7 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         turnID += 1
         allowedInRun = false
-        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content)]
+        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content, finishSpeechGeneration: finishSpeechGeneration)]
         setPhase(.running)
         if let current = session {
             // If initialize is still in flight, its completion flushes the outbox.
@@ -480,7 +500,7 @@ final class PromptAgent: ObservableObject {
             "--model", model, "--effort", "low", "--max-turns", String(Self.maxTurns),
             "--tools", "", "--strict-mcp-config", "--mcp-config", configText,
             "--allowedTools", "mcp__cua", "--disallowedTools", Self.blockedTools.joined(separator: ","),
-            "--setting-sources", "", "--no-session-persistence", "--system-prompt", Self.instructions,
+            "--setting-sources", "", "--no-session-persistence", "--system-prompt", Self.instructions + "\n\n" + liveRequestInstructions,
         ]
         let environment = [
             "HOME": NSHomeDirectory(), "USER": NSUserName(), "LOGNAME": NSUserName(),
@@ -846,7 +866,8 @@ final class PromptAgent: ObservableObject {
         // Echoes we don't recognise are ignored: a stopped message's late echo
         // must never make the new request look delivered.
         guard let uuid, let index = pendingAcks.firstIndex(where: { $0.uuid == uuid }) else { return }
-        pendingAcks.remove(at: index)
+        let delivered = pendingAcks.remove(at: index)
+        if delivered.finishSpeechGeneration == speechGeneration { speakingGate.isSpeaking = false }
         awaitingResult = true
         turnLive = true
         awaitingInterruptResult = false
@@ -895,7 +916,7 @@ final class PromptAgent: ObservableObject {
         let finish = { [weak self] in
             guard let self, self.turnID == id, self.phase == .running else { return }
             guard self.pendingAcks.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
-            self.message = text.isEmpty ? "Finished." : text
+            self.message = text == "[no action]" ? "" : (text.isEmpty ? "Finished." : text)
             self.finishLog(outcome: "done", ok: true)
             self.setPhase(.done)
         }
@@ -1008,6 +1029,7 @@ final class PromptAgent: ObservableObject {
             session?.replyPostHook(requestId: hook.requestId)
             return
         }
+        speakingGate.observe(tool: tool, input: hook.input, response: hook.toolResponse)
         let observers = gates.compactMap { $0 as? FrontWindowObserving }
         guard !observers.isEmpty else {
             current.replyPostHook(requestId: hook.requestId)

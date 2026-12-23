@@ -12,6 +12,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     let voice: PanelVoice
     let ui = PanelUI()
     private let panel: SidePanelWindow
+    private var liveSpeechListener: UUID?
     private var keyMonitor: Any?
     private var lastPanelKeyAt: TimeInterval?
     private let clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -65,6 +66,11 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         let root = PanelRootView(agent: agent, voice: voice, ui: ui, actions: actions)
         panel.contentView = NSHostingView(rootView: root)
 
+        // Ticket 07: PanelVoice (ticket 06) owns recognition; the live driver owns submission.
+        agent.liveRequestDriver.panelUI = ui
+        liveSpeechListener = voice.addEventListener { [weak agent] event in
+            agent?.liveRequestDriver.receive(event)
+        }
         agent.panelKeyboard = self
         agent.panelShield = self
         ui.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -558,3 +564,6 @@ final class GlobalHotKeys {
         return true
     }
 }
+
+// Keeps the driver independent of SwiftUI, including in the fake CLI harness.
+extension PanelUI: LiveRequestPanel {}

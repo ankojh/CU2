@@ -1,0 +1,96 @@
+import Foundation
+
+/// Fail closed while speech can still change the request. An uncertain batch is
+/// held as a whole, so its risky suffix never starts behind an allowed prefix.
+final class SpeakingGate: ActionGate {
+    static let holdReason = "The owner is still speaking. Prepare this step but do not do it yet."
+    var onHold: ((Bool) -> Void)?
+    var isSpeaking = false {
+        didSet { if !isSpeaking { onHold?(false) } }
+    }
+    var budget: () -> TimeInterval = { ActionGateRunner.limit }
+    private let now: () -> TimeInterval
+    private var labels: [String: String] = [:]
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) { self.now = now }
+
+    func check(tool: String, arguments: [String: Any], state: ActionState,
+               completion: @escaping (GateDecision) -> Void) {
+        guard !state.stopped else { completion(.deny("Stopped.")); return }
+        guard isSpeaking else { completion(.allow); return }
+        let name = tool.components(separatedBy: "__").last ?? tool
+        if name == "run_script" { completion(.deny(Self.holdReason)); return }
+        if safe(tool: name, args: arguments) { completion(.allow); return }
+        onHold?(true)
+        // Leave a full second for the front-window and panel gates. The runner's
+        // startedAt includes a preceding driver restart hold.
+        let remaining = min(5, max(0, budget() - 1)) - (now() - state.startedAt)
+        guard remaining > 0.02 else { onHold?(false); completion(.deny(Self.holdReason)); return }
+        completion(.wait(min(0.05, remaining)))
+    }
+    private static let reads: Set<String> = [
+        "list_windows", "list_apps", "get_window_state", "get_desktop_state", "get_browser_state",
+        "list_sessions", "get_session", "get_cursor_position", "get_screen_size", "get_config",
+        "check_permissions", "get_recording_state", "get_agent_cursor_state", "health_report", "get_guide", "zoom"
+    ]
+    private func safe(tool: String, args: [String: Any]) -> Bool {
+        if Self.reads.contains(tool) { return true }
+        if tool == "run_steps" {
+            guard let steps = args["steps"] as? [[String: Any]], !steps.isEmpty, steps.count <= 6 else { return false }
+            return steps.allSatisfy { step in
+                if let tool = (step["tool"] ?? step["action"]) as? String {
+                    var effective = args
+                    effective.removeValue(forKey: "steps")
+                    let nested = (step["args"] ?? step["arguments"]) as? [String: Any] ?? step.filter { !["tool", "action"].contains($0.key) }
+                    effective.merge(nested) { _, new in new }
+                    return safe(tool: tool.components(separatedBy: "__").last ?? tool, args: effective)
+                }
+                let keyed = step.filter { !["wait_for", "expect", "timeout_ms"].contains($0.key) }
+                if keyed.isEmpty { return step["wait_for"] != nil || step["expect"] != nil }
+                guard keyed.count == 1, let entry = keyed.first, let nested = entry.value as? [String: Any] else { return false }
+                return safe(tool: entry.key, args: nested)
+            }
+        }
+        // Return, shortcuts and menus are always uncertain: even a benign label
+        // can submit a form or remove data in the current keyboard context.
+        if ["press_key", "hotkey", "invoke_menu", "run_script"].contains(tool) { return false }
+        if tool == "launch_app" {
+            // URLs can trigger writes, logout or arbitrary application handlers.
+            return args["urls"] == nil && args["url"] == nil && args["arguments"] == nil
+        }
+        if ["bring_to_front", "move_cursor", "scroll", "draw"].contains(tool) { return true }
+        if tool == "type_text" {
+            guard let text = args["text"] as? String else { return false }
+            return !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+                && args["submit"] == nil && args["press_enter"] == nil
+        }
+        if ["click", "double_click"].contains(tool) {
+            let token = args["element_token"] as? String
+            let label = token.flatMap { labels[$0] } ?? args["name"] as? String
+            guard let label else { return false }
+            let words = Set(LiveRequest.words(label))
+            let risky: Set<String> = ["send", "post", "publish", "submit", "buy", "pay", "delete", "remove", "overwrite", "replace", "sign", "logout", "settings", "preferences", "confirm", "ok", "save", "continue", "apply", "order", "checkout"]
+            guard words.isDisjoint(with: risky) else { return false }
+            // A label alone does not establish what a button does. Only focusing
+            // an explicitly identified editable text control is known preparation.
+            let role = (args["role"] as? String ?? "").lowercased()
+            return ["axtextfield", "axtextarea", "textfield", "textbox", "textarea"].contains(role)
+        }
+        return false
+    }
+    /// Replace the token cache on every read; stale tokens cannot borrow a label
+    /// from a different snapshot. Unresolved tokens remain uncertain.
+    func observe(tool: String, input: [String: Any], response: Any?) {
+        guard ["get_window_state", "get_browser_state", "get_desktop_state"].contains(tool) else { return }
+        labels.removeAll()
+        func visit(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                if let token = dict["element_token"] as? String,
+                   let label = (dict["name"] ?? dict["label"] ?? dict["title"]) as? String { labels[token] = label }
+                for child in dict.values { visit(child) }
+            } else if let array = value as? [Any] { array.forEach(visit) }
+            else if let text = value as? String, let data = text.data(using: .utf8),
+                    let decoded = try? JSONSerialization.jsonObject(with: data) { visit(decoded) }
+        }
+        if let response { visit(response) }
+    }
+}
