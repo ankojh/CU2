@@ -168,6 +168,9 @@ private final class Harness {
         case "sourceEmit":
             source.emit(parseEvent(command["event"] as! [String: Any]))
             return ["ok": true, "state": state()]
+        case "beginNextTranscript":
+            voice.beginNextTranscript(after: number(command["after"]))
+            return ["ok": true, "state": state()]
         case "addListener":
             let name = command["name"] as! String
             let id = voice.addEventListener { [weak self] event in

@@ -104,6 +104,7 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "-parse-as-library",
             "-Onone",
             str(MAC / "SpeechEvents.swift"),
+            str(MAC / "SpeechActivityGate.swift"),
             str(MAC / "PanelVoice.swift"),
             str(MAC / "SpeechInput.swift"),
             str(HARNESS),
@@ -303,6 +304,40 @@ def test_incoming_source_ended_updates_flags_without_physical_stop(
     assert after["isListening"] is False
     assert after["listeners"]["fan"] == expected
     assert after["onEvents"] == expected
+
+
+@pytest.mark.macos
+def test_begin_next_transcript_starts_a_fresh_panel_line_after_speech_finishes(
+    harness: Harness,
+) -> None:
+    harness.send("addListener", name="fan")
+    _started(harness)
+    harness.send(
+        "sourceEmit", event=_event("partial", text="write three startup ideas", start=0.0, end=1.0)
+    )
+    done = harness.send(
+        "sourceEmit", event=_event("final", text="write three startup ideas", start=0.0, end=1.2)
+    )["state"]
+    assert done["transcript"]["text"] == "write three startup ideas"
+
+    harness.send("beginNextTranscript", after=1.2)
+    late = harness.send(
+        "sourceEmit",
+        event=_event("partial", text="write three startup ideas and", start=0.4, end=1.1),
+    )["state"]
+    assert late["transcript"]["text"] == "write three startup ideas and", (
+        "a late revision before the boundary stays on the old line"
+    )
+
+    fresh = harness.send(
+        "sourceEmit", event=_event("partial", text="draw a cat", start=1.25, end=1.8)
+    )["state"]
+    assert fresh["transcript"]["text"] == "draw a cat"
+    assert fresh["isListening"] is True
+    assert fresh["sourceListening"] is True
+    assert fresh["listeners"]["fan"][-1] == _event(
+        "partial", text="draw a cat", start=1.25, end=1.8
+    )
 
 
 @pytest.mark.macos

@@ -105,10 +105,10 @@ fi
 chmod 0755 "$stage_app/Contents/MacOS/DeskAgent"
 
 if [ "${DESKAGENT_DEV_SIGN:-identity}" = "adhoc" ]; then
-  codesign --force --sign - "$stage_app"
+  codesign --force --sign - --entitlements "$repo_root/mac/DeskAgent/DeskAgent.entitlements" "$stage_app"
 else
   ensure_dev_identity
-  sign_with_identity "$stage_app"
+  sign_with_identity "$stage_app" --entitlements "$repo_root/mac/DeskAgent/DeskAgent.entitlements"
 fi
 codesign --verify --deep --strict "$stage_app" || fail "staged app failed codesign verification"
 

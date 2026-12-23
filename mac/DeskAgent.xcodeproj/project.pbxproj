@@ -30,12 +30,16 @@
 		A10000000000000000000013 /* PanelVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000013 /* PanelVoice.swift */; };
 		A10000000000000000000014 /* PanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000014 /* PanelView.swift */; };
 		A10000000000000000000015 /* PanelSnapshots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* PanelSnapshots.swift */; };
+		A10000000000000000000031 /* LiveRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000031 /* LiveRequest.swift */; };
+		A10000000000000000000032 /* SpeakingGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000032 /* SpeakingGate.swift */; };
+		A10000000000000000000033 /* LiveRequestDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000033 /* LiveRequestDriver.swift */; };
 		A10000000000000000000016 /* DrawGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000016 /* DrawGeometry.swift */; };
 		A10000000000000000000017 /* DrawTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* DrawTool.swift */; };
 		A10000000000000000000018 /* DrawEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000018 /* DrawEngine.swift */; };
 		A10000000000000000000019 /* DrawWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* DrawWire.swift */; };
 		A1000000000000000000001A /* DrawService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001A /* DrawService.swift */; };
 		A1000000000000000000001B /* DrawMCP.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001B /* DrawMCP.swift */; };
+		A10000000000000000000034 /* SpeechActivityGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000034 /* SpeechActivityGate.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -67,12 +71,16 @@
 		B10000000000000000000013 /* PanelVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelVoice.swift; sourceTree = "<group>"; };
 		B10000000000000000000014 /* PanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelView.swift; sourceTree = "<group>"; };
 		B10000000000000000000015 /* PanelSnapshots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSnapshots.swift; sourceTree = "<group>"; };
+		B10000000000000000000031 /* LiveRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRequest.swift; sourceTree = "<group>"; };
+		B10000000000000000000032 /* SpeakingGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakingGate.swift; sourceTree = "<group>"; };
+		B10000000000000000000033 /* LiveRequestDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRequestDriver.swift; sourceTree = "<group>"; };
 		B10000000000000000000016 /* DrawGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawGeometry.swift; sourceTree = "<group>"; };
 		B10000000000000000000017 /* DrawTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawTool.swift; sourceTree = "<group>"; };
 		B10000000000000000000018 /* DrawEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawEngine.swift; sourceTree = "<group>"; };
 		B10000000000000000000019 /* DrawWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawWire.swift; sourceTree = "<group>"; };
 		B1000000000000000000001A /* DrawService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawService.swift; sourceTree = "<group>"; };
 		B1000000000000000000001B /* DrawMCP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawMCP.swift; sourceTree = "<group>"; };
+		B10000000000000000000034 /* SpeechActivityGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechActivityGate.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -121,6 +129,10 @@
 				B10000000000000000000011 /* PanelPlacement.swift */,
 				B10000000000000000000012 /* PanelClickGate.swift */,
 				B10000000000000000000013 /* PanelVoice.swift */,
+				B10000000000000000000033 /* LiveRequestDriver.swift */,
+				B10000000000000000000032 /* SpeakingGate.swift */,
+				B10000000000000000000031 /* LiveRequest.swift */,
+				B10000000000000000000034 /* SpeechActivityGate.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
                 B10000000000000000000020 /* SpeechEvents.swift */,
                 B10000000000000000000022 /* SpeechLiveCheck.swift */,
@@ -269,6 +281,10 @@
 				A10000000000000000000011 /* PanelPlacement.swift in Sources */,
 				A10000000000000000000012 /* PanelClickGate.swift in Sources */,
 				A10000000000000000000013 /* PanelVoice.swift in Sources */,
+				A10000000000000000000033 /* LiveRequestDriver.swift in Sources */,
+				A10000000000000000000032 /* SpeakingGate.swift in Sources */,
+				A10000000000000000000031 /* LiveRequest.swift in Sources */,
+				A10000000000000000000034 /* SpeechActivityGate.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,
                 A10000000000000000000020 /* SpeechEvents.swift in Sources */,
                 A10000000000000000000022 /* SpeechLiveCheck.swift in Sources */,
