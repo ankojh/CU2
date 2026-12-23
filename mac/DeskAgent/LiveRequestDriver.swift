@@ -53,6 +53,7 @@ final class LiveRequestDriver {
     deinit { timer?.invalidate() }
     func receive(_ event: SpeechEvent) {
         request.taskActive = agent?.phase == .running
+        request.followUpPending = agent?.followUpPending ?? false
         switch event {
         case .started:
             agent?.ownerStartedSpeaking()
@@ -77,6 +78,7 @@ final class LiveRequestDriver {
     }
     func tick() {
         request.taskActive = agent?.phase == .running
+        request.followUpPending = agent?.followUpPending ?? false
         apply(request.tick())
         updateTimer()
     }

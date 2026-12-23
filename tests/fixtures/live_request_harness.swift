@@ -85,6 +85,7 @@ private func runLive(_ request: [String: Any]) throws -> [String: Any] {
     let box = LiveBox(LiveRequest(installedApps: apps, now: { clock.now }))
     if let awaiting = request["awaitingAnswer"] as? Bool { box.live.awaitingAnswer = awaiting }
     if let active = request["taskActive"] as? Bool { box.live.taskActive = active }
+    if let followingUp = request["followUpPending"] as? Bool { box.live.followUpPending = followingUp }
     let source = ScriptedSpeechSource()
     source.onEvent = { event in _ = box.receive(event) }
     var outputs: [[String: Any]] = []
@@ -107,6 +108,8 @@ private func runLive(_ request: [String: Any]) throws -> [String: Any] {
             box.live.awaitingAnswer = rawStep["value"] as? Bool ?? false
         case "setTaskActive":
             box.live.taskActive = rawStep["value"] as? Bool ?? false
+        case "setFollowUpPending":
+            box.live.followUpPending = rawStep["value"] as? Bool ?? false
         case "cancelUtterance":
             box.live.cancelUtterance()
         default:
@@ -114,11 +117,12 @@ private func runLive(_ request: [String: Any]) throws -> [String: Any] {
         }
         extra["commands"] = commands.map(encodeCommand)
         extra["awaitingAnswer"] = box.live.awaitingAnswer
+        extra["followUpPending"] = box.live.followUpPending
         extra["listening"] = source.isListening
         extra["needsTimer"] = box.live.needsTimer
         outputs.append(extra)
     }
-    return ["steps": outputs, "awaitingAnswer": box.live.awaitingAnswer]
+    return ["steps": outputs, "awaitingAnswer": box.live.awaitingAnswer, "followUpPending": box.live.followUpPending]
 }
 
 private func jsonValue(_ value: Any) -> Any {
@@ -229,10 +233,13 @@ private struct LiveRequestHarness {
                     let text = raw["text"] as? String ?? ""
                     let awaiting = raw["awaitingAnswer"] as? Bool ?? false
                     let active = raw["taskActive"] as? Bool ?? false
+                    let followingUp = raw["followUpPending"] as? Bool ?? false
                     emit([
                         "worthSending": LiveRequest.worthSending(
-                            text, awaitingAnswer: awaiting, taskActive: active),
+                            text, awaitingAnswer: awaiting, taskActive: active,
+                            followUpPending: followingUp),
                         "looksLikeRequest": LiveRequest.looksLikeRequest(text),
+                        "isQuestion": LiveRequest.isQuestion(text),
                     ])
                 default:
                     throw HarnessError("unknown command kind: \(kind)")

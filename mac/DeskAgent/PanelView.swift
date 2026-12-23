@@ -84,9 +84,7 @@ extension PanelState {
     }
 
     static func isQuestion(_ text: String) -> Bool {
-        let trailing = CharacterSet(charactersIn: "\"'”’)]}")
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: trailing)
-        return trimmed.hasSuffix("?")
+        LiveRequest.isQuestion(text)
     }
 }
 
