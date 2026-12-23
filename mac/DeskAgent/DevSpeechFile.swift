@@ -156,23 +156,32 @@ private final class DevOwnedWindowGate: ActionGate {
                completion: @escaping (GateDecision) -> Void) {
         let tool = tool.components(separatedBy: "__").last ?? tool
         if PromptAgent.readOnlyTools.contains(tool) || ["launch_app", "bring_to_front"].contains(tool) { completion(.allow); return }
+        if tool == "run_steps" {
+            guard let steps = arguments["steps"] as? [[String: Any]], !steps.isEmpty else {
+                completion(.deny("The benchmark could not resolve this batch's owned window.")); return
+            }
+            for step in steps {
+                if step.keys.allSatisfy({ ["wait_for", "expect", "timeout_ms"].contains($0) }) { continue }
+                var effective = arguments; effective.removeValue(forKey: "steps")
+                if let nested = (step["args"] ?? step["arguments"]) as? [String: Any] { effective.merge(nested) { _, new in new } }
+                else if step["tool"] != nil || step["action"] != nil { effective.merge(step) { _, new in new } }
+                else {
+                    let nested = step.filter { !["wait_for", "expect", "timeout_ms"].contains($0.key) }
+                    guard nested.count == 1, let args = nested.first?.value as? [String: Any] else {
+                        completion(.deny("The benchmark could not resolve this batch's owned window.")); return
+                    }
+                    effective.merge(args) { _, new in new }
+                }
+                guard let target = (effective["window_id"] as? NSNumber)?.intValue, allowed.contains(target) else {
+                    completion(.deny("Batch step targets a window outside the owned fixture.")); return
+                }
+            }
+            completion(.allow); return
+        }
         guard let window = (arguments["window_id"] as? NSNumber)?.intValue, allowed.contains(window) else {
             completion(.deny("This benchmark may only change owned fixture window_id(s) \(allowed.sorted()). Read that window and include its window_id; do not edit any other window.")); return
         }
         if tool == "run_script" { completion(.deny("Scripts cannot be checked against the benchmark window.")); return }
-        if let steps = arguments["steps"] as? [[String: Any]] {
-            for step in steps {
-                let args = (step["args"] as? [String: Any]) ?? (step["arguments"] as? [String: Any]) ?? step
-                if let target = (args["window_id"] as? NSNumber)?.intValue, !allowed.contains(target) {
-                    completion(.deny("Batch step targets a window outside the owned fixture.")); return
-                }
-                for case let nested as [String: Any] in step.values {
-                    if let target = (nested["window_id"] as? NSNumber)?.intValue, !allowed.contains(target) {
-                        completion(.deny("Batch step targets a window outside the owned fixture.")); return
-                    }
-                }
-            }
-        }
         completion(.allow)
     }
 }

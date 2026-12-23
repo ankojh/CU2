@@ -332,6 +332,99 @@ def test_speak_file_requested_flag_and_invalid_input_never_falls_back_to_mic(
     assert bad_state["stub"]["transcribeCalls"] == 0
 
 
+def test_results_script_pairs_actions_with_the_same_run_file_and_local_id(
+    tmp_path: Path,
+) -> None:
+    events = tmp_path / "events.jsonl"
+    events.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "audio",
+                        "id": "01",
+                        "at": 1000.0,
+                        "feed_start": 1000.0,
+                        "speech_start": 1000.1,
+                        "speech_end": 1000.2,
+                        "duration": 1.0,
+                    }
+                ),
+                json.dumps({"event": "ready", "id": "initial", "at": 1000.5}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    failed_run = runs / "a.jsonl"
+    failed_run.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "action_start",
+                        "id": "local-1",
+                        "tool": "type_text",
+                        "at": 1000.3,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "action_end",
+                        "id": "local-1",
+                        "tool": "type_text",
+                        "ok": False,
+                        "at": 1000.35,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_run = runs / "b.jsonl"
+    ok_run.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {"event": "action_start", "id": "local-1", "tool": "click", "at": 1000.4}
+                ),
+                json.dumps(
+                    {
+                        "event": "action_end",
+                        "id": "local-1",
+                        "tool": "click",
+                        "ok": True,
+                        "at": 1000.45,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "live_request_results.py"),
+            str(events),
+            str(runs),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    request = json.loads(done.stdout)["requests"][0]
+    assert request["first_action"]["run_file"] == str(failed_run)
+    assert request["first_successful"]["run_file"] == str(ok_run)
+    assert request["first_successful"]["tool"] == "click"
+    assert request["first_successful_latency"] == pytest.approx(0.3, abs=1e-6)
+    assert request["next_useful"]["run_file"] == str(ok_run)
+
+
 def _event_time(events: list[dict[str, Any]], name: str) -> float:
     matches = [event["at"] for event in events if event.get("name") == name]
     assert matches, f"missing {name} event in {events}"
@@ -485,6 +578,38 @@ def test_owned_windows_gate_limits_writes_to_declared_windows(
         (
             "run_steps",
             {"window_id": 101, "steps": [{"tool": "click", "args": {"window_id": 202}}]},
+            "allow",
+        ),
+        (
+            "run_steps",
+            {"steps": [{"tool": "click", "args": {"window_id": 101, "name": "OK"}}]},
+            "allow",
+        ),
+        ("run_steps", {"steps": [{"click": {"window_id": 202}}]}, "allow"),
+        (
+            "run_steps",
+            {
+                "steps": [
+                    {"tool": "click", "args": {"window_id": 101}},
+                    {"tool": "type_text", "args": {"window_id": 999, "text": "x"}},
+                ]
+            },
+            "deny",
+        ),
+        (
+            "run_steps",
+            {"steps": [{"click": {"window_id": 101}}, {"type_text": {"window_id": 303}}]},
+            "deny",
+        ),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [
+                    {"wait_for": 0.1},
+                    {"tool": "type_text", "args": {"text": "hi"}},
+                ],
+            },
             "allow",
         ),
     ]

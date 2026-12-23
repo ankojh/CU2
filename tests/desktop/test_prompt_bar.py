@@ -1408,6 +1408,7 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "SpeechActivityGate.swift"),
             str(MAC / "LiveRequest.swift"),
             str(MAC / "SpeakingGate.swift"),
+            str(MAC / "DocumentGuard.swift"),
             str(MAC / "LiveRequestDriver.swift"),
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "ActionGate.swift"),

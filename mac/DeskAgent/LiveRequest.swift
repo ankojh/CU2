@@ -209,7 +209,7 @@ struct LiveRequest {
             let remaining = requestWords(w.dropFirst(end).joined(separator: " "))
             // The app is already open. Sending only that completed clause burns
             // a model turn and can end it before the actual task reaches stdin.
-            usable = remaining.count >= 3 && isRequest(remaining.joined(separator: " ")) && stableUpdates >= 2
+            usable = remaining.count >= 3 && stableUpdates >= 2
         }
         if usable && (sent.isEmpty || now() - lastSend >= 0.7) { commands += emit(full) }
         return commands

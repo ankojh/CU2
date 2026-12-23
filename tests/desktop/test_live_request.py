@@ -1117,6 +1117,29 @@ def test_instant_open_defers_model_send_until_trailing_request_is_useful(harness
     assert opens == [open_app("TextEdit")], "the app opens once, never duplicated"
 
 
+def test_corrupted_trailing_verb_after_instant_open_still_streams(harness: Path) -> None:
+    phrase = "open text edited writerite three startup ideas"
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [
+                started(1520.0),
+                partial(1520.1, phrase, 0.0, 0.8),
+                partial(1520.2, phrase, 0.0, 0.9),
+            ],
+        },
+    )
+    expected = [
+        [WARM, INSPECT],
+        [speaking(True), WARM, INSPECT, open_app("TextEdit")],
+        [send(f"[still speaking] [already done] Opened and brought TextEdit to front.\n{phrase}")],
+    ]
+    for index, (step, want) in enumerate(zip(result["steps"], expected, strict=True)):
+        assert_commands(step["commands"], want, f"corrupted trailing verb step {index}")
+
+
 @pytest.mark.parametrize(
     ("phrase", "app"), [("Open Text Edit", "TextEdit"), ("open Face Time", "FaceTime")]
 )
