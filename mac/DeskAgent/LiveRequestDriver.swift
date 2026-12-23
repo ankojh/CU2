@@ -50,7 +50,9 @@ final class LiveRequestDriver {
     deinit { timer?.invalidate() }
     func receive(_ event: SpeechEvent) {
         switch event {
-        case .started: latestAudioEnd = 0
+        case .started:
+            latestAudioEnd = 0
+            agent?.captureScene()
         case .partial(_, _, let end), .final(_, _, let end): latestAudioEnd = max(latestAudioEnd, end)
         default: break
         }
