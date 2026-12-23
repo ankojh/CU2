@@ -276,6 +276,9 @@ final class PromptAgent: ObservableObject {
     /// Following messages cannot overtake the turn's first message.
     private var sceneOutbox: [Outgoing] = []
     private var preparingScene = false
+    /// Messages received during a native app launch wait for its outcome.
+    /// No model turn is allowed to race the native completion.
+    private var instantOpening = false
     /// Every message written for the current run (also after its echo), so a
     /// fresh engine can be given the request if the old one is lost.
     private var runSent: [Outgoing] = []
@@ -369,12 +372,30 @@ final class PromptAgent: ObservableObject {
             stepByTool = [:]
             message = ""
             beginLog(clean)
+            allowedInRun = false
+            instantOpening = true
             setPhase(.running)
             _ = appendStep("Opening " + app)
             let action = log.actionStart(id: nil, tool: "launch_app", app: app)
             liveRequestDriver.openExactApp(app) { [weak self] ok in
                 guard let self, self.phase == .running, self.turnID == generation else { return }
                 self.log.actionEnd(id: action, ok: ok, errorChars: 0)
+                self.instantOpening = false
+                if !self.outbox.isEmpty || !self.sceneOutbox.isEmpty || !self.pendingAcks.isEmpty || self.awaitingResult {
+                    let status = ok
+                        ? "[already done] Opened and brought " + app + " to front. Do not open it again."
+                        : "The attempt to open " + app + " failed."
+                    // The preparation note precedes every queued sentence; keep
+                    // each original UUID and speech-generation marker intact.
+                    self.outbox.insert(Outgoing(uuid: UUID().uuidString.lowercased(), text: status,
+                                                includeScene: true), at: 0)
+                    if let current = self.session {
+                        if self.sessionReady { self.flushOutbox(on: current) }
+                    } else {
+                        self.startSession()
+                    }
+                    return
+                }
                 self.message = ok ? "Opened " + app + "." : "Couldn't open " + app + "."
                 self.finishLog(outcome: ok ? "done" : "failed", ok: ok)
                 self.setPhase(ok ? .done : .failed)
@@ -417,7 +438,9 @@ final class PromptAgent: ObservableObject {
             var content = text
             if !context.isEmpty { content += "\n\n[\(context)]" }
             let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content, finishSpeechGeneration: finishSpeechGeneration)
-            if sessionReady, let current = session {
+            if instantOpening {
+                outbox.append(item)
+            } else if sessionReady, let current = session {
                 send(item, on: current)
             } else {
                 outbox.append(item)
@@ -476,6 +499,7 @@ final class PromptAgent: ObservableObject {
         let interruptedAt = log.now()
         interrupted = prompt
         stoppedUnanswered = Set(pendingAcks.map(\.uuid))
+        instantOpening = false
         turnLive = false
         awaitingResult = false
         outbox = []
@@ -759,7 +783,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func flushOutbox(on current: ClaudeSession) {
-        guard sessionReady, session === current, !outbox.isEmpty else { return }
+        guard !instantOpening, sessionReady, session === current, !outbox.isEmpty else { return }
         let items = outbox
         outbox = []
         for item in items { send(item, on: current) }
@@ -1037,6 +1061,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func resetTurn() {
+        instantOpening = false
         cancelWatchdog()
         outbox = []
         pendingAcks = []
@@ -1145,6 +1170,9 @@ final class PromptAgent: ObservableObject {
     }
 
     private func handleResult(_ event: [String: Any]) {
+        // A native launch has no model turn. Old engine results cannot finish
+        // it or discard sentences queued until the native completion arrives.
+        guard !instantOpening else { return }
         if awaitingInterruptResult {
             // The turn was stopped and no new request has been delivered yet:
             // any result arriving now belongs to the old turn. Drop it.
