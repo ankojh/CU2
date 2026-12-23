@@ -122,7 +122,7 @@ def run_prompt(binary, prompt, timeout, disabled):
     try:
         stdout, stderr = child.communicate(timeout=timeout)
         return subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
         # Foundation children can have their own process groups. Walk only the
         # descendants of our exact --ask process, never processes by app name.
         pairs = [
@@ -154,7 +154,7 @@ def run_prompt(binary, prompt, timeout, disabled):
             if status.returncode == 0:
                 break
         raise RuntimeError(
-            "Prompt exceeded screen period; owned engine stopped and driver reset"
+            "Prompt stopped or exceeded screen period; owned engine stopped and driver reset"
         ) from None
 
 
