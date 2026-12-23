@@ -464,6 +464,48 @@ final class DrawHarnessState {
     }
 }
 
+/// Deterministic fake AX tree for a SceneProbe: records every attribute read.
+private final class SceneProbeFixture {
+    let nodes: [Int: [String: Any]]
+    let tick: Double
+    let deadline: Double
+    var clock: Double
+    var calls: [[String: Any]] = []
+
+    init(nodes: [Int: [String: Any]], start: Double, tick: Double, deadline: Double) {
+        self.nodes = nodes
+        self.tick = tick
+        self.deadline = deadline
+        self.clock = start
+    }
+
+    private func record(_ id: Int, _ kind: String) {
+        calls.append(["id": id, "kind": kind, "at": clock])
+        clock += tick
+    }
+
+    func text(_ id: Int, _ key: String) -> String {
+        record(id, key)
+        return nodes[id]?[key] as? String ?? ""
+    }
+
+    func children(_ id: Int) -> [Int] {
+        record(id, "children")
+        return (nodes[id]?["children"] as? [Any] ?? []).compactMap(fixtureInt)
+    }
+
+    func probe(root: Int) -> SceneProbe {
+        SceneProbe(
+            root: root,
+            role: { [self] in text($0, "role") },
+            subrole: { [self] in text($0, "subrole") },
+            title: { [self] in text($0, "title") },
+            description: { [self] in text($0, "description") },
+            children: { [self] in children($0) },
+            now: { [self] in clock })
+    }
+}
+
 private func fixtureWaitRecorderKind(_ path: String, kind: String, timeout: TimeInterval) -> Bool {
     let needle = "\"kind\":\"\(kind)\""
     let deadline = Date().addingTimeInterval(timeout)
@@ -481,6 +523,10 @@ private func fixtureWaitRecorderKind(_ path: String, kind: String, timeout: Time
 enum Harness {
     static func main() {
         signal(SIGPIPE, SIG_IGN)  // as DeskAgentHost does
+        #if DESKAGENT_DEV_HARNESS
+        // Never read the real desktop from the fake-CLI harness.
+        SceneReader.testCapture = { "" }
+        #endif
         _ = DrawGuard.runIfRequested()
         // Each test harness starts from the default model; the test process
         // otherwise shares its own preference domain across harness runs.
@@ -536,12 +582,20 @@ enum Harness {
             }
         }
 
+        func mirrorNonNil(_ name: String) -> Bool {
+            Mirror(reflecting: agent).children.contains { child in
+                guard child.label == name else { return false }
+                return Mirror(reflecting: child.value).children.count > 0
+            }
+        }
+
         func state() -> [String: Any] {
             [
                 "phase": "\(agent.phase)", "steps": agent.steps.map(\.text), "message": agent.message,
                 "prompt": agent.prompt, "hasAccess": agent.hasAccess as Any? ?? NSNull(),
                 "phases": phases, "onSteps": onSteps, "model": agent.model,
                 "sessionReady": mirrorBool("sessionReady"), "driverReady": mirrorBool("driverReady"),
+                "spareReady": mirrorBool("spareReady"), "spareExists": mirrorNonNil("spareSession"),
             ]
         }
 
@@ -716,6 +770,59 @@ enum Harness {
                 return ["lines": out]
             case "sanitize":
                 return ["text": RunLog.sanitize(command["text"] as! String)]
+            case "sceneInfo":
+                return [
+                    "maxControls": SceneReader.maxControls,
+                    "maxCharacters": SceneReader.maxCharacters,
+                    "maxAge": SceneReader.maxAge,
+                    "budget": SceneReader.budget,
+                ]
+            case "sceneControls":
+                let rawNodes = command["nodes"] as? [String: Any] ?? [:]
+                var nodes: [Int: [String: Any]] = [:]
+                for (key, value) in rawNodes {
+                    if let id = Int(key), let dict = value as? [String: Any] { nodes[id] = dict }
+                }
+                let fixture = SceneProbeFixture(
+                    nodes: nodes,
+                    start: command["start"] as? Double ?? 0,
+                    tick: command["tick"] as? Double ?? 0,
+                    deadline: command["deadline"] as? Double ?? 0.15)
+                let controls = SceneReader.controls(
+                    probe: fixture.probe(root: fixtureInt(command["root"]) ?? 0),
+                    deadline: fixture.deadline)
+                return ["controls": controls, "calls": fixture.calls, "clock": fixture.clock]
+            case "sceneAssemble":
+                guard let front = (command["front"] as? [String: Any]).flatMap(fixtureWindow) else {
+                    return ["ok": false, "error": "bad front window"]
+                }
+                let others = (command["others"] as? [[String: Any]] ?? []).compactMap(fixtureWindow)
+                let rawControls = command["controls"] as? [[String: Any]] ?? []
+                let controls: [[String: String]] = rawControls.map { item in
+                    var out: [String: String] = [:]
+                    for (key, value) in item { out[key] = value as? String ?? "" }
+                    return out
+                }
+                let text = SceneReader.assembleScene(
+                    app: command["app"] as? String ?? "",
+                    pid: pid_t(fixtureInt(command["pid"]) ?? 0),
+                    front: front,
+                    otherWindows: others,
+                    scale: command["scale"] as? Double ?? 1,
+                    controls: controls)
+                return ["ok": true, "text": text]
+            case "sceneCapture":
+                let windows = (command["windows"] as? [[String: Any]] ?? []).compactMap(fixtureWindow)
+                let rawPid = command["pid"]
+                let pid: pid_t? = (rawPid == nil || rawPid is NSNull)
+                    ? nil : fixtureInt(rawPid).map { pid_t($0) }
+                let text = SceneReader.capture(
+                    pid: pid,
+                    name: command["name"] as? String ?? "",
+                    windows: windows,
+                    scale: command["scale"] as? Double ?? 1,
+                    deadline: command["deadline"] as? Double ?? 0)
+                return ["text": text]
             case "appName":
                 let name = RunLog.appName(tool: command["tool"] as! String,
                                           input: command["input"] as? [String: Any] ?? [:])
