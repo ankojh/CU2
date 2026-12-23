@@ -689,6 +689,8 @@ enum Harness {
                 "phases": phases, "onSteps": onSteps, "model": agent.model,
                 "sessionReady": mirrorBool("sessionReady"), "driverReady": mirrorBool("driverReady"),
                 "spareReady": mirrorBool("spareReady"), "spareExists": mirrorNonNil("spareSession"),
+                "desiredModel": agent.desiredModel, "isSpeaking": agent.speakingGate.isSpeaking,
+                "speechGeneration": agent.speechGeneration,
             ]
         }
 
@@ -858,12 +860,31 @@ enum Harness {
                 let route = ModelRouter.route(text, preference: preference)
                 return [
                     "alias": route.alias,
-                    "resolvedName": route.resolvedName,
                     "involvesDrawing": route.involvesDrawing,
                     "partCount": ModelRouter.partCount(text),
                     "needsSonnet": ModelRouter.needsSonnet(text),
                     "preference": ModelRouter.normalizedPreference(preference),
+                    "clean": ModelRouter.withoutVoiceMarkers(text),
                 ]
+            case "useSpeakingGate":
+                if !agent.gates.contains(where: { $0 is SpeakingGate }) {
+                    agent.gates = [agent.speakingGate] + agent.gates
+                }
+                return state()
+            case "speaking":
+                if (command["generation"] as? Bool) == true { agent.speechGeneration += 1 }
+                agent.speakingGate.isSpeaking = (command["on"] as? Bool) ?? true
+                return state()
+            case "ownerSpeaks":
+                agent.ownerStartedSpeaking()
+                return state()
+            case "addLive":
+                agent.addLiveMessage(command["text"] as! String)
+                return state()
+            case "fingerprint":
+                let fingerprint = StuckDetector.observationFingerprint(
+                    tool: command["tool"] as! String, content: command["content"])
+                return ["fingerprint": fingerprint.map { $0 as Any } ?? NSNull()]
             case "promptTexts":
                 return [
                     "instructions": PromptAgent.instructions,

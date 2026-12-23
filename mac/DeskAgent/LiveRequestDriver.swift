@@ -51,9 +51,12 @@ final class LiveRequestDriver {
     func receive(_ event: SpeechEvent) {
         switch event {
         case .started:
+            agent?.ownerStartedSpeaking()
             latestAudioEnd = 0
             agent?.captureScene()
-        case .partial(_, _, let end), .final(_, _, let end): latestAudioEnd = max(latestAudioEnd, end)
+        case .partial(_, _, let end), .final(_, _, let end):
+            agent?.ownerStartedSpeaking()
+            latestAudioEnd = max(latestAudioEnd, end)
         default: break
         }
         apply(request.receive(event))
@@ -112,8 +115,13 @@ final class LiveRequestDriver {
             case .interrupt: agent?.interruptSpeechBatch()
             case .stop: agent?.stop()
             case .speaking(let speaking):
-                if speaking { agent?.speechGeneration += 1; agent?.speakingGate.isSpeaking = true }
-                else if !finished { agent?.speakingGate.isSpeaking = false }
+                if speaking {
+                    agent?.ownerStartedSpeaking()
+                    agent?.speechGeneration += 1
+                    agent?.speakingGate.isSpeaking = true
+                } else if !finished {
+                    agent?.speakingGate.isSpeaking = false
+                }
             }
         }
     }

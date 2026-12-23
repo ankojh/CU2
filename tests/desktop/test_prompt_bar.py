@@ -30,7 +30,7 @@ MAC = REPO_ROOT / "mac" / "DeskAgent"
 HARNESS = REPO_ROOT / "tests" / "fixtures" / "prompt_agent_harness.swift"
 
 FAKE_CLAUDE = r"""
-import json, os, signal, sys, threading, time
+import json, os, re, signal, sys, threading, time
 
 HOME = os.environ["HOME"]
 LOG = os.path.join(HOME, "claude.log")
@@ -69,12 +69,27 @@ def write_raw(text):
         sys.stdout.flush()
 
 
+def reported_model():
+    path = os.path.join(HOME, "report_model")
+    if os.path.exists(path):
+        try:
+            with open(path) as handle:
+                return handle.read().strip()
+        except Exception:
+            return ""
+    return ""
+
+
 def say(*blocks, message_id=None):
     global _message_counter
     _message_counter += 1
     mid = message_id if message_id is not None else f"msg-{_message_counter}"
+    model = reported_model()
     for block in blocks:
-        emit({"type": "assistant", "message": {"id": mid, "content": [block]}})
+        message = {"id": mid, "content": [block]}
+        if model:
+            message["model"] = model
+        emit({"type": "assistant", "message": message})
 
 
 def tool(short, **args):
@@ -1072,6 +1087,56 @@ def scenario_drawpermit(gen):
     finish_turn(gen, "Drawn.")
 
 
+def scenario_stucktalk(gen):
+    args = {"app": "Notes", "name": "Next"}
+    for index in range(2):
+        t = tool("click", **args)
+        say(t, message_id=f"stuck-{index}")
+        reply = run_hook(t)
+        finish_tool(hook_handle(t, "click", args, reply), content="failed", is_error=True)
+    while not is_interrupted(gen):
+        time.sleep(0.01)
+
+
+def scenario_stucktalk_step(gen):
+    args = {"app": "Notes", "name": "Send"}
+    t = tool("click", **args)
+    say(t, message_id="stuck-step")
+    reply = run_hook(t)
+    finish_tool(hook_handle(t, "click", args, reply), content="sent")
+    finish_turn(gen, "Continued safely.")
+
+
+def scenario_retrylearn(gen):
+    args = {"app": "Retry", "name": "Save", "bundle_id": "com.example.RetryApp"}
+    first = tool("click", **args)
+    say(first, message_id="retry-1")
+    h1 = run_hook(first)
+    finish_tool(hook_handle(first, "click", args, h1), content="failed", is_error=True)
+    second = tool("click", **args)
+    say(second, message_id="retry-2")
+    h2 = run_hook(second)
+    finish_tool(hook_handle(second, "click", args, h2), content="saved")
+    finish_turn(gen, "Saved.")
+
+
+def scenario_learning(gen):
+    hold = os.path.join(HOME, "hold_learning")
+    if os.path.exists(hold):
+        deadline = time.time() + 8
+        while time.time() < deadline and not is_interrupted(gen):
+            time.sleep(0.01)
+        if not is_interrupted(gen):
+            finish_turn(gen, "Unknown scenario.")
+        return
+    path = os.path.join(HOME, "learn_reply")
+    if os.path.exists(path):
+        with open(path) as handle:
+            finish_turn(gen, handle.read().strip())
+    else:
+        finish_turn(gen, "Unknown scenario.")
+
+
 def run_scenario(scenario, tokens, msg, gen):
     if scenario == "ok":
         scenario_ok(gen)
@@ -1155,15 +1220,31 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_panelfollow(gen)
     elif scenario == "drawpermit":
         scenario_drawpermit(gen)
+    elif scenario == "stucktalk":
+        scenario_stucktalk(gen)
+    elif scenario == "stucktalkstep":
+        scenario_stucktalk_step(gen)
+    elif scenario == "retrylearn":
+        scenario_retrylearn(gen)
+    elif scenario == "Name":
+        scenario_learning(gen)
     else:
         finish_turn(gen, "Unknown scenario.")
 
 
+def strip_speech_markers(content):
+    return re.sub(
+        r"(?i)\[\s*(?:still speaking|finished speaking|correction|already done|no action)[^\]]*\]",
+        "", content).strip()
+
+
 def start_turn(msg):
     raw = msg["content"]
-    content = strip_owner_prefix(raw)
+    content = strip_speech_markers(strip_owner_prefix(raw))
     tokens = content.split()
     scenario = tokens[0] if tokens else ""
+    if content.startswith("A different approach is needed:"):
+        scenario = "stucktalkstep"
     with _turn_lock:
         _turn["gen"] += 1
         gen = _turn["gen"]
@@ -5988,32 +6069,37 @@ def test_new_conversation_promotes_spare_and_old_callbacks_stay_inert(
 
 # Ticket 09: smarter model choice, stuck detection and app notes.
 
-SMARTER_MODEL_CASES: list[tuple[str, str | None, str, str, bool]] = [
+SMARTER_MODEL_CASES: list[tuple[str, str | None, str, bool]] = [
     # Everyday requests stay on Fast (Haiku).
-    ("ok make a note", None, "haiku", "claude-haiku-5-5", False),
-    ("open Calculator and calculate 17 times 23", None, "haiku", "claude-haiku-5-5", False),
-    ("open Calculator, press 1, and press 2", None, "haiku", "claude-haiku-5-5", False),
+    ("ok make a note", None, "haiku", False),
+    ("open Calculator and calculate 17 times 23", None, "haiku", False),
+    ("open Calculator, press 1, and press 2", None, "haiku", False),
+    # Voice markers are transport, not part of the request or its parts.
+    ("[still speaking] open Calculator and calculate 17 times 23", None, "haiku", False),
+    ("[still speaking] open Calculator, press 1, and press 2", None, "haiku", False),
     # Drawing starts on Smart (Sonnet) and is flagged for the drawing section.
-    ("draw a cat", None, "sonnet", "claude-sonnet-5-5", True),
-    ("write hello in cursive", None, "sonnet", "claude-sonnet-5-5", True),
+    ("draw a cat", None, "sonnet", True),
+    ("write hello in cursive", None, "sonnet", True),
+    ("[still speaking] open TextEdit and then draw a cat", None, "sonnet", True),
     # Layout and window arrangement.
-    ("arrange the layout of my slides", None, "sonnet", "claude-sonnet-5-5", False),
-    ("tile the windows side by side", None, "sonnet", "claude-sonnet-5-5", False),
-    ("move the window to the left", None, "sonnet", "claude-sonnet-5-5", False),
+    ("arrange the layout of my slides", None, "sonnet", False),
+    ("tile the windows side by side", None, "sonnet", False),
+    ("move the window to the left", None, "sonnet", False),
     # Comparing or summarising several sources.
-    ("compare these two articles", None, "sonnet", "claude-sonnet-5-5", False),
-    ("what is the difference between these two files", None, "sonnet", "claude-sonnet-5-5", False),
-    ("summarize all three documents", None, "sonnet", "claude-sonnet-5-5", False),
-    ("summarise the notes and emails", None, "sonnet", "claude-sonnet-5-5", False),
+    ("compare these two articles", None, "sonnet", False),
+    ("what is the difference between these two files", None, "sonnet", False),
+    ("summarize all three documents", None, "sonnet", False),
+    ("summarise the notes and emails", None, "sonnet", False),
     # More than three parts.
-    ("open Calculator, press 1, press 2, press 3", None, "sonnet", "claude-sonnet-5-5", False),
+    ("open Calculator, press 1, press 2, press 3", None, "sonnet", False),
+    ("[finished speaking] open A, open B, open C, and open D", None, "sonnet", False),
     # Explicit Fast / Smart overrides work both ways.
-    ("draw a cat", "haiku", "haiku", "claude-haiku-5-5", True),
-    ("open Calculator and calculate 17 times 23", "sonnet", "sonnet", "claude-sonnet-5-5", False),
+    ("draw a cat", "haiku", "haiku", True),
+    ("open Calculator and calculate 17 times 23", "sonnet", "sonnet", False),
     # Explicit Auto and an unsupported preference both use the rules.
-    ("draw a cat", "auto", "sonnet", "claude-sonnet-5-5", True),
-    ("open Calculator and calculate 17 times 23", "auto", "haiku", "claude-haiku-5-5", False),
-    ("draw a cat", "bogus", "sonnet", "claude-sonnet-5-5", True),
+    ("draw a cat", "auto", "sonnet", True),
+    ("open Calculator and calculate 17 times 23", "auto", "haiku", False),
+    ("draw a cat", "bogus", "sonnet", True),
 ]
 
 
@@ -6027,14 +6113,10 @@ def test_smarter_model_router_table(make_agent: Callable[..., Agent]) -> None:
             fields["preference"] = preference
         return agent.send("route", **fields)
 
-    for text, preference, alias, resolved, drawing in SMARTER_MODEL_CASES:
+    for text, preference, alias, drawing in SMARTER_MODEL_CASES:
         got = route(text, preference)
         assert got["alias"] == alias, (text, preference, got)
-        assert got["resolvedName"] == resolved, (text, preference, got)
         assert got["involvesDrawing"] is drawing, (text, preference, got)
-        assert got["resolvedName"] == {
-            "haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5",
-        }[got["alias"]]
 
     everyday = route("open Calculator and calculate 17 times 23")
     assert everyday["involvesDrawing"] is False
@@ -6042,10 +6124,14 @@ def test_smarter_model_router_table(make_agent: Callable[..., Agent]) -> None:
 
     assert route("open Calculator, press 1, and press 2")["partCount"] == 3
     assert route("open Calculator, press 1, press 2, press 3")["partCount"] == 4
+    spoken = route("[still speaking] open Calculator, press 1, and press 2")
+    assert spoken["partCount"] == 3
+    assert spoken["clean"] == "open Calculator, press 1, and press 2"
+    assert route("[still speaking] open Calculator and calculate 17 times 23")["alias"] == "haiku"
 
 
 @pytest.mark.macos
-def test_smarter_prompt_agent_auto_routing_and_system_prompt(
+def test_smarter_prompt_agent_auto_routing_and_reported_model(
     make_agent: Callable[..., Agent],
 ) -> None:
     texts = make_agent().send("promptTexts")
@@ -6077,7 +6163,19 @@ def test_smarter_prompt_agent_auto_routing_and_system_prompt(
     events = _read_log(_latest_log(everyday))
     assert next(e for e in events if e["event"] == "run_start")["model"] == "haiku"
     resolved = [e for e in events if e["event"] == "model_resolved"]
-    assert any(e["alias"] == "haiku" and e["model"] == "claude-haiku-5-5"
+    assert resolved and all(e["alias"] == "haiku" for e in resolved)
+    assert all("model" not in e for e in resolved), (
+        "the CLI did not report a concrete model; never guess one"
+    )
+
+    # When the CLI reports its concrete model in an assistant event, log it.
+    reported = make_agent()
+    (reported.home / "report_model").write_text("claude-actual-9")
+    state = reported.finish("ok make a note")
+    assert state["phase"] == "done"
+    events = _read_log(_latest_log(reported))
+    resolved = [e for e in events if e["event"] == "model_resolved"]
+    assert any(e["alias"] == "haiku" and e.get("model") == "claude-actual-9"
                for e in resolved), resolved
 
     # Auto drawing run: Sonnet, drawing section in the message only.
@@ -6096,36 +6194,50 @@ def test_smarter_prompt_agent_auto_routing_and_system_prompt(
     events = _read_log(_latest_log(drawing))
     assert next(e for e in events if e["event"] == "run_start")["model"] == "sonnet"
     resolved = [e for e in events if e["event"] == "model_resolved"]
-    assert any(e["alias"] == "sonnet" and e["model"] == "claude-sonnet-5-5"
-               for e in resolved), resolved
+    assert resolved and all(e["alias"] == "sonnet" for e in resolved)
+    assert all("model" not in e for e in resolved), "no guessed model names"
 
 
 @pytest.mark.macos
-def test_smarter_prompt_agent_follow_up_keeps_model_and_overrides_work(
+def test_smarter_prompt_agent_speech_upgrade_and_drawing_section_once(
     make_agent: Callable[..., Agent],
 ) -> None:
     agent = make_agent().ready()
     assert agent.send("state")["model"] == "auto"
-    agent.send("run", text="hang keeping the everyday model")
+    agent.send("addLive", text="[still speaking] hang opening")
     agent.until(lambda s: s["steps"] == ["Opening Notes"], "the first step")
+    first_prompt = agent.events("prompt")[0]
+    active_pid = first_prompt["pid"]
+    assert first_prompt["content"].startswith("[still speaking] hang opening")
+    assert "Drawing (when the owner" not in first_prompt["content"]
     assert agent.events("set_model") == []
-
-    # A drawing follow-up typed while running must not change the model.
-    agent.send("add", text="ok draw a cat")
-    _wait(lambda: len(agent.events("prompt")) == 2, "the follow-up prompt")
-    follow_up = agent.events("prompt")[-1]["content"]
-    assert follow_up.startswith("ok draw a cat")
-    assert "Drawing (when the owner" in follow_up
-    assert agent.events("set_model") == [], "a follow-up never changes the model"
-    prompts = agent.events("prompt")
-    assert len(prompts) == 2 and prompts[0]["pid"] == prompts[1]["pid"], (
-        "the follow-up stays on the active process"
-    )
-    argv = next(e for e in agent.events("start") if e["pid"] == prompts[0]["pid"])["argv"]
-    assert argv[argv.index("--model") + 1] == "haiku"
     state = agent.send("state")
-    assert state["model"] == "auto"
-    assert state["phase"] == "running"
+    assert state["desiredModel"] == "haiku"
+
+    # Later words that need Sonnet upgrade Haiku -> Sonnet in Auto through
+    # set_model on the same process (never a restart).
+    agent.send("addLive", text="[still speaking] then draw a cat")
+    _wait(lambda: len(agent.events("prompt")) == 2, "the follow-up prompt")
+    models = [event["model"] for event in agent.events("set_model")]
+    assert models == ["sonnet"], models
+    _wait(lambda: agent.send("state")["desiredModel"] == "sonnet", "the upgrade")
+    prompts = agent.events("prompt")
+    assert prompts[1]["pid"] == active_pid
+    follow = prompts[1]["content"]
+    assert follow.startswith("[still speaking] then draw a cat")
+    assert "Drawing (when the owner" in follow
+    set_model_at = agent.events("set_model")[0]["at"]
+    assert set_model_at <= prompts[1]["at"], "set_model is sent before the words"
+    start = next(e for e in agent.events("start") if e["pid"] == active_pid)
+    assert start["argv"][start["argv"].index("--model") + 1] == "haiku"
+
+    # The drawing section is sent once per run, and the model never steps down.
+    agent.send("addLive", text="[still speaking] and draw another cat, then save")
+    _wait(lambda: len(agent.events("prompt")) == 3, "the second follow-up")
+    prompts = agent.events("prompt")
+    assert sum(p["content"].count("Drawing (when the owner") for p in prompts) == 1
+    assert [event["model"] for event in agent.events("set_model")] == ["sonnet"]
+    assert agent.send("state")["desiredModel"] == "sonnet"
     agent.send("stop")
     _wait(lambda: agent.send("state")["phase"] != "running", "the stopped run")
     _wait(lambda: agent.send("state")["driverReady"] is True, "the driver reset")
@@ -6135,17 +6247,16 @@ def test_smarter_prompt_agent_follow_up_keeps_model_and_overrides_work(
     assert override.send("model", value="sonnet")["model"] == "sonnet"
     state = override.finish("ok make a note")
     assert state["phase"] == "done"
-    argv = override.events("start")[0]["argv"]
+    prompt = override.events("prompt")[0]
+    argv = next(e for e in override.events("start") if e["pid"] == prompt["pid"])["argv"]
     assert argv[argv.index("--model") + 1] == "sonnet"
-    assert override.events("prompt")[0]["content"] == "ok make a note"
     events = _read_log(_latest_log(override))
     assert next(e for e in events if e["event"] == "run_start")["model"] == "sonnet"
-    resolved = [e for e in events if e["event"] == "model_resolved"]
-    assert any(e["alias"] == "sonnet" and e["model"] == "claude-sonnet-5-5"
-               for e in resolved), resolved
+    assert all(e["alias"] == "sonnet" and "model" not in e
+               for e in events if e["event"] == "model_resolved")
 
-    # Explicit Fast override on a drawing request switches to Haiku and keeps
-    # the drawing section in the message.
+    # Explicit Fast override on a drawing request starts on Haiku and still
+    # gets the drawing section in the message.
     assert override.send("model", value="haiku")["model"] == "haiku"
     _wait(lambda: len(override.events("set_model_ok")) == 1, "the accepted set_model")
     before = set(_run_files(override))
@@ -6155,13 +6266,9 @@ def test_smarter_prompt_agent_follow_up_keeps_model_and_overrides_work(
     assert len(new_logs) == 1
     events = _read_log(new_logs[0])
     assert next(e for e in events if e["event"] == "run_start")["model"] == "haiku"
-    resolved = [e for e in events if e["event"] == "model_resolved"]
-    assert any(e["alias"] == "haiku" and e["model"] == "claude-haiku-5-5"
-               for e in resolved), resolved
     prompt = override.events("prompt")[-1]["content"]
     assert prompt.startswith("ok draw a cat")
     assert "Drawing (when the owner" in prompt
-    assert len(override.events("start")) == 1, "accepted set_model keeps the process"
 
 
 @pytest.mark.macos
@@ -6206,18 +6313,56 @@ def test_smarter_stuck_detector_table(make_agent: Callable[..., Agent]) -> None:
         assert stuck(op="ownGate", reason=reason)["ownGate"] is True, reason
     assert stuck(op="ownGate", reason="Element not found.")["ownGate"] is False
 
-    # Three actions with no visible change: step up once, then stop.
+    # Three actions with no visible change need real observed states. A read
+    # establishes the baseline without counting as an action.
     stuck(op="new")
+    baseline = stuck(op="record", outcome="succeeded", tool="get_window_state",
+                     input={}, isActing=False, state="same-tree")
+    assert baseline["verdict"] == "fine"
     for index in range(2):
-        verdict = stuck(op="record", outcome="failed", tool="click",
-                        input={"name": f"Button {index}"})
-        assert verdict["verdict"] == "fine", index
-    third_action = stuck(op="record", outcome="failed", tool="click",
-                         input={"name": "Button 2"})
-    assert (third_action["verdict"], third_action["reason"]) == ("stepUp", "noVisibleChange")
-    fourth_action = stuck(op="record", outcome="failed", tool="click",
-                          input={"name": "Button 3"})
+        verdict = stuck(op="record", outcome="succeeded", tool="click",
+                        input={"name": f"Button {index}"}, state="same-tree")
+        assert verdict["verdict"] == "fine", (index, verdict)
+    third = stuck(op="record", outcome="succeeded", tool="click",
+                  input={"name": "Button 2"}, state="same-tree")
+    assert (third["verdict"], third["reason"]) == ("stepUp", "noVisibleChange")
+    fourth_action = stuck(op="record", outcome="succeeded", tool="click",
+                          input={"name": "Button 3"}, state="same-tree")
     assert (fourth_action["verdict"], fourth_action["reason"]) == ("stop", "noVisibleChange")
+
+    # Unknown results (nil state, acknowledgements) count neither way.
+    stuck(op="new")
+    for index in range(5):
+        verdict = stuck(op="record", outcome="succeeded", tool="click",
+                        input={"name": f"Toggle {index}"})
+        assert verdict["verdict"] == "fine", index
+    assert stuck(op="state")["steppedUp"] is False
+
+    # Draw and x,y pointer actions do not change the tree: they are left out
+    # of the no-change and earlier-state rules even with repeated states.
+    stuck(op="new")
+    for index in range(4):
+        verdict = stuck(op="record", outcome="succeeded", tool="draw",
+                        input={"strokes": [index]}, state="same-canvas")
+        assert verdict["verdict"] == "fine", index
+        pointer = stuck(op="record", outcome="succeeded", tool="click",
+                        input={"x": 10 + index, "y": 20}, state="A" if index % 2 else "B")
+        assert pointer["verdict"] == "fine", index
+
+    # Observation fingerprints: only real tree/diff output with changing ids
+    # removed; acknowledgements from any tool are unknown.
+    long_ack = "Opened the window and brought it to the front."
+    assert agent.send("fingerprint", tool="click", content=long_ack)["fingerprint"] is None
+    assert agent.send("fingerprint", tool="get_window_state", content=long_ack)["fingerprint"] is None
+    tree1 = {"snapshot_id": "snap1", "tree_markdown": '[1] AXButton "Save" [id=snap1:e1]'}
+    tree2 = {"snapshot_id": "snap2", "tree_markdown": '[1] AXButton "Save" [id=snap2:e9]'}
+    f1 = agent.send("fingerprint", tool="get_window_state", content=json.dumps(tree1))["fingerprint"]
+    f2 = agent.send("fingerprint", tool="get_window_state", content=json.dumps(tree2))["fingerprint"]
+    assert isinstance(f1, str) and f1 == f2 and "snap1" not in f1 and "e1" not in f1
+    diff = {"steps": [{"diff": "+ Save button", "snapshot_id": "snap3"}]}
+    f3 = agent.send("fingerprint", tool="run_steps", content=json.dumps(diff))["fingerprint"]
+    assert isinstance(f3, str) and "snap3" not in f3 and "Save button" in f3
+    assert agent.send("fingerprint", tool="click", content=json.dumps(tree1))["fingerprint"] is None
 
     # Window returns to an earlier state twice: stuck.
     stuck(op="new")
@@ -6295,6 +6440,107 @@ def test_smarter_stuck_detector_table(make_agent: Callable[..., Agent]) -> None:
     assert summary == (
         "click name=item 2, click name=item 3, click name=item 4, click name=item 5"
     )
+
+
+@pytest.mark.macos
+def test_smarter_stuck_while_speaking_keeps_gate_held_and_delivers_words(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    agent.send("useSpeakingGate")
+    agent.send("speaking", on=True, generation=True)
+    start = agent.send("state")
+    assert start["isSpeaking"] is True
+    generation = start["speechGeneration"]
+    agent.send("run", text="stucktalk")
+    _wait(
+        lambda: any(
+            e["event"] == "hook_request" and e["tool"] == "click"
+            and e["input"].get("name") == "Send"
+            for e in agent.all_events()
+        ),
+        "the risky step in the stepped-up turn",
+    )
+    time.sleep(0.12)
+    state = agent.send("state")
+    assert state["phase"] == "running"
+    assert state["isSpeaking"] is True, "an internal interrupt leaves speech alone"
+    assert state["speechGeneration"] == generation
+    assert agent.events("interrupt"), "the stuck step-up interrupted the CLI turn"
+    assert not [
+        e for e in agent.events("tool_run") if e["arguments"].get("name") == "Send"
+    ], "the risky step stays held while the owner is speaking"
+
+    # The next spoken words are still delivered while the risky step is held.
+    agent.send("addLive", text="[finished speaking] next words now")
+    _wait(
+        lambda: any(
+            e["event"] == "prompt" and "next words now" in e["content"]
+            for e in agent.events("prompt")
+        ),
+        "the next spoken words",
+    )
+    state = agent.send("state")
+    assert state["isSpeaking"] is True
+    assert state["speechGeneration"] == generation
+    assert not [
+        e for e in agent.events("tool_run") if e["arguments"].get("name") == "Send"
+    ]
+
+    # Speech ending normally releases the held step; it was never opened early.
+    agent.send("speaking", on=False)
+    _wait(
+        lambda: any(
+            e["event"] == "tool_run" and e["arguments"].get("name") == "Send"
+            for e in agent.events("tool_run")
+        ),
+        "the held step to run after speech ends",
+    )
+
+
+@pytest.mark.macos
+def test_smarter_retry_note_uses_retry_app_and_owner_activity_cancels_learning(
+    make_agent: Callable[..., Agent],
+) -> None:
+    # The note is filed under the app where the retried action happened.
+    saved = make_agent().ready()
+    fact = "Press cmd+s to save with the menu button"
+    (saved.home / "learn_reply").write_text(json.dumps([fact]))
+    state = saved.finish("retrylearn")
+    assert state["phase"] == "done"
+    note = saved.support / "notes" / "com.example.RetryApp.md"
+    _wait(lambda: note.is_file(), "the learned note file")
+    assert fact in note.read_text(encoding="utf-8")
+    assert any(
+        p["content"].startswith("Name at most two short facts")
+        for p in saved.events("prompt")
+    )
+
+    # Starting to speak interrupts the hidden learning turn and drops it.
+    for cancel_by in ("ownerSpeaks", "typed"):
+        held = make_agent().ready()
+        (held.home / "hold_learning").touch()
+        (held.home / "learn_reply").write_text(json.dumps([fact]))
+        state = held.finish("retrylearn")
+        assert state["phase"] == "done"
+        _wait(
+            lambda held=held: any(
+                p["content"].startswith("Name at most two short facts")
+                for p in held.events("prompt")
+            ),
+            "the hidden learning prompt",
+        )
+        if cancel_by == "ownerSpeaks":
+            held.send("ownerSpeaks")
+        state = held.finish("ok make a note")
+        assert (state["phase"], state["message"]) == ("done", "Made the note.")
+        assert held.events("interrupt"), cancel_by
+        assert not (held.support / "notes" / "com.example.RetryApp.md").exists(), cancel_by
+        inter_at = max(e["at"] for e in held.events("interrupt"))
+        new_prompt = next(
+            e for e in held.events("prompt") if e["content"] == "ok make a note"
+        )
+        assert inter_at <= new_prompt["at"], "learning is interrupted before the next request"
 
 
 @pytest.mark.macos
@@ -6534,7 +6780,10 @@ def test_smarter_sources_are_in_the_app_target_and_have_drawing_slot() -> None:
     assert "static let maxNoteCharacters = 1500" in notes
     router = (MAC / "ModelRouter.swift").read_text(encoding="utf-8")
     assert "enum ModelRouter" in router
-    assert '"claude-sonnet-5-5"' in router and '"claude-haiku-5-5"' in router
+    assert "resolvedName" not in router
+    assert '"claude-sonnet-5-5"' not in router and '"claude-haiku-5-5"' not in router
+    agent_source = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    assert "ModelRouter.resolvedName" not in agent_source
     stuck = (MAC / "StuckDetector.swift").read_text(encoding="utf-8")
     assert "final class StuckDetector" in stuck
     project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(

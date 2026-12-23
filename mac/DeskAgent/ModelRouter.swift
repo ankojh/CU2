@@ -10,7 +10,6 @@ enum ModelPreference: String, CaseIterable {
 
 struct ModelRoute: Equatable {
     let alias: String
-    let resolvedName: String
     let involvesDrawing: Bool
 }
 
@@ -21,12 +20,6 @@ enum ModelRouter {
     static let auto = ModelPreference.auto.rawValue
     static let fast = ModelPreference.fast.rawValue
     static let smart = ModelPreference.smart.rawValue
-
-    /// The aliases the CLI accepts and the names they resolve to on this CLI.
-    static let resolvedNames: [String: String] = [
-        fast: "claude-haiku-5-5",
-        smart: "claude-sonnet-5-5",
-    ]
 
     /// Returns a stored preference only when it is one we support; anything
     /// else falls back to Auto.
@@ -41,6 +34,19 @@ enum ModelRouter {
         }
     }
 
+    /// Removes the speech state-machine markers before routing or counting
+    /// parts. Marker words are transport, not part of the owner's request.
+    static func withoutVoiceMarkers(_ text: String) -> String {
+        let pattern = #"(?i)\[\s*(still speaking|finished speaking|correction|already done|no action)[^\]]*\]"#
+        var result = text
+        while true {
+            let clean = result.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+            if clean == result { break }
+            result = clean
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func route(_ request: String, preference: String? = nil) -> ModelRoute {
         let pref = normalizedPreference(preference)
         let alias: String
@@ -49,33 +55,24 @@ enum ModelRouter {
         } else {
             alias = pref
         }
-        return ModelRoute(
-            alias: alias,
-            resolvedName: resolvedName(alias: alias),
-            involvesDrawing: involvesDrawing(request)
-        )
-    }
-
-    /// Resolved model name for the run log. If the CLI reports an exact
-    /// `claude-...` name in its control response, use that over our table.
-    static func resolvedName(alias: String, reported: String? = nil) -> String {
-        if let reported, reported.hasPrefix("claude-") { return reported }
-        return resolvedNames[normalizedPreference(alias)] ?? alias
+        return ModelRoute(alias: alias, involvesDrawing: involvesDrawing(request))
     }
 
     /// True when the request asks for drawing, sketching, painting, cursive
     /// writing and the like. Ticket 05 uses this to decide whether to attach
     /// the drawing section to the message.
     static func involvesDrawing(_ request: String) -> Bool {
-        !Set(tokens(request)).isDisjoint(with: drawingWords)
+        !Set(tokens(withoutVoiceMarkers(request))).isDisjoint(with: drawingWords)
     }
 
     static func needsSonnet(_ request: String) -> Bool {
-        let words = Set(tokens(request))
-        return involvesDrawing(request)
-            || involvesLayout(words, tokens(request))
-            || comparesOrSummarisesSeveralSources(words, tokens(request))
-            || partCount(request) > 3
+        let clean = withoutVoiceMarkers(request)
+        let tokens = tokens(clean)
+        let words = Set(tokens)
+        return involvesDrawing(clean)
+            || involvesLayout(words, tokens)
+            || comparesOrSummarisesSeveralSources(words, tokens)
+            || partCount(clean) > 3
     }
 
     // MARK: - Rules
@@ -175,7 +172,7 @@ enum ModelRouter {
     /// without a letter (like the second 2 in "2 + 2") do not count.
     static func partCount(_ request: String) -> Int {
         let pattern = #"(?:[;!?\n]+|\.(?=\s|$)|\bthen\b|\bafter that\b|\bnext\b|,|\band\b)"#
-        let split = request.replacingOccurrences(
+        let split = withoutVoiceMarkers(request).replacingOccurrences(
             of: pattern, with: "|", options: [.regularExpression, .caseInsensitive])
         return split.split(separator: "|").filter { part in
             part.contains { $0.isLetter }

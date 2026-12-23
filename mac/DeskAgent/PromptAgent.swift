@@ -154,6 +154,7 @@ final class PromptAgent: ObservableObject {
         if let stuckModelOverride { return stuckModelOverride }
         let preference = model
         if preference != ModelRouter.auto { return preference }
+        if let upgradedModel { return upgradedModel }
         return ModelRouter.route(prompt, preference: preference).alias
     }
 
@@ -292,8 +293,19 @@ final class PromptAgent: ObservableObject {
     private var sessionModel: String?
     private let stuckDetector = StuckDetector()
     private var stuckModelOverride: String?
+    private var upgradedModel: String?
     private var continuingAfterStepUp = false
+    private var drawingInstructionsSent = false
+    private struct AppContext {
+        let bundleID: String
+        let name: String
+    }
+    private var inFlightApps: [String: AppContext] = [:]
+    private var retryApp: AppContext?
+    private var carriedOwnerMessages: [Outgoing] = []
+    private var reportedModelName: String?
     private var noteLearning: (bundleID: String, ownerText: String, screenText: String)?
+    private var learningTurnPending = false
     /// Bounded plain text from recent tool results, used only so a learned
     /// fact copied from the screen can be rejected. Never logged.
     private var recentScreenText = ""
@@ -389,6 +401,7 @@ final class PromptAgent: ObservableObject {
     /// Adds a message to the current turn while running, or starts a new run
     /// when idle. This is what `run` and the mid-turn path both use.
     func add(_ text: String, context: String = "") {
+        cancelNoteLearning()
         let clean = LiveRequest.sanitize(text)
         if phase != .running, !Self.performanceDisabled("instant"),
            let app = liveRequestDriver.typedOpenApp(clean) {
@@ -419,7 +432,20 @@ final class PromptAgent: ObservableObject {
     /// Internal transport for state-machine generated markers, never raw input.
     var speechGeneration = 0
     func addLiveMessage(_ text: String) {
+        cancelNoteLearning()
         enqueue(text, context: "", finishSpeechGeneration: text.hasPrefix("[finished speaking]") ? speechGeneration : nil)
+    }
+
+    /// Called as soon as the owner starts speaking, before the next request
+    /// reaches the model, so a hidden note-learning turn can be interrupted.
+    func ownerStartedSpeaking() {
+        cancelNoteLearning()
+    }
+
+    /// Called on the first key the owner types into the panel for the same
+    /// reason: drop and interrupt any hidden note-learning turn.
+    func ownerStartedTyping() {
+        cancelNoteLearning()
     }
 
     func interruptSpeechBatch() {
@@ -434,13 +460,30 @@ final class PromptAgent: ObservableObject {
         let resuming = paused
         if paused { paused = false }
         if phase == .running {
+            cancelNoteLearning()
             var content = text
             if !context.isEmpty { content += "\n\n[\(context)]" }
-            if ModelRouter.involvesDrawing(text) {
+            if ModelRouter.involvesDrawing(text), !drawingInstructionsSent {
                 content += "\n\n" + Self.drawingInstructions
+                drawingInstructionsSent = true
             }
             let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content,
                                 finishSpeechGeneration: finishSpeechGeneration)
+            if needsModelUpgrade(for: text) {
+                upgradedModel = ModelRouter.smart
+                outbox.append(item)
+                if let current = session, sessionReady {
+                    applyModelChange(refused: { [weak self] current in
+                        self?.recoverAfterEngineLoss(current)
+                    }, then: { [weak self, weak current] in
+                        guard let self, let current, self.session === current else { return }
+                        self.flushOutbox(on: current)
+                    })
+                } else if session == nil {
+                    startSession()
+                }
+                return
+            }
             if sessionReady, let current = session {
                 send(item, on: current)
             } else {
@@ -453,7 +496,10 @@ final class PromptAgent: ObservableObject {
         if !continuing && !continuingAfterStepUp {
             stuckDetector.reset()
             stuckModelOverride = nil
+            upgradedModel = nil
+            drawingInstructionsSent = false
             recentScreenText = ""
+            retryApp = nil
         }
         continuingAfterStepUp = false
         if !continuing { prompt = text }
@@ -474,8 +520,9 @@ final class PromptAgent: ObservableObject {
         if !continuing, let notes = appNotesSection(for: context) {
             content += "\n\n" + notes
         }
-        if !continuing, ModelRouter.involvesDrawing(text) {
+        if ModelRouter.involvesDrawing(text), !drawingInstructionsSent {
             content += "\n\n" + Self.drawingInstructions
+            drawingInstructionsSent = true
         }
         if !interrupted.isEmpty {
             content = "[The owner stopped your previous task part way: \(interrupted)]\n\n" + content
@@ -484,8 +531,13 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         turnID += 1
         allowedInRun = false
-        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content, includeScene: true,
-                           finishSpeechGeneration: finishSpeechGeneration)]
+        let carried = carriedOwnerMessages
+        carriedOwnerMessages = []
+        var initialOutbox = carried
+        initialOutbox.append(Outgoing(uuid: UUID().uuidString.lowercased(), text: content,
+                                      includeScene: true,
+                                      finishSpeechGeneration: finishSpeechGeneration))
+        outbox = initialOutbox
         setPhase(.running)
         if let current = session {
             if !sessionReady {
@@ -521,44 +573,98 @@ final class PromptAgent: ObservableObject {
         return AppNotes.promptSection(bundleID: bundle, appName: name.isEmpty ? nil : name)
     }
 
+    /// Auto may step up from Haiku to Sonnet during a run when later words
+    /// (for example the end of a spoken request) need the stronger model.
+    /// It never steps down in a running task.
+    private func needsModelUpgrade(for text: String) -> Bool {
+        guard phase == .running, model == ModelRouter.auto,
+              sessionReady, session != nil, desiredModel == ModelRouter.fast else { return false }
+        let combined = prompt + " " + text
+        return ModelRouter.route(combined, preference: ModelRouter.auto).alias == ModelRouter.smart
+    }
+
     /// Stops the current turn without killing the process or forgetting the
     /// conversation. Pending gate checks and later actions from this turn are
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
+        cancelNoteLearning()
         liveRequestDriver.cancelUtterance()
         guard phase == .running else {
             finishLog(outcome: "stopped", ok: false)
             return
         }
+        _ = interruptTurn(reason: reason, ownerStop: true)
+    }
+
+    /// Interrupts the current model turn. Owner Stop also cancels the spoken
+    /// request and clears locally queued owner messages. An internal interrupt
+    /// (stuck step-up or giving up) leaves the live request, speech generation
+    /// and speaking gate untouched and returns locally queued owner messages.
+    @discardableResult
+    private func interruptTurn(reason: String, ownerStop: Bool) -> [Outgoing] {
+        guard phase == .running else {
+            if ownerStop { finishLog(outcome: "stopped", ok: false) }
+            return []
+        }
+        let queuedOwner = ownerStop ? [] : (sceneOutbox + outbox)
         paused = false
         for gate in windowGates {
             gate.cancelWatchers()
-            gate.resetOwnerTracking()
+            if ownerStop { gate.resetOwnerTracking() }
         }
         let interruptedAt = log.now()
-        interrupted = prompt
-        stoppedUnanswered = Set(pendingAcks.map(\.uuid))
+        if ownerStop { interrupted = prompt }
         turnLive = false
         awaitingResult = false
         outbox = []
-        pendingAcks = []
         sceneOutbox = []
         preparingScene = false
+        if ownerStop {
+            stoppedUnanswered = Set(pendingAcks.map(\.uuid))
+            pendingAcks = []
+        } else {
+            // Keep pendingAcks: these are owner messages already queued in the
+            // CLI during this turn. Their echoes will still be delivered.
+            stoppedUnanswered = []
+        }
         runSent = []
         cancelWatchdog()
         turnID += 1
         cancelPanelActions()
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
         inFlightActions = [:]
-        // 1. End every pending gate check and held hook now; the denies go to
-        //    the CLI before the CLI has answered anything.
+        inFlightApps = [:]
+        // 1. End pending gate checks and held hooks now; the denies go to the
+        //    CLI before it has answered anything.
         gateRunner.cancelAll(reason: "Stopped.")
         denyHeldHooks(reason: "Stopped.")
-        // 2. Stop an action still running in the driver, whatever tool it is
-        //    (the CLI's interrupt does not cancel one). Bring the driver back
-        //    straight away and hold the next action until it is ready.
+        // 2. Stop an action still running in the driver, whatever tool it is.
         if acting { beginDriverReset() }
         // 3. Interrupt the turn. If no acknowledgement arrives in time, kill.
+        interruptCurrentTurn(ownerStop: ownerStop)
+        // 4. A model picked (or stepped up) during this run takes effect when
+        //    the turn ends.
+        if desiredModel != sessionModel, sessionReady {
+            applyModelChange(refused: { [weak self] current in
+                guard let self else { return }
+                if self.phase == .running {
+                    self.recoverAfterEngineLoss(current)
+                } else {
+                    self.prewarm()
+                }
+            })
+        }
+        log.interrupt(at: interruptedAt)
+        message = reason
+        finishLog(outcome: "stopped", ok: false)
+        setPhase(.stopped)
+        prewarm()
+        return queuedOwner
+    }
+
+    /// Sends the CLI interrupt and tracks the old turn's result without
+    /// touching speech or the speaking gate.
+    private func interruptCurrentTurn(ownerStop: Bool) {
         if let current = session, sessionReady {
             awaitingInterruptResult = true
             interruptAwaitingAck = true
@@ -583,6 +689,7 @@ final class PromptAgent: ObservableObject {
                 self.interruptAwaitingAck = false
                 self.interruptKill?.cancel()
                 self.interruptKill = nil
+                guard ownerStop else { return }
                 let queued = response["still_queued"] as? [String] ?? []
                 let stopped = self.stoppedUnanswered
                 self.stoppedUnanswered = []
@@ -595,22 +702,6 @@ final class PromptAgent: ObservableObject {
                 }
             }
         }
-        // 4. A model picked during this run takes effect when the turn ends.
-        if desiredModel != sessionModel, sessionReady {
-            applyModelChange(refused: { [weak self] current in
-                guard let self else { return }
-                if self.phase == .running {
-                    self.recoverAfterEngineLoss(current)
-                } else {
-                    self.prewarm()
-                }
-            })
-        }
-        log.interrupt(at: interruptedAt)
-        message = reason
-        finishLog(outcome: "stopped", ok: false)
-        setPhase(.stopped)
-        prewarm()
     }
 
     func newConversation() {
@@ -630,6 +721,12 @@ final class PromptAgent: ObservableObject {
         interrupted = ""
         carriedSummary = ""
         contextTokens = 0
+        upgradedModel = nil
+        drawingInstructionsSent = false
+        retryApp = nil
+        carriedOwnerMessages = []
+        noteLearning = nil
+        learningTurnPending = false
         prompt = ""
         steps = []
         stepByTool = [:]
@@ -788,6 +885,7 @@ final class PromptAgent: ObservableObject {
             session = current
             sessionReady = false
             sessionModel = desiredModel
+            reportedModelName = nil
             bindActive(current)
         }
         current.initialize { [weak self, weak current] result in
@@ -876,6 +974,9 @@ final class PromptAgent: ObservableObject {
         sessionReady = false
         sessionModel = nil
         noteLearning = nil
+        learningTurnPending = false
+        inFlightApps = [:]
+        reportedModelName = nil
         current.onEvent = nil
         current.onHook = nil
         current.onEnded = nil
@@ -897,6 +998,9 @@ final class PromptAgent: ObservableObject {
         sessionReady = false
         sessionModel = nil
         noteLearning = nil
+        learningTurnPending = false
+        inFlightApps = [:]
+        reportedModelName = nil
         interruptKill?.cancel()
         interruptKill = nil
         interruptGeneration += 1
@@ -1058,15 +1162,9 @@ final class PromptAgent: ObservableObject {
             }
             self.applyingModel = nil
             self.sessionModel = target
+            self.reportedModelName = nil
             self.log.modelChanged(target)
-            let reported: String?
-            if case .success(let response) = result {
-                reported = response["model"] as? String
-            } else {
-                reported = nil
-            }
-            self.log.modelResolved(alias: target,
-                                   resolved: ModelRouter.resolvedName(alias: target, reported: reported))
+            self.log.modelResolved(alias: target, resolved: nil)
             if case .success = result {
                 self.drainModelWaiters()
                 completion?()
@@ -1080,6 +1178,47 @@ final class PromptAgent: ObservableObject {
         }
     }
 
+    /// The concrete model name reported by the CLI's own init/assistant
+    /// events. Never guessed from the alias.
+    private func noteReportedModel(_ raw: String?) {
+        guard let raw else { return }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        guard !["auto", "haiku", "sonnet", "fast", "smart"].contains(clean.lowercased()) else { return }
+        guard reportedModelName != clean else { return }
+        reportedModelName = clean
+        if runLogged {
+            log.modelResolved(alias: sessionModel ?? desiredModel, resolved: clean)
+        }
+    }
+
+    /// Resolves which app an action is working in, so a retry note is saved
+    /// for that app rather than whichever app happens to be in front later.
+    private func appContext(for arguments: [String: Any]) -> AppContext? {
+        if let bundle = arguments["bundle_id"] as? String, AppNotes.validBundleID(bundle) {
+            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle)
+            return AppContext(bundleID: bundle,
+                              name: url?.deletingPathExtension().lastPathComponent ?? bundle)
+        }
+        if let pid = (arguments["pid"] as? NSNumber)?.int32Value,
+           let app = NSRunningApplication(processIdentifier: pid),
+           let bundle = app.bundleIdentifier, AppNotes.validBundleID(bundle) {
+            return AppContext(bundleID: bundle, name: app.localizedName ?? bundle)
+        }
+        if let name = arguments["app"] as? String, !name.isEmpty,
+           let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == name }),
+           let bundle = app.bundleIdentifier, AppNotes.validBundleID(bundle) {
+            return AppContext(bundleID: bundle, name: name)
+        }
+        return currentAppContext()
+    }
+
+    private func currentAppContext() -> AppContext? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              let bundle = app.bundleIdentifier, AppNotes.validBundleID(bundle) else { return nil }
+        return AppContext(bundleID: bundle, name: app.localizedName ?? bundle)
+    }
+
     private func drainModelWaiters() {
         let waiters = modelWaiters
         modelWaiters = []
@@ -1091,8 +1230,8 @@ final class PromptAgent: ObservableObject {
     private func beginLog(_ text: String, input: String = "typed") {
         guard !runLogged else { return }
         log.startRun(input: input, chars: text.count, model: desiredModel, text: text)
-        log.modelResolved(alias: desiredModel,
-                          resolved: ModelRouter.resolvedName(alias: desiredModel))
+        let resolved = sessionModel == desiredModel ? reportedModelName : nil
+        log.modelResolved(alias: desiredModel, resolved: resolved)
         runLogged = true
     }
 
@@ -1130,14 +1269,22 @@ final class PromptAgent: ObservableObject {
 
     private func handle(_ event: [String: Any]) {
         let type = event["type"] as? String ?? ""
+        if type == "system" || type == "assistant" {
+            let raw = event["model"] as? String
+                ?? (event["message"] as? [String: Any])?["model"] as? String
+            noteReportedModel(raw)
+        }
         if type == "result" {
-            if let learning = noteLearning {
-                noteLearning = nil
-                let reply = event["result"] as? String ?? ""
-                _ = AppNotes.learnFromReply(bundleID: learning.bundleID, reply: reply,
-                                            source: .verifiedRetry,
-                                            ownerText: learning.ownerText,
-                                            screenText: learning.screenText)
+            if learningTurnPending {
+                learningTurnPending = false
+                if let learning = noteLearning {
+                    noteLearning = nil
+                    let reply = event["result"] as? String ?? ""
+                    _ = AppNotes.learnFromReply(bundleID: learning.bundleID, reply: reply,
+                                                source: .verifiedRetry,
+                                                ownerText: learning.ownerText,
+                                                screenText: learning.screenText)
+                }
                 return
             }
             handleResult(event)
@@ -1185,16 +1332,22 @@ final class PromptAgent: ObservableObject {
                 guard turnLive else { return }
                 for block in blocks where block["type"] as? String == "tool_result" {
                     guard let id = block["tool_use_id"] as? String else { continue }
-                    inFlightActions.removeValue(forKey: id)
+                    let tool = inFlightActions.removeValue(forKey: id) ?? ""
+                    let actionApp = inFlightApps.removeValue(forKey: id)
                     for gate in windowGates { gate.actionResult(toolUseID: id) }
                     panelActionEnded(toolUseID: id)
                     let isError = block["is_error"] as? Bool == true
-                    let fingerprint = StuckDetector.stateFingerprint(block["content"])
+                    let fingerprint = StuckDetector.observationFingerprint(
+                        tool: tool, content: block["content"])
                     if let fingerprint {
                         recentScreenText = String((recentScreenText + "\n" + fingerprint).suffix(8000))
                     }
+                    let retriesBefore = self.stuckDetector.retriedCount
                     let verdict = self.stuckDetector.finish(
                         id: id, outcome: isError ? .failed : .succeeded, state: fingerprint)
+                    if self.stuckDetector.retriedCount > retriesBefore {
+                        self.retryApp = actionApp ?? self.currentAppContext()
+                    }
                     let length = isError ? Self.contentLength(block["content"]) : 0
                     log.actionEnd(id: id, ok: !isError, errorChars: length)
                     self.handleStuckVerdict(verdict)
@@ -1256,9 +1409,9 @@ final class PromptAgent: ObservableObject {
             if let current = session { endSession(current) }
             if changedModel {
                 sessionModel = desiredModel
+                reportedModelName = nil
                 log.modelChanged(desiredModel)
-                log.modelResolved(alias: desiredModel,
-                                  resolved: ModelRouter.resolvedName(alias: desiredModel))
+                log.modelResolved(alias: desiredModel, resolved: nil)
             }
             fail(Self.explain(text, subtype: subtype))
             prewarm()
@@ -1486,6 +1639,9 @@ final class PromptAgent: ObservableObject {
                     }
                     if let id = toolUseID {
                         self.inFlightActions[id] = tool
+                        if let app = self.appContext(for: result.arguments) {
+                            self.inFlightApps[id] = app
+                        }
                         self.stuckDetector.begin(
                             id: id,
                             action: StuckAction.make(tool: tool, input: result.arguments,
@@ -1591,26 +1747,39 @@ final class PromptAgent: ObservableObject {
     }
 
     /// After a verified success that needed a retry, ask the engine once for
-    /// at most two short facts about the app in use. The reply is validated
-    /// and stored by AppNotes; the tool gates stay closed (turnLive is false)
-    /// so a learning turn can never act.
+    /// at most two short facts about the app where the retry happened. The
+    /// reply is validated and stored by AppNotes; the tool gates stay closed
+    /// (turnLive is false) so a learning turn can never act.
     private func beginNoteLearningIfNeeded() {
-        guard stuckDetector.retriedSucceeded, noteLearning == nil,
-              let app = NSWorkspace.shared.frontmostApplication,
-              let bundle = app.bundleIdentifier, AppNotes.validBundleID(bundle),
+        guard stuckDetector.retriedSucceeded, noteLearning == nil, !learningTurnPending,
+              let app = retryApp, AppNotes.validBundleID(app.bundleID),
               let current = session, sessionReady else { return }
-        let question = AppNotes.learningPrompt(appName: app.localizedName ?? bundle)
-        noteLearning = (bundle, prompt, recentScreenText)
+        let question = AppNotes.learningPrompt(appName: app.name)
+        noteLearning = (bundleID: app.bundleID, ownerText: prompt, screenText: recentScreenText)
+        learningTurnPending = true
         do {
             try current.sendUser(text: question, uuid: UUID().uuidString.lowercased())
         } catch {
             noteLearning = nil
+            learningTurnPending = false
         }
     }
 
-    /// Acts on one stuck verdict. First time in a task: interrupt, switch to
-    /// Sonnet and continue with a short summary of what was tried. Second
-    /// time: stop and say what is blocking it.
+    /// Drops a pending hidden learning turn as soon as the owner types or
+    /// starts speaking, and interrupts it in the CLI so the owner's next
+    /// request is not stuck behind it. The learning result is still discarded
+    /// when it arrives.
+    private func cancelNoteLearning() {
+        guard noteLearning != nil else { return }
+        noteLearning = nil
+        guard learningTurnPending, let current = session, sessionReady else { return }
+        current.interrupt { _ in }
+    }
+
+    /// First stuck event in a task interrupts the turn without touching the
+    /// owner's live speech, switches to Sonnet and continues with a summary.
+    /// A second stuck event gives up and says what is blocking it. Both keep
+    /// queued owner messages for the next turn.
     private func handleStuckVerdict(_ verdict: StuckVerdict) {
         guard phase == .running else { return }
         switch verdict {
@@ -1621,13 +1790,13 @@ final class PromptAgent: ObservableObject {
             let original = prompt
             let summary = "A different approach is needed: \(reason.plain). Tried: \(stuckDetector.triedSummary()). Continue the task another way without repeating those actions. The task was: \(original)"
             stuckModelOverride = ModelRouter.smart
-            stop()
-            interrupted = ""
+            let queuedOwner = interruptTurn(reason: "Stopped.", ownerStop: false)
+            carriedOwnerMessages.append(contentsOf: queuedOwner)
             continuingAfterStepUp = true
             add(summary)
         case .stop(let reason):
-            stop(reason: "I'm stuck: \(reason.plain).")
-            interrupted = ""
+            let queuedOwner = interruptTurn(reason: "I'm stuck: \(reason.plain).", ownerStop: false)
+            carriedOwnerMessages.append(contentsOf: queuedOwner)
         }
     }
 

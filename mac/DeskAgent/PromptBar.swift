@@ -80,6 +80,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             if let self, event.window === self.panel {
                 self.lastPanelKeyAt = self.clock()
+                self.agent.ownerStartedTyping()
             }
             return event
         }
