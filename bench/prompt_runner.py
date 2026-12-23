@@ -95,7 +95,7 @@ def main():
     rows = json.loads(args.output.read_text()) if args.output.exists() else []
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='desk-prompt-bench-') as tmp:
-        base = Path(tmp)
+        base = Path(tmp).resolve()
         helper = base / 'screen'
         subprocess.run(['swiftc', str(Path(__file__).with_name('prompt_screen.swift')), '-o', str(helper)], check=True)
         def screen():
@@ -198,7 +198,8 @@ def main():
                     shutil.copy2(log, archive / log.name)
                     check, expected = task['check'].split(':', 1)
                     if check == 'note':
-                        ok = note.read_text().strip() == expected
+                        record['observed_note'] = note.read_text().strip()
+                        ok = record['observed_note'] == expected
                     elif check == 'calculator':
                         ok = calc_result(expected, calculator_pid)
                     elif check == 'directory':
@@ -211,13 +212,15 @@ def main():
                         text, value = expected.split('|')
                         ok = note.read_text().strip() == text and calc_result(value, calculator_pid)
                     record.update(success=ok and run.returncode == 0, exit_code=run.returncode)
+                    if not record['success']:
+                        record['diagnostic'] = run.stdout[-2000:]
                 except Exception as error:
                     record.update(success=False, error=str(error))
                 finally:
                     try:
                         # Close only the exact document/window created above. Never quit an owner's app.
                         if note_open:
-                            apple(f'tell application "TextEdit" to close (every document whose path is {quote(note)}) saving no')
+                            apple(f'tell application "TextEdit"\nrepeat with i from (count documents) to 1 by -1\nset d to document i\nif (path of d as text) is {quote(note)} then close d saving no\nend repeat\nend tell')
                         for wid in finder_ids:
                             apple(f'tell application "Finder" to close window id {wid}')
                         if chrome:
