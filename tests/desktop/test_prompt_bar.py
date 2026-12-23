@@ -7181,6 +7181,9 @@ def test_clear_listening_state_is_visible_in_panel() -> None:
     assert "listeningBanner" in panel
     assert "presentation.listening" in panel
     assert "Listening — speak now" in panel
+    bar = (MAC / "PromptBar.swift").read_text(encoding="utf-8")
+    hide = bar[bar.index("func hide()") : bar.index("private func focusExistingInput")]
+    assert "voice.stopListening()" in hide, "a hidden panel can never leave the mic on"
 
 
 def test_hard_prompt_tasks_have_bench_shape_and_fixtures() -> None:

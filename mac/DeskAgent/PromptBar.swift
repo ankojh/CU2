@@ -205,6 +205,8 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     }
 
     func hide() {
+        // A hidden panel must never keep an invisible microphone open.
+        if voice.isActive { voice.stopListening() }
         panel.orderOut(nil)
         ui.panelIsKey = false
         ui.ownerExpanded = false
