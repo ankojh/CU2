@@ -53,10 +53,10 @@ elif LC_ALL=C grep -aq 'DESKAGENT_DEV_HARNESS_BUILD' "$app/Contents/MacOS/DeskAg
 fi
 
 if [ "${DESKAGENT_DEV_SIGN:-identity}" = "adhoc" ]; then
-  codesign --force --sign - "$app"
+  codesign --force --sign - --entitlements "$repo_root/mac/DeskAgent/DeskAgent.entitlements" "$app"
 else
   ensure_dev_identity
-  sign_with_identity "$app"
+  sign_with_identity "$app" --entitlements "$repo_root/mac/DeskAgent/DeskAgent.entitlements"
 fi
 if ! codesign --verify --strict "$app"; then
   fail "built app failed codesign verification"

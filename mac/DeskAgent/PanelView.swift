@@ -135,6 +135,9 @@ struct PanelPresentation: Equatable {
     var requestingAccess = false
     var placeholder = "Speak or type"
     var inputActive = false
+    var speechStatus: String?
+    var speechDenied = false
+    var micAvailable = true
     var micOn = false
     var showStop = false
     var showContinue = false
@@ -145,6 +148,10 @@ extension PanelPresentation {
                      state: PanelState, inputActive: Bool) -> PanelPresentation {
         var p = PanelPresentation(state: state)
         p.inputActive = inputActive
+        p.micAvailable = voice.isAvailable
+        p.speechStatus = voice.status
+        p.speechDenied = voice.permissionDenied
+        if !voice.transcript.isEmpty { p.transcript = voice.transcript }
         switch state {
         case .collapsed(let on):
             p.micOn = on
@@ -353,6 +360,7 @@ struct PanelCardView: View {
 
     private var collapsedBody: some View {
         MicButton(on: presentation.micOn, action: actions.toggleListening)
+            .hiddenIfUnavailable(presentation.micAvailable)
             .padding(.horizontal, PanelMetrics.horizontalPadding)
             .padding(.vertical, PanelMetrics.verticalPadding)
             .frame(width: PanelMetrics.collapsedWidth, height: PanelMetrics.collapsedSize.height)
@@ -362,6 +370,7 @@ struct PanelCardView: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .center, spacing: 9) {
                 MicButton(on: presentation.micOn, action: actions.toggleListening)
+                    .hiddenIfUnavailable(presentation.micAvailable)
                 mainArea
                 trailingButton
             }
@@ -377,6 +386,22 @@ struct PanelCardView: View {
             } else if state != .ready && state != .listening && !state.isCollapsed
                         && presentation.inputActive {
                 inputField(presentation.placeholder)
+            }
+            if (state == .ready || state == .listening) && presentation.inputActive, let transcript = presentation.transcript,
+               !transcript.isEmpty {
+                TranscriptLine(transcript: transcript, secondary: false)
+            }
+            if let status = presentation.speechStatus {
+                HStack {
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                    if presentation.speechDenied {
+                        Button("Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }.buttonStyle(PanelButtonStyle())
+                    }
+                }
             }
             if presentation.showSteps && !presentation.steps.isEmpty {
                 stepsList
@@ -733,6 +758,14 @@ enum PanelSamples {
     static let all: [PanelSample] = [
         PanelSample(id: "ready", presentation: PanelPresentation(
             state: .ready, placeholder: "Speak or type", micOn: false)),
+        PanelSample(id: "speech-readying", presentation: PanelPresentation(
+            state: .ready, speechStatus: "Getting speech ready…")),
+        PanelSample(id: "speech-denied", presentation: PanelPresentation(
+            state: .ready, speechStatus: "Microphone access is off.", speechDenied: true)),
+        PanelSample(id: "speech-typing", presentation: PanelPresentation(
+            state: .listening,
+            transcript: SpeechTranscript(settled: "Open TextEdit ", guess: "and write three"),
+            inputActive: true, micOn: true)),
         PanelSample(id: "listening", presentation: PanelPresentation(
             state: .listening,
             transcript: SpeechTranscript(settled: "Open TextEdit ", guess: "and write three"),
@@ -766,4 +799,10 @@ enum PanelSamples {
         PanelSample(id: "collapsed", presentation: PanelPresentation(
             state: .collapsed(micOn: true), micOn: true)),
     ]
+}
+
+private extension View {
+    @ViewBuilder func hiddenIfUnavailable(_ available: Bool) -> some View {
+        if available { self }
+    }
 }
