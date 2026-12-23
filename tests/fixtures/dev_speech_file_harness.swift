@@ -1,7 +1,26 @@
 // Dev-only test host for mac/DeskAgent/DevSpeechFile.swift.
 // Compile with -D DESKAGENT_DEV_HARNESS and the stubs below; no microphone,
 // no speech recognizer and no window are touched.
+import CoreGraphics
 import Foundation
+
+struct FrontWindowInfo {
+    let windowID: Int
+    let pid: pid_t
+    let bounds: CGRect
+    let layer: Int
+    static var world: [(window: Int, pid: Int)] = []
+    static func list(optionOnScreenOnly: Bool) -> [FrontWindowInfo] {
+        world.map {
+            FrontWindowInfo(
+                windowID: $0.window,
+                pid: pid_t($0.pid),
+                bounds: .zero,
+                layer: 0
+            )
+        }
+    }
+}
 
 enum SpeechInput {
     static var localeIdentifier: String { "en-US" }
@@ -200,6 +219,14 @@ final class Harness {
             return snapshot()
         case "state":
             return snapshot()
+        case "setWorld":
+            let rows = command["windows"] as? [[String: Any]] ?? []
+            FrontWindowInfo.world = rows.compactMap { row in
+                guard let window = (row["window"] as? NSNumber)?.intValue,
+                      let pid = (row["pid"] as? NSNumber)?.intValue else { return nil }
+                return (window: window, pid: pid)
+            }
+            return ["ok": true]
         case "devEvent":
             if let row = command["row"] as? [String: Any] { agent?.onDevToolEvent?(row) }
             return snapshot()

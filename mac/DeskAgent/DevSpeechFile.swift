@@ -151,7 +151,21 @@ final class DevSpeechFile: SpeechSource {
 /// Reads and app activation remain available; missing mutation targets fail closed.
 private final class DevOwnedWindowGate: ActionGate {
     let allowed: Set<Int>
-    init(allowed: Set<Int>) { self.allowed = allowed }
+    private let preexisting: Set<Int>
+    private let ownedPIDs: Set<Int>
+    init(allowed: Set<Int>) {
+        self.allowed = allowed
+        let windows = FrontWindowInfo.list(optionOnScreenOnly: false)
+        preexisting = Set(windows.map(\.windowID))
+        ownedPIDs = Set(windows.filter { allowed.contains($0.windowID) }.map { Int($0.pid) })
+    }
+    private func owns(_ window: Int) -> Bool {
+        if allowed.contains(window) { return true }
+        // The runner stops on physical owner input. Only newly created windows
+        // of an explicitly owned app may join the fixture, never old windows.
+        guard !preexisting.contains(window), let info = FrontWindowInfo.list(optionOnScreenOnly: false).first(where: { $0.windowID == window }) else { return false }
+        return ownedPIDs.contains(Int(info.pid))
+    }
     func check(tool: String, arguments: [String: Any], state: ActionState,
                completion: @escaping (GateDecision) -> Void) {
         let tool = tool.components(separatedBy: "__").last ?? tool
@@ -172,13 +186,13 @@ private final class DevOwnedWindowGate: ActionGate {
                     }
                     effective.merge(args) { _, new in new }
                 }
-                guard let target = (effective["window_id"] as? NSNumber)?.intValue, allowed.contains(target) else {
+                guard let target = (effective["window_id"] as? NSNumber)?.intValue, owns(target) else {
                     completion(.deny("Batch step targets a window outside the owned fixture.")); return
                 }
             }
             completion(.allow); return
         }
-        guard let window = (arguments["window_id"] as? NSNumber)?.intValue, allowed.contains(window) else {
+        guard let window = (arguments["window_id"] as? NSNumber)?.intValue, owns(window) else {
             completion(.deny("This benchmark may only change owned fixture window_id(s) \(allowed.sorted()). Read that window and include its window_id; do not edit any other window.")); return
         }
         if tool == "run_script" { completion(.deny("Scripts cannot be checked against the benchmark window.")); return }

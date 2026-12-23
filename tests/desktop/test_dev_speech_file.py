@@ -425,6 +425,63 @@ def test_results_script_pairs_actions_with_the_same_run_file_and_local_id(
     assert request["next_useful"]["run_file"] == str(ok_run)
 
 
+def test_owned_windows_gate_allows_new_windows_of_owned_apps(
+    harness_factory: Any, tmp_path: Path
+) -> None:
+    harness = harness_factory(["--speech-owned-windows", "101"])
+    baseline = [
+        {"window": 101, "pid": 100},
+        {"window": 150, "pid": 100},
+        {"window": 202, "pid": 200},
+    ]
+    harness.send("setWorld", windows=baseline)
+    installed = harness.send(
+        "install",
+        audio=str(tmp_path / "initial.wav"),
+        control=str(tmp_path / "owned-control.json"),
+        events=str(tmp_path / "owned-events.jsonl"),
+    )
+    assert installed["agent"]["gateCount"] == 3
+    harness.send(
+        "setWorld",
+        windows=[
+            *baseline,
+            {"window": 301, "pid": 100},
+            {"window": 302, "pid": 100},
+            {"window": 401, "pid": 300},
+        ],
+    )
+    cases = [
+        ("click", {"name": "Save", "window_id": 150}, "deny"),
+        ("click", {"name": "Save", "window_id": 101}, "allow"),
+        ("click", {"name": "Save", "window_id": 301}, "allow"),
+        ("click", {"name": "Save", "window_id": 401}, "deny"),
+        (
+            "run_steps",
+            {
+                "steps": [
+                    {"tool": "click", "args": {"window_id": 301, "name": "OK"}},
+                    {"tool": "type_text", "args": {"window_id": 302, "text": "hi"}},
+                ]
+            },
+            "allow",
+        ),
+        (
+            "run_steps",
+            {
+                "steps": [
+                    {"tool": "click", "args": {"window_id": 301, "name": "OK"}},
+                    {"tool": "type_text", "args": {"window_id": 401, "text": "hi"}},
+                ]
+            },
+            "deny",
+        ),
+    ]
+    for tool, arguments, expected in cases:
+        decision = harness.send("gateCheck", index=1, tool=tool, arguments=arguments)["decision"]
+        assert decision["kind"] == expected, (tool, arguments, decision)
+
+
 def _event_time(events: list[dict[str, Any]], name: str) -> float:
     matches = [event["at"] for event in events if event.get("name") == name]
     assert matches, f"missing {name} event in {events}"
