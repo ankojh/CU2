@@ -7174,6 +7174,15 @@ def test_smarter_sources_are_in_the_app_target_and_have_drawing_slot() -> None:
         assert f"/* {name} in Sources */," in project
 
 
+def test_clear_listening_state_is_visible_in_panel() -> None:
+    panel = (MAC / "PanelView.swift").read_text(encoding="utf-8")
+    assert "p.listening = voice.isListening" in panel
+    assert "Listening — speech goes to DeskAgent" in panel
+    assert "listeningBanner" in panel
+    assert "presentation.listening" in panel
+    assert "Listening — speak now" in panel
+
+
 def test_hard_prompt_tasks_have_bench_shape_and_fixtures() -> None:
     from bench import prompt_hard
 

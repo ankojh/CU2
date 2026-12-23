@@ -139,6 +139,7 @@ struct PanelPresentation: Equatable {
     var speechDenied = false
     var micAvailable = true
     var micOn = false
+    var listening = false
     var showStop = false
     var showContinue = false
 }
@@ -151,6 +152,7 @@ extension PanelPresentation {
         p.micAvailable = voice.isAvailable
         p.speechStatus = voice.status
         p.speechDenied = voice.permissionDenied
+        p.listening = voice.isListening
         if !voice.transcript.isEmpty { p.transcript = voice.transcript }
         switch state {
         case .collapsed(let on):
@@ -168,7 +170,7 @@ extension PanelPresentation {
             p.placeholder = "Speak or type"
         case .listening:
             p.transcript = voice.transcript.isEmpty
-                ? SpeechTranscript(guess: "Listening…")
+                ? SpeechTranscript(guess: "Listening — speak now…")
                 : voice.transcript
             p.placeholder = "Speak or type"
         case .working:
@@ -184,7 +186,7 @@ extension PanelPresentation {
             p.showStop = true
             p.transcriptIsSecondary = true
             p.transcript = voice.transcript.isEmpty
-                ? SpeechTranscript(guess: "Listening…")
+                ? SpeechTranscript(guess: "Listening — speak now…")
                 : quoted(voice.transcript)
             p.placeholder = "Add to this task…"
         case .needsAnswer:
@@ -350,7 +352,11 @@ struct PanelCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: PanelMetrics.cornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: PanelMetrics.cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
+                .strokeBorder(
+                    presentation.listening
+                        ? PanelMetrics.listening.opacity(0.95)
+                        : Color.primary.opacity(0.18),
+                    lineWidth: presentation.listening ? 2 : 1)
         )
         .shadow(color: snapshot ? Color.black.opacity(0.22) : Color.clear,
                 radius: snapshot ? 15 : 0, x: 0, y: snapshot ? 10 : 0)
@@ -359,15 +365,28 @@ struct PanelCardView: View {
     }
 
     private var collapsedBody: some View {
-        MicButton(on: presentation.micOn, action: actions.toggleListening)
-            .hiddenIfUnavailable(presentation.micAvailable)
-            .padding(.horizontal, PanelMetrics.horizontalPadding)
-            .padding(.vertical, PanelMetrics.verticalPadding)
-            .frame(width: PanelMetrics.collapsedWidth, height: PanelMetrics.collapsedSize.height)
+        ZStack(alignment: .topTrailing) {
+            MicButton(on: presentation.micOn, action: actions.toggleListening)
+                .hiddenIfUnavailable(presentation.micAvailable)
+                .padding(.horizontal, PanelMetrics.horizontalPadding)
+                .padding(.vertical, PanelMetrics.verticalPadding)
+                .frame(width: PanelMetrics.collapsedWidth, height: PanelMetrics.collapsedSize.height)
+            if presentation.listening {
+                Circle()
+                    .fill(PanelMetrics.listening)
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 1.5))
+                    .padding(5)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     private var expandedBody: some View {
         VStack(alignment: .leading, spacing: 7) {
+            if presentation.listening {
+                listeningBanner
+            }
             HStack(alignment: .center, spacing: 9) {
                 MicButton(on: presentation.micOn, action: actions.toggleListening)
                     .hiddenIfUnavailable(presentation.micAvailable)
@@ -414,6 +433,28 @@ struct PanelCardView: View {
         .padding(.vertical, PanelMetrics.verticalPadding)
     }
 
+    private var listeningBanner: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(Color.white)
+                .frame(width: 7, height: 7)
+            Text("Listening — speech goes to DeskAgent")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(PanelMetrics.listening)
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("DeskAgent microphone is listening. Speech is sent to DeskAgent.")
+    }
+
     @ViewBuilder private var mainArea: some View {
         switch state {
         case .ready:
@@ -422,7 +463,7 @@ struct PanelCardView: View {
             if presentation.inputActive {
                 inputField(presentation.placeholder)
             } else {
-                TranscriptLine(transcript: presentation.transcript ?? SpeechTranscript(guess: "Listening…"),
+                TranscriptLine(transcript: presentation.transcript ?? SpeechTranscript(guess: "Listening — speak now…"),
                                secondary: false)
                     .contentShape(Rectangle())
                     .onTapGesture { actions.focusInput() }
