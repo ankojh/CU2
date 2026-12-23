@@ -890,6 +890,12 @@ def scenario_frontgate(gen, tokens):
         h = use_tool("click", content="clicked", pid=100, window_id=101, name="Save")
     elif case == "read":
         h = use_tool("get_window_state", content="{}", pid=300, window_id=301)
+    elif case == "readshots":
+        h = use_tool("get_window_state", content="{}", pid=100, window_id=101)
+        use_tool("get_window_state", content="{}", pid=100, window_id=101, include_screenshot=True)
+        use_tool("get_window_state", content="{}", pid=100, window_id=101, include_accessibility_tree=False)
+        use_tool("get_window_state", content="{}", pid=100, window_id=101, display_only=True)
+        use_tool("get_window_state", content="{}", pid=100, window_id=101, screenshot_out_file="/tmp/x.png")
     elif case == "panelbatch":
         h = use_tool(
             "run_steps",
@@ -3762,17 +3768,18 @@ def test_front_gate_read_does_not_move_windows(agent: Agent) -> None:
     )
     before = agent.send("frontState")
     original = {"pid": 300, "window_id": 301}
+    expected = {**original, "include_screenshot": False}
     state = agent.finish("frontgate read")
     assert (state["phase"], state["message"]) == ("done", "Allowed.")
     reply = agent.events("hook_reply")[0]
     assert reply["tool"] == "get_window_state"
     assert reply["decision"] == "allow"
     assert reply["allowed"] is True
-    assert reply["updatedInput"] == original
-    assert reply["effective"] == original
+    assert reply["updatedInput"] == expected
+    assert reply["effective"] == expected
     assert "delivery_mode" not in reply["effective"]
     run = agent.events("tool_run")[0]
-    assert (run["tool"], run["arguments"]) == ("get_window_state", original)
+    assert (run["tool"], run["arguments"]) == ("get_window_state", expected)
     after = agent.send("frontState")
     assert after["brings"] == [], "a read never asks the driver to raise a window"
     assert after["listCalls"] == []
@@ -4022,7 +4029,7 @@ def test_front_gate_interrupts_batch_when_existing_same_app_window_comes_forward
         "because it may show something different."
     )
     assert read["decision"] == "allow"
-    assert read["updatedInput"] == {"pid": 100, "window_id": 102}
+    assert read["updatedInput"] == {"pid": 100, "window_id": 102, "include_screenshot": False}
     assert allowed["decision"] == "allow"
     assert allowed["updatedInput"]["delivery_mode"] == "foreground"
     assert second["decision"] == "allow"
@@ -7595,3 +7602,83 @@ def test_launch_or_raise_only_on_multistep_request_stays_unfinished(agent: Agent
     assert '[Continuing previous unfinished request: "open Chrome and play a video".' in second
     _wait(lambda: agent.send("state")["phase"] == "done", "bring turn done")
     assert agent.send("state")["followUpPending"] is True
+
+
+@pytest.mark.macos
+def test_instant_open_and_already_done_status_finish_open_only_without_pollution(
+    agent: Agent,
+) -> None:
+    action = agent.send("instantOpen", name="Google Chrome")
+    agent.send("instantOpenResult", id=action["id"], ok=True)
+    # Hits fake CLI fallback (zero model tool calls) so only instantOpen counts.
+    agent.send(
+        "addLive",
+        text=(
+            "[still speaking] [already done] Opened and brought Google Chrome to front.\n"
+            "Open Chrome."
+        ),
+    )
+    _wait(lambda: agent.send("state")["phase"] == "done", "standalone instant open done")
+    st = agent.send("state")
+    assert st["prompt"] == "Open Chrome."
+    assert "Opened and brought" not in st["prompt"]
+    assert st["awaitingAnswer"] is False
+    assert st["followUpPending"] is False
+
+    # Pause then follow-up "play..." runs cleanly without stale unfinishedContext.
+    agent.send("addLive", text="[finished speaking] actclick play the video about sourdough")
+    _wait(lambda: agent.send("state")["phase"] == "done", "follow-up play done")
+    prompts = [p["content"] for p in agent.events("prompt")]
+    assert len(prompts) == 2
+    assert "[Continuing previous unfinished request" not in prompts[1]
+    assert agent.send("state")["followUpPending"] is False
+
+
+@pytest.mark.macos
+def test_already_done_status_excluded_from_unfinished_context_prompt(agent: Agent) -> None:
+    action = agent.send("instantOpen", name="Google Chrome")
+    agent.send("instantOpenResult", id=action["id"], ok=True)
+    agent.send(
+        "addLive",
+        text=(
+            "[still speaking] [already done] Opened and brought Google Chrome to front.\n"
+            "Open Chrome and play the video about sourdough."
+        ),
+    )
+    _wait(lambda: agent.send("state")["phase"] == "done", "multi-step instant open done")
+    st = agent.send("state")
+    assert st["prompt"] == "Open Chrome and play the video about sourdough."
+    assert "Opened and brought" not in st["prompt"]
+    assert st["followUpPending"] is True
+
+    agent.send("addLive", text="[finished speaking] actclick and play it")
+    _wait(lambda: len(agent.events("prompt")) == 2, "second turn sent")
+    second = agent.events("prompt")[1]["content"]
+    assert (
+        '[Continuing previous unfinished request: "Open Chrome and play the video about sourdough.".'
+        in second
+    )
+    assert "Opened and brought" not in second
+    _wait(lambda: agent.send("state")["phase"] == "done", "second turn done")
+
+
+@pytest.mark.macos
+def test_get_window_state_defaults_include_screenshot_false_and_preserves_opt_in(
+    agent: Agent,
+) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[_window(101, 100, owner="Chrome", title="LocalTube")],
+        running_apps=[{"pid": 100, "name": "Chrome", "bundle": "com.google.Chrome"}],
+    )
+    state = agent.finish("frontgate readshots")
+    assert (state["phase"], state["message"]) == ("done", "Allowed.")
+    replies = agent.events("hook_reply")
+    assert [r["updatedInput"] for r in replies] == [
+        {"pid": 100, "window_id": 101, "include_screenshot": False},
+        {"pid": 100, "window_id": 101, "include_screenshot": True},
+        {"pid": 100, "window_id": 101, "include_accessibility_tree": False},
+        {"pid": 100, "window_id": 101, "display_only": True},
+        {"pid": 100, "window_id": 101, "screenshot_out_file": "/tmp/x.png"},
+    ]

@@ -361,6 +361,8 @@ final class PromptAgent: ObservableObject {
     private var actedInRun = false
     /// Whether an app open or raise tool call has been allowed in this run.
     private var openedAppInRun = false
+    /// Set when a native instant open succeeds before enqueue starts the run.
+    private var pendingInstantOpenSucceeded = false
     /// Whether SpeakingGate denied a step in this run without a later action retry.
     private var speakingDeniedInRun = false
     /// Briefly keeps context from an unfinished turn or question so a paused
@@ -526,8 +528,10 @@ final class PromptAgent: ObservableObject {
         guard !text.isEmpty else { return }
         let resuming = paused
         if paused { paused = false }
+        let ownerWords = LiveRequest.ownerText(text)
         if phase == .running {
             cancelNoteLearning()
+            if prompt.isEmpty && !ownerWords.isEmpty { prompt = ownerWords }
             var content = text
             if !context.isEmpty { content += "\n\n[\(context)]" }
             if ModelRouter.involvesDrawing(text), !drawingInstructionsSent {
@@ -572,14 +576,14 @@ final class PromptAgent: ObservableObject {
             retryApp = nil
         }
         continuingAfterStepUp = false
-        if !continuing { prompt = text }
+        if !continuing { prompt = ownerWords }
         steps = []
         stepByTool = [:]
         message = ""
         let speechMessage = text.hasPrefix("[still speaking]") || text.hasPrefix("[finished speaking]") || text.hasPrefix("[correction]")
         let wasAwaitingAnswer = liveRequestDriver.awaitingAnswer
         liveRequestDriver.awaitingAnswer = false
-        beginLog(text, input: speechMessage ? "speech" : "typed")
+        beginLog(ownerWords, input: speechMessage ? "speech" : "typed")
         guard driverVerified != false else {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
@@ -619,7 +623,8 @@ final class PromptAgent: ObservableObject {
         turnID += 1
         allowedInRun = false
         actedInRun = false
-        openedAppInRun = false
+        openedAppInRun = speechMessage && pendingInstantOpenSucceeded
+        pendingInstantOpenSucceeded = false
         speakingDeniedInRun = false
         let carried = carriedOwnerMessages
         carriedOwnerMessages = []
@@ -664,7 +669,7 @@ final class PromptAgent: ObservableObject {
         recentScreenText = ""
         retryApp = nil
         let clean = carried
-            .map { LiveRequest.sanitize($0.text).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { LiveRequest.ownerText($0.text) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         guard !clean.isEmpty else { return }
@@ -685,6 +690,7 @@ final class PromptAgent: ObservableObject {
         allowedInRun = false
         actedInRun = false
         openedAppInRun = false
+        pendingInstantOpenSucceeded = false
         speakingDeniedInRun = false
         outbox = carried
         setPhase(.running)
@@ -725,6 +731,7 @@ final class PromptAgent: ObservableObject {
         cancelNoteLearning()
         liveRequestDriver.cancelUtterance()
         unfinishedContext = nil
+        pendingInstantOpenSucceeded = false
         liveRequestDriver.awaitingAnswer = false
         guard phase == .running else {
             finishLog(outcome: "stopped", ok: false)
@@ -863,6 +870,7 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         interrupted = ""
         unfinishedContext = nil
+        pendingInstantOpenSucceeded = false
         liveRequestDriver.awaitingAnswer = false
         carriedSummary = ""
         contextTokens = 0
@@ -1388,11 +1396,19 @@ final class PromptAgent: ObservableObject {
     }
 
     func recordInstantOpen(_ name: String) -> String {
+        pendingInstantOpenSucceeded = false
         beginLog("", input: "speech")
         return log.actionStart(id: nil, tool: "launch_app", app: name)
     }
     func recordInstantOpenResult(_ id: String, ok: Bool) {
         log.actionEnd(id: id, ok: ok, errorChars: 0)
+        if ok {
+            if phase == .running {
+                openedAppInRun = true
+            } else {
+                pendingInstantOpenSucceeded = true
+            }
+        }
     }
 
     private func finishLog(outcome: String, ok: Bool) {
@@ -1599,7 +1615,7 @@ final class PromptAgent: ObservableObject {
             let openOnlyDone = !asking && !self.speakingDeniedInRun && self.openedAppInRun && LiveRequest.isOpenAppOnly(self.prompt)
             let unfinished = text != "[no action]" && (asking || (!self.actedInRun && !openOnlyDone) || self.speakingDeniedInRun)
             if unfinished {
-                let prevPrompt = String(LiveRequest.sanitize(self.prompt).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+                let prevPrompt = String(LiveRequest.ownerText(self.prompt).prefix(200))
                 let prevReply = String(LiveRequest.sanitize(text).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
                 self.unfinishedContext = (prompt: prevPrompt, reply: prevReply, expiresAt: self.log.now() + 20.0)
             } else {
@@ -1847,6 +1863,16 @@ final class PromptAgent: ObservableObject {
                     // Other action schemas reject it (additionalProperties=false).
                     if !Self.performanceDisabled("observe"), tool == "run_steps", arguments["observe"] == nil || arguments["observe"] is NSNull {
                         arguments["observe"] = [String: Any]()
+                    }
+                    // cua-driver defaults include_screenshot to true (and click hints omit it),
+                    // adding seconds and 150-240 KB PNGs per read. Default to tree-only when
+                    // omitted unless the caller asked for screenshot-only or explicit pixels.
+                    if !Self.performanceDisabled("screenshots"), tool == "get_window_state",
+                       arguments["include_screenshot"] == nil || arguments["include_screenshot"] is NSNull,
+                       (arguments["include_accessibility_tree"] as? Bool) != false,
+                       (arguments["display_only"] as? Bool) != true,
+                       arguments["screenshot_out_file"] == nil {
+                        arguments["include_screenshot"] = false
                     }
                     current.replyHook(requestId: hook.requestId, decision: "allow",
                                       updatedInput: arguments)

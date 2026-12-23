@@ -2400,3 +2400,37 @@ def test_awaiting_answer_expires_after_60_seconds_for_speech(harness: Path) -> N
 
     named = [c["text"] for c in out["steps"][10]["commands"] + out["steps"][11]["commands"] if c["type"] == "send"]
     assert any("send it to Alex" in text for text in named), named
+
+
+def test_open_chrome_pause_play_continues_without_followup_pending(harness: Path) -> None:
+    out = call(
+        harness,
+        {
+            "kind": "live",
+            "t": 0.0,
+            "apps": ["Google Chrome"],
+            "followUpPending": False,
+            "steps": [
+                started(10.0),
+                final(10.1, "Open Chrome", 0.0, 0.8),
+                tick(11.5),
+                started(13.5),
+                final(13.6, "and play the video about sourdough", 0.0, 1.4),
+                tick(15.2),
+            ],
+        },
+    )
+    first_sends = [
+        c["text"]
+        for step in out["steps"][:3]
+        for c in step["commands"]
+        if c["type"] == "send"
+    ]
+    assert any("Open Chrome" in text for text in first_sends), first_sends
+    second_sends = [
+        c["text"]
+        for step in out["steps"][3:]
+        for c in step["commands"]
+        if c["type"] == "send"
+    ]
+    assert any("and play the video about sourdough" in text for text in second_sends), second_sends
