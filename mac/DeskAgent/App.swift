@@ -77,6 +77,9 @@ enum DeskAgentHost {
             print(canonicalDiagnosticJSON(report))
             Darwin.exit(0)
         }
+        if let index = CommandLine.arguments.firstIndex(of: "--transcribe") {
+            SpeechTranscribeCommand.run(Array(CommandLine.arguments.dropFirst(index + 1)))
+        }
         if let index = CommandLine.arguments.firstIndex(of: "--ask") {
             PromptCommand.run(CommandLine.arguments.dropFirst(index + 1).joined(separator: " "))
         }
@@ -276,7 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startPromptBar() {
         promptAgent.onPhaseChanged = { [weak self] _ in self?.updateMenuPresentation() }
         hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
-            self?.promptBar.toggle()
+            self?.promptBar.toggleSpeech()
         }
         hotKeys.register(id: 2, key: kVK_Escape, modifiers: optionKey | shiftKey) { [weak self] in
             self?.stopMenuClicked()
@@ -308,6 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
+        promptBar.voice.stopListening(reason: .quit)
         promptAgent.shutdown()
         drawService?.stop()
         drawService = nil
@@ -353,6 +357,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(choice)
         }
         menu.addItem(.separator())
+
+        if SpeechInput.isSupported {
+            let language = NSMenuItem(title: "Speech Language", action: nil, keyEquivalent: "")
+            let choices = NSMenu()
+            for (title, identifier) in [("Mac Language and Region", ""), ("English (India)", "en_IN"), ("English (US)", "en_US")] {
+                let item = NSMenuItem(title: title, action: #selector(speechLanguageClicked(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = identifier
+                item.state = (UserDefaults.standard.string(forKey: "speechLocale") ?? "") == identifier ? .on : .off
+                choices.addItem(item)
+            }
+            language.submenu = choices
+            menu.addItem(language)
+            menu.addItem(.separator())
+        }
 
         // The approval-based worker session, kept apart from everyday use.
         let advanced = NSMenu()
@@ -768,6 +787,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         sessionStarted = false
         updateMenuPresentation()
+    }
+
+    @objc private func speechLanguageClicked(_ sender: NSMenuItem) {
+        guard let identifier = sender.representedObject as? String else { return }
+        promptBar.voice.stopListening()
+        if identifier.isEmpty { UserDefaults.standard.removeObject(forKey: "speechLocale") }
+        else { SpeechInput.localeIdentifier = identifier }
+        sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
     }
 
     @objc private func askMenuClicked() {
