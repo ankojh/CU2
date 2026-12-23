@@ -18,6 +18,27 @@ func canonicalDiagnosticJSON(_ value: [String: Any]) -> String {
 enum DeskAgentHost {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments.contains("--check-access") {
+            // Quiet: never prompts; reports DeskAgent's own Accessibility trust.
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let trusted = AXIsProcessTrustedWithOptions([key: false] as CFDictionary)
+            var report: [String: Any] = [
+                "accessibility_trusted": trusted,
+                "prompted": false,
+                "bundle_id": Bundle.main.bundleIdentifier ?? "",
+                "executable": Bundle.main.executablePath ?? "",
+                "pid": Int(getpid()),
+            ]
+            #if DESKAGENT_DEV_HARNESS
+            report["dev_harness"] = "DESKAGENT_DEV_HARNESS_BUILD"
+            #endif
+            print(canonicalDiagnosticJSON(report))
+            return
+        }
+        if CommandLine.arguments.contains("--mcp-tools") {
+            DrawMCP.run()
+        }
+        _ = DrawGuard.runIfRequested()
         if CommandLine.arguments.contains("--mcp-request") {
             print(ProposalPort.request())
             return
@@ -89,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let sessionController = SessionController()
     private let promptAgent = PromptAgent()
     private lazy var promptBar = PromptBar(agent: promptAgent)
+    private var drawService: DrawService?
     private let hotKeys = GlobalHotKeys()
     private var modelMenuItems: [NSMenuItem] = []
     /// Apps the worker has targeted in this session. Only their exit stops it.
@@ -168,8 +190,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
         heartbeatTimer = timer
         DispatchQueue.main.async { [weak self] in self?.refreshFrontmostApp() }
+        setUpDrawing()
         startPromptBar()
     }
+
+    /// One private drawing socket per running instance. The socket path and its
+    /// per-instance token go to the CLI only in its environment. In a
+    /// dev-harness build, DESKAGENT_DRAW_RECORD writes events to a file instead
+    /// of posting them, and DESKAGENT_DRAW_SCRIPT runs one scripted request.
+    private func setUpDrawing() {
+        var recorderPath: String?
+        #if DESKAGENT_DEV_HARNESS
+        let env = ProcessInfo.processInfo.environment
+        let recorder = env[DrawRecorder.environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let recorder, !recorder.isEmpty { recorderPath = recorder }
+        #endif
+        let runtime = DrawRuntime(
+            executablePath: DrawWire.ownExecutablePath(),
+            recorderPath: recorderPath,
+            windowLookup: { pid, windowID in
+                let all = FrontWindowInfo.list(optionOnScreenOnly: false)
+                guard let window = all.first(where: {
+                    $0.pid == pid && $0.windowID == windowID && $0.layer == 0
+                }) else { return nil }
+                return DrawWindowSnapshot(bounds: window.bounds, onScreen: window.isOnScreen)
+            })
+        let permits = DrawPermitStore()
+        do {
+            let service = try DrawService(runtime: runtime, permits: permits)
+            try service.start()
+            service.onAccessMissing = { [weak self] in self?.promptAgent.noteDrawAccessMissing() }
+            service.onAccessRestored = { [weak self] in self?.promptAgent.clearDrawAccessMissing() }
+            drawService = service
+        } catch {
+            drawService = nil
+        }
+        promptAgent.drawEnvironment = { [weak self] in self?.drawService?.environment() ?? [:] }
+        promptAgent.cancelDrawing = { [weak self] in self?.drawService?.cancelAll() }
+        promptAgent.drawPermits = permits
+        #if DESKAGENT_DEV_HARNESS
+        // Dev-harness seam for the recorded drawing checks: draw a JSON request
+        // straight through the real service (and optionally cancel it after
+        // `stop_after_ms`, the same call Stop makes). Inert unless set.
+        if let script = env["DESKAGENT_DRAW_SCRIPT"], !script.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.runDrawScript(path: script)
+            }
+        }
+        #endif
+    }
+
+    #if DESKAGENT_DEV_HARNESS
+    private func runDrawScript(path: String) {
+        guard let service = drawService,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let script = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let arguments = script["arguments"] as? [String: Any] else { return }
+        let stopAfter = (script["stop_after_ms"] as? NSNumber)?.doubleValue
+        let resultFile = script["result_file"] as? String
+        let delay = (script["delay_ms"] as? NSNumber)?.doubleValue ?? 0
+        let start = {
+            service.performScripted(arguments: arguments,
+                                    stopAfter: stopAfter.map { $0 / 1000.0 }) { response in
+                if let resultFile,
+                   let out = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]) {
+                    try? out.write(to: URL(fileURLWithPath: resultFile), options: .atomic)
+                }
+                print(canonicalDiagnosticJSON(response))
+                fflush(stdout)
+            }
+        }
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay / 1000.0, execute: start)
+        } else {
+            start()
+        }
+    }
+    #endif
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         promptBar.show()
@@ -184,7 +281,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKeys.register(id: 2, key: kVK_Escape, modifiers: optionKey | shiftKey) { [weak self] in
             self?.stopMenuClicked()
         }
+        #if DESKAGENT_DEV_HARNESS
+        let autorun = (ProcessInfo.processInfo.environment["DESKAGENT_AUTORUN_PROMPT"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if autorun.isEmpty {
+            promptAgent.prepare()
+        } else {
+            // Dev-harness seam: run one prompt as soon as access is verified.
+            promptAgent.prepare { [weak self] in
+                guard let self else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    self.promptAgent.run(autorun)
+                }
+            }
+        }
+        #else
         promptAgent.prepare()
+        #endif
         promptBar.show()
         if ProcessInfo.processInfo.environment["DESKAGENT_HARNESS_PANEL_OPEN"] == "1" {
             // Hidden live harness: close, then open through the shortcut's toggle path.
@@ -196,6 +309,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
         promptAgent.shutdown()
+        drawService?.stop()
+        drawService = nil
         if let proposalPort { CFMessagePortInvalidate(proposalPort) }
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil

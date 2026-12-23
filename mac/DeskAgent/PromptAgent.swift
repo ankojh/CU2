@@ -39,6 +39,17 @@ final class PromptAgent: ObservableObject {
     weak var panelShield: PanelMouseShield?
     let speakingGate = SpeakingGate()
     lazy var liveRequestDriver = LiveRequestDriver(agent: self)
+    /// Draw socket path and per-instance token for the CLI's `--mcp-tools`
+    /// child. Given only through the environment, never argv or the run log.
+    var drawEnvironment: () -> [String: String] = { [:] }
+    /// Cancels any drawing in progress and releases the mouse button at once.
+    var cancelDrawing: (() -> Void)?
+    /// One-use draw permits issued when the gates allow a `draw` call in the
+    /// live turn; the draw service consumes a matching one before drawing.
+    var drawPermits: DrawPermitStore?
+    /// True when a draw was refused because DeskAgent itself lacks Accessibility.
+    @Published private(set) var drawAccessMissing = false
+    private var drawAccessTimer: Timer?
     private let log: RunLog
     private var runLogged = false
 
@@ -76,6 +87,8 @@ final class PromptAgent: ObservableObject {
     }
 
     private func cancelPanelActions() {
+        drawPermits?.removeAll()
+        cancelDrawing?()
         for gate in actionEndGates { gate.cancelAllActions() }
     }
 
@@ -151,6 +164,26 @@ final class PromptAgent: ObservableObject {
     Final message: one or two plain sentences saying what happened, or your question. Everyday words, no markdown, nothing about tools or how you checked. Be honest \
     if it did not work or you are unsure.
     """
+
+    /// The drawing section, sent with the instructions now; ticket 09's routing
+    /// can send it only when a task involves drawing.
+    static let drawingInstructions = """
+    Drawing (when the owner asks for a drawing, picture, sketch or writing by hand):
+    - Use the desk draw tool for anything drawn; call it directly (not inside run_steps). It makes smooth curves with the real pointer, visible stroke by stroke. \
+    Do not fake curves with many drag, click or type calls.
+    - Plan the whole picture in the 0 to 1000 box first: large shapes, then features, then small details. \
+    Use curves (path, points or ellipse) for anything organic, and straight lines only for things that are straight.
+    - In the drawing app choose the freehand pen or brush (not a shape or text tool), then take one screenshot \
+    with get_window_state to find the drawing area. Pass the screenshot's pixel size (screenshot_width and \
+    screenshot_height from get_window_state) as image_size, and the drawing area as canvas {x,y,w,h} in the same pixel grid.
+    - Send the drawing in a few draw calls so the owner sees progress stroke by stroke.
+    - Look at the result once. Fix at most two clear problems, then stop.
+    - Use the drawing app that is already open. Otherwise use a web drawing page with a freehand pen. macOS has no built-in paint app.
+    - If draw says Accessibility is missing, tell the owner to turn on Accessibility for DeskAgent in System Settings, then stop. Never fall back to drag calls.
+    - If draw returns interrupted_by_owner, stop at once and wait until the owner says to carry on. Do not draw again in the same turn.
+    """
+
+    static let systemPrompt = instructions + "\n\n" + drawingInstructions + "\n\n" + liveRequestInstructions
 
     /// Test seam for the check limit; production uses `ActionGateRunner.limit`.
     var gateLimit: TimeInterval {
@@ -256,6 +289,7 @@ final class PromptAgent: ObservableObject {
     func pause() {
         guard phase == .running, !paused else { return }
         paused = true
+        drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
     }
 
@@ -442,6 +476,8 @@ final class PromptAgent: ObservableObject {
 
     func shutdown() {
         accessTimer?.invalidate()
+        drawAccessTimer?.invalidate()
+        drawAccessTimer = nil
         let running = phase == .running
         let interruptedAt = runLogged ? log.now() : nil
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
@@ -492,21 +528,25 @@ final class PromptAgent: ObservableObject {
             if phase == .running { fail(error.localizedDescription) }
             return
         }
-        let config: [String: Any] = ["mcpServers": ["cua": ["command": Self.driver, "args": ["mcp"]]]]
+        let config: [String: Any] = ["mcpServers": [
+            "cua": ["command": Self.driver, "args": ["mcp"]],
+            "desk": ["command": Self.executablePath(), "args": ["--mcp-tools"]],
+        ]]
         let configText = String(decoding: try! JSONSerialization.data(withJSONObject: config), as: UTF8.self)
         let arguments = [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--replay-user-messages",
             "--model", model, "--effort", "low", "--max-turns", String(Self.maxTurns),
             "--tools", "", "--strict-mcp-config", "--mcp-config", configText,
-            "--allowedTools", "mcp__cua", "--disallowedTools", Self.blockedTools.joined(separator: ","),
-            "--setting-sources", "", "--no-session-persistence", "--system-prompt", Self.instructions + "\n\n" + liveRequestInstructions,
+            "--allowedTools", "mcp__cua,mcp__desk", "--disallowedTools", Self.blockedTools.joined(separator: ","),
+            "--setting-sources", "", "--no-session-persistence", "--system-prompt", Self.systemPrompt,
         ]
-        let environment = [
+        var environment = [
             "HOME": NSHomeDirectory(), "USER": NSUserName(), "LOGNAME": NSUserName(),
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
             "TMPDIR": NSTemporaryDirectory(), "LANG": "en_US.UTF-8", "MCP_TOOL_TIMEOUT": "90000",
         ]
+        for (key, value) in drawEnvironment() { environment[key] = value }
         let current = ClaudeSession()
         do {
             try current.launch(path: claude, arguments: arguments, environment: environment, directory: root)
@@ -609,6 +649,7 @@ final class PromptAgent: ObservableObject {
     /// and tell the model to look again before its next action.
     func batchWasInterrupted() {
         guard phase == .running else { return }
+        drawPermits?.removeAll()
         beginDriverReset()
         add("[DeskAgent stopped that batch because another window of the same app came to the front. Look at the window again before the next action.]")
     }
@@ -891,6 +932,7 @@ final class PromptAgent: ObservableObject {
         let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isError = event["is_error"] as? Bool == true || subtype != "success"
         turnLive = false
+        drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers() }
         if isError {
             let changedModel = model != sessionModel
@@ -1097,6 +1139,10 @@ final class PromptAgent: ObservableObject {
                 guard let self, let current, self.session === current else { return }
                 let duration = self.log.now() - startedAt
                 if result.allowed, self.turnLive, self.phase == .running {
+                    if tool == "draw", let store = self.drawPermits,
+                       let permit = DrawPermit.from(arguments: result.arguments) {
+                        store.issue(permit)
+                    }
                     if let id = toolUseID { self.inFlightActions[id] = tool }
                     self.allowedInRun = true
                     self.log.actionStart(id: toolUseID, tool: tool,
@@ -1267,6 +1313,9 @@ final class PromptAgent: ObservableObject {
         case "invoke_menu": return ["Using a menu"]
         case "scroll": return ["Scrolling"]
         case "drag": return ["Dragging"]
+        case "draw":
+            let count = (input["strokes"] as? [Any])?.count ?? 0
+            return [count > 0 ? "Drawing (\(count) \(count == 1 ? "stroke" : "strokes"))" : "Drawing"]
         case "browser_navigate": return ["Going to \(text("url") ?? "a page")"]
         case "bring_to_front": return ["Showing the window"]
         case "run_script": return ["Running several actions"]
@@ -1320,6 +1369,42 @@ final class PromptAgent: ObservableObject {
         accessTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             self?.refreshAccess()
         }
+    }
+
+    private static func executablePath() -> String {
+        Bundle.main.executablePath ?? CommandLine.arguments.first ?? "/Applications/DeskAgent.app/Contents/MacOS/DeskAgent"
+    }
+
+    /// A draw call found DeskAgent itself without Accessibility. The panel
+    /// shows one button for it; a quiet check clears it once access is on.
+    func noteDrawAccessMissing() {
+        if !drawAccessMissing { drawAccessMissing = true }
+        startDrawAccessWatch()
+    }
+
+    func clearDrawAccessMissing() {
+        drawAccessTimer?.invalidate()
+        drawAccessTimer = nil
+        if drawAccessMissing { drawAccessMissing = false }
+    }
+
+    private func startDrawAccessWatch() {
+        guard drawAccessTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if DrawAccess.isTrusted() { self.clearDrawAccessMissing() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        drawAccessTimer = timer
+    }
+
+    /// Opens the Accessibility pane for the owner to turn DeskAgent on.
+    /// Never clicks or changes anything itself.
+    func openDrawAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        startDrawAccessWatch()
     }
 
     static func claudePath() -> String? {

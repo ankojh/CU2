@@ -324,10 +324,164 @@ final class FakeFrontWorld {
     }
 }
 
+private func drawOutcomeJSON(_ outcome: DrawOutcome) -> [String: Any] {
+    [
+        "status": outcome.status.rawValue,
+        "strokesCompleted": outcome.strokesCompleted,
+        "eventsSent": outcome.eventsSent,
+        "duration": outcome.duration,
+        "message": outcome.message.map { $0 as Any } ?? NSNull(),
+    ]
+}
+
+private func fixtureDrawErrorJSON(_ error: DrawError) -> [String: Any] {
+    ["ok": false, "code": error.code, "message": error.message]
+}
+
+private func fixtureDrawPoint(_ point: CGPoint) -> [Double] {
+    [Double(point.x), Double(point.y)]
+}
+
+private func fixtureDrawRect(_ rect: CGRect) -> [Double] {
+    [Double(rect.minX), Double(rect.minY), Double(rect.width), Double(rect.height)]
+}
+
+/// Deterministic owner monitor for draw tests: never installs a real event tap.
+final class DrawFixtureMonitor: DrawOwnerMonitoring {
+    private let reason: String?
+    private let afterUpdates: Int
+    private let pressSeen: Bool
+    private let lock = NSLock()
+    private var active = false
+    private var updates = 0
+
+    init(reason: String?, afterUpdates: Int, pressSeen: Bool = false) {
+        self.reason = reason
+        self.afterUpdates = afterUpdates
+        self.pressSeen = pressSeen
+    }
+
+    func start() {}
+    func stop() {}
+
+    func ownerPressSeen() -> Bool { pressSeen }
+
+    func beginStroke(at expected: CGPoint) {
+        lock.lock()
+        active = true
+        updates = 0
+        lock.unlock()
+    }
+
+    func updateExpected(_ point: CGPoint) {
+        lock.lock()
+        if active { updates += 1 }
+        lock.unlock()
+    }
+
+    func endStroke() {
+        lock.lock()
+        active = false
+        lock.unlock()
+    }
+
+    func interruption(actualPointer: CGPoint?) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active, let reason else { return nil }
+        return updates >= afterUpdates ? reason : nil
+    }
+}
+
+/// Shared state for asynchronous draw tests and the PromptAgent cancel hook.
+final class DrawHarnessState {
+    private let lock = NSLock()
+    private var activeCall: DrawCall?
+    private var cancelCount = 0
+    private var result: [String: Any]?
+    private var running = false
+    private var cancelRequestedAt: TimeInterval?
+
+    var cancelCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelCount
+    }
+
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
+    func cancelDrawing() {
+        lock.lock()
+        cancelCount += 1
+        let call = activeCall
+        if call != nil && cancelRequestedAt == nil {
+            cancelRequestedAt = ProcessInfo.processInfo.systemUptime
+        }
+        lock.unlock()
+        call?.cancel()
+    }
+
+    func begin(call: DrawCall) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if running { return false }
+        running = true
+        activeCall = call
+        result = nil
+        cancelRequestedAt = nil
+        return true
+    }
+
+    func noteCancelRequested() {
+        lock.lock()
+        if running && cancelRequestedAt == nil {
+            cancelRequestedAt = ProcessInfo.processInfo.systemUptime
+        }
+        lock.unlock()
+    }
+
+    func finish(_ outcome: DrawOutcome) -> [String: Any] {
+        lock.lock()
+        let finishedAt = ProcessInfo.processInfo.systemUptime
+        let latency = cancelRequestedAt.map { max(0, finishedAt - $0) }
+        running = false
+        activeCall = nil
+        var out = drawOutcomeJSON(outcome)
+        out["cancelLatency"] = latency.map { $0 as Any } ?? NSNull()
+        result = out
+        lock.unlock()
+        return out
+    }
+
+    func currentResult() -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return result
+    }
+}
+
+private func fixtureWaitRecorderKind(_ path: String, kind: String, timeout: TimeInterval) -> Bool {
+    let needle = "\"kind\":\"\(kind)\""
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let text = String(data: data, encoding: .utf8), text.contains(needle) {
+            return true
+        }
+        usleep(2_000)
+    }
+    return false
+}
+
 @main
 enum Harness {
     static func main() {
         signal(SIGPIPE, SIG_IGN)  // as DeskAgentHost does
+        _ = DrawGuard.runIfRequested()
         // Each test harness starts from the default model; the test process
         // otherwise shares its own preference domain across harness runs.
         UserDefaults.standard.removeObject(forKey: "promptModel")
@@ -344,6 +498,10 @@ enum Harness {
         // Existing behaviour tests use their own ConfiguredGate specs or pass everything
         // through; window-gate tests install a FrontWindowGate with fakes.
         let agent = PromptAgent(gates: [PassThroughGate()])
+        let drawState = DrawHarnessState()
+        agent.cancelDrawing = { drawState.cancelDrawing() }
+        let drawPermits = DrawPermitStore()
+        agent.drawPermits = drawPermits
         var phases: [String] = []
         var onSteps: [String] = []
         agent.onPhaseChanged = { phases.append("\($0)") }
@@ -385,6 +543,62 @@ enum Harness {
                 "phases": phases, "onSteps": onSteps, "model": agent.model,
                 "sessionReady": mirrorBool("sessionReady"), "driverReady": mirrorBool("driverReady"),
             ]
+        }
+
+        func buildDrawJob(_ command: [String: Any], call: DrawCall) throws -> (DrawPlan, DrawRuntime) {
+            let arguments = command["arguments"] as? [String: Any] ?? [:]
+            guard let frameDict = command["windowFrame"] as? [String: Any],
+                  let windowFrame = fixtureRect(frameDict) else {
+                throw DrawError("bad_window_frame", "windowFrame must be {x,y,width,height}.")
+            }
+            let plan = try DrawTool.buildPlan(arguments: arguments, windowFrame: windowFrame)
+            let rawRecorder = command["recorderPath"] as? String
+            let recorderPath = (rawRecorder?.isEmpty ?? true) ? nil : rawRecorder
+            let failure = command["windowFailure"] as? [String: Any]
+            let failMode = failure?["mode"] as? String
+            let failAfter = fixtureInt(failure?["afterCalls"]) ?? 3
+            let changedFrame = (failure?["frame"] as? [String: Any]).flatMap(fixtureRect)
+            var lookups = 0
+            let owner = command["ownerInterrupt"] as? [String: Any]
+            let ownerReason = owner?["reason"] as? String
+            let ownerAfter = fixtureInt(owner?["afterUpdates"]) ?? 0
+            let ownerPressSeen = (command["ownerPressSeen"] as? Bool) ?? false
+            let leftButtonDown = (command["systemLeftButtonDown"] as? Bool) ?? false
+            let guardEnvironment: [String: String] =
+                (command["guardDieAfterDown"] as? Bool) == true
+                    ? ["DESKAGENT_TEST_GUARD_EXIT_AFTER_PRESS": "1"] : [:]
+            let targetPid = pid_t(fixtureInt(arguments["pid"]) ?? 0)
+            let runtime = DrawRuntime(
+                executablePath: Bundle.main.executablePath ?? CommandLine.arguments[0],
+                recorderPath: recorderPath,
+                isTrusted: { false },
+                windowLookup: { _, _ in
+                    lookups += 1
+                    if let failMode, lookups >= failAfter {
+                        switch failMode {
+                        case "lost":
+                            return nil
+                        case "offscreen":
+                            return DrawWindowSnapshot(bounds: windowFrame, onScreen: false)
+                        case "changed":
+                            return DrawWindowSnapshot(
+                                bounds: changedFrame ?? windowFrame.offsetBy(dx: 12, dy: 7),
+                                onScreen: true)
+                        default:
+                            break
+                        }
+                    }
+                    return DrawWindowSnapshot(bounds: windowFrame, onScreen: true)
+                },
+                frontmostPid: { targetPid },
+                pointerLocation: { nil },
+                windowAtPoint: { _ in fixtureInt(arguments["window_id"]) ?? 0 },
+                makeMonitor: { DrawFixtureMonitor(reason: ownerReason, afterUpdates: ownerAfter,
+                                                  pressSeen: ownerPressSeen) },
+                now: { ProcessInfo.processInfo.systemUptime },
+                systemLeftButtonDown: { leftButtonDown },
+                guardEnvironment: guardEnvironment)
+            return (plan, runtime)
         }
 
         func perform(_ command: [String: Any]) -> [String: Any] {
@@ -586,6 +800,152 @@ enum Harness {
                     "steps": steps, "modelTime": summary.modelTime,
                     "actionTime": summary.actionTime, "roundTrips": summary.roundTrips,
                 ]
+            case "drawPlan":
+                let arguments = command["arguments"] as? [String: Any] ?? [:]
+                guard let frameDict = command["windowFrame"] as? [String: Any],
+                      let windowFrame = fixtureRect(frameDict) else {
+                    return ["ok": false, "code": "bad_window_frame",
+                            "message": "windowFrame must be {x,y,width,height}."]
+                }
+                do {
+                    let plan = try DrawTool.buildPlan(arguments: arguments, windowFrame: windowFrame)
+                    let include = (command["includeSubpaths"] as? Bool) ?? true
+                    let mapping = plan.mapping
+                    return [
+                        "ok": true,
+                        "subpaths": include ? plan.subpaths.map { $0.map(fixtureDrawPoint) } : [],
+                        "strokeCount": plan.strokeCount,
+                        "inputStrokeCount": plan.inputStrokeCount,
+                        "sampleCount": plan.sampleCount,
+                        "estimatedDuration": plan.estimatedDuration,
+                        "speed": plan.speed.rawValue,
+                        "movesPerSecond": plan.speed.movesPerSecond,
+                        "bboxPixels": fixtureDrawRect(plan.bboxPixels),
+                        "canvasScreenRect": fixtureDrawRect(plan.canvasScreenRect),
+                        "mapping": [
+                            "pixelScaleX": Double(mapping.pixelScaleX),
+                            "pixelScaleY": Double(mapping.pixelScaleY),
+                            "boxOriginX": Double(mapping.boxOriginX),
+                            "boxOriginY": Double(mapping.boxOriginY),
+                            "boxScaleX": Double(mapping.boxScaleX),
+                            "boxScaleY": Double(mapping.boxScaleY),
+                            "windowFrame": fixtureDrawRect(mapping.windowFrame),
+                        ],
+                    ]
+                } catch let error as DrawError {
+                    return fixtureDrawErrorJSON(error)
+                } catch {
+                    return ["ok": false, "code": "draw_failed", "message": "\(error)"]
+                }
+            case "drawRun":
+                let call = DrawCall()
+                do {
+                    let (plan, runtime) = try buildDrawJob(command, call: call)
+                    guard drawState.begin(call: call) else {
+                        return ["ok": false, "code": "busy", "message": "a draw is already running"]
+                    }
+                    let outcome = DrawExecutor(runtime: runtime).execute(plan: plan, call: call)
+                    var out = drawState.finish(outcome)
+                    out["ok"] = outcome.status == .completed
+                    return out
+                } catch let error as DrawError {
+                    return fixtureDrawErrorJSON(error)
+                } catch {
+                    return ["ok": false, "code": "draw_failed", "message": "\(error)"]
+                }
+            case "drawStart":
+                let call = DrawCall()
+                let plan: DrawPlan
+                let runtime: DrawRuntime
+                do {
+                    (plan, runtime) = try buildDrawJob(command, call: call)
+                } catch let error as DrawError {
+                    return fixtureDrawErrorJSON(error)
+                } catch {
+                    return ["ok": false, "code": "draw_failed", "message": "\(error)"]
+                }
+                guard drawState.begin(call: call) else {
+                    return ["ok": false, "code": "busy", "message": "a draw is already running"]
+                }
+                let recorder = runtime.recorderPath
+                if let cancelAfter = fixtureDouble(command["cancelAfterDownMs"]) {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if let recorder {
+                            _ = fixtureWaitRecorderKind(recorder, kind: "down", timeout: 3.0)
+                        }
+                        if cancelAfter > 0 {
+                            usleep(useconds_t(min(cancelAfter, 5_000) * 1_000))
+                        }
+                        drawState.noteCancelRequested()
+                        call.cancel()
+                    }
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let outcome = DrawExecutor(runtime: runtime).execute(plan: plan, call: call)
+                    _ = drawState.finish(outcome)
+                }
+                return ["ok": true, "started": true]
+            case "drawResult":
+                if let result = drawState.currentResult() {
+                    var out = result
+                    out["done"] = true
+                    return out
+                }
+                return ["done": false, "running": drawState.isRunning]
+            case "drawHookState":
+                return ["calls": drawState.cancelCalls]
+            case "drawPermitState":
+                let snapshot = drawPermits.snapshot().map { permit -> [String: Any] in
+                    var item: [String: Any] = [
+                        "pid": Int(permit.pid),
+                        "window_id": permit.windowID,
+                        "canvas": fixtureDrawRect(permit.canvas),
+                    ]
+                    if let size = permit.imageSize {
+                        item["image_size"] = [Double(size.width), Double(size.height)]
+                    }
+                    return item
+                }
+                return ["count": drawPermits.count, "snapshot": snapshot]
+            case "drawServiceRequest":
+                let arguments = command["arguments"] as? [String: Any] ?? [:]
+                guard let frameDict = command["windowFrame"] as? [String: Any],
+                      let windowFrame = fixtureRect(frameDict) else {
+                    return ["ok": false, "code": "bad_window_frame",
+                            "message": "windowFrame must be {x,y,width,height}."]
+                }
+                let rawRecorder = command["recorderPath"] as? String
+                let recorderPath = (rawRecorder?.isEmpty ?? true) ? nil : rawRecorder
+                let targetPid = pid_t(fixtureInt(arguments["pid"]) ?? 0)
+                let targetWindow = fixtureInt(arguments["window_id"]) ?? 0
+                let runtime = DrawRuntime(
+                    executablePath: Bundle.main.executablePath ?? CommandLine.arguments[0],
+                    recorderPath: recorderPath,
+                    isTrusted: { false },
+                    windowLookup: { _, _ in
+                        DrawWindowSnapshot(bounds: windowFrame, onScreen: true)
+                    },
+                    frontmostPid: { targetPid },
+                    pointerLocation: { nil },
+                    windowAtPoint: { _ in targetWindow },
+                    makeMonitor: { DrawFixtureMonitor(reason: nil, afterUpdates: 0) },
+                    now: { ProcessInfo.processInfo.systemUptime },
+                    systemLeftButtonDown: { false },
+                    guardEnvironment: [:])
+                let rawDirectory = command["directory"] as? String
+                let directory = (rawDirectory?.isEmpty ?? true)
+                    ? NSTemporaryDirectory() + "desk-draw-harness-\(UUID().uuidString)"
+                    : rawDirectory!
+                do {
+                    let service = try DrawService(
+                        runtime: runtime, permits: drawPermits,
+                        directory: URL(fileURLWithPath: directory, isDirectory: true))
+                    return service.performRequest(arguments, call: DrawCall())
+                } catch let error as DrawError {
+                    return fixtureDrawErrorJSON(error)
+                } catch {
+                    return ["ok": false, "code": "draw_failed", "message": "\(error)"]
+                }
             default: fatalError("unknown command")
             }
             return state()
