@@ -1347,6 +1347,7 @@ enum Harness {
                 let targetPid = pid_t(fixtureInt(arguments["pid"]) ?? 0)
                 let targetWindow = fixtureInt(arguments["window_id"]) ?? 0
                 let webFrame = (command["webContentFrame"] as? [String: Any]).flatMap(fixtureRect)
+                let fakeBundleID = command["appBundleID"] as? String
                 let runtime = DrawRuntime(
                     executablePath: Bundle.main.executablePath ?? CommandLine.arguments[0],
                     recorderPath: recorderPath,
@@ -1358,6 +1359,7 @@ enum Harness {
                     pointerLocation: { nil },
                     windowAtPoint: { _ in targetWindow },
                     webContentFrame: { _, _, _ in webFrame },
+                    appBundleID: { _ in fakeBundleID },
                     makeMonitor: { DrawFixtureMonitor(reason: nil, afterUpdates: 0) },
                     now: { ProcessInfo.processInfo.systemUptime },
                     systemLeftButtonDown: { false },
