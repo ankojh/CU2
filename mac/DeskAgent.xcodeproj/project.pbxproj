@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000022 /* SpeechLiveCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000022 /* SpeechLiveCheck.swift */; };
 		A10000000000000000000021 /* SpeechInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000021 /* SpeechInput.swift */; };
 		A10000000000000000000020 /* SpeechEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000020 /* SpeechEvents.swift */; };
 		A10000000000000000000001 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000001 /* App.swift */; };
@@ -38,6 +39,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		B10000000000000000000022 /* SpeechLiveCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechLiveCheck.swift; sourceTree = "<group>"; };
 		B10000000000000000000021 /* SpeechInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechInput.swift; sourceTree = "<group>"; };
 		B10000000000000000000020 /* SpeechEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechEvents.swift; sourceTree = "<group>"; };
 		B10000000000000000000001 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
@@ -121,6 +123,7 @@
 				B10000000000000000000013 /* PanelVoice.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
                 B10000000000000000000020 /* SpeechEvents.swift */,
+                B10000000000000000000022 /* SpeechLiveCheck.swift */,
 				B10000000000000000000014 /* PanelView.swift */,
 				B10000000000000000000015 /* PanelSnapshots.swift */,
 				B10000000000000000000016 /* DrawGeometry.swift */,
@@ -268,6 +271,7 @@
 				A10000000000000000000013 /* PanelVoice.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,
                 A10000000000000000000020 /* SpeechEvents.swift in Sources */,
+                A10000000000000000000022 /* SpeechLiveCheck.swift in Sources */,
 				A10000000000000000000014 /* PanelView.swift in Sources */,
 				A10000000000000000000015 /* PanelSnapshots.swift in Sources */,
 				A10000000000000000000016 /* DrawGeometry.swift in Sources */,

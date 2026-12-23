@@ -134,6 +134,23 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
     var isVisible: Bool { panel.isVisible }
 
+    #if DESKAGENT_DEV_HARNESS
+    // No access probe, prewarm or agent run in the isolated speech check.
+    func showForSpeechCheck() {
+        ui.ownerExpanded = true
+        ui.inputOpen = true
+        panel.makeKeyAndOrderFront(nil)
+        ui.panelIsKey = panel.isKeyWindow
+        positionInitialIfNeeded()
+        requestInput()
+    }
+    func typeForSpeechCheck(_ value: String) -> Bool {
+        guard let field = panel.firstResponder as? NSTextView else { return false }
+        field.insertText(value, replacementRange: NSRange(location: NSNotFound, length: 0))
+        return field.string == value
+    }
+    #endif
+
     func toggleSpeech() {
         if voice.isActive { voice.stopListening() }
         else { show(); if voice.isAvailable { voice.startListening() } }
