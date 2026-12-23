@@ -2358,3 +2358,45 @@ def test_instructions_cover_no_window_and_speaking_retry() -> None:
     assert "keep working until the request is carried out" in agent_source
     assert "hard to undo or that other people will see" in agent_source
     assert "ask one short question and" in agent_source
+def test_awaiting_answer_expires_after_60_seconds_for_speech(harness: Path) -> None:
+    out = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["Chrome"],
+            "t": 100.0,
+            "awaitingAnswer": True,
+            "steps": [
+                # Before expiry: bare "yes, okay" counts as the answer.
+                started(110.0),
+                final(110.1, "yes, okay", 0.0, 0.4),
+                tick(111.5),
+                # After 60 s: .started must not extend the deadline, and bare
+                # yes/no must be dropped instead of approving the previous question.
+                started(161.0),
+                final(161.1, "yes, okay", 0.0, 0.4),
+                tick(162.5),
+                started(163.0),
+                final(163.1, "no", 0.0, 0.4),
+                tick(164.5),
+                # Real requests and named answers still go through after expiry.
+                started(165.0),
+                final(165.1, "send it to Alex", 0.0, 0.6),
+                tick(166.5),
+            ],
+        },
+    )
+    assert out["steps"][0]["awaitingAnswer"] is True
+    early_sends = [c["text"] for c in out["steps"][1]["commands"] + out["steps"][2]["commands"] if c["type"] == "send"]
+    assert any("yes, okay" in text for text in early_sends), early_sends
+
+    assert out["steps"][3]["awaitingAnswer"] is False
+    late_yes = out["steps"][4]["commands"] + out["steps"][5]["commands"]
+    assert all(c["type"] != "send" for c in late_yes), late_yes
+    assert any(c["type"] == "dropped" for c in late_yes), late_yes
+
+    late_no = out["steps"][7]["commands"] + out["steps"][8]["commands"]
+    assert all(c["type"] != "send" for c in late_no), late_no
+
+    named = [c["text"] for c in out["steps"][10]["commands"] + out["steps"][11]["commands"] if c["type"] == "send"]
+    assert any("send it to Alex" in text for text in named), named

@@ -1203,6 +1203,14 @@ def scenario_speakdenied(gen):
     finish_turn(gen, "Waiting." if not h["allowed"] else "Clicked.")
 
 
+def scenario_open(gen, tokens):
+    app = tokens[1] if len(tokens) > 1 else "Chrome"
+    tool_name = "bring_to_front" if tokens and tokens[0] == "bring" else "launch_app"
+    args = {"pid": 100, "window_id": 101} if tool_name == "bring_to_front" else {"name": app}
+    use_tool(tool_name, content="opened", **args)
+    finish_turn(gen, f"Opened {app}.")
+
+
 def scenario_learning(gen):
     hold = os.path.join(HOME, "hold_learning")
     if os.path.exists(hold):
@@ -1329,6 +1337,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_actclick(gen)
     elif scenario == "speakdenied":
         scenario_speakdenied(gen)
+    elif scenario in ("open", "bring"):
+        scenario_open(gen, tokens)
     elif scenario == "Name":
         scenario_learning(gen)
     else:
@@ -7476,3 +7486,32 @@ def test_speaking_denied_turn_keeps_follow_up_pending_until_stop_or_new(agent: A
     st_after_new = agent.send("state")
     assert st_after_new["followUpPending"] is False
     assert st_after_new["awaitingAnswer"] is False
+@pytest.mark.macos
+def test_open_app_only_request_ends_done_without_followup_pending(agent: Agent) -> None:
+    agent.send("addLive", text="[finished speaking] open Chrome")
+    _wait(lambda: agent.send("state")["phase"] == "done", "open-only turn done")
+    st = agent.send("state")
+    assert st["awaitingAnswer"] is False
+    assert st["followUpPending"] is False
+    assert st["message"] == "Opened Chrome."
+    agent.send("runlogFlush")
+    events = _read_log(_run_files(agent)[0])
+    assert (events[-1]["event"], events[-1]["outcome"], events[-1]["ok"]) == (
+        "result", "done", True,
+    )
+
+
+@pytest.mark.macos
+def test_launch_or_raise_only_on_multistep_request_stays_unfinished(agent: Agent) -> None:
+    agent.send("addLive", text="[finished speaking] open Chrome and play a video")
+    _wait(lambda: agent.send("state")["phase"] == "done", "multi-step open turn done")
+    st = agent.send("state")
+    assert st["awaitingAnswer"] is False
+    assert st["followUpPending"] is True
+
+    agent.send("addLive", text="[finished speaking] bring Chrome to front and play a video")
+    _wait(lambda: len(agent.events("prompt")) == 2, "second turn sent")
+    second = agent.events("prompt")[1]["content"]
+    assert '[Continuing previous unfinished request: "open Chrome and play a video".' in second
+    _wait(lambda: agent.send("state")["phase"] == "done", "bring turn done")
+    assert agent.send("state")["followUpPending"] is True

@@ -12,7 +12,7 @@ final class LiveRequestDriver {
     private weak var agent: PromptAgent?
     weak var panelUI: LiveRequestPanel?
     var awaitingAnswer: Bool {
-        get { request.awaitingAnswer }
+        get { request.awaitingAnswerActive }
         set { request.awaitingAnswer = newValue }
     }
     var onFinishedSpeech: ((TimeInterval) -> Void)?

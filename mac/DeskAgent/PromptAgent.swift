@@ -354,8 +354,13 @@ final class PromptAgent: ObservableObject {
     private var inFlightActions: [String: String] = [:]
     /// Whether an action of the current run has been allowed yet.
     private var allowedInRun = false
-    /// Whether a non-read-only tool call has been allowed in the current run.
+    /// Tools that only open or raise an app; they do not by themselves complete
+    /// a multi-step request (e.g. "open Chrome and play a video").
+    private static let appOpenTools: Set<String> = ["launch_app", "bring_to_front"]
+    /// Whether a non-read-only, non-open/raise tool call has been allowed in this run.
     private var actedInRun = false
+    /// Whether an app open or raise tool call has been allowed in this run.
+    private var openedAppInRun = false
     /// Whether SpeakingGate denied a step in this run without a later action retry.
     private var speakingDeniedInRun = false
     /// Briefly keeps context from an unfinished turn or question so a paused
@@ -614,6 +619,7 @@ final class PromptAgent: ObservableObject {
         turnID += 1
         allowedInRun = false
         actedInRun = false
+        openedAppInRun = false
         speakingDeniedInRun = false
         let carried = carriedOwnerMessages
         carriedOwnerMessages = []
@@ -678,6 +684,7 @@ final class PromptAgent: ObservableObject {
         turnID += 1
         allowedInRun = false
         actedInRun = false
+        openedAppInRun = false
         speakingDeniedInRun = false
         outbox = carried
         setPhase(.running)
@@ -1589,7 +1596,8 @@ final class PromptAgent: ObservableObject {
             guard self.pendingAcks.isEmpty, self.sceneOutbox.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
             let asking = text != "[no action]" && LiveRequest.isQuestion(text)
             self.liveRequestDriver.awaitingAnswer = asking
-            let unfinished = text != "[no action]" && (asking || !self.actedInRun || self.speakingDeniedInRun)
+            let openOnlyDone = !asking && !self.speakingDeniedInRun && self.openedAppInRun && LiveRequest.isOpenAppOnly(self.prompt)
+            let unfinished = text != "[no action]" && (asking || (!self.actedInRun && !openOnlyDone) || self.speakingDeniedInRun)
             if unfinished {
                 let prevPrompt = String(LiveRequest.sanitize(self.prompt).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
                 let prevReply = String(LiveRequest.sanitize(text).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
@@ -1825,8 +1833,12 @@ final class PromptAgent: ObservableObject {
                     }
                     self.allowedInRun = true
                     if !Self.readOnlyTools.contains(tool) {
-                        self.actedInRun = true
-                        self.speakingDeniedInRun = false
+                        if Self.appOpenTools.contains(tool) {
+                            self.openedAppInRun = true
+                        } else {
+                            self.actedInRun = true
+                            self.speakingDeniedInRun = false
+                        }
                     }
                     self.log.actionStart(id: toolUseID, tool: tool,
                                          app: RunLog.appName(tool: tool, input: result.arguments))
