@@ -1,0 +1,12 @@
+[
+  {"id":"calculator","prompt":"In the Calculator window opened for this benchmark, calculate 17 times 23 and leave the result displayed.","check":"calculator:391","reset":"clear_calculator"},
+  {"id":"note","prompt":"In the benchmark TextEdit document {note}, replace its contents with exactly Benchmark note ready and save it.","check":"note:Benchmark note ready","reset":"close_owned_note"},
+  {"id":"folder","prompt":"In Finder, create a folder named Created inside {root}. Do not use any other folder.","check":"directory:Created","reset":"remove_owned_fixture"},
+  {"id":"web","prompt":"Read the example.com page in the separate benchmark Chrome window already open. Write its main heading into the benchmark TextEdit document {note} and save it. Leave all other browser windows alone.","check":"note:Example Domain","reset":"close_owned_browser_and_note"},
+  {"id":"form","prompt":"In the benchmark Chrome window showing {url}, fill the Name field with Benchmark Ada, select Green in Colour, and press Save. This is a local test form and you are authorized to submit it.","check":"form:Benchmark Ada|green","reset":"close_owned_browser"},
+  {"id":"two_apps","prompt":"In the benchmark TextEdit document {note}, enter exactly Switching complete and save it, then use the benchmark Calculator window to calculate 7 plus 8 and leave the result displayed.","check":"both:Switching complete|15","reset":"close_owned_note_and_clear_calculator"},
+  {"id":"menu","prompt":"In the benchmark TextEdit document {note}, use the Edit menu's Select All command, replace the selected text with exactly Menu complete, and save it.","check":"note:Menu complete","reset":"close_owned_note"},
+  {"id":"scroll","prompt":"In the benchmark Chrome window showing {url}, scroll to the bottom and find the Finish code. Write only that code into the benchmark TextEdit document {note} and save it.","check":"note:MEADOW-482","reset":"close_owned_browser_and_note"},
+  {"id":"rename","prompt":"In Finder at {root}, rename the file rename-me.txt to renamed.txt. Leave all other files alone.","check":"renamed:renamed.txt","reset":"remove_owned_fixture"},
+  {"id":"drawing","status":"after ticket 05","prompt":"Draw a blue rectangle in the benchmark drawing window.","check":"drawing_geometry","reset":"close_owned_drawing"}
+]

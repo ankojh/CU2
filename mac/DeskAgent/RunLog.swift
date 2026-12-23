@@ -186,6 +186,18 @@ final class RunLog {
         queue.async { currentSink?.write(Self.encode(entry)) }
     }
 
+    /// Numeric provider accounting only; never persist the request or scene.
+    func usage(_ raw: [String: Any]) {
+        let keys = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+        var entry: [String: Any] = ["event": "usage", "at": clock()]
+        for key in keys {
+            if let number = raw[key] as? NSNumber { entry[key] = max(0, number.intValue) }
+        }
+        guard entry.count > 2 else { return }
+        let value = entry
+        emit { _ in value }
+    }
+
     func messageSent(chars: Int, text: String? = nil) {
         let at = clock()
         emit { _ in

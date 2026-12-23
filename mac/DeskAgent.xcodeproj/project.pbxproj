@@ -38,6 +38,7 @@
 		A1000000000000000000001C /* ModelRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001C /* ModelRouter.swift */; };
 		A1000000000000000000001D /* StuckDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001D /* StuckDetector.swift */; };
 		A1000000000000000000001E /* AppNotes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* AppNotes.swift */; };
+080000000000000000000001 /* SceneReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 080000000000000000000002; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -77,6 +78,7 @@
 		B1000000000000000000001C /* ModelRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelRouter.swift; sourceTree = "<group>"; };
 		B1000000000000000000001D /* StuckDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StuckDetector.swift; sourceTree = "<group>"; };
 		B1000000000000000000001E /* AppNotes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNotes.swift; sourceTree = "<group>"; };
+080000000000000000000002 /* SceneReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneReader.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -118,6 +120,7 @@
 				B10000000000000000000007 /* KeyStore.swift */,
 				B1000000000000000000000C /* PromptBar.swift */,
 				B1000000000000000000000B /* PromptAgent.swift */,
+080000000000000000000002 /* SceneReader.swift */,
 				B1000000000000000000000D /* RunLog.swift */,
 				B1000000000000000000000E /* ClaudeSession.swift */,
 				B1000000000000000000000F /* ActionGate.swift */,
@@ -268,6 +271,7 @@
 				A10000000000000000000007 /* KeyStore.swift in Sources */,
 				A1000000000000000000000C /* PromptBar.swift in Sources */,
 				A1000000000000000000000B /* PromptAgent.swift in Sources */,
+080000000000000000000001 /* SceneReader.swift in Sources */,
 				A1000000000000000000000D /* RunLog.swift in Sources */,
 				A1000000000000000000000E /* ClaudeSession.swift in Sources */,
 				A1000000000000000000000F /* ActionGate.swift in Sources */,

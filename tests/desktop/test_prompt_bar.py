@@ -1387,6 +1387,7 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "-D",
             "DESKAGENT_DEV_HARNESS",
             str(MAC / "PromptAgent.swift"),
+            str(MAC / "SceneReader.swift"),
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),

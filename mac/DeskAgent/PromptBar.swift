@@ -151,6 +151,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     /// missing) and places it once on the display holding the work. It stays expanded
     /// while it has the keyboard, whatever window is underneath.
     func show() {
+        agent.captureScene()
         if !panel.isVisible {
             if agent.hasAccess != true { agent.refreshAccess() }
         }
@@ -207,8 +208,10 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     }
 
     private func toggleListening() {
+        agent.captureScene()
         toggleSpeech()
-        // The field keeps its focus and typed draft while speech changes.
+        // Starting or stopping speech puts the transcript on the line, not the text cursor.
+        ui.blurTick += 1
     }
 
     private func resume() {
