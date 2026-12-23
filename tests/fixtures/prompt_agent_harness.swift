@@ -928,6 +928,15 @@ enum Harness {
             case "addLive":
                 agent.addLiveMessage(command["text"] as! String)
                 return state()
+            case "instantOpen":
+                let actionID = agent.recordInstantOpen(command["name"] as? String ?? "Google Chrome")
+                return ["id": actionID]
+            case "instantOpenResult":
+                agent.recordInstantOpenResult(
+                    command["id"] as! String,
+                    ok: (command["ok"] as? Bool) ?? true
+                )
+                return state()
             case "fingerprint":
                 let fingerprint = StuckDetector.observationFingerprint(
                     tool: command["tool"] as! String, content: command["content"])

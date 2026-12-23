@@ -63,6 +63,21 @@ struct LiveRequest {
             result = clean
         }
     }
+    /// Owner words only: strips protocol markers and any `[already done]` status
+    /// line emitted for native instant opens so status text never pollutes
+    /// `prompt`, routing, logs or unfinishedContext.
+    static func ownerText(_ text: String) -> String {
+        let lines = text.components(separatedBy: .newlines).filter { line in
+            let stripped = line.replacingOccurrences(
+                of: #"(?i)^\s*\[\s*(still speaking|finished speaking|correction)\s*\]\s*"#,
+                with: "", options: .regularExpression)
+            return stripped.range(
+                of: #"(?i)^\s*\[\s*already done\s*\]"#,
+                options: .regularExpression) == nil
+        }
+        return sanitize(lines.joined(separator: "\n"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     /// Called by every UI/keyboard Stop, before PromptAgent checks its phase.
     mutating func cancelUtterance() {
         if active { suppressUtterance = true; lastAudio = now() }
