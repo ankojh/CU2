@@ -1,0 +1,239 @@
+"""Repeatable macOS prompt benchmark. Never targets an existing owner document/tab.
+
+python3 -m bench.prompt_runner --binary /path/DeskAgent.app/Contents/MacOS/DeskAgent --output /path/baseline.json
+Resumes output automatically, one screen lease per task, 110 seconds maximum.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+
+DRIVER = '/Applications/CuaDriver.app/Contents/MacOS/cua-driver'
+LEASE = Path('/Users/ankojh/.traycer/epics/58ef6b5d-e9f0-4825-9d16-2d66718693f4/scratch/v2-run/screen.sh')
+RUNS = Path.home() / 'Library/Application Support/DeskAgent/runs'
+CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+
+
+def command(args, timeout=10):
+    return subprocess.check_output(args, text=True, timeout=timeout).strip()
+
+
+def apple(script):
+    # Commands refer exclusively to paths/window IDs captured in this run.
+    return command(['osascript', '-e', script])
+
+
+def quote(s):
+    return json.dumps(str(s))
+
+
+def call(tool, **args):
+    raw = json.loads(command([DRIVER, 'call', tool, json.dumps(args)]))
+    if raw.get('isError'):
+        raise RuntimeError(str(raw))
+    return raw.get('structuredContent', raw)
+
+
+def windows():
+    raw = call('list_windows')
+    if isinstance(raw, list):
+        return raw
+    return raw.get('windows', [])
+
+
+def calc_result(expected):
+    for w in windows():
+        if w.get('owner_name', w.get('app_name', '')).lower() == 'calculator':
+            state = call('get_window_state', pid=w['pid'], window_id=w['window_id'],
+                         include_screenshot=False, tree_format='elements')
+            def values(x):
+                if isinstance(x, dict):
+                    for k, v in x.items():
+                        if k in ('value', 'label') and str(v).replace(',', '') == expected:
+                            yield v
+                        elif isinstance(v, (list, dict)):
+                            yield from values(v)
+                elif isinstance(x, list):
+                    for v in x:
+                        yield from values(v)
+            return bool(list(values(state)))
+    return False
+
+
+def metrics(path):
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    start = next(e['at'] for e in events if e['event'] == 'run_start')
+    end = next(e for e in events if e['event'] == 'result')
+    actions = [e for e in events if e['event'] == 'action_start']
+    usage = [e for e in events if e['event'] == 'usage']
+    return dict(seconds=end['at'] - start, round_trips=sum(e['event'] == 'round_trip' for e in events),
+                first_action=actions[0]['at'] - start if actions else None,
+                tokens=sum(e.get('input_tokens', 0) + e.get('output_tokens', 0) for e in usage) if usage else None,
+                tools=sorted(set(e.get('tool', '') for e in actions)), outcome=end['outcome'], log=path.name)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--binary', required=True, type=Path)
+    p.add_argument('--output', required=True, type=Path)
+    p.add_argument('--tasks', nargs='*')
+    p.add_argument('--repeats', type=int, default=3)
+    p.add_argument('--max-runs', type=int, default=27)
+    args = p.parse_args()
+    tasks = json.loads(Path(__file__).with_name('prompt_tasks.json').read_text())
+    rows = json.loads(args.output.read_text()) if args.output.exists() else []
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='desk-prompt-bench-') as tmp:
+        base = Path(tmp)
+        helper = base / 'screen'
+        subprocess.run(['swiftc', str(Path(__file__).with_name('prompt_screen.swift')), '-o', str(helper)], check=True)
+        def screen():
+            return json.loads(command([str(helper)]))
+        runs = 0
+        for task in tasks:
+            if task.get('status') or (args.tasks and task['id'] not in args.tasks):
+                continue
+            for repeat in range(args.repeats):
+                if any(r['task'] == task['id'] and r['repeat'] == repeat for r in rows):
+                    continue
+                if runs >= args.max_runs:
+                    return
+                if screen()['locked']:
+                    raise SystemExit('BLOCKED: Mac locked; output preserved. Rerun to resume.')
+                # The lease must not be spent waiting for the owner to become idle.
+                deadline = time.monotonic() + 60
+                while screen()['idle'] < 20:
+                    if time.monotonic() > deadline or screen()['locked']:
+                        raise SystemExit('BLOCKED: owner active or screen locked; rerun later.')
+                    time.sleep(1)
+                command([str(LEASE), 'acquire', '08', '1'])
+                original = screen()['front']
+                owned = base / f"{task['id']}-{repeat}"
+                owned.mkdir()
+                note = owned / 'Benchmark.txt'
+                note.write_text('Benchmark seed\n')
+                (owned / 'rename-me.txt').write_text('Owned benchmark fixture\n')
+                chrome = None
+                server = None
+                note_open = False
+                finder_ids = []
+                before_docs = None
+                record = dict(task=task['id'], repeat=repeat)
+                leased_at = time.monotonic()
+                try:
+                    before_docs = int(apple('tell application "TextEdit" to count documents'))
+                    kind = task['id']
+                    if kind in ('calculator', 'two_apps'):
+                        subprocess.run(['open', '-a', 'Calculator'], check=True)
+                        apple('tell application "System Events" to tell process "Calculator" to keystroke "c"')
+                    if kind in ('note', 'web', 'two_apps', 'menu', 'scroll'):
+                        subprocess.run(['open', '-a', 'TextEdit', str(note)], check=True)
+                        note_open = True
+                    if kind in ('folder', 'rename'):
+                        wid = apple(f'tell application "Finder"\nset w to make new Finder window to POSIX file {quote(owned)}\nreturn id of w\nend tell')
+                        finder_ids.append(int(wid))
+                    url = ''
+                    if kind in ('form', 'scroll', 'web'):
+                        received = []
+                        class Handler(http.server.BaseHTTPRequestHandler):
+                            def do_GET(self):
+                                parsed = urllib.parse.urlparse(self.path)
+                                if parsed.path == '/save':
+                                    received.append(urllib.parse.parse_qs(parsed.query))
+                                body = ('<title>DeskAgent benchmark</title><h1>Benchmark form</h1>'
+                                        '<form action="/save"><label>Name<input name="name"></label>'
+                                        '<label>Colour<select name="colour"><option>Red</option><option value="green">Green</option></select></label>'
+                                        '<button>Save</button></form><p>Saved</p>' if kind == 'form' else
+                                        '<title>Benchmark scroll</title>' + '<p>Benchmark filler row</p>' * 160 + '<h2>Finish code: MEADOW-482</h2>')
+                                self.send_response(200)
+                                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                                self.end_headers()
+                                self.wfile.write(body.encode())
+                            def log_message(self, *_):
+                                pass
+                        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+                        threading.Thread(target=server.serve_forever, daemon=True).start()
+                        url = f'http://127.0.0.1:{server.server_port}/'
+                        chrome = subprocess.Popen([CHROME, '--user-data-dir=' + str(owned / 'chrome'),
+                                                   '--no-first-run', '--no-default-browser-check', '--new-window',
+                                                   'https://example.com' if kind == 'web' else url],
+                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    prompt = task['prompt'].format(root=owned, note=note, url=url)
+                    before_logs = set(RUNS.glob('*.jsonl'))
+                    timeout = max(1, 100 - (time.monotonic() - leased_at))
+                    run = subprocess.run([str(args.binary.resolve()), '--ask', prompt], text=True,
+                                         capture_output=True, timeout=timeout)
+                    new_logs = set(RUNS.glob('*.jsonl')) - before_logs
+                    if len(new_logs) != 1:
+                        raise RuntimeError('Expected one new run log; got ' + str(len(new_logs)))
+                    log = new_logs.pop()
+                    record.update(metrics(log))
+                    # Preserve each log before the application's 50-log retention removes it.
+                    archive = args.output.parent / (args.output.stem + '-logs')
+                    archive.mkdir(exist_ok=True)
+                    shutil.copy2(log, archive / log.name)
+                    check, expected = task['check'].split(':', 1)
+                    if check == 'note':
+                        ok = note.read_text().strip() == expected
+                    elif check == 'calculator':
+                        ok = calc_result(expected)
+                    elif check == 'directory':
+                        ok = (owned / expected).is_dir()
+                    elif check == 'renamed':
+                        ok = (owned / expected).is_file() and not (owned / 'rename-me.txt').exists()
+                    elif check == 'form':
+                        ok = any(x.get('name') == ['Benchmark Ada'] and x.get('colour') == ['green'] for x in received)
+                    else:
+                        text, value = expected.split('|')
+                        ok = note.read_text().strip() == text and calc_result(value)
+                    record.update(success=ok and run.returncode == 0, exit_code=run.returncode)
+                except Exception as error:
+                    record.update(success=False, error=str(error))
+                finally:
+                    # Close only the exact document/window created above. Never quit an owner's app.
+                    if note_open:
+                        apple(f'tell application "TextEdit" to close (every document whose path is {quote(note)}) saving no')
+                    for wid in finder_ids:
+                        apple(f'tell application "Finder" to close window id {wid}')
+                    if chrome:
+                        chrome.terminate()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            chrome.wait(timeout=3)
+                    if server:
+                        server.shutdown()
+                    if task['id'] in ('calculator', 'two_apps'):
+                        apple('tell application "System Events" to tell process "Calculator" to keystroke "c"')
+                    after_docs = int(apple('tell application "TextEdit" to count documents')) if before_docs is not None else None
+                    record['textedit_count_before'] = before_docs
+                    record['textedit_count_after'] = after_docs
+                    if before_docs != after_docs:
+                        record.update(success=False, reset_error='TextEdit document count changed')
+                    if original:
+                        subprocess.run(['open', '-b', original], capture_output=True)
+                    command([str(LEASE), 'release', '08'])
+                rows.append(record)
+                args.output.write_text(json.dumps(rows, indent=2) + '\n')
+                print(json.dumps(record), flush=True)
+                runs += 1
+                if record.get('error') or record.get('reset_error'):
+                    raise SystemExit('BLOCKED: fixture or reset failed; inspect output before resuming.')
+    for task in tasks:
+        selected = [r for r in rows if r['task'] == task['id']]
+        times = [r['seconds'] for r in selected if 'seconds' in r]
+        print(task['id'], dict(median=statistics.median(times) if times else None,
+                              worst=max(times) if times else None, success=sum(r['success'] for r in selected), runs=len(selected)))
+
+
+if __name__ == '__main__':
+    main()
