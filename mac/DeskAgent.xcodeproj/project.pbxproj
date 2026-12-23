@@ -27,6 +27,12 @@
 		A10000000000000000000013 /* PanelVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000013 /* PanelVoice.swift */; };
 		A10000000000000000000014 /* PanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000014 /* PanelView.swift */; };
 		A10000000000000000000015 /* PanelSnapshots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* PanelSnapshots.swift */; };
+		A10000000000000000000016 /* DrawGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000016 /* DrawGeometry.swift */; };
+		A10000000000000000000017 /* DrawTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* DrawTool.swift */; };
+		A10000000000000000000018 /* DrawEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000018 /* DrawEngine.swift */; };
+		A10000000000000000000019 /* DrawWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* DrawWire.swift */; };
+		A1000000000000000000001A /* DrawService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001A /* DrawService.swift */; };
+		A1000000000000000000001B /* DrawMCP.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001B /* DrawMCP.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -55,6 +61,12 @@
 		B10000000000000000000013 /* PanelVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelVoice.swift; sourceTree = "<group>"; };
 		B10000000000000000000014 /* PanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelView.swift; sourceTree = "<group>"; };
 		B10000000000000000000015 /* PanelSnapshots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSnapshots.swift; sourceTree = "<group>"; };
+		B10000000000000000000016 /* DrawGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawGeometry.swift; sourceTree = "<group>"; };
+		B10000000000000000000017 /* DrawTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawTool.swift; sourceTree = "<group>"; };
+		B10000000000000000000018 /* DrawEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawEngine.swift; sourceTree = "<group>"; };
+		B10000000000000000000019 /* DrawWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawWire.swift; sourceTree = "<group>"; };
+		B1000000000000000000001A /* DrawService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawService.swift; sourceTree = "<group>"; };
+		B1000000000000000000001B /* DrawMCP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawMCP.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -105,6 +117,12 @@
 				B10000000000000000000013 /* PanelVoice.swift */,
 				B10000000000000000000014 /* PanelView.swift */,
 				B10000000000000000000015 /* PanelSnapshots.swift */,
+				B10000000000000000000016 /* DrawGeometry.swift */,
+				B10000000000000000000017 /* DrawTool.swift */,
+				B10000000000000000000018 /* DrawEngine.swift */,
+				B10000000000000000000019 /* DrawWire.swift */,
+				B1000000000000000000001A /* DrawService.swift */,
+				B1000000000000000000001B /* DrawMCP.swift */,
 				B1000000000000000000000A /* SessionController.swift */,
 				B10000000000000000000008 /* Info.plist */,
 				B10000000000000000000009 /* DeskAgent.entitlements */,
@@ -244,6 +262,12 @@
 				A10000000000000000000013 /* PanelVoice.swift in Sources */,
 				A10000000000000000000014 /* PanelView.swift in Sources */,
 				A10000000000000000000015 /* PanelSnapshots.swift in Sources */,
+				A10000000000000000000016 /* DrawGeometry.swift in Sources */,
+				A10000000000000000000017 /* DrawTool.swift in Sources */,
+				A10000000000000000000018 /* DrawEngine.swift in Sources */,
+				A10000000000000000000019 /* DrawWire.swift in Sources */,
+				A1000000000000000000001A /* DrawService.swift in Sources */,
+				A1000000000000000000001B /* DrawMCP.swift in Sources */,
 				A10000000000000000000008 /* SessionController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

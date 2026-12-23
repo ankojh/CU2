@@ -28,6 +28,11 @@ app_exec="$dest/Contents/MacOS/DeskAgent"
 
 [ -d "$build_app" ] || fail "built app not found: $build_app (run packaging/macos/dev_build.sh)"
 [ -x "$build_app/Contents/MacOS/DeskAgent" ] || fail "built app has no executable: $build_app"
+# Refuse any build carrying the dev-harness hooks (DESKAGENT_DRAW_SCRIPT,
+# DESKAGENT_AUTORUN_PROMPT, DESKAGENT_DRAW_RECORD). Those must never be installed.
+if LC_ALL=C grep -aq 'DESKAGENT_DEV_HARNESS_BUILD' "$build_app/Contents/MacOS/DeskAgent"; then
+  fail "refusing to install a dev-harness build (built by dev_build.sh for local testing only): $build_app"
+fi
 [ -d "$dest" ] || fail "no existing app to replace at $dest"
 
 app_pid_of() {

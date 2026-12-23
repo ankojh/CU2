@@ -60,6 +60,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
             submit: { [weak self] in self?.submit($0) },
             toggleSteps: { [weak self] in self?.ui.showSteps.toggle() },
             requestAccess: { [weak self] in self?.agent.requestAccess() },
+            openDrawAccessSettings: { [weak self] in self?.agent.openDrawAccessSettings() },
             focusInput: { [weak self] in self?.requestInput() },
             sizeChanged: { [weak self] in self?.contentSizeChanged($0) })
         let root = PanelRootView(agent: agent, voice: voice, ui: ui, actions: actions)

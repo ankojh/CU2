@@ -72,8 +72,9 @@ final class PanelClickGate: ActionGate, ActionEndObserving, FrontWindowObserving
         /// Window-local screenshot pixels.
         case point(CGFloat, CGFloat)
         case segment(CGFloat, CGFloat, CGFloat, CGFloat)
-        /// Canvas rect in window-local screenshot pixels.
-        case rect(CGFloat, CGFloat, CGFloat, CGFloat)
+        /// Canvas rect in window-local screenshot pixels, with the screenshot's
+        /// pixel size the draw tool was given (`image_size`).
+        case rect(CGFloat, CGFloat, CGFloat, CGFloat, imageWidth: CGFloat?, imageHeight: CGFloat?)
         /// The tool presses/moves the pointer at a position the gate cannot know.
         case unknown
     }
@@ -232,11 +233,22 @@ final class PanelClickGate: ActionGate, ActionEndObserving, FrontWindowObserving
                 if Self.segmentIntersects(hitFrame, start, finish) {
                     return PointerDecision(ignoreMouse: true, point: start)
                 }
-            case .rect(let x, let y, let width, let height):
-                guard let scale else { return PointerDecision(ignoreMouse: true, point: nil) }
-                let topLeft = Self.point(x: x, y: y, in: windowBounds, scale: scale)
+            case .rect(let x, let y, let width, let height, let imageWidth, let imageHeight):
+                // draw defines canvas in screenshot pixels of the measured
+                // image (`image_size`), mapped through the window's live frame.
+                guard let imageWidth, let imageHeight, imageWidth > 0, imageHeight > 0 else {
+                    return PointerDecision(ignoreMouse: true, point: nil)
+                }
+                let scaleX = imageWidth / windowBounds.width
+                let scaleY = imageHeight / windowBounds.height
+                guard scaleX > 0, scaleY > 0,
+                      abs(scaleX - scaleY) / max(scaleX, scaleY) <= 0.03 else {
+                    return PointerDecision(ignoreMouse: true, point: nil)
+                }
+                let topLeft = CGPoint(x: windowBounds.minX + x / scaleX,
+                                      y: windowBounds.minY + y / scaleY)
                 let rect = CGRect(x: topLeft.x, y: topLeft.y,
-                                  width: width / scale, height: height / scale)
+                                  width: width / scaleX, height: height / scaleY)
                 if knownPoint == nil { knownPoint = topLeft }
                 if hitFrame.intersects(rect) {
                     return PointerDecision(ignoreMouse: true, point: topLeft)
@@ -329,7 +341,10 @@ final class PanelClickGate: ActionGate, ActionEndObserving, FrontWindowObserving
                   let width = number(canvas["w"]) ?? number(canvas["width"]),
                   let height = number(canvas["h"]) ?? number(canvas["height"]),
                   width > 0, height > 0 else { return .unknown }
-            return .rect(x, y, width, height)
+            let image = arguments["image_size"] as? [Any]
+            let imageWidth = (image?.count == 2) ? number(image?[0]) : nil
+            let imageHeight = (image?.count == 2) ? number(image?[1]) : nil
+            return .rect(x, y, width, height, imageWidth: imageWidth, imageHeight: imageHeight)
 
         case "type_text", "press_key", "hotkey":
             // x,y pixel-focuses a field before typing; otherwise keyboard/AX only.

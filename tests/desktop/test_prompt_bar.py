@@ -8,9 +8,11 @@ driver and open no window. The source checks at the end run on every platform.
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -986,11 +988,19 @@ def scenario_panelgate(gen, tokens):
     elif case == "drag-missing":
         t = tool("drag", pid=100, window_id=101, from_x=600, from_y=100)
     elif case == "draw-over":
-        t = tool("draw", pid=100, window_id=101, canvas={"x": 500, "y": 50, "w": 100, "h": 100})
+        t = tool("draw", pid=100, window_id=101, image_size=[1600, 1200],
+                 canvas={"x": 500, "y": 50, "w": 100, "h": 100}, strokes=[{"path": "M 0 0 L 100 100"}])
     elif case == "draw-outside":
-        t = tool("draw", pid=100, window_id=101, canvas={"x": 100, "y": 100, "w": 100, "h": 100})
+        t = tool("draw", pid=100, window_id=101, image_size=[1600, 1200],
+                 canvas={"x": 100, "y": 100, "w": 100, "h": 100}, strokes=[{"path": "M 0 0 L 100 100"}])
     elif case == "draw-no-canvas":
         t = tool("draw", pid=100, window_id=101)
+    elif case == "draw-over-no-image":
+        t = tool("draw", pid=100, window_id=101,
+                 canvas={"x": 500, "y": 50, "w": 100, "h": 100}, strokes=[{"path": "M 0 0 L 100 100"}])
+    elif case == "draw-bad-image":
+        t = tool("draw", pid=100, window_id=101, image_size=[800, 1200],
+                 canvas={"x": 100, "y": 100, "w": 100, "h": 100}, strokes=[{"path": "M 0 0 L 100 100"}])
     else:
         finish_turn(gen, "Unknown panel case.")
         return
@@ -1026,6 +1036,26 @@ def scenario_panelfollow(gen):
     text = strip_owner_prefix(msg["content"])
     use_tool("type_text", content="typed", app="Notes", text=text)
     finish_turn(gen, f"Changed: {text}")
+
+
+def scenario_drawpermit(gen):
+    with open(os.path.join(HOME, "draw_args.json")) as handle:
+        args = json.load(handle)
+    t = {"type": "tool_use", "id": "draw-1", "name": "mcp__desk__draw", "input": args}
+    say(t, message_id="draw-1")
+    reply = run_hook(t)
+    log("draw_hook_ready", allowed=reply["allowed"], at=time.time())
+    if not reply["allowed"]:
+        finish_turn(gen, "Denied.")
+        return
+    go = os.path.join(HOME, "draw_go")
+    deadline = time.time() + 5.0
+    while not is_interrupted(gen) and not os.path.exists(go) and time.time() < deadline:
+        time.sleep(0.005)
+    if is_interrupted(gen):
+        return
+    finish_tool(hook_handle(t, "draw", args, reply), "ok")
+    finish_turn(gen, "Drawn.")
 
 
 def run_scenario(scenario, tokens, msg, gen):
@@ -1107,6 +1137,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_panelgate(gen, tokens)
     elif scenario == "panelfollow":
         scenario_panelfollow(gen)
+    elif scenario == "drawpermit":
+        scenario_drawpermit(gen)
     else:
         finish_turn(gen, "Unknown scenario.")
 
@@ -1352,6 +1384,8 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             swiftc,
             "-parse-as-library",
             "-Onone",
+            "-D",
+            "DESKAGENT_DEV_HARNESS",
             str(MAC / "PromptAgent.swift"),
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "ActionGate.swift"),
@@ -1359,6 +1393,12 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "PanelPlacement.swift"),
             str(MAC / "PanelClickGate.swift"),
             str(MAC / "RunLog.swift"),
+            str(MAC / "DrawGeometry.swift"),
+            str(MAC / "DrawTool.swift"),
+            str(MAC / "DrawEngine.swift"),
+            str(MAC / "DrawWire.swift"),
+            str(MAC / "DrawService.swift"),
+            str(MAC / "DrawMCP.swift"),
             str(HARNESS),
             "-o",
             str(binary),
@@ -1425,9 +1465,15 @@ def test_launch_arguments_and_environment(agent: Agent) -> None:
     assert value("--setting-sources") == ""
     assert value("--input-format") == value("--output-format") == "stream-json"
     assert value("--max-turns") == "80"
-    assert value("--allowedTools") == "mcp__cua"
+    assert value("--allowedTools") == "mcp__cua,mcp__desk"
+    desk_command = json.loads(value("--mcp-config"))["mcpServers"]["desk"]
+    assert desk_command["args"] == ["--mcp-tools"]
+    assert Path(desk_command["command"]).name
     assert json.loads(value("--mcp-config")) == {
-        "mcpServers": {"cua": {"command": str(agent.driver), "args": ["mcp"]}}
+        "mcpServers": {
+            "cua": {"command": str(agent.driver), "args": ["mcp"]},
+            "desk": desk_command,
+        }
     }
     blocked = set(value("--disallowedTools").split(","))
     assert blocked >= {
@@ -4363,6 +4409,9 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
         ("drag-unknown-coordinates", "drag-missing", {"snapshot_scale": 2}, True, True),
         ("draw-over-panel", "draw-over", {"snapshot_scale": 2}, True, True),
         ("draw-outside", "draw-outside", {"snapshot_scale": 2}, False, True),
+        ("draw-image-size-only-outside", "draw-outside", {}, False, True),
+        ("draw-without-image-size-unknown", "draw-over-no-image", {"snapshot_scale": 2}, True, True),
+        ("draw-bad-image-size-unknown", "draw-bad-image", {"snapshot_scale": 2}, True, True),
         ("draw-without-canvas-unknown", "draw-no-canvas", {"snapshot_scale": 2}, True, True),
         ("run-steps-click-point-under", "run-steps-click-under", {"snapshot_scale": 2}, True, True),
         ("run-steps-click-point-outside", "run-steps-click-outside", {"snapshot_scale": 2}, False, True),
@@ -4529,6 +4578,762 @@ def test_typed_follow_up_during_a_run_reaches_the_same_turn_and_changes_it(
     assert "agent.add(value)" in submit
     panel_view = (MAC / "PanelView.swift").read_text(encoding="utf-8")
     assert ".disabled(" not in panel_view
+
+
+# Ticket 05: draw tool geometry, pacing and "the button is always released".
+
+
+def _draw_args(
+    strokes: list[dict[str, Any]],
+    *,
+    image_size: tuple[float, float] = (1000, 1000),
+    canvas: dict[str, float] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "pid": 100,
+        "window_id": 101,
+        "image_size": list(image_size),
+        "canvas": canvas if canvas is not None else {"x": 0, "y": 0, "w": image_size[0], "h": image_size[1]},
+        "strokes": strokes,
+        **extra,
+    }
+
+
+def _draw_plan(
+    agent: Agent,
+    arguments: dict[str, Any],
+    window_frame: dict[str, float],
+    *,
+    include_subpaths: bool = True,
+) -> dict[str, Any]:
+    reply = agent.send(
+        "drawPlan", arguments=arguments, windowFrame=window_frame, includeSubpaths=include_subpaths
+    )
+    assert reply["ok"] is True, reply
+    return dict(reply)
+
+
+def _dist(a: tuple[float, float] | list[float], b: tuple[float, float] | list[float]) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _points_bbox(points: list[list[float]]) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _assert_spaced(points: list[list[float]], label: str) -> list[float]:
+    assert points, label
+    if len(points) == 1:
+        return []
+    gaps = [_dist(points[i], points[i + 1]) for i in range(len(points) - 1)]
+    assert max(gaps) <= 4.0001, (label, max(gaps))
+    return gaps
+
+
+def _point_segment_distance(
+    p: tuple[float, float] | list[float],
+    a: list[float],
+    b: list[float],
+) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length2 = dx * dx + dy * dy
+    if length2 <= 1e-12:
+        return _dist(p, a)
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length2))
+    return _dist(p, (a[0] + t * dx, a[1] + t * dy))
+
+
+def _read_draw_events(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _wait_recorder(
+    path: Path,
+    predicate: Callable[[list[dict[str, Any]]], bool],
+    what: str,
+    timeout: float = 5.0,
+) -> list[dict[str, Any]]:
+    def check() -> list[dict[str, Any]] | None:
+        events = _read_draw_events(path)
+        return events if events and predicate(events) else None
+
+    return list(_wait(check, what, timeout=timeout, interval=0.005))
+
+
+def _start_draw(
+    agent: Agent,
+    arguments: dict[str, Any],
+    window_frame: dict[str, float],
+    recorder: Path,
+    **extra: Any,
+) -> None:
+    reply = agent.send(
+        "drawStart",
+        arguments=arguments,
+        windowFrame=window_frame,
+        recorderPath=str(recorder),
+        **extra,
+    )
+    assert reply.get("ok") is True and reply.get("started") is True, reply
+
+
+def _draw_result(agent: Agent, timeout: float = 5.0) -> dict[str, Any]:
+    def probe() -> dict[str, Any] | None:
+        reply = agent.send("drawResult")
+        return reply if reply["done"] else None
+
+    return dict(_wait(probe, "the draw to finish", timeout=timeout, interval=0.005))
+
+
+@pytest.mark.macos
+def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -> None:
+    agent = make_agent()
+    one_to_one = _rect(0, 0, 1000, 1000)
+
+    def plan(
+        strokes: list[dict[str, Any]],
+        *,
+        include_subpaths: bool = True,
+        window_frame: dict[str, float] = one_to_one,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        args = _draw_args(strokes, **kwargs)
+        return _draw_plan(agent, args, window_frame, include_subpaths=include_subpaths)
+
+    # Every SVG path command, absolute and relative: start, end, bbox, closure.
+    command_cases = [
+        ("M", "M 120 240", (120, 240), (120, 240), (120, 240, 120, 240), False),
+        ("m", "m 120 240 l 80 60", (120, 240), (200, 300), (120, 240, 200, 300), False),
+        ("L", "M 100 120 L 340 260", (100, 120), (340, 260), (100, 120, 340, 260), False),
+        ("l", "M 100 120 l 240 140", (100, 120), (340, 260), (100, 120, 340, 260), False),
+        ("H", "M 100 120 H 360", (100, 120), (360, 120), (100, 120, 360, 120), False),
+        ("h", "M 100 120 h 260", (100, 120), (360, 120), (100, 120, 360, 120), False),
+        ("V", "M 100 120 V 380", (100, 120), (100, 380), (100, 120, 100, 380), False),
+        ("v", "M 100 120 v 260", (100, 120), (100, 380), (100, 120, 100, 380), False),
+        ("C", "M 100 500 C 200 100 400 100 500 500", (100, 500), (500, 500), (100, 200, 500, 500), False),
+        ("c", "M 100 500 c 100 -400 300 -400 400 0", (100, 500), (500, 500), (100, 200, 500, 500), False),
+        ("S", "M 100 300 C 150 100 250 100 300 300 S 450 500 500 300", (100, 300), (500, 300), (100, 150, 500, 450), False),
+        ("s", "M 100 300 c 50 -200 150 -200 200 0 s 150 200 200 0", (100, 300), (500, 300), (100, 150, 500, 450), False),
+        ("Q", "M 100 400 Q 300 100 500 400", (100, 400), (500, 400), (100, 250, 500, 400), False),
+        ("q", "M 100 400 q 200 -300 400 0", (100, 400), (500, 400), (100, 250, 500, 400), False),
+        ("T", "M 100 400 Q 300 100 500 400 T 900 400", (100, 400), (900, 400), (100, 250, 900, 550), False),
+        ("t", "M 100 400 q 200 -300 400 0 t 400 0", (100, 400), (900, 400), (100, 250, 900, 550), False),
+        ("A", "M 100 500 A 200 200 0 0 1 500 500", (100, 500), (500, 500), (100, 300, 500, 500), False),
+        ("a", "M 100 500 a 200 200 0 0 1 400 0", (100, 500), (500, 500), (100, 300, 500, 500), False),
+        ("Z", "M 100 100 L 300 100 L 300 300 Z", (100, 100), (100, 100), (100, 100, 300, 300), True),
+        ("z", "m 100 100 l 200 0 l 0 200 z", (100, 100), (100, 100), (100, 100, 300, 300), True),
+    ]
+    for name, path, start, end, bbox, closed in command_cases:
+        result = plan([{"path": path}])
+        subpaths = result["subpaths"]
+        assert len(subpaths) == 1, name
+        points = subpaths[0]
+        assert _dist(points[0], start) <= 0.05, name
+        assert _dist(points[-1], end) <= 0.05, name
+        if closed:
+            assert _dist(points[0], points[-1]) <= 1e-9, name
+        assert _points_bbox(points) == pytest.approx(bbox, abs=0.9), name
+        _assert_spaced(points, name)
+
+    # Arc large-arc and sweep flag combinations (plus packed flags).
+    arc_cases = [
+        ("arc-small-sweep", "M 300 500 A 250 250 0 0 1 700 500", (300, 400, 700, 500)),
+        ("arc-small-other-side", "M 300 500 A 250 250 0 0 0 700 500", (300, 500, 700, 600)),
+        ("arc-large-sweep", "M 300 500 A 250 250 0 1 1 700 500", (250, 100, 750, 500)),
+        ("arc-large-other-side", "M 300 500 A 250 250 0 1 0 700 500", (250, 500, 750, 900)),
+        ("arc-packed-flags", "M 300 500 A 250 250 0 01 700 500", (300, 400, 700, 500)),
+    ]
+    for name, path, bbox in arc_cases:
+        result = plan([{"path": path}])
+        points = result["subpaths"][0]
+        assert _dist(points[0], (300, 500)) <= 0.05, name
+        assert _dist(points[-1], (700, 500)) <= 0.05, name
+        assert _points_bbox(points) == pytest.approx(bbox, abs=0.9), name
+        _assert_spaced(points, name)
+
+    # Circles: sampled radius varies by under 0.5 points, and gaps are even.
+    for name, stroke in [
+        ("circle-ellipse", {"ellipse": {"cx": 500, "cy": 500, "rx": 300, "ry": 300}}),
+        ("circle-arcs", {"path": "M 200 500 A 300 300 0 1 0 800 500 A 300 300 0 1 0 200 500 Z"}),
+    ]:
+        points = plan([stroke])["subpaths"][0]
+        assert _dist(points[0], points[-1]) <= 1e-9, name
+        radii = [_dist(point, (500, 500)) for point in points]
+        assert max(radii) - min(radii) < 0.5, (name, max(radii) - min(radii))
+        gaps = _assert_spaced(points, name)
+        assert min(gaps) / max(gaps) > 0.98, name
+
+    # Even spacing along a straight line.
+    line_points = plan([{"path": "M 100 100 L 900 100"}])["subpaths"][0]
+    line_gaps = _assert_spaced(line_points, "even-spacing-line")
+    assert len(line_gaps) == 201
+    assert max(line_gaps) - min(line_gaps) <= 0.002
+    assert max(line_gaps) == pytest.approx(800 / 201, abs=0.002)
+
+    # Aspect fit: square box keeps aspect ratio and is centred in a wide canvas.
+    fit_frame = _rect(100, 50, 800, 600)
+    fit_args = _draw_args(
+        [{"path": "M 0 0 L 1000 1000"}],
+        image_size=(1600, 1200),
+        canvas={"x": 100, "y": 100, "w": 1000, "h": 500},
+    )
+    fitted = _draw_plan(agent, fit_args, fit_frame)
+    fit_points = fitted["subpaths"][0]
+    assert _dist(fit_points[0], (275, 100)) <= 0.01
+    assert _dist(fit_points[-1], (525, 350)) <= 0.01
+    assert fitted["bboxPixels"] == pytest.approx([350, 100, 500, 500], abs=0.01)
+    assert fitted["bboxPixels"][2] == pytest.approx(fitted["bboxPixels"][3], abs=0.01)
+    canvas_x, canvas_y, canvas_w, canvas_h = fitted["canvasScreenRect"]
+    min_x, min_y, max_x, max_y = _points_bbox(fit_points)
+    assert (min_x + max_x) / 2 == pytest.approx(canvas_x + canvas_w / 2, abs=0.05)
+    assert (min_y + max_y) / 2 == pytest.approx(canvas_y + canvas_h / 2, abs=0.05)
+    stretched_args = {**fit_args, "preserve_aspect": False}
+    stretched = _draw_plan(agent, stretched_args, fit_frame)
+    assert _dist(stretched["subpaths"][0][0], (150, 100)) <= 0.01
+    assert _dist(stretched["subpaths"][0][-1], (650, 350)) <= 0.01
+    assert stretched["bboxPixels"] == pytest.approx([100, 100, 1000, 500], abs=0.01)
+
+    # 1x and 2x screenshots of the same window give the same screen geometry.
+    curve = "M 100 200 C 300 100 700 100 900 800"
+
+    def scale_plan(scale: int) -> dict[str, Any]:
+        args = _draw_args(
+            [{"path": curve}],
+            image_size=(400 * scale, 300 * scale),
+            canvas={"x": 40 * scale, "y": 30 * scale, "w": 200 * scale, "h": 120 * scale},
+        )
+        return _draw_plan(agent, args, _rect(100, 50, 400, 300))
+
+    plan_1x, plan_2x = scale_plan(1), scale_plan(2)
+    assert plan_1x["mapping"]["pixelScaleX"] == pytest.approx(1.0)
+    assert plan_2x["mapping"]["pixelScaleX"] == pytest.approx(2.0)
+    sub_1x, sub_2x = plan_1x["subpaths"][0], plan_2x["subpaths"][0]
+    assert len(sub_1x) == len(sub_2x)
+    for point_1x, point_2x in zip(sub_1x, sub_2x, strict=True):
+        assert _dist(point_1x, point_2x) <= 1e-4
+    assert _dist(sub_1x[0], (192, 104)) <= 0.01
+    assert _dist(sub_1x[-1], (288, 176)) <= 0.01
+
+    # A window on a second display with a negative origin.
+    negative_args = _draw_args(
+        [{"path": "M 100 100 L 900 900"}], image_size=(800, 600), canvas={"x": 0, "y": 0, "w": 800, "h": 600}
+    )
+    negative = _draw_plan(agent, negative_args, _rect(-1440, -900, 400, 300))
+    negative_points = negative["subpaths"][0]
+    assert _dist(negative_points[0], (-1360, -870)) <= 0.01
+    assert _dist(negative_points[-1], (-1120, -630)) <= 0.01
+    assert all(p[0] < 0 and p[1] < 0 for p in negative_points)
+    assert negative["bboxPixels"] == pytest.approx([160, 60, 480, 480], abs=0.01)
+
+    # Ellipse and rotation.
+    ellipse_cases = [
+        ("ellipse", 500, 500, 300, 100, 0),
+        ("ellipse-rotated-90", 500, 500, 300, 100, 90),
+        ("ellipse-rotated-30", 500, 500, 300, 120, 30),
+    ]
+    for name, cx, cy, rx, ry, rotation in ellipse_cases:
+        stroke: dict[str, Any] = {"ellipse": {"cx": cx, "cy": cy, "rx": rx, "ry": ry}}
+        if rotation:
+            stroke["ellipse"]["rotation"] = rotation
+        points = plan([stroke])["subpaths"][0]
+        assert _dist(points[0], points[-1]) <= 1e-9, name
+        radians = math.radians(rotation)
+        cos_r, sin_r = math.cos(radians), math.sin(radians)
+        half_w = math.hypot(rx * cos_r, ry * sin_r)
+        half_h = math.hypot(rx * sin_r, ry * cos_r)
+        expected = (cx - half_w, cy - half_h, cx + half_w, cy + half_h)
+        assert _points_bbox(points) == pytest.approx(expected, abs=0.8), name
+        for px, py in points:
+            dx, dy = px - cx, py - cy
+            ex = cos_r * dx + sin_r * dy
+            ey = -sin_r * dx + cos_r * dy
+            assert (ex / rx) ** 2 + (ey / ry) ** 2 == pytest.approx(1, abs=0.02), name
+        _assert_spaced(points, name)
+
+    # Points: smoothed with centripetal Catmull-Rom, and smooth=false stays on segments.
+    knots = [[100, 500], [300, 200], [500, 500], [700, 200], [900, 500]]
+    smooth_points = plan([{"points": knots}])["subpaths"][0]
+    assert _dist(smooth_points[0], knots[0]) <= 0.05
+    assert _dist(smooth_points[-1], knots[-1]) <= 0.05
+    for knot in knots:
+        assert min(_dist(p, knot) for p in smooth_points) <= 2.2
+    _assert_spaced(smooth_points, "points-smooth")
+
+    def polyline_distance(point: list[float]) -> float:
+        return min(
+            _point_segment_distance(point, knots[i], knots[i + 1]) for i in range(len(knots) - 1)
+        )
+
+    assert max(polyline_distance(p) for p in smooth_points) > 5
+    linear_points = plan([{"points": knots, "smooth": False}])["subpaths"][0]
+    assert _dist(linear_points[0], knots[0]) <= 0.05
+    assert _dist(linear_points[-1], knots[-1]) <= 0.05
+    assert max(polyline_distance(p) for p in linear_points) <= 0.02
+    _assert_spaced(linear_points, "points-linear")
+
+    # Speed changes pacing only.
+    speeds = {"slow": 70, "normal": 120, "fast": 180}
+    speed_plans = {
+        speed: plan([{"path": "M 0 500 L 1000 500"}], speed=speed) for speed in speeds
+    }
+    for speed, moves_per_second in speeds.items():
+        speed_plan = speed_plans[speed]
+        assert speed_plan["speed"] == speed
+        assert speed_plan["movesPerSecond"] == moves_per_second
+        assert speed_plan["subpaths"] == speed_plans["normal"]["subpaths"]
+        moves = speed_plan["sampleCount"] - 1
+        assert speed_plan["estimatedDuration"] == pytest.approx(
+            moves / moves_per_second + 0.02, abs=1e-6
+        )
+    assert speed_plans["slow"]["estimatedDuration"] > speed_plans["normal"]["estimatedDuration"]
+    assert speed_plans["normal"]["estimatedDuration"] > speed_plans["fast"]["estimatedDuration"]
+
+    # Strokes outside the canvas are rejected before any press.
+    outside_frame = _rect(0, 0, 400, 400)
+    for name, stroke in [
+        ("outside-line", {"path": "M 0 0 L 500 1200"}),
+        ("outside-ellipse", {"ellipse": {"cx": 900, "cy": 500, "rx": 200, "ry": 200}}),
+    ]:
+        recorder = tmp_path / f"reject-{name}.jsonl"
+        args = _draw_args(
+            [stroke], image_size=(800, 800), canvas={"x": 100, "y": 100, "w": 400, "h": 400}
+        )
+        reply = agent.send(
+            "drawRun", arguments=args, windowFrame=outside_frame, recorderPath=str(recorder)
+        )
+        assert reply["ok"] is False and reply["code"] == "outside_canvas", (name, reply)
+        assert _read_draw_events(recorder) == [], name
+
+    # 400-stroke limit (400 accepted, 401 rejected) and 60-second limit.
+    tiny = {"path": "M 500 500 L 501 500"}
+    accepted = plan([tiny] * 400, include_subpaths=False)
+    assert accepted["strokeCount"] == 400
+    rejected = agent.send(
+        "drawPlan",
+        arguments=_draw_args([tiny] * 401),
+        windowFrame=one_to_one,
+        includeSubpaths=False,
+    )
+    assert rejected["ok"] is False and rejected["code"] == "too_many_strokes", rejected
+    long_stroke = {"path": "M 0 500 L 1000 500"}
+    slow_reply = agent.send(
+        "drawPlan",
+        arguments=_draw_args([long_stroke] * 20, speed="slow"),
+        windowFrame=one_to_one,
+        includeSubpaths=False,
+    )
+    assert slow_reply["ok"] is False and slow_reply["code"] == "too_long", slow_reply
+    fast_plan = _draw_plan(
+        agent, _draw_args([long_stroke] * 20, speed="fast"), one_to_one, include_subpaths=False
+    )
+    assert fast_plan["strokeCount"] == 20
+    assert 20 < fast_plan["estimatedDuration"] <= 60
+
+
+@pytest.mark.macos
+def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) -> None:
+    agent = make_agent()
+    line_args = _draw_args(
+        [{"path": "M 0 500 L 1000 500"}],
+        image_size=(800, 800),
+        canvas={"x": 0, "y": 0, "w": 800, "h": 800},
+        speed="fast",
+    )
+
+    # Normal draw: one down and one up per continuous subpath, <= 4pt gaps, ~120 moves/s.
+    normal_recorder = tmp_path / "normal.jsonl"
+    normal_args = _draw_args(
+        [{"path": "M 100 500 L 400 500 M 600 500 L 900 500"}],
+        image_size=(500, 500),
+        canvas={"x": 0, "y": 0, "w": 500, "h": 500},
+    )
+    normal = agent.send(
+        "drawRun",
+        arguments=normal_args,
+        windowFrame=_rect(100, 50, 250, 250),
+        recorderPath=str(normal_recorder),
+    )
+    assert normal["ok"] is True and normal["status"] == "completed", normal
+    assert normal["strokesCompleted"] == 2
+    normal_events = _read_draw_events(normal_recorder)
+    assert {e["source"] for e in normal_events} == {"guard"}
+    assert len({e["pid"] for e in normal_events}) == 1
+    assert all(e["tag"] == 0x44524157 for e in normal_events)
+    grouped: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] | None = None
+    for event in normal_events:
+        kind = event["kind"]
+        if kind == "cursor":
+            continue
+        if kind == "down":
+            assert current is None
+            current = [event]
+        elif kind == "drag":
+            assert current is not None
+            current.append(event)
+        elif kind == "up":
+            assert current is not None
+            current.append(event)
+            grouped.append(current)
+            current = None
+        else:
+            raise AssertionError(kind)
+    assert current is None
+    assert len(grouped) == 2
+    for stroke_events in grouped:
+        points = [[e["x"], e["y"]] for e in stroke_events]
+        gaps = _assert_spaced(points, "normal-stroke")
+        assert gaps
+        drags = stroke_events[1:-1]
+        assert drags
+        assert sum(d["dx"] for d in drags) == pytest.approx(points[-1][0] - points[0][0], abs=0.02)
+        assert sum(d["dy"] for d in drags) == pytest.approx(points[-1][1] - points[0][1], abs=0.02)
+        elapsed = drags[-1]["t"] - stroke_events[0]["t"]
+        rate = len(drags) / elapsed
+        assert 95 <= rate <= 145, rate
+
+    # DrawCall.cancel() from a background thread mid-stroke: cancelled, up last, low latency.
+    cancel_recorder = tmp_path / "cancel.jsonl"
+    normal_line = _draw_args(
+        [{"path": "M 0 500 L 1000 500"}],
+        image_size=(800, 800),
+        canvas={"x": 0, "y": 0, "w": 800, "h": 800},
+        speed="normal",
+    )
+    _start_draw(
+        agent, normal_line, _rect(0, 0, 800, 800), cancel_recorder, cancelAfterDownMs=20
+    )
+    cancel_result = _draw_result(agent)
+    assert cancel_result["status"] == "cancelled", cancel_result
+    assert cancel_result["strokesCompleted"] == 0
+    cancel_events = _read_draw_events(cancel_recorder)
+    assert any(e["kind"] == "drag" for e in cancel_events)
+    assert [e["kind"] for e in cancel_events].count("down") == 1
+    assert [e["kind"] for e in cancel_events].count("up") == 1
+    assert cancel_events[-1]["kind"] == "up"
+    assert cancel_events[-1]["source"] == "guard"
+    assert cancel_result["cancelLatency"] is not None
+    assert 0 <= cancel_result["cancelLatency"] < 0.25, cancel_result["cancelLatency"]
+
+    # Guard child SIGKILLed mid-stroke: .helperFailed and the app writes the emergency up.
+    guard_kill_recorder = tmp_path / "guard-kill.jsonl"
+    _start_draw(agent, line_args, _rect(0, 0, 800, 800), guard_kill_recorder)
+    seen = _wait_recorder(
+        guard_kill_recorder, lambda ev: any(e["kind"] == "drag" for e in ev), "guard drag"
+    )
+    guard_pid = seen[0]["pid"]
+    assert seen[0]["source"] == "guard"
+    os.kill(guard_pid, signal.SIGKILL)
+    guard_kill_result = _draw_result(agent)
+    assert guard_kill_result["status"] == "helper_failed", guard_kill_result
+    assert guard_kill_result["strokesCompleted"] == 0
+    guard_kill_events = _read_draw_events(guard_kill_recorder)
+    assert guard_kill_events[-1]["kind"] == "up"
+    assert guard_kill_events[-1]["source"] == "app"
+    assert [e["kind"] for e in guard_kill_events].count("up") == 1
+    guard_events = [e for e in guard_kill_events if e["source"] == "guard"]
+    assert guard_events and all(e["pid"] == guard_pid for e in guard_events)
+    last_guard = guard_events[-1]
+    assert last_guard["kind"] == "drag"
+    emergency_up = guard_kill_events[-1]
+    # The guard can die after the app sent the next move but before it wrote that
+    # drag, so the emergency up is at the last posted or the attempted point.
+    assert emergency_up["y"] == pytest.approx(last_guard["y"], abs=0.01)
+    assert _dist((emergency_up["x"], emergency_up["y"]), (last_guard["x"], last_guard["y"])) <= 4.05
+
+    # Guard dies right after posting the press, before acknowledging it.
+    guard_die_cases = [
+        ("guard-dies-after-press-release", True, False),
+        ("guard-dies-after-press-button-up", False, False),
+        ("guard-dies-after-press-owner-press", True, True),
+    ]
+    for name, button_down, owner_press_seen in guard_die_cases:
+        recorder = tmp_path / f"{name}.jsonl"
+        reply = agent.send(
+            "drawRun",
+            arguments=line_args,
+            windowFrame=_rect(0, 0, 800, 800),
+            recorderPath=str(recorder),
+            guardDieAfterDown=True,
+            systemLeftButtonDown=button_down,
+            ownerPressSeen=owner_press_seen,
+        )
+        assert reply["ok"] is False and reply["status"] == "helper_failed", (name, reply)
+        assert reply["strokesCompleted"] == 0, name
+        events = _read_draw_events(recorder)
+        down_event = next(
+            e for e in events if e["kind"] == "down" and e["source"] == "guard"
+        )
+        ups = [e for e in events if e["kind"] == "up"]
+        if button_down and not owner_press_seen:
+            assert len(ups) == 1, name
+            assert ups[0]["source"] == "app", name
+            assert events[-1]["kind"] == "up" and events[-1]["source"] == "app", name
+            assert events[-1]["x"] == pytest.approx(down_event["x"], abs=0.01), name
+            assert events[-1]["y"] == pytest.approx(down_event["y"], abs=0.01), name
+            assert [e["kind"] for e in events if e["kind"] != "cursor"] == [
+                "down",
+                "up",
+            ], name
+        else:
+            assert ups == [], (name, ups)
+            assert all(e["kind"] != "up" for e in events), name
+
+    # Lost window, and moved or resized window mid-stroke: release + status.
+    window_cases = [
+        ("window-lost", "lost", None, "window_lost"),
+        ("window-offscreen", "offscreen", None, "window_lost"),
+        ("window-moved", "changed", _rect(12, 7, 400, 400), "window_changed"),
+        ("window-resized", "changed", _rect(0, 0, 430, 400), "window_changed"),
+    ]
+    window_args = _draw_args(
+        [{"path": "M 0 500 L 1000 500"}],
+        image_size=(400, 400),
+        canvas={"x": 0, "y": 0, "w": 400, "h": 400},
+        speed="fast",
+    )
+    for name, mode, changed, expected in window_cases:
+        recorder = tmp_path / f"{name}.jsonl"
+        failure: dict[str, Any] = {"mode": mode, "afterCalls": 3}
+        if changed is not None:
+            failure["frame"] = changed
+        _start_draw(
+            agent,
+            window_args,
+            _rect(0, 0, 400, 400),
+            recorder,
+            windowFailure=failure,
+        )
+        result = _draw_result(agent)
+        assert result["status"] == expected, (name, result)
+        assert result["strokesCompleted"] == 0
+        events = _read_draw_events(recorder)
+        assert any(e["kind"] == "drag" for e in events), name
+        assert [e["kind"] for e in events].count("down") == 1, name
+        assert [e["kind"] for e in events].count("up") == 1, name
+        assert events[-1]["kind"] == "up" and events[-1]["source"] == "guard", name
+
+    # Owner interruption (clicked or moved > 40 points) via the fake monitor.
+    owner_args = _draw_args(
+        [{"path": "M 100 500 L 100 500 M 100 500 L 1000 500"}],
+        image_size=(400, 400),
+        canvas={"x": 0, "y": 0, "w": 400, "h": 400},
+        speed="fast",
+    )
+    for reason in ("owner_clicked", "owner_moved_pointer"):
+        recorder = tmp_path / f"{reason}.jsonl"
+        _start_draw(
+            agent,
+            owner_args,
+            _rect(0, 0, 400, 400),
+            recorder,
+            ownerInterrupt={"reason": reason, "afterUpdates": 3},
+        )
+        result = _draw_result(agent)
+        assert result["status"] == "interrupted_by_owner", (reason, result)
+        assert result["strokesCompleted"] == 1, (reason, result)
+        events = _read_draw_events(recorder)
+        kinds = [e["kind"] for e in events]
+        assert kinds.count("down") == 2 and kinds.count("up") == 2, reason
+        assert kinds[-1] == "up" and events[-1]["source"] == "guard", reason
+
+    # Host/app process SIGKILLed mid-stroke: the guard child appends the up itself.
+    victim = make_agent()
+    host_recorder = tmp_path / "host-kill.jsonl"
+    host_args = _draw_args(
+        [{"path": "M 0 500 L 1000 500"}],
+        image_size=(800, 800),
+        canvas={"x": 0, "y": 0, "w": 800, "h": 800},
+        speed="fast",
+    )
+    _start_draw(victim, host_args, _rect(0, 0, 800, 800), host_recorder)
+    host_seen = _wait_recorder(
+        host_recorder,
+        lambda ev: sum(e["kind"] == "drag" for e in ev) >= 2,
+        "two guard drags",
+    )
+    host_guard_pid = host_seen[0]["pid"]
+    assert host_seen[0]["source"] == "guard"
+    os.kill(victim.process.pid, signal.SIGKILL)
+    victim.process.wait(timeout=5)
+    host_events = _wait_recorder(
+        host_recorder, lambda ev: ev[-1]["kind"] == "up", "the guard's emergency up"
+    )
+    host_up = host_events[-1]
+    assert host_up["source"] == "guard"
+    assert host_up["pid"] == host_guard_pid
+    assert all(e["pid"] == host_guard_pid and e["source"] == "guard" for e in host_events)
+    assert all(e["kind"] != "up" for e in host_events[:-1])
+    assert host_up["x"] == pytest.approx(host_events[-2]["x"], abs=0.01)
+    assert host_up["y"] == pytest.approx(host_events[-2]["y"], abs=0.01)
+    _wait(lambda: not _alive(host_guard_pid), "the guard to exit after EOF", timeout=3)
+    final_host_events = _read_draw_events(host_recorder)
+    assert final_host_events == host_events
+    assert final_host_events[-1]["kind"] == "up"
+
+
+@pytest.mark.macos
+def test_draw_guard_never_releases_without_a_button(
+    harness_binary: Path, tmp_path: Path
+) -> None:
+    def run_guard(recorder: Path, text: str) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "DESKAGENT_DRAW_RECORD": str(recorder)}
+        return subprocess.run(
+            [str(harness_binary), "--draw-guard"],
+            input=text,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+
+    for name, text in [
+        ("idle-eof", ""),
+        ("idle-quit", "Q\n"),
+        ("cursor-and-up-without-down", "C 10 20\nU\nQ\n"),
+    ]:
+        recorder = tmp_path / f"{name}.jsonl"
+        done = run_guard(recorder, text)
+        assert done.returncode == 0, (name, done.stderr)
+        events = _read_draw_events(recorder)
+        assert all(e["kind"] != "up" for e in events), (name, events)
+    # After a real down/up, EOF does not release a second time.
+    recorder = tmp_path / "down-up-eof.jsonl"
+    done = run_guard(recorder, "D 10 20\nM 30 40\nU\n")
+    assert done.returncode == 0, done.stderr
+    events = _read_draw_events(recorder)
+    assert [e["kind"] for e in events] == ["down", "drag", "up"]
+    assert events[-1]["source"] == "guard"
+    assert (events[-1]["x"], events[-1]["y"]) == (30, 40)
+
+
+@pytest.mark.macos
+def test_prompt_agent_cancel_drawing_hook_releases_the_button(
+    agent: Agent, tmp_path: Path
+) -> None:
+    recorder = tmp_path / "prompt-cancel.jsonl"
+    args = _draw_args(
+        [{"path": "M 0 500 L 1000 500"}],
+        image_size=(800, 800),
+        canvas={"x": 0, "y": 0, "w": 800, "h": 800},
+        speed="normal",
+    )
+    agent.send("run", text="hang")
+    after_run = agent.send("drawHookState")["calls"]
+    _start_draw(agent, args, _rect(0, 0, 800, 800), recorder)
+    _wait_recorder(recorder, lambda ev: any(e["kind"] == "down" for e in ev), "the draw to press")
+    agent.send("stop")
+    after_stop = agent.send("drawHookState")["calls"]
+    assert after_stop > after_run
+    result = _draw_result(agent)
+    assert result["status"] == "cancelled", result
+    events = _read_draw_events(recorder)
+    assert events[-1]["kind"] == "up" and events[-1]["source"] == "guard"
+    assert result["cancelLatency"] is not None
+    assert 0 <= result["cancelLatency"] < 0.25
+    agent.send("new")
+    after_reset = agent.send("drawHookState")["calls"]
+    assert after_reset > after_stop
+    agent.send("shutdown")
+    after_shutdown = agent.send("drawHookState")["calls"]
+    assert after_shutdown > after_reset
+
+
+@pytest.mark.macos
+def test_draw_permit_is_issued_consumed_and_removed_on_stop(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    draw_args = _draw_args(
+        [{"path": "M 400 500 L 600 500"}],
+        image_size=(200, 200),
+        canvas={"x": 0, "y": 0, "w": 200, "h": 200},
+        speed="fast",
+    )
+    frame = _rect(0, 0, 200, 200)
+
+    def write_args(agent: Agent) -> None:
+        (agent.home / "draw_args.json").write_text(json.dumps(draw_args), encoding="utf-8")
+
+    def wait_hook_allowed(agent: Agent, count: int) -> None:
+        def allowed() -> bool:
+            return len([e for e in agent.events("draw_hook_ready") if e["allowed"]]) >= count
+
+        _wait(allowed, f"allowed draw hook {count}")
+
+    def request(agent: Agent, recorder: Path, arguments: dict[str, Any]) -> dict[str, Any]:
+        reply = agent.send(
+            "drawServiceRequest",
+            arguments=arguments,
+            windowFrame=frame,
+            recorderPath=str(recorder),
+            directory=str(tmp_path / f"svc-{recorder.stem}"),
+        )
+        return dict(reply)
+
+    # Stop between gate allow and the service request: permit removed, no press.
+    stopped_agent = make_agent().ready()
+    write_args(stopped_agent)
+    stopped_agent.send("run", text="drawpermit")
+    wait_hook_allowed(stopped_agent, 1)
+    assert stopped_agent.send("drawPermitState")["count"] == 1
+    stopped_agent.send("stop")
+    assert stopped_agent.send("drawPermitState")["count"] == 0
+    stopped_recorder = tmp_path / "permit-stopped.jsonl"
+    denied = request(stopped_agent, stopped_recorder, draw_args)
+    assert denied["ok"] is False and denied["code"] == "draw_not_authorized", denied
+    assert _read_draw_events(stopped_recorder) == []
+
+    # Allowed draw: one matching request completes and consumes the permit;
+    # a repeat and mismatched requests are refused without a press.
+    active = make_agent().ready()
+    write_args(active)
+    active.send("run", text="drawpermit")
+    wait_hook_allowed(active, 1)
+    assert active.send("drawPermitState")["count"] == 1
+    ok_recorder = tmp_path / "permit-ok.jsonl"
+    completed = request(active, ok_recorder, draw_args)
+    assert completed["ok"] is True and completed["status"] == "completed", completed
+    events = _read_draw_events(ok_recorder)
+    kinds = [e["kind"] for e in events]
+    assert kinds.count("down") == 1 and kinds.count("up") == 1, kinds
+    assert active.send("drawPermitState")["count"] == 0
+    repeated = request(active, ok_recorder, draw_args)
+    assert repeated["ok"] is False and repeated["code"] == "draw_not_authorized", repeated
+    assert _read_draw_events(ok_recorder) == events
+
+    # End that turn, allow a second draw, then check a mismatched request
+    # (different canvas or target) is refused and keeps the matching permit.
+    (active.home / "draw_go").touch()
+    active.until(lambda s: s["phase"] == "done", "the first draw turn to finish")
+    (active.home / "draw_go").unlink()
+    write_args(active)
+    active.send("run", text="drawpermit")
+    wait_hook_allowed(active, 2)
+    assert active.send("drawPermitState")["count"] == 1
+    mismatch_recorder = tmp_path / "permit-mismatch.jsonl"
+    mismatched = [
+        ("canvas", {**draw_args, "canvas": {"x": 10, "y": 0, "w": 200, "h": 200}}),
+        ("target", {**draw_args, "window_id": 102}),
+    ]
+    for label, bad_arguments in mismatched:
+        reply = request(active, mismatch_recorder, bad_arguments)
+        assert reply["ok"] is False and reply["code"] == "draw_not_authorized", (label, reply)
+        assert active.send("drawPermitState")["count"] == 1, label
+        assert _read_draw_events(mismatch_recorder) == [], label
+    matched = request(active, mismatch_recorder, draw_args)
+    assert matched["ok"] is True and matched["status"] == "completed", matched
+    assert active.send("drawPermitState")["count"] == 0
+    mismatch_events = _read_draw_events(mismatch_recorder)
+    assert [e["kind"] for e in mismatch_events].count("down") == 1
+    assert [e["kind"] for e in mismatch_events].count("up") == 1
+    (active.home / "draw_go").touch()
+    active.until(lambda s: s["phase"] == "done", "the second draw turn to finish")
 
 
 # Source checks for RunLog, --last-run and the dev packaging scripts.
