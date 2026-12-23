@@ -370,13 +370,21 @@ def main():
                         if server:
                             server.shutdown()
                         if calculator_pid is not None:
-                            call(
-                                "press_key",
-                                pid=calculator_pid,
-                                window_id=calculator_window["window_id"],
-                                key="c",
-                            )
-                            os.kill(calculator_pid, 15)
+                            try:
+                                current_windows = [
+                                    w for w in windows() if w["pid"] == calculator_pid
+                                ]
+                                if current_windows:
+                                    call(
+                                        "press_key",
+                                        pid=calculator_pid,
+                                        window_id=current_windows[0]["window_id"],
+                                        key="c",
+                                        delivery_mode="foreground",
+                                    )
+                            finally:
+                                with contextlib.suppress(ProcessLookupError):
+                                    os.kill(calculator_pid, 15)
                         after_docs = (
                             int(apple('tell application "TextEdit" to count documents'))
                             if before_docs is not None

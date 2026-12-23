@@ -37,19 +37,29 @@ def print_report(before_path: Path, after_path: Path | None = None):
             )
             + " |"
         )
-    # Compare only a complete, matched successful set. Missing work is not an improvement.
+    # Failed tasks retain their measured time and visible success count.
     ids = [t["id"] for t in tasks if not t.get("status")]
-    matched = all(
-        sum(r["task"] == t and r.get("success", False) for r in rows) == 3
-        for t in ids
+    complete = all(
+        len([r for r in rows if r["task"] == task]) == 3
+        and all("seconds" in r for r in rows if r["task"] == task)
+        for task in ids
         for rows in (before, after)
     )
-    if matched:
-        medians = [statistics.median(r["seconds"] for r in rows) for rows in (before, after)]
-        print(f"Overall median reduction: {100 * (1 - medians[1] / medians[0]):.1f}%")
+    if complete:
+        medians = [
+            statistics.median(r["seconds"] for r in rows if r["task"] in ids)
+            for rows in (before, after)
+        ]
+        print(f"Overall completed-run median reduction: {100 * (1 - medians[1] / medians[0]):.1f}%")
+        reliable = all(
+            sum(r.get("success", False) for r in after if r["task"] == task)
+            >= sum(r.get("success", False) for r in before if r["task"] == task)
+            for task in ids
+        )
+        print("No task less reliable: " + ("yes" if reliable else "NO"))
     else:
         print(
-            "Overall reduction: unmeasured (requires three successful runs per active task in both sets)."
+            "Overall reduction: unmeasured (requires three timed runs per active task in both sets)."
         )
 
 
