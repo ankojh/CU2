@@ -111,6 +111,7 @@ private func runLive(_ request: [String: Any]) throws -> [String: Any] {
         extra["commands"] = commands.map(encodeCommand)
         extra["awaitingAnswer"] = box.live.awaitingAnswer
         extra["listening"] = source.isListening
+        extra["needsTimer"] = box.live.needsTimer
         outputs.append(extra)
     }
     return ["steps": outputs, "awaitingAnswer": box.live.awaitingAnswer]
@@ -145,7 +146,16 @@ private func runGate(_ request: [String: Any]) throws -> [String: Any] {
     let clock = Clock()
     let gate = SpeakingGate(now: { clock.now })
     if let speaking = request["isSpeaking"] as? Bool { gate.isSpeaking = speaking }
-    if request["documentTarget"] as? Bool == true {
+    let rawDocumentPids = (request["documentPids"] as? [Any])
+        ?? (request["documentPid"] as? [Any])
+        ?? (request["documentPid"].map { [$0] } ?? [])
+    if !rawDocumentPids.isEmpty {
+        let documentPids = Set(rawDocumentPids.compactMap { ($0 as? NSNumber)?.intValue })
+        gate.isDocumentTarget = { args in
+            guard let pid = (args["pid"] as? NSNumber)?.intValue else { return false }
+            return documentPids.contains(pid)
+        }
+    } else if request["documentTarget"] as? Bool == true {
         gate.isDocumentTarget = { _ in true }
     }
     var outputs: [[String: Any]] = []
