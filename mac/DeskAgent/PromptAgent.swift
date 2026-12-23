@@ -600,6 +600,48 @@ final class PromptAgent: ObservableObject {
         }
     }
 
+    /// Starts a normal new run from owner messages that were already waiting
+    /// when DeskAgent gave up on the previous task. Each message stays its own
+    /// Outgoing (text markers, finishSpeechGeneration and includeScene intact),
+    /// and the stuck detector is reset for the new task.
+    private func startCarriedOwnerRun(_ carried: [Outgoing], stuckNote: String) {
+        for documents in gates.compactMap({ $0 as? DocumentGuard }) { documents.beginRun() }
+        stuckDetector.reset()
+        stuckModelOverride = nil
+        upgradedModel = nil
+        drawingInstructionsSent = false
+        recentScreenText = ""
+        retryApp = nil
+        let clean = carried
+            .map { LiveRequest.sanitize($0.text).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard !clean.isEmpty else { return }
+        prompt = clean
+        steps = []
+        stepByTool = [:]
+        message = ""
+        let speechMessage = carried.contains {
+            $0.text.hasPrefix("[still speaking]") || $0.text.hasPrefix("[finished speaking]")
+                || $0.text.hasPrefix("[correction]")
+        }
+        beginLog(clean, input: speechMessage ? "speech" : "typed")
+        guard driverVerified != false else {
+            return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
+        }
+        resetTurn()
+        turnID += 1
+        allowedInRun = false
+        outbox = carried
+        setPhase(.running)
+        _ = appendStep("Stuck: \(stuckNote). Continuing with your message.")
+        if let current = session {
+            if sessionReady { flushOutbox(on: current) } else { flushOutbox(on: current) }
+        } else {
+            startSession()
+        }
+    }
+
     /// Note for the app in use, labelled as data. Only when the request's
     /// context names that same frontmost app, so a stale or absent context
     /// never attaches another app's note.
@@ -1857,24 +1899,27 @@ final class PromptAgent: ObservableObject {
         case .stop(let reason):
             let queuedOwner = interruptTurn(reason: "I'm stuck: \(reason.plain).", ownerStop: false)
             carriedOwnerMessages.append(contentsOf: queuedOwner)
-            let pending = pendingAcks
-            guard !pending.isEmpty || !carriedOwnerMessages.isEmpty else { return }
+            let waiting = pendingAcks + carriedOwnerMessages
+            guard !waiting.isEmpty else { return }
             // Newer owner messages are already waiting: say briefly what was
-            // stuck, then carry them on as a normal new run with a reset
-            // detector. Start a clean engine so old queued copies cannot race
-            // the queued messages we resend.
-            let newer = (pending + carriedOwnerMessages)
-                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
+            // stuck, then carry each message on as its own Outgoing in a
+            // normal new run with a reset detector and a clean engine. Keep
+            // finishSpeechGeneration and includeScene so the speaking gate
+            // opens only when the matching finished message is acknowledged.
+            var seen: Set<String> = []
+            let carried = waiting
+                .filter { seen.insert($0.uuid).inserted }
+                .map {
+                    Outgoing(uuid: $0.uuid, text: $0.text, includeScene: $0.includeScene,
+                             finishSpeechGeneration: $0.finishSpeechGeneration)
+                }
             carriedOwnerMessages = []
             pendingAcks = []
             outbox = []
             sceneOutbox = []
             if let current = session { endSession(current) }
-            let text = newer.joined(separator: "\n\n")
-            guard !text.isEmpty else { return }
-            enqueue(text, context: "")
-            _ = appendStep("Stuck: \(reason.plain). Continuing with your message.")
+            guard !carried.isEmpty else { return }
+            startCarriedOwnerRun(carried, stuckNote: reason.plain)
         }
     }
 

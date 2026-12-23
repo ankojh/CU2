@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.swift_cache import cached_swift_harness
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAC = REPO_ROOT / "mac" / "DeskAgent"
@@ -108,14 +109,13 @@ class Harness:
 
 
 @pytest.fixture(scope="session")
-def dev_harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def dev_harness_binary() -> Path:
     swiftc = shutil.which("swiftc")
     if sys.platform != "darwin" or swiftc is None:
         pytest.skip("needs macOS with swiftc")
-    binary = tmp_path_factory.mktemp("dev-speech-file") / "harness"
-    built = subprocess.run(
+    return cached_swift_harness(
+        swiftc,
         [
-            swiftc,
             "-parse-as-library",
             "-Onone",
             "-D",
@@ -124,15 +124,9 @@ def dev_harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "ActionGate.swift"),
             str(MAC / "DevSpeechFile.swift"),
             str(HARNESS),
-            "-o",
-            str(binary),
         ],
-        capture_output=True,
-        text=True,
         timeout=120,
     )
-    assert built.returncode == 0, built.stderr
-    return binary
 
 
 @pytest.fixture

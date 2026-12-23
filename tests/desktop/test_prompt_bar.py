@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.swift_cache import cached_swift_harness
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAC = REPO_ROOT / "mac" / "DeskAgent"
@@ -1127,6 +1128,23 @@ def scenario_giveup_step(gen, wait_for_owner):
         time.sleep(0.01)
 
 
+def scenario_triesend(gen):
+    args = {"app": "Notes", "name": "Send"}
+    t = tool("click", **args)
+    say(t, message_id="live-send")
+
+    def ack_finished():
+        wait_for_file("finish_ack", timeout=5.0)
+        msg = take_message(timeout=3.0)
+        if msg is not None:
+            echo_message(msg, why="boundary")
+
+    threading.Thread(target=ack_finished, daemon=True).start()
+    reply = run_hook(t)
+    finish_tool(hook_handle(t, "click", args, reply), content="sent")
+    finish_turn(gen, "Sent after finished.")
+
+
 def scenario_retrylearn(gen):
     args = {"app": "Retry", "name": "Save", "bundle_id": "com.example.RetryApp"}
     first = tool("click", **args)
@@ -1250,6 +1268,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_giveup_step(gen, True)
     elif scenario == "giveuponlystep":
         scenario_giveup_step(gen, False)
+    elif scenario == "triesend":
+        scenario_triesend(gen)
     elif scenario == "retrylearn":
         scenario_retrylearn(gen)
     elif scenario == "Name":
@@ -1507,14 +1527,13 @@ class Agent:
 
 
 @pytest.fixture(scope="session")
-def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def harness_binary() -> Path:
     swiftc = shutil.which("swiftc")
     if sys.platform != "darwin" or swiftc is None:
         pytest.skip("needs macOS with swiftc")
-    binary = tmp_path_factory.mktemp("prompt-harness") / "harness"
-    built = subprocess.run(
+    return cached_swift_harness(
+        swiftc,
         [
-            swiftc,
             "-parse-as-library",
             "-Onone",
             "-D",
@@ -1544,15 +1563,9 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "DrawService.swift"),
             str(MAC / "DrawMCP.swift"),
             str(HARNESS),
-            "-o",
-            str(binary),
         ],
-        capture_output=True,
-        text=True,
         timeout=120,
     )
-    assert built.returncode == 0, built.stderr
-    return binary
 
 
 @pytest.fixture
@@ -6807,6 +6820,61 @@ def test_smarter_give_up_carries_queued_owner_messages_as_new_run(
     assert found["phase"] == "stopped"
     assert "I'm stuck" in found["message"]
     assert found["stuckSteppedUp"] is True
+
+
+@pytest.mark.macos
+def test_smarter_give_up_keeps_speech_markers_and_opens_gate_only_on_finished_ack(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    agent.send("useSpeakingGate")
+    agent.send("speaking", on=True, generation=True)
+    agent.send("run", text="stuckqueued live")
+    _wait(
+        lambda: len([
+            e for e in agent.events("hook_reply")
+            if e["tool"] == "click" and e["decision"] == "allow"
+        ]) >= 3,
+        "the give-up action waiting for the owner messages",
+    )
+    agent.send("addLive", text="[still speaking] triesend")
+    agent.send("addLive", text="[finished speaking] triesend finished")
+    _wait(
+        lambda: sum(
+            1 for e in agent.events("prompt") if "triesend" in e.get("content", "")
+        ) >= 2,
+        "both waiting live messages logged",
+    )
+    (agent.home / "giveup_go").touch()
+    _wait(
+        lambda: any(
+            e["event"] == "hook_request" and e["tool"] == "click"
+            and e["input"].get("name") == "Send"
+            for e in agent.all_events()
+        ),
+        "the send action in the carried new run",
+    )
+    time.sleep(0.15)
+    state = agent.send("state")
+    assert state["isSpeaking"] is True, "finished message not acknowledged yet"
+    assert not [
+        e for e in agent.events("tool_run") if e["arguments"].get("name") == "Send"
+    ], "the send action must stay blocked before the finished message is acknowledged"
+
+    (agent.home / "finish_ack").touch()
+    _wait(
+        lambda: any(
+            e["event"] == "tool_run" and e["arguments"].get("name") == "Send"
+            for e in agent.events("tool_run")
+        ),
+        "the send action after the finished message is acknowledged",
+    )
+    state = agent.send("state")
+    assert state["isSpeaking"] is False
+    assert any(
+        e["event"] == "echo" and e.get("content") == "[finished speaking] triesend finished"
+        for e in agent.events("echo")
+    )
 
 
 @pytest.mark.macos
