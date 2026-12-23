@@ -144,6 +144,11 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     #if DESKAGENT_DEV_HARNESS
     // No access probe, prewarm or agent run in the isolated speech check.
     func showForSpeechCheck() {
+        // Ticket 07 connects submission during init. The diagnostic records no
+        // requests, even if the room contains recognizable speech.
+        if let liveSpeechListener { voice.removeEventListener(liveSpeechListener) }
+        liveSpeechListener = nil
+        agent.liveRequestDriver.onFinishedSpeech = nil
         ui.ownerExpanded = true
         ui.inputOpen = true
         panel.makeKeyAndOrderFront(nil)

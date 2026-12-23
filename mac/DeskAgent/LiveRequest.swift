@@ -7,6 +7,7 @@ struct LiveRequest {
         case warm, inspectFront, openApp(String), send(String), interrupt, stop, speaking(Bool)
     }
     var awaitingAnswer = false
+    var needsTimer: Bool { active || suppressUtterance }
     private let installedApps: [String]
     private let now: () -> TimeInterval
     private struct Phrase { var text: String; var end: TimeInterval; var final: Bool }
@@ -52,7 +53,7 @@ struct LiveRequest {
     }
     private func requestWords(_ text: String) -> [String] {
         var w = Self.words(text)
-        let prefixes = [["hey"], ["hi"], ["deskagent"], ["please"], ["can", "you"], ["could", "you"], ["would", "you"], ["i", "want", "you", "to"], ["i", "would", "like", "you", "to"], ["let", "s"]]
+        let prefixes = [["hey"], ["hi"], ["deskagent"], ["please"], ["um"], ["uh"], ["okay"], ["ok"], ["so"], ["now"], ["then"], ["and"], ["can", "you"], ["could", "you"], ["would", "you"], ["i", "want", "you", "to"], ["i", "would", "like", "you", "to"], ["let", "s"]]
         var changed = true
         while changed {
             changed = false
@@ -61,10 +62,14 @@ struct LiveRequest {
         return w
     }
     private func isRequest(_ text: String) -> Bool {
-        let w = requestWords(text)
-        if awaitingAnswer { return !w.isEmpty }
-        let verbs: Set<String> = ["open", "launch", "switch", "go", "write", "type", "draft", "draw", "make", "create", "find", "search", "show", "read", "email", "send", "click", "calculate", "play", "stop", "close", "delete", "buy", "set", "add", "put", "move", "turn", "change", "save"]
-        return w.count >= 2 && verbs.contains(w[0])
+        if awaitingAnswer { return !Self.words(text).isEmpty }
+        let verbs: Set<String> = ["open", "launch", "switch", "go", "write", "type", "draft", "draw", "make", "create", "find", "search", "show", "read", "email", "send", "click", "calculate", "play", "stop", "close", "delete", "buy", "set", "add", "put", "move", "turn", "change", "save", "look", "check", "start", "run", "tell", "explain", "summarize", "copy", "rename", "scroll", "select", "bring", "fill", "count", "pause"]
+        let questions: Set<String> = ["what", "who", "when", "where", "which", "how", "why"]
+        return text.components(separatedBy: CharacterSet(charactersIn: ".?!;,\n")).contains { sentence in
+            let w = requestWords(sentence)
+            guard let first = w.first else { return false }
+            return (w.count >= 2 && verbs.contains(first)) || (w.count >= 3 && questions.contains(first))
+        }
     }
     private func correction(_ text: String) -> Bool {
         let w = Self.words(text)
@@ -154,7 +159,7 @@ struct LiveRequest {
         if !sent.isEmpty && !shortAnswer && ((!existingPhrase && correction(text)) || correctionInNewWords) && interruptedText != n {
             commands.append(.interrupt); interruptedText = n
         }
-        requested = requested || isRequest(full)
+        requested = requested || isRequest(full) || isRequest(text)
         guard requested else { return commands }
         let w = requestWords(full)
         // A negated open is never an instant action. App aliases must resolve uniquely.

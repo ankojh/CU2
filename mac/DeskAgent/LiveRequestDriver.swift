@@ -57,17 +57,22 @@ final class LiveRequestDriver {
         default: break
         }
         apply(request.receive(event))
+        updateTimer()
+    }
+    private func updateTimer() {
+        guard request.needsTimer else { timer?.invalidate(); timer = nil; return }
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
         }
     }
-    func tick() { apply(request.tick()) }
+    func tick() { apply(request.tick()); updateTimer() }
     func cancelUtterance() {
         request.cancelUtterance()
         agent?.speechGeneration += 1
         agent?.speakingGate.isSpeaking = false
         panelUI?.holdingRiskyStep = false
         panelUI?.holdMessage = nil
+        updateTimer()
     }
     /// Exact, unambiguous app-only requests share the speech launch path.
     /// Anything containing another instruction stays with the model.

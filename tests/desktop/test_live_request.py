@@ -1090,6 +1090,179 @@ def test_owner_spoken_markers_are_stripped(harness: Path) -> None:
 
 
 # --------------------------------------------------------------------------
+# Follow-up: request detection, timer lifecycle
+
+
+REQUEST_VERBS = [
+    "look",
+    "check",
+    "start",
+    "run",
+    "tell",
+    "explain",
+    "summarize",
+    "copy",
+    "rename",
+    "scroll",
+    "select",
+    "bring",
+    "fill",
+    "count",
+    "pause",
+]
+FILLERS = ["um", "uh", "okay", "ok", "so", "now", "then", "and"]
+REQUEST_PHRASES = (
+    [f"please {verb} the thing" for verb in REQUEST_VERBS]
+    + [f"{filler} check the weather" for filler in FILLERS]
+    + ["um uh okay so now then and check the weather"]
+)
+
+
+@pytest.mark.parametrize("phrase", REQUEST_PHRASES)
+def test_fillers_and_new_verbs_are_requests(harness: Path, phrase: str) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(1300.0),
+                partial(1300.1, phrase, 0.0, 0.5),
+                partial(1300.2, phrase, 0.0, 0.6),
+            ],
+        },
+    )
+    assert result["steps"][1]["commands"] == [speaking(True), WARM, INSPECT]
+    assert result["steps"][2]["commands"] == [send(f"[still speaking] {phrase}")]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "is_request"),
+    [
+        ("what is the weather", True),
+        ("how do i save this file", True),
+        ("who wrote this note", True),
+        ("what time", False),
+    ],
+)
+def test_questions_of_three_or_more_words_are_requests(
+    harness: Path, phrase: str, is_request: bool
+) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(1310.0),
+                partial(1310.1, phrase, 0.0, 0.5),
+                partial(1310.2, phrase, 0.0, 0.6),
+            ],
+        },
+    )
+    assert result["steps"][1]["commands"] == [speaking(True), WARM, INSPECT]
+    expected = [send(f"[still speaking] {phrase}")] if is_request else []
+    assert result["steps"][2]["commands"] == expected
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "the weather is lovely today. please open Notes",
+        "we had lunch, summarize the notes",
+        "the weather is lovely today. what is the forecast",
+    ],
+)
+def test_background_sentence_followed_by_request_phrase(harness: Path, phrase: str) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(1320.0),
+                partial(1320.1, phrase, 0.0, 0.8),
+                partial(1320.2, phrase, 0.0, 0.9),
+            ],
+        },
+    )
+    assert result["steps"][1]["commands"] == [speaking(True), WARM, INSPECT]
+    assert result["steps"][2]["commands"] == [send(f"[still speaking] {phrase}")]
+
+
+def test_needs_timer_lifecycle(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(1400.0),
+                partial(1400.1, "write three startup ideas", 0.0, 0.5),
+                partial(1400.2, "write three startup ideas", 0.0, 0.6),
+                tick(1401.8),
+                partial(1402.0, "later", 5.0, 5.3),
+                cancel(1402.1),
+                final(1402.2, "later", 5.0, 5.3),
+                tick(1403.0),
+                partial(1403.1, "stop", 7.0, 7.2),
+                tick(1403.5),
+                tick(1404.8),
+                cancel(1405.0),
+            ],
+        },
+    )
+    expected_timer = [
+        False,  # started
+        True,  # speaking
+        True,
+        False,  # silence finished
+        True,  # new speech
+        True,  # cancel suppresses late rest
+        False,  # final boundary clears suppression
+        False,  # idle tick
+        True,  # partial stop candidate
+        True,  # stop tick keeps suppression
+        False,  # suppression expires after quiet
+        False,  # cancel while idle
+    ]
+    assert [step["needsTimer"] for step in result["steps"]] == expected_timer
+    expected_commands = [
+        [WARM, INSPECT],
+        [speaking(True), WARM, INSPECT],
+        [send("[still speaking] write three startup ideas")],
+        [send("[finished speaking] write three startup ideas"), speaking(False)],
+        [speaking(True), WARM, INSPECT],
+        [],
+        [],
+        [],
+        [speaking(True), WARM, INSPECT],
+        [STOP, speaking(False)],
+        [],
+        [],
+    ]
+    for index, (step, want) in enumerate(zip(result["steps"], expected_commands, strict=True)):
+        assert_commands(step["commands"], want, f"timer lifecycle step {index}")
+
+
+def test_driver_timer_and_interruption_wiring() -> None:
+    driver = (MAC / "LiveRequestDriver.swift").read_text(encoding="utf-8")
+    assert "guard request.needsTimer else { timer?.invalidate(); timer = nil; return }" in driver
+    assert driver.count("updateTimer()") >= 4, "timer is updated after receive, tick and cancel"
+
+    agent = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    start = agent.index("func interruptSpeechBatch()")
+    body = agent[start : agent.index("private func enqueue", start)]
+    assert "gateRunner.cancelAll" in body
+    assert (
+        "if inFlightActions.values.contains(where: { !Self.readOnlyTools.contains($0) }) "
+        "{ beginDriverReset() }" in body
+    )
+    assert "NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle)" in agent
+    assert "bundleIdentifier == bundle" in agent
+
+
+# --------------------------------------------------------------------------
 # SpeakingGate table checks
 
 
@@ -1439,6 +1612,164 @@ def test_gate_parses_real_tree_markdown_snapshot(harness: Path) -> None:
     assert len(decisions) == len(expected)
     for index, (actual, want) in enumerate(zip(decisions, expected, strict=True)):
         assert_decision(actual, want, f"tree token check {index}")
+
+
+def test_gate_strips_action_capability_metadata_before_risk_matching(harness: Path) -> None:
+    response = {
+        "snapshot_id": "mt1",
+        "pid": 1,
+        "tree_markdown": (
+            "# Window\n"
+            '- [8] AXButton "Show Sidebar" actions=[delete remove] [id=sidebar]\n'
+            '- [9] AXButton "Show Sidebar" custom_actions=[Delete] [id=sidebar2]\n'
+            '- [10] AXButton "Delete" actions=[copy] [id=delete]\n'
+            '- [11] AXButton "Open" custom_actions=[delete] [id=open]\n'
+        ),
+    }
+    steps = [
+        observe("get_window_state", response, {"pid": 1, "window_id": 2}),
+        check(100.0, "click", {"element_token": "mt1:8"}, started_at=100.0),
+        check(100.1, "click", {"element_token": "mt1:9"}, started_at=100.1),
+        check(100.2, "click", {"element_token": "mt1:10"}, started_at=100.2),
+        check(100.3, "click", {"element_token": "mt1:11"}, started_at=100.3),
+        check(
+            100.4,
+            "click",
+            {"name": "Show Sidebar actions=[delete]"},
+            started_at=100.4,
+        ),
+        check(
+            100.5,
+            "click",
+            {"name": "Delete custom_actions=[copy]"},
+            started_at=100.5,
+        ),
+        check(
+            100.6,
+            "click",
+            {"name": "Show Sidebar custom_actions=[Delete, Share]"},
+            started_at=100.6,
+        ),
+        check(
+            100.7,
+            "click",
+            {"x": 10, "y": 20, "name": "Show Sidebar"},
+            started_at=100.7,
+        ),
+    ]
+    result = call(harness, {"kind": "gate", "isSpeaking": True, "steps": steps})
+    decisions = [step["decision"] for step in result["steps"] if "decision" in step]
+    expected = [ALLOW, ALLOW, Wait(), ALLOW, ALLOW, Wait(), ALLOW, Wait()]
+    assert len(decisions) == len(expected)
+    for index, (actual, want) in enumerate(zip(decisions, expected, strict=True)):
+        assert_decision(actual, want, f"capability metadata check {index}")
+
+
+def test_gate_resolves_snapshot_token_to_observed_pid_for_document_targets(harness: Path) -> None:
+    response = {
+        "snapshot_id": "doc1",
+        "pid": 222,
+        "tree_markdown": ('# Window\n- [3] AXTextField "Body" [id=Body]\n- [4] AXTextArea\n'),
+    }
+    checks = [
+        check(
+            100.0,
+            "press_key",
+            {"key": "return", "element_token": "doc1:3"},
+            started_at=100.0,
+        ),
+        check(
+            100.1,
+            "type_text",
+            {"element_token": "doc1:3", "text": "line1\nline2"},
+            started_at=100.1,
+        ),
+        check(
+            100.2,
+            "press_key",
+            {"key": "return", "element_token": "doc1:3", "pid": 111},
+            started_at=100.2,
+        ),
+        check(
+            100.3,
+            "press_key",
+            {"key": "return", "element_token": "doc1:4"},
+            started_at=100.3,
+        ),
+        check(
+            100.4,
+            "type_text",
+            {"element_token": "doc1:4", "text": "a\nb"},
+            started_at=100.4,
+        ),
+        check(
+            100.5,
+            "press_key",
+            {"key": "return", "element_token": "doc1:9"},
+            started_at=100.5,
+        ),
+        check(
+            100.6,
+            "press_key",
+            {"key": "return", "name": "Body"},
+            started_at=100.6,
+        ),
+    ]
+    observed_pid_allowed = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "documentPids": [222],
+            "steps": [observe("get_window_state", response, {"pid": 111}), *checks],
+        },
+    )
+    allowed_decisions = [
+        step["decision"] for step in observed_pid_allowed["steps"] if "decision" in step
+    ]
+    expected_allowed = [ALLOW, ALLOW, ALLOW, ALLOW, ALLOW, Wait(), Wait()]
+    for index, (actual, want) in enumerate(zip(allowed_decisions, expected_allowed, strict=True)):
+        assert_decision(actual, want, f"observed pid allowed {index}")
+
+    wrong_pid = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "documentPids": [111],
+            "steps": [observe("get_window_state", response, {"pid": 222}), *checks[:5]],
+        },
+    )
+    wrong_decisions = [step["decision"] for step in wrong_pid["steps"] if "decision" in step]
+    assert len(wrong_decisions) == 5
+    for index, actual in enumerate(wrong_decisions):
+        assert_decision(actual, Wait(), f"observed pid overrides args {index}")
+
+    input_fallback = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "documentPids": [333],
+            "steps": [
+                observe(
+                    "get_window_state",
+                    {"snapshot_id": "doc2", "tree_markdown": "- [5] AXTextArea\n"},
+                    {"pid": 333},
+                ),
+                check(
+                    200.0,
+                    "press_key",
+                    {"key": "return", "element_token": "doc2:5"},
+                    started_at=200.0,
+                ),
+            ],
+        },
+    )
+    fallback_decisions = [
+        step["decision"] for step in input_fallback["steps"] if "decision" in step
+    ]
+    assert_decision(fallback_decisions[0], ALLOW, "input context pid fallback")
 
 
 RELEASE_CASES: list[tuple[str, list[dict[str, Any]], int]] = [

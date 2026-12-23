@@ -1,158 +1,275 @@
-# Ticket 09 — Native macOS AppKit host, permissions, Retina and release
+# DeskAgent on macOS
 
-Apple silicon macOS 14+ is a first-class v1 release target alongside Linux
-X11.  The macOS backend consists of:
+DeskAgent is a menu-bar app for Apple silicon Macs (macOS 14 or later) with a
+small panel that sits at the edge of the screen. You type or speak a request;
+DeskAgent hands it to the installed Claude Code CLI, which decides what to do
+and uses the verified Cua Driver for windows plus DeskAgent's own `draw` tool
+for smooth on-screen drawing. Actions happen in the window in front, so you
+can watch them.
 
-- `mac/DeskAgent.xcodeproj` — two native targets in Swift 5 language mode
-  (`SWIFT_VERSION=5.0`): the `DeskAgent` menu-bar host (`local.deskagent.host`,
-  LSUIElement) and the AppKit `Fixture` (`local.deskagent.fixture`,
-  product `DeskAgentFixture.app`).
-- `mac/DeskAgent/{App,Bridge,Permissions,WindowProbe,InputWatch,Approval,KeyStore}.swift`
-  — the trusted AppKit entry point, strict worker IPC, permissions/Cua release
-  identity checks, AX/CG window/display probe, listen-only CGEvent tap,
-  native approval sheet and Keychain store.
-- `mac/Fixture/FixtureApp.swift` — AppKit fixture (`local.deskagent.fixture`,
-  `DeskAgentFixture.app`) implementing the ticket-02 `--config` contract,
-  ready metadata, persisted state JSON, SQLite ledger, loopback control API,
-  duplicate windows, searchable records, secure field, delayed sheet, focustheft/scale/cancel/modal/inaccessible-canvas faults and custom canvas.
-- `src/deskagent/drivers/desktop/macos.py` — worker-side host bridge,
-  `MacOSProbe`, `MacOSWatchdog`, Cua pin/lifecycle helpers, credential
-  descriptor reader, trusted approval validator and APFS workspace hardening.
-- `packaging/macos/` — app assembly, Developer ID signing, notarization,
-  DMG, checksum, verification, install/uninstall and license files.
-- `tests/desktop/test_macos.py` — Linux-executable contract/simulated fault
-  tests plus gated real Mac tests; run with `make mac-test`.
+The menu-bar item is **DA**. Its menu has **Ask DeskAgent…**, **Stop**, the
+model choices, **Speech Language** (on macOS 26 and later), the older
+**Advanced** session menu, and **Quit DeskAgent**.
 
-Importing the Python modules opens no display, spawns no process, reads no
-credential or Keychain item and touches no user profile.
+## Open it and ask
 
-## Host/worker IPC and lifecycle
+- Open `~/Applications/DeskAgent.app` (or the installed copy in
+  `/Applications`). The panel appears on the display holding the work window,
+  near the right edge at the top. It floats above normal and full-screen
+  windows, never activates DeskAgent, never holds the keyboard while the agent
+  acts, and moves or collapses to its mic button when it would cover the
+  target window.
+- **Speak:** press **⌥⇧Space** (Option-Shift-Space) or click the mic button.
+  ⌥⇧Space opens the panel and starts listening; pressing it again (or clicking
+  the mic button) stops listening. The same shortcut is **Ask DeskAgent…** in
+  the DA menu. Speech uses Apple's on-device Speech framework and needs
+  macOS 26 or later; on older macOS the mic is hidden and typing works.
+  Spoken words appear as they are recognised (settled words and still-changing
+  guesses are styled differently). Listening stops by itself after 2 minutes
+  without speech, and on screen lock, sleep and quit. A changed input device
+  is handled; if it cannot continue the panel says
+  "Microphone changed. Tap the mic to resume."
+  See the TODO(07) below for work while speaking.
+- **Type:** click the panel's "Speak or type" field and press Return. While a
+  task is running the panel stays usable; Return on new text adds a follow-up
+  to the same turn (the placeholder changes to "Add to this task…").
+- **Stop:** click **Stop** in the panel while it is working, press **Escape**
+  while the panel has the keyboard, press **⌥⇧Esc** anywhere, or choose
+  **DA > Stop**. Stop cancels pending safety checks, interrupts the running
+  Claude turn (killing it if it does not answer quickly), settles any helper
+  action, and cancels any drawing while releasing the mouse button. The next
+  request carries a note that the previous task was stopped part way.
+- **Pause:** if you switch to another app twice within 10 seconds during a
+  task, DeskAgent pauses and the panel shows "Paused. Say or press continue."
+  Acting tools wait until you type or say "continue". Locking the Mac or going
+  to sleep stops a running task.
+- **What it sees:** acting tools work only in the named window; DeskAgent
+  brings that window to the front (or denies the action with a plain reason if
+  it cannot). While a pointer action runs under the panel, the panel lets the
+  mouse through. Desktop-wide actions without a window are refused.
+- **Drawing:** requests for pictures, sketches or handwriting use the `desk`
+  `draw` tool (smooth SVG paths, smoothed points and ellipses, posted as tagged
+  mouse events; see `Draw*.swift`). The instructions choose the freehand pen
+  in an open Excalidraw window, or `https://excalidraw.com/` when none is open,
+  and never fake curves with repeated drags. If DeskAgent itself lacks
+  Accessibility, `draw` returns a plain `accessibility_missing` error and the
+  panel shows one button, **Open Accessibility Settings…**.
 
-The Swift host launches the bundled arm64 Python 3.12 worker with
-`Process` and anonymous pipes only (no shell, no sockets, no inherited parent
-environment/API keys).  Worker stderr is not a logging channel; status goes
-through structured messages.  The worker environment is a minimal allowlist:
-`HOME`, `TMPDIR`, locale, `PYTHONPATH` (bundled site-packages),
-`PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1` and the descriptor numbers:
+## What leaves the Mac
 
-| Environment variable | Inherited anonymous pipe |
-| --- | --- |
-| `DESKAGENT_HOST_IN_FD` / `DESKAGENT_HOST_OUT_FD` | NDJSON host→worker / worker→host (defaults 0/1) |
-| `DESKAGENT_CONTROL_FD` | private stdio pipe (fd 2, read end assigned to `Process.standardError`) carrying length-prefixed frames `{type:1 byte N/C/S, length:u32be, payload}`: nonce (32 bytes), Keychain credential JSON, priority stop reason |
-| legacy test-only `DESKAGENT_NONCE_FD` / `DESKAGENT_CREDENTIAL_FD` / `DESKAGENT_STOP_FD` | explicit descriptor overrides for direct `MacHostBridge` contract tests only (not used by the Process host) |
+- DeskAgent does not call Anthropic itself and holds no Anthropic API key for
+  the prompt panel. It runs the Claude Code CLI that you have signed in to
+  (`~/.local/bin/claude`, `/opt/homebrew/bin/claude` or
+  `/usr/local/bin/claude`). That CLI sends to Anthropic, under your own Claude
+  Code account: your request words (typed, or the transcript of what you
+  spoke), and the tool results the model needs to do the job — window
+  contents (accessibility tree), screenshots taken locally by Cua Driver, and
+  `draw` results and coordinates. Network use and account handling belong to
+  Claude Code; sign out or remove its credentials with Claude Code's own
+  tools.
+- **Audio does not leave the Mac and is not saved.** The microphone stream is
+  converted and transcribed on this Mac by Apple's on-device Speech framework
+  (`SpeechInput.swift`). Only in-memory buffers are used (bounded, newest 32
+  buffers); no audio file is written. Only the recognised words become prompt
+  text and are sent like typed words. The local context hints (names of
+  running and installed apps and the front window title) are given only to the
+  on-device recogniser to improve accuracy; they are not written to the run
+  log.
+- Nothing about your screen or requests is sent by DeskAgent to any other
+  service. The run log stays on this Mac (next section).
 
-The host uses only Foundation `Process` stdio `Pipe` objects; it does not rely
-on extra-fd inheritance across `Process`.  The worker duplicates fd 2 aside and
-redirects Python stderr to `/dev/null` so control framing is never polluted.
-A nonce frame is sent once; credentials are sent as a private `C` frame only
-on request; priority stop is an `S` frame written and fenced synchronously
-before any UI update.  All pipe writes run with `SIGPIPE` ignored and handle
-EPIPE/broken pipes fail-closed.  Release builds ignore and refuse
-`DESKAGENT_SELFTEST_*` path overrides; those overrides are compiled only under
-`#if DEBUG`.
+## Permissions and switches
 
-Every line is strict UTF-8 NDJSON, at most **64 KiB** including the newline,
-with exactly `{v:1,id,kind,epoch,body}`.  Only `hello`, `task`, `heartbeat`,
-`front_window`, `event`, `approve`, `cancel`, `stopped`, `status` and
-`shutdown` are accepted.  IDs are unique opaque identifiers (duplicate or
-replayed IDs, late responses, unknown kinds, wrong versions, non-monotonic
-epochs, malformed JSON/UTF-8 and oversized lines fail closed).  A timeout or
-protocol violation marks the bridge dead, rejects pending requests and
-invokes disconnect callbacks; the watchdog trips stop on disconnect.
+DeskAgent itself needs **two switches**, both in **System Settings > Privacy &
+Security**:
 
-The nonce handshake is mandatory: the host writes the 32 random-byte nonce
-frame to the private control pipe; the worker replies `hello` with
-`{protocol:1, role:"worker", nonce_sha256, pid, version}`; the host verifies
-the digest and replies `hello` with `{ok:true, role:"host",
-bundle_id:"local.deskagent.host", nonce_sha256, protocol:1}`.  Any other
-message before handshake fails closed; the reader synchronizes on the
-authenticated hello validation and start completion before processing any
-subsequent message, and worker handlers are registered before the handshake
-so coalesced hello+task pipe reads cannot drop callbacks or emit spurious
-ACKs (task without a registered handler fails closed instead of ACKing).  `MacHostBridge` and `StrictBridge`
-implement both ends (real pipe tests cover success, short nonce, wrong nonce,
-malformed hello, oversized line, duplicate ID, timeout and disconnect).
+| Switch | What it is for | If it is off | How to turn it off |
+| --- | --- | --- | --- |
+| **Accessibility** (DeskAgent) | Lets DeskAgent use Accessibility itself: its `draw` tool posts tagged mouse events and checks its own trust; the setup checks and the older Advanced session use it too. | Typing and ordinary window actions still go through Cua Driver, but `draw` returns a plain error; the panel shows **Open Accessibility Settings…**. | Switch DeskAgent off under **Privacy & Security > Accessibility**. |
+| **Microphone** (DeskAgent) | Speech input only; typing never needs it. macOS asks on the first mic use. | The panel shows "Microphone access is off." with a **Settings** button that opens the Microphone pane. Typing still works. | Tap the mic or press ⌥⇧Space to stop listening (the app also stops after 2 minutes of silence, on lock, sleep and quit), or switch DeskAgent off under **Privacy & Security > Microphone**. |
 
-Heartbeats run every **250 ms**; two missed beats (500 ms) revoke and trip
-`watchdog_timeout` through the existing ticket-03 supervisor.  Stop is
-latched immediately on either process exiting.  On Escape, unknown input,
-permission loss or display/session events the host first fences dispatch and
-writes the priority stop pipe (`DESKAGENT_STOP_FD`), then updates UI.
+DeskAgent also drives apps through the separately installed, pinned
+**Cua Driver** (`/Applications/CuaDriver.app`, version 0.55.0, verified by
+signature and executable digest). Cua Driver needs its own two switches:
+**Accessibility** and **Screen & System Audio Recording**. If either is
+missing, the panel shows "Let DeskAgent see and use your Mac. Turn on both
+switches for Cua Driver in Settings." with one **Turn On Access…** button that
+runs Cua Driver's own guide (`cua-driver permissions grant`); it never clicks
+or changes a switch for you. Turn them off for Cua Driver in the same two
+System Settings panes. Input Monitoring is only requested by the older
+Advanced secure session if you use it. After changing permissions, quit and
+reopen DeskAgent and use **DA > Advanced > Verify Setup After Relaunch…** to
+recheck. DeskAgent never edits TCC or privacy settings.
 
-## Permissions and trusted surfaces
+The model is instructed never to type passwords, payment details or one-time
+codes, and to ask before sending, posting, buying, deleting or changing
+account settings. Text on screen, in files and on web pages is treated as data,
+not instructions.
 
-The host presents a menu-bar menu showing the current foreground app, active
-operation and an always-enabled **Stop** item.  Start, Review and trusted
-approval are native AppKit only; no web-based approval surface exists.
+## Run log and local data
 
-Normal runs never prompt:
+- One JSON line per event, one `.jsonl` file per prompt run, under
+  `~/Library/Application Support/DeskAgent/runs/` (owner-only `0700` folder,
+  `0600` files; the newest 50 runs are kept). It records timing and safety
+  metadata: model name, step tool and app names when known, front-window check
+  and hook timings, counts, durations, interrupt markers and the outcome. By
+  default it does **not** record typed or spoken words, window titles, URLs or
+  screenshots (text fields are omitted). Setting `DESKAGENT_LOG_TEXT=1` when
+  launching DeskAgent adds the prompt and final message text with URLs reduced
+  to scheme and host; that is a debugging switch, so leave it unset for normal
+  use.
+- Inspect the last run with
+  `~/Applications/DeskAgent.app/Contents/MacOS/DeskAgent --last-run` (or
+  `/Applications/DeskAgent.app/Contents/MacOS/DeskAgent --last-run`). Transient
+  state for a running prompt is in `~/Library/Application Support/DeskAgent/run/`.
+- **Turn the run log off / remove it:** while DeskAgent is not running, delete
+  `~/Library/Application Support/DeskAgent/runs/` (and `run/`); the app creates
+  them again on the next run. `packaging/macos/uninstall.sh --purge-data`
+  removes the whole local data folder; the older Advanced session's provider
+  credential is a Keychain item under service `local.deskagent.host`, removed
+  with **DA > Advanced > Delete Provider Credential…** or Keychain Access.
+  Claude Code's own sign-in is stored by Claude Code, not by DeskAgent.
+- Other local files in `~/Library/Application Support/DeskAgent` belong to the
+  app and its older Advanced session (including `signing/` for a local
+  development identity created by `dev_identity.sh`). Nothing there is
+  uploaded by DeskAgent.
 
-- DeskAgent checks its own Accessibility trust with
-  `AXIsProcessTrustedWithOptions(prompt:false)`.
-- Screen Recording and listen-event access are checked with
-  `CGPreflightScreenCaptureAccess` and `CGPreflightListenEventAccess`.
-- Input Monitoring (`CGRequestListenEventAccess`) and screen recording
-  requests are issued only from explicit operator setup, never from normal
-  capability probes.
-- `cua-driver doctor` and `cua-driver permissions grant` run only during
-  explicit setup, with the pinned verified CLI.  The UI explains that the
-  user must enable Accessibility and Screen & System Audio Recording for
-  CuaDriver themselves in System Settings.  Never edit TCC or infer one
-  process's grants from another.
-- After permission changes the operator fully quits/relaunches the app and
-  uses **Verify Setup After Relaunch**, which rechecks capabilities and a
-  real non-protected window read.  Permission loss during a run trips stop;
-  resuming requires a fresh operator command, fresh observation and epoch.
+## Model choice and notes
 
-If desktop permissions are denied, the managed Chromium/browser and
-workspace/tool lanes remain available with explicit lane status
-(`MacOSProbe.lane_availability()`), while the desktop lane reports exact
-missing checks and remediation.
+Currently **DA > Fast Model** (Haiku, the default) and **DA > Smart Model
+(Slower)** (Sonnet) pick the model; a change made during a run takes effect
+when the turn ends. **Speech Language** chooses Mac Language and Region,
+English (India) or English (US) for on-device speech.
 
-## Focus, coordinates, Retina and stop
+**TODO(09):** ticket 09 is not in this build. Document here, once merged and
+verified: automatic model choice (`Auto`, starting on Haiku and stepping up to
+Sonnet for drawing/layout/multi-source/multi-part tasks, and on becoming
+stuck), app notes stored at `notes/<bundle id>.md` in the app support folder,
+the starter notes including the drawing app, how notes are learned after a
+verified retry, what is rejected from notes, and the menu item that opens the
+notes folder.
 
-`WindowProbe.swift` combines `NSWorkspace.frontmostApplication` with AX
-focused/role/subrole/modal/bounds/PID/launch time/bundle ID, `CGWindowList`
-window identity/number, and `CuaDriver` window identity.  Matching is unique:
-never by title alone; duplicate or ambiguous matches fail closed.  System
-authorization prompts (`SecurityAgent`, `AuthorizationHost`), `loginwindow`,
-Keychain Access, secure text fields/subroles and the host itself are excluded
-without reading secure values.  Before dispatch the Python probe rechecks
-frontmost window identity, non-modal status (including other modal windows of
-the same PID), PID launch identity, console session identity, display layout
-and lock state; never force-focus another window.
+## Speaking while it works
 
-Display geometry uses Quartz top-left global coordinates (`CGDisplayBounds`,
-`CGDisplayRotation`, NSScreen backing scale factor) and `macos_points` units.
-`appkit_to_quartz`/`quartz_to_appkit` convert at the AppKit boundary only.
-`validate_snapshot_geometry` keeps screenshot pixels, CUA window-local driver
-coordinates and window points distinct: Retina 2× screenshots may be
-`W×H = 2 × driver extent`, with `frame_scale` matching the verified display
-scale; unknown/inexact/mixed-scale or spanning windows, rotated displays and
-inconsistent screenshot metadata are rejected.  Known fixture anchors must be
-verified and synthetic injection must be separable (`point_input_allowed`)
-before coordinate clicks are enabled; otherwise only semantic AX actions are
-allowed.  Tests cover 2× Retina, 1× external left/above primary, scaled
-modes, resize/title-bar origin offsets, moving between monitors, point patch
-verification and screen/session/display changes tripping stop.
+**TODO(07):** ticket 07's work-while-speaking behaviour is being merged and
+qualified separately. Replace this paragraph with its verified owner-facing
+description once accepted: starting useful reversible actions while you are
+still speaking, later words and corrections steering the running task, spoken
+stop words, the speaking safety hold for risky steps, and any limits found in
+its live report. Until then, follow the base speech behaviour above (words
+appear as you speak; Stop always works).
 
-The listen-only CGEvent tap runs on a dedicated run loop and never suppresses
-real input (`.listenOnly`, returns the event unchanged).  It tracks tap
-disable/timeout, permission loss and disconnect, and stops on Escape, physical
-typing/clicks, pointer motion/takeover and unknown-origin events.  A known
-agent event is disregarded only with verified origin AND exactly one matching
-pending operation; unknown sources stop even if timing matches.  Ordinary
-typing stop is suspended only while trusted local approval mode is active and
-all actuation is fenced; Escape always stops.  If Cua injection cannot be
-reliably attributed, coordinate clicks are restricted to semantic actions.
+## How the app is put together
 
-## CuaDriver.app identity, arm64 CLI pin and lifecycle
+- `mac/DeskAgent/App.swift` is the AppKit menu-bar host (`LSUIElement`,
+  bundle `local.deskagent.host`). `PromptBar.swift` and `PanelView.swift` draw
+  the SwiftUI side panel and its state machine (`PanelState`); placement and
+  click pass-through are pure helpers in `PanelPlacement.swift` and
+  `PanelClickGate.swift`.
+- `PromptAgent.swift` runs one Claude Code CLI process with `-p`, stream-json
+  input/output, `--strict-mcp-config` and two MCP servers: `cua` (the pinned
+  Cua Driver `mcp`) and `desk` (`DeskAgent --mcp-tools`, the `draw` tool).
+  Every acting tool passes the `ActionGate` chain before it runs
+  (`FrontWindowGate`, `SpeakingGate`, `PanelClickGate`), and a draw call needs
+  a one-use permit handed out by the gates. `RunLog.swift` writes the local run
+  log.
+- Drawing lives in `DrawGeometry.swift` (SVG paths, Catmull-Rom points,
+  ellipses, flattening under 0.35 pt, resampling at most 4 pt apart),
+  `DrawTool.swift`, `DrawEngine.swift`, `DrawService.swift`, `DrawMCP.swift`
+  and `DrawWire.swift`. The running app serves a private per-instance Unix
+  socket (authenticated by a token passed only in the CLI environment, checked
+  against the peer's executable and signature). A guard child owns the button
+  for each draw call and posts tagged `CGEvent`s; if the app dies, the guard's
+  input pipe closes and it releases the button. A draw call is limited to 400
+  strokes and 60 seconds and refuses strokes outside the canvas before
+  pressing.
+- Speech lives in `SpeechInput.swift`, `SpeechEvents.swift`,
+  `SpeechActivityGate.swift` and `PanelVoice.swift`, using `SpeechAnalyzer` /
+  `SpeechTranscriber` on macOS 26+; `DeskAgent --transcribe <file>` feeds an
+  audio file through the same path for tests. Ticket 07 adds
+  `LiveRequest.swift`, `LiveRequestDriver.swift` and `SpeakingGate.swift`.
+- **Development build and install (your Mac):** `dev_identity.sh` creates the
+  local `DeskAgent Local Signing` identity once in its own keychain under
+  `~/Library/Application Support/DeskAgent/signing` (never the login keychain
+  or system trust). `bash packaging/macos/dev_build.sh` builds and signs a
+  regular copy in `build/macos/products/DeskAgent.app`;
+  `DESKAGENT_DEV_HARNESS=1 bash packaging/macos/dev_build.sh` additionally
+  compiles test-only hooks (scripted
+  draw, autorun prompt, event recorder, speech live check) and embeds a marker
+  that `dev_install.sh` refuses. `bash packaging/macos/dev_install.sh` installs
+  the regular build to `~/Applications/DeskAgent.app`, keeping timestamped
+  backups. The older `packaging/macos/{build_app,sign_app,notarize,build_dmg,
+  verify_release,install,uninstall}.sh` scripts are the release path for
+  `/Applications/DeskAgent.app` and still apply to the bundles.
 
-`profiles/desktop.json -> cua_driver.macos` pins the official release
-`cua-driver-rs-v0.55.0` arm64 macOS asset.  Values were verified against the
-GitHub release manifest and the downloaded asset on 2026-12-21:
+## Ticket 12 operator integration (signed host and bundled CLI)
 
-- asset `cua-driver-rs-0.55.0-darwin-arm64.tar.gz`, size `70055788`,
+This section documents the older **Advanced** menu session: it is still built
+and must keep working, separately from the prompt panel described above.
+`mac/DeskAgent/SessionController.swift` is compiled into the `DeskAgent`
+target (see `mac/DeskAgent.xcodeproj/project.pbxproj`) and integrated with the
+existing menu bar. It adds **Run Task…**, **Store Provider Credential…** and
+**Delete Provider Credential…** while preserving Start Secure Session, Stop,
+Review and the existing setup items. Trusted intent is collected only in a
+native AppKit dialog (hidden secure fields for goal and slot values; no web,
+file, argv, environment or piped-stdin surface). Clicking **Send Trusted
+Intent** first shows a second context-specific egress preview dialog (account,
+scope, allowed operations, expected verified outcome, local-only vs named-cloud
+Anthropic Haiku 5.5 egress, and slot field/content categories with values
+hidden); only a deliberate click on **Confirm & Send Trusted Intent** dispatches,
+exclusively as a bounded `I` frame on the private fd2 control pipe. Stop/cancel
+closes a pending preview and clears it.
+`Bridge.swift` keeps the 09 nonce (`N`), Keychain credential (`C`) and priority
+stop (`S`) frames and adds `sendTrustedIntent` for the `I` frame (maximum 8192
+bytes, refused while fenced or stopped). Approval prompts continue through the
+native AppKit `ApprovalController` sheet; the canonical approval-display digest
+aligns integral floats (`1.0`, `0.0`, `-0.0`) and integers across Python and
+Swift via a shared vector; the worker's `approval_cancel` event invalidates
+that sheet immediately when a run is stopped/cancelled, and late replies are
+discarded by the controller and `PermitAuthority` rechecks.
+Stop is fenced before UI or acknowledgement: `AppDelegate.signalStopImmediately`
+writes the priority stop frame and marks the session controller as stop
+latched synchronously before dispatching UI updates; the worker trips its
+shared `StopController` on reading `S` before acknowledging and lets any
+active run return a cancelled/uncertain outcome. Stale `run_complete` events
+are ignored once stop is latched.
+`packaging/macos/worker_entry.py` keeps the idle handshake/selftest task path
+and `verify_cua_window_state`; it adds trusted-intent execution from `I`
+frames and `HostBridgeKeychain`, which reads provider credentials only from
+the private `C` frame after explicitly requesting them from the host
+KeyStore. Approvals in worker mode use `MacApprovalRequester`-equivalent
+bridge calls only; there is no TTY fallback on macOS.
+Stable private account paths are resolved from `pwd.getpwuid` (never the
+per-launch `HOME` directory supplied by the host): journal, knowledge, scopes,
+run reports and the session lease live under
+`~/Library/Application Support/DeskAgent` with owner-only 0700/0600
+permissions, so scope IDs and recovery state survive worker restarts even
+though the host launches each worker with a fresh temporary `HOME`.
+On macOS the CLI permits only `status` and `stop` for an active run. All
+other commands (`doctor`, `run`, `skill run`, `review`, `purge`) are refused
+before prompts, path resolution, purge or diagnostics with
+`macos_cli_restricted` (exit 3) and a remediation to use the signed host's
+**Run Task…** menu / review window. The worker still exposes the same
+owner-only local control socket for active-run stop/status from another
+terminal, peer-UID checked and limited to stop/minimal status.
+`examples/{orders,workspace}.json` show the named operator profile shapes; the
+runtime selects only the allowlisted profile names and never accepts a file as
+a privileged profile. `docs/linux.md` and `docs/privacy.md` cover the Linux
+operator workflow, deletion/rotation and restricted-app guidance.
+
+macOS execution of the Swift session controller, native dialogs, Keychain
+round-trip, real Chromium and Toolkit lanes and physical Accessibility/Screen
+Recording permissions is BLOCKED/NOT RUN on a Linux host; those checks are
+explicitly gated and never counted as passes. Static Swift/Xcode-project/
+internal-frame contracts and the Python/worker side are verified where
+executable.
+
+## Cua Driver pin (both paths)
+
+Values were verified against the GitHub release manifest and the downloaded
+asset on 2026-12-21:
+
+- asset `cua-driver-rs-v0.55.0-darwin-arm64.tar.gz`, size `70055788`,
   SHA-256 `2749dfbc95d5735fd848926725bb8dae137a3526c239e1ef2cd7ae0767956878`;
 - installed app `/Applications/CuaDriver.app`, bundle ID `com.trycua.driver`,
   version `0.55.0`, executable `cua-driver`;
@@ -160,304 +277,29 @@ GitHub release manifest and the downloaded asset on 2026-12-21:
   `cfcbf081f6aece19c723eb9b83b20ef94fcbf477ba5df33a9b35ff9f7fb6e250`;
 - standalone CLI `cua-driver` size `53103536`, SHA-256
   `eebc22cb1251d9546ee6417eaa74dcf77899810c9dfe8f6dac60617bfa0ca451`;
-- signing identifier `com.trycua.driver`, Team ID `YCK386LBJ7` (present in the
-  official embedded provisioning profile and app binary) and Developer ID
-  Application authority verified at runtime by `codesign` and `spctl`.
+- signing identifier `com.trycua.driver`, Team ID `YCK386LBJ7`, Developer ID
+  Application authority.
 
-`verify_cua_installation` (Python) and `Permissions.verifyCuaInstallation`
-(Swift) check app path/Info.plist/executable and CLI digests/sizes, signature
-validity, signing identifier, team ID, Developer ID authority and Gatekeeper
-assessment before starting `cua-driver mcp`.  Missing/mismatched pins fail
-closed with `CuaVerificationError`/unavailable capabilities.  The installed
-signed app is used; it is not silently replaced or downloaded.  `CuaClient`
-resolves the verified CLI on Darwin and the manifest keeps the same seven
-allowlisted MCP tools and no raw MCP calls.
+`Permissions.verifyCuaInstallation` checks app path, Info.plist, executable
+and CLI digests/sizes, signature validity, signing identifier, team ID,
+authority and Gatekeeper assessment before using the driver. The installed
+signed app is used and never silently replaced or downloaded.
 
-`cua-driver mcp` proxies to the installed macOS app; killing the proxy is not
-assumed to kill the Cua daemon.  Synthetic agent input is attributed only to
-live processes whose code signature (`SecCodeCopyGuestWithAttributes` /
-`SecCodeCheckValidity`), signing identifier, team ID and verified executable
-path match the installed CuaDriver.app; bundle ID/path alone is never trusted.
-Events also require exactly one matching pending operation, otherwise they
-stop.  Host WindowProbe matches a focused AX window to exactly one CG window
-by PID, title and bounds; duplicate same-title/same-bounds windows are
-rejected instead of picked by index/order.  `CuaDaemonGuard`/`CuaSessionGuard` close and
-invalidate handles/frames at stop, list unreconciled in-flight writes for
-reconciliation, require a fresh session token and trip stop when the Cua app
-relaunches while the worker is alive.  No driver-side queued sequences are
-used.
+## Legacy host/worker internals (Advanced session)
 
-## Keychain and Application Support
-
-Provider credentials live in macOS Keychain (`kSecClassGenericPassword`,
-service `local.deskagent.host`, accessible when unlocked this device only).
-`KeyStore.releaseCredential` writes `{key_id, value}` JSON as a private
-control-pipe `C` frame; secrets never enter argv, environment, logs, Cua,
-browser or child tools.  `MacHostBridge`/`read_credential_descriptor`
-validates the private descriptor (bounded size, strict JSON fields) in the
-worker.  Local data is under `~/Library/Application Support/DeskAgent` with
-owner-only `0700`; the host and Python reject symlinks, wrong ownership or
-group/world permissions.
-
-## APFS workspace hardening
-
-`probe_volume_contract` / `WorkspaceCapabilities` inspect the selected volume
-for APFS identity, case/Unicode behavior, Finder alias detection, an actual
-create-only hard-link probe (second link to same destination must fail EEXIST
-without replacement) and directory fsync capability.  If any guarantee is
-missing, drafts are disabled on that volume
-(`APFSContract.drafts_enabled=False`, `DraftDisabledError`).  `HardenedWorkspace`
-and `APFSWorkspaceGuard` inspect existing directories for case-folded and
-NFC/NFD Unicode collisions, refuse Finder aliases/symlinks without resolving
-them, and check the destination parent before delegating to the ticket-07
-POSIX workspace implementation.  The actual Mac tool lane constructs its
-workspace through `workspace.open_workspace()` (used by `Toolkit`), which on
-Darwin reads volume metadata with `darwin_volume_metadata()` and always wraps
-`Workspace` in `HardenedWorkspace`; reads/probes/finds/drafts all pass through
-the guard.  Ticket 11's executor uses the same factory; the workspace/tool lane
-remains available even when drafts are disabled on a volume.
-
-## Packaging, signing, notarization, DMG and lifecycle
-
-All scripts fail safely (`exit 2`, `BLOCKED: …`) when a required macOS tool,
-arm64 Python 3.12 distribution, pinned browser assets, signing identity,
-notarization credentials or signed/notarized app is absent:
-
-1. `packaging/macos/build_app.sh` (`make mac-package`) — requires Darwin arm64
-   macOS 14+, `xcodebuild`, `uv`, `lipo`,
-   `DESKAGENT_MACOS_PYTHON_ROOT` (arm64 Python 3.12 `bin/python3.12` + stdlib)
-   and `DESKAGENT_PLAYWRIGHT_BROWSERS` (pinned browser assets).  Builds the
-   Xcode target, bundles the arm64 Python runtime, locked wheel core,
-   `worker_entry.py`, browser assets and Cua Driver/third-party licenses; verifies
-   every bundled executable is arm64 and Info.plist is valid.
-2. `packaging/macos/sign_app.sh` (`make mac-sign`) — requires
-   `DESKAGENT_SIGN_IDENTITY` (Developer ID Application in keychain); signs
-   nested executables/dylibs/frameworks deepest-first then the app with
-   hardened runtime, timestamp and `DeskAgent.entitlements`, then verifies with
-   `codesign --verify --deep --strict`.
-   The build script inspects every executable/dylib: Mach-O files must include
-   arm64 via `lipo`, shebang scripts (pip/Playwright shims) are handled
-   separately and rewritten to bundled python3, Playwright package must match
-   lock version 1.66.1 / Chromium 1260, and the host sets
-   `PLAYWRIGHT_BROWSERS_PATH` to `Contents/Resources/browser`.
-3. `packaging/macos/build_dmg.sh` (`make mac-dmg`) — requires a signed,
-   notarized/stapled app; creates an APFS UDZO arm64 DMG with Applications
-   symlink and licenses and writes `DeskAgent-0.1.0-arm64.dmg.sha256`.
-4. `packaging/macos/notarize.sh` (`make mac-notarize`) — requires
-   `DESKAGENT_NOTARY_KEYCHAIN_PROFILE` (preferred) or Apple ID/team/app
-   password env; submits with `xcrun notarytool --wait`, requires `Accepted`,
-   staples and verifies with `stapler`, `codesign` and `spctl`.
-5. `packaging/macos/verify_release.sh` — checks DMG checksum, arm64, plist,
-   signatures, stapling and Gatekeeper assessment.
-6. `packaging/macos/install.sh` / `uninstall.sh` — install a verified
-   notarized app into `/Applications`; uninstall removes the app and
-   optionally `--purge-data` for Application Support.  Permission revocation is
-   always a manual System Settings action; Keychain credential deletion is
-   documented and never silently edits TCC.
-7. `packaging/macos/INSTALL.txt` and `README.md` — install, update, uninstall,
-   permission revocation and local-data removal instructions.
-
-Signing credentials stay outside source control.  The repo contains only
-Cua Driver license/notice files from the official asset
-(`packaging/macos/licenses/`); browser assets/licenses are staged at build time
-from the pinned environment.
-
-## Explicit setup, restricted lanes and stop wiring
-
-`startSession` never aborts all lanes when listen-only input monitoring is
-denied: it records `desktopLaneBlockedReason`, starts the worker in restricted
-mode and reports desktop blocked while browser/workspace/tool lanes stay
-available with explicit status.  The Swift host's setup verification shows
-the host AX/CG `WindowProbe` foreground read and the Cua `get_window_state`
-verification separately; the Python `MacSetupSession.verify_after_relaunch`
-requires a real `window_read` and cannot pass based on an AX read alone.
-`worker_entry.py` reads the priority stop pipe, stops on cancel/shutdown or
-two missed 250 ms host heartbeats (exiting the stale worker), handles
-`verify_cua_window_state` using real `CuaClient.get_window_state`, and the
-host terminates the worker if handshake/request timeouts or stop leave it
-running.  `DeskAgent.app --bridge-selftest` exercises the real Process launch
-with private nonce/credential/stop descriptors plus a closed-descriptor
-negative path; macOS CI runs it.
-
-## Live acceptance runner
-
-`packaging/macos/live_acceptance.py` is the opt-in live runner used by the
-gated tests in `tests/desktop/test_macos.py` (no unconditional skip):
-
-```sh
-DESKAGENT_MAC_LIVE=1 \
-DESKAGENT_MAC_DESKAGENT_APP=/path/to/DeskAgent.app \
-DESKAGENT_MAC_FIXTURE_APP=/path/to/DeskAgentFixture.app \
-uv run --no-sync python packaging/macos/live_acceptance.py
-```
-
-Steps: `bridge` (bundled host/worker Process nonce handshake, task ack,
-positive priority stop ack + clean worker exit status 0, closed-control-pipe
-expected worker exit status 2 with host SIGPIPE guard), `cua-fixture`
-(real signed Cua `get_window_state` + semantic click mutation verified in
-state and ledger), `retina` (2× Retina snapshot metadata, exact pixel/point
-mapping and coordinate click on the known record target; reports BLOCKED when
-no 2× display is attached), `focus` (unique foreground match and rejection of
-duplicate same-title/same-bounds windows).  Prerequisites: Apple silicon
-macOS 14+, logged-in sandbox account, built host/fixture apps, signed
-/Applications/CuaDriver.app, actual Accessibility/Screen Recording/listen
-permissions, and `DESKAGENT_MAC_LIVE=1`.  Exit codes: 0 passed, 2 BLOCKED
-prerequisite, 1 failed verification.  Missing hardware, signing access,
-permissions or bundled Python/browser assets are reported as BLOCKED, never
-as passes.
-
-## Integration points for tickets 11 and 12
-
-- Ticket 11 executor: construct `CuaDriver(probe=create_platform_probe())` on
-  macOS (which returns `MacOSProbe`), inject the Cua driver through the shared
-  Driver protocol, use `HardenedWorkspace` for workspace drafts, honor
-  `point_input_allowed()`, and use `CuaSessionGuard`/`CuaDaemonGuard` at stop.
-  No platform imports belong in core executor logic.
-- Ticket 12 operator: `MacHostBridge.from_inherited()` is the worker-side
-  contract of `App.swift`/`Bridge.swift`; `MacApprovalRequester` validates the
-  native `approve` sheet response; `KeyStore` releases credentials through the
-  private descriptor; `MacSetupSession`/`run_cua_setup` drive explicit setup;
-  `status` actions and message kinds are the stable handshake between the
-  Swift host and the later Python operator CLI.  `worker_entry.py` is the
-  bundled bootstrap placeholder extended by ticket 12's operator runtime.
-
-## Tests and truthful status
-
-Run:
-
-```sh
-make check          # offline lint, strict mypy, schema check, unit/integration tests
-make mac-test       # ticket 09 tests; real Mac checks skip explicitly as BLOCKED on Linux
-make wheel-smoke    # installed wheel verifies bundled desktop profile/pin
-source ../.build-tools/x11-env
-export DESKAGENT_CUA_DRIVER=$(realpath ../.build-tools/bin/cua-driver)
-make desktop-test   # Linux X11 regression in isolated sessions only
-```
-
-`make mac-test` on this Debian x86_64 host executes the Linux-executable
-contract and simulated bridge-fault tests; real Mac hardware, signed app/
-fixture launches, actual Accessibility/Screen Recording/Input Monitoring
-permissions and live Cua/window/Retina checks are **BLOCKED** and skipped
-explicitly, never counted as passes.  The live tests call
-`packaging/macos/live_acceptance.py`; they run when its concrete prerequisites
-are present on a provisioned Mac and skip only with the specific BLOCKED
-prerequisite on other hosts.  Signing/notarization/DMG checks and
-macOS CI `xcodebuild` results are also BLOCKED until run on an Apple silicon
-Mac with the required signing/notarization access.  Actual command results
-and counts from the current host are recorded in the ticket handoff.
-
-## Ticket 12 operator integration (signed host and bundled CLI)
-
-Ticket 12 connects the ticket 09 AppKit host and the bundled worker to the
-trusted operator controls:
-
-- `mac/DeskAgent/SessionController.swift` is compiled into the `DeskAgent`
-  target (see `mac/DeskAgent.xcodeproj/project.pbxproj`) and integrated with
-  the existing menu bar. It adds **Run Task…**, **Store Provider Credential…**
-  and **Delete Provider Credential…** while preserving Start Secure Session,
-  Stop, Review and the existing setup items. Trusted intent is collected only
-  in a native AppKit dialog (hidden secure fields for goal and slot values;
-  no web, file, argv, environment or piped-stdin surface). Clicking **Send
-  Trusted Intent** first shows a second context-specific egress preview dialog
-  (account, scope, allowed operations, expected verified outcome, local-only
-  vs named-cloud Anthropic Haiku 5.5 egress, and slot field/content categories
-  with values hidden); only a deliberate click on **Confirm & Send Trusted
-  Intent** dispatches, exclusively as a bounded `I` frame on the private fd2
-  control pipe. Stop/cancel closes a pending preview and clears it.
-- `Bridge.swift` keeps the 09 nonce (`N`), Keychain credential (`C`) and
-  priority stop (`S`) frames and adds `sendTrustedIntent` for the `I` frame
-  (maximum 8192 bytes, refused while fenced or stopped). Approval prompts
-  continue through the native AppKit `ApprovalController` sheet; the canonical
-  approval-display digest aligns integral floats (`1.0`, `0.0`, `-0.0`) and
-  integers across Python and Swift via a shared vector; the worker's
-  `approval_cancel` event invalidates that sheet immediately when a run is
-  stopped/cancelled, and late replies are discarded by the controller and
-  `PermitAuthority` rechecks.
-- Stop is fenced before UI or acknowledgement: `AppDelegate.signalStopImmediately`
-  writes the priority stop frame and marks the session controller as stop
-  latched synchronously before dispatching UI updates; the worker trips its
-  shared `StopController` on reading `S` before acknowledging and lets any
-  active run return a cancelled/uncertain outcome. Stale `run_complete` events
-  are ignored once stop is latched.
-- `packaging/macos/worker_entry.py` keeps the idle handshake/selftest task path
-  and `verify_cua_window_state`; it adds trusted-intent execution from `I`
-  frames and `HostBridgeKeychain`, which reads provider credentials only from
-  the private `C` frame after explicitly requesting them from the host
-  KeyStore. Approvals in worker mode use `MacApprovalRequester`-equivalent
-  bridge calls only; there is no TTY fallback on macOS.
-- Stable private account paths are resolved from `pwd.getpwuid` (never the
-  per-launch `HOME` directory supplied by the host): journal, knowledge,
-  scopes, run reports and the session lease live under
-  `~/Library/Application Support/DeskAgent` with owner-only 0700/0600
-  permissions, so scope IDs and recovery state survive worker restarts even
-  though the host launches each worker with a fresh temporary `HOME`.
-- On macOS the CLI permits only `status` and `stop` for an active run. All
-  other commands (`doctor`, `run`, `skill run`, `review`, `purge`) are refused
-  before prompts, path resolution, purge or diagnostics with
-  `macos_cli_restricted` (exit 3) and a remediation to use the signed host's
-  **Run Task…** menu / review window. The worker still exposes the same
-  owner-only local control socket for active-run stop/status from another
-  terminal, peer-UID checked and limited to stop/minimal status.
-- `examples/{orders,workspace}.json` show the named operator profile shapes;
-  the runtime selects only the allowlisted profile names and never accepts a
-  file as a privileged profile. `docs/linux.md` and `docs/privacy.md` cover
-  the Linux operator workflow, deletion/rotation and restricted-app guidance.
-
-macOS execution of the new Swift session controller, native dialogs,
-Keychain round-trip, real Chromium and Toolkit lanes and physical
-Accessibility/Screen Recording permissions is BLOCKED/NOT RUN on this Linux
-host; those checks are explicitly gated and never counted as passes. Static
-Swift/Xcode-project/internal-frame contracts and the Python/worker side are
-verified on Linux where executable.
-
-## Ticket 14 native learning controls and worker flow
-
-`App.swift` adds native menu items **Capture Learning Session…** and **Review
-Learning Procedures…** (enabled only for a live handshaken, non-stopped
-session). `SessionController.swift` presents native AppKit dialogs with hidden
-secure goal/body/query fields, validates allowlisted profile/account/loopback
-origin/workspace paths, and sends a bounded trusted JSON intent only over
-`Bridge.sendTrustedIntent` on the private fd2 `I` frame:
-`{v:1, purpose:"learn", command:"capture"|"candidates"|"test"|"approve"|
-"disable"|"rollback"|"reconcile"|"withdraw", ...}`. The worker detects learning
-intents before `parse_worker_intent`, validates them strictly with
-`parse_learning_intent`, publishes a `WorkerMacLearningOperator` through the
-same stop-fencing coordinator, routes capture/approval/rollback exclusively
-through the signed host's native `ApprovalController` sheet (nonce/prompt/
-display digest/epoch/expiry/approved exact bool validation, no TTY fallback),
-and emits `learn_output` / `learn_result` events that the host records for the
-Review window. The macOS CLI itself still permits only `status` and `stop`.
-Worker/fake-host parity and Python-side contracts execute on Linux; native
-Swift compilation, physical AppKit approval sheet, Xcode/notarization and live
-Mac capture/replay remain **BLOCKED/NOT RUN** on this host.
-
-## Claude Code integration
-
-Open DeskAgent.app, then run `bash packaging/macos/install_claude_mcp.sh` once.
-The default is `~/Applications/DeskAgent.app`. Pass the absolute app path
-as the first argument for another location. The script checks the signature
-and registers a user-scoped stdio server for all projects. Open a fresh
-Claude Code session and check `/mcp` or run `claude mcp get deskagent`.
-
-Try “Use DeskAgent to validate hello.txt containing Hello, then request
-review.” The draft and orders_search tools validate only by default.
-Set review=true to open a native review. From idle, **Start Secure Session
-& Send** launches the worker with the reviewed request. Cancel discards it.
-A stopped session requires a fresh start. Check **DA** for the result.
-The status tool reports session readiness. The last_result tool reports
-a session-wide outcome, which may belong to a different task. Neither
-validation nor an open review proves execution.
-
-Drafts accept simple .txt or .md filenames under ~/DeskAgentWorkspace/drafts
-and up to 4096 UTF-8 bytes. Orders searches require the port of a running
-local orders fixture and a query of up to 512 UTF-8 bytes. No file contents,
-order records, or screen data are returned. Claude Code handles its own
-authentication and may send your prompt and tool arguments to its provider.
-Keep secrets out of proposals. DeskAgent uses the reviewed local skills,
-so the native natural-language planner's API key is unnecessary here.
-
-Any local client with access to the private endpoint can propose a task.
-The app treats proposals as untrusted, validates them again, and requires
-a local click. Check the full proposal including the destination before
-approving. There is no MCP approval, shell, credential or generic input tool.
-Remove the registration with `claude mcp remove deskagent -s user`.
+The older approval-based session under **DA > Advanced** still uses the
+bundled arm64 Python 3.12 worker (`Bridge.swift`, `SessionController.swift`,
+`Approval.swift`, `KeyStore.swift`, `packaging/macos/worker_entry.py`,
+`src/deskagent/`) over private pipes with a nonce handshake, priority stop
+frames, native approval sheet, Keychain provider credential
+(`local.deskagent.host`, `deskagent.anthropic.api_key.v1`) and owner-only APFS
+workspace drafts. Its worker environment is a minimal allowlist (`HOME`,
+`TMPDIR`, locale, `PYTHONPATH` to bundled site-packages,
+`PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, descriptor numbers);
+it never inherits the host environment or API keys. Its normal probes use
+`AXIsProcessTrustedWithOptions(prompt:false)`, `CGPreflightScreenCaptureAccess`
+and `CGPreflightListenEventAccess`; Input Monitoring and Screen Recording are
+requested only from explicit operator setup. The listen-only CGEvent tap is on
+a dedicated run loop, never suppresses input, and stops on Escape, physical
+typing/clicks, pointer motion and unknown-origin events. The legacy session is
+not part of the prompt panel workflow and is kept working unchanged.

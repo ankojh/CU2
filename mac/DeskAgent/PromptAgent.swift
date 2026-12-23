@@ -72,9 +72,18 @@ final class PromptAgent: ObservableObject {
         self.gates = gates ?? [speakingGate, gate, clickGate]
         speakingGate.budget = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
         speakingGate.isDocumentTarget = { args in
-            guard let pid = (args["pid"] as? NSNumber)?.int32Value,
-                  let app = NSRunningApplication(processIdentifier: pid) else { return false }
-            return ["com.apple.TextEdit", "com.apple.Notes", "com.apple.iWork.Pages", "com.apple.Stickies"].contains(app.bundleIdentifier ?? "")
+            let bundles: Set<String> = ["com.apple.TextEdit", "com.apple.Notes", "com.apple.iWork.Pages", "com.apple.Stickies"]
+            if let pid = (args["pid"] as? NSNumber)?.int32Value {
+                return bundles.contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
+            }
+            let identity = (args["app"] ?? args["bundle_id"] ?? args["bundle_identifier"]) as? String
+            guard let identity else { return false }
+            if bundles.contains(identity) { return true }
+            let names = ["textedit": "com.apple.TextEdit", "notes": "com.apple.Notes", "pages": "com.apple.iWork.Pages", "stickies": "com.apple.Stickies"]
+            guard let bundle = names[identity.lowercased()],
+                  let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
+                  Bundle(url: url)?.bundleIdentifier == bundle else { return false }
+            return true
         }
         gate.onPause = { [weak self] in self?.pause() }
         gate.isPaused = { [weak self] in self?.paused ?? false }
@@ -416,7 +425,7 @@ final class PromptAgent: ObservableObject {
     func interruptSpeechBatch() {
         guard phase == .running else { return }
         gateRunner.cancelAll(reason: "The owner is correcting the request. Read the new words before continuing.")
-        beginDriverReset()
+        if inFlightActions.values.contains(where: { !Self.readOnlyTools.contains($0) }) { beginDriverReset() }
     }
 
     private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil) {
