@@ -3322,6 +3322,46 @@ def test_stop_requests_driver_stop_only_for_acting_action_in_flight(
     assert _alive(pid)
 
 
+@pytest.mark.macos
+@pytest.mark.parametrize(
+    ("tool", "resets_driver"),
+    [
+        ("launch_app", False),
+        ("bring_to_front", False),
+        ("list_windows", False),
+        ("type_text", True),
+        ("click", True),
+    ],
+)
+def test_interrupt_speech_batch_resets_and_retries_only_for_interruptible_actions(
+    agent: Agent, tool: str, resets_driver: bool
+) -> None:
+    agent.send("run", text=f"holdtool {tool}")
+    reply = _wait(lambda: agent.events("hook_reply"), f"{tool} hook allowed")
+    assert reply[0]["decision"] == "allow"
+    before = [p["content"] for p in agent.events("prompt")]
+
+    state = agent.send("interruptSpeechBatch")
+    assert state["phase"] == "running"
+
+    retry = (
+        "[The current step was interrupted by the owner's correction. It can be retried "
+        "after reading the new words; this was not a tool failure.]"
+    )
+    if resets_driver:
+        _wait(lambda: ["stop"] in agent.driver_calls(), "cua-driver stop after correction")
+        _wait(lambda: ["serve"] in agent.driver_calls(), "cua-driver serve after correction")
+        _wait(
+            lambda: [p["content"] for p in agent.events("prompt")][len(before) :] == [retry],
+            "retry-after-correction message reaching the CLI",
+        )
+    else:
+        time.sleep(0.15)
+        assert _driver_lifecycle_calls(agent) == []
+        assert [p["content"] for p in agent.events("prompt")] == before
+    assert _alive(agent.events("prompt")[0]["pid"])
+
+
 # Ticket 03: front-window gate tests. A real FrontWindowGate runs against the
 # harness's fake windows, fake raiser and fake panel; no driver or window is touched.
 
@@ -4465,18 +4505,36 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
         ("scroll-token-unknown", "scroll-token", {"snapshot_scale": 2}, True, True),
         ("scroll-at-point-under", "scroll-at-point", {"snapshot_scale": 2}, True, True),
         ("type-text-at-point-under", "type-text-point", {"snapshot_scale": 2}, True, True),
-        ("type-text-at-point-outside", "type-text-point-outside", {"snapshot_scale": 2}, False, True),
+        (
+            "type-text-at-point-outside",
+            "type-text-point-outside",
+            {"snapshot_scale": 2},
+            False,
+            True,
+        ),
         ("drag-crosses-panel", "drag-cross", {"snapshot_scale": 2}, True, True),
         ("drag-outside", "drag-outside", {"snapshot_scale": 2}, False, True),
         ("drag-unknown-coordinates", "drag-missing", {"snapshot_scale": 2}, True, True),
         ("draw-over-panel", "draw-over", {"snapshot_scale": 2}, True, True),
         ("draw-outside", "draw-outside", {"snapshot_scale": 2}, False, True),
         ("draw-image-size-only-outside", "draw-outside", {}, False, True),
-        ("draw-without-image-size-unknown", "draw-over-no-image", {"snapshot_scale": 2}, True, True),
+        (
+            "draw-without-image-size-unknown",
+            "draw-over-no-image",
+            {"snapshot_scale": 2},
+            True,
+            True,
+        ),
         ("draw-bad-image-size-unknown", "draw-bad-image", {"snapshot_scale": 2}, True, True),
         ("draw-without-canvas-unknown", "draw-no-canvas", {"snapshot_scale": 2}, True, True),
         ("run-steps-click-point-under", "run-steps-click-under", {"snapshot_scale": 2}, True, True),
-        ("run-steps-click-point-outside", "run-steps-click-outside", {"snapshot_scale": 2}, False, True),
+        (
+            "run-steps-click-point-outside",
+            "run-steps-click-outside",
+            {"snapshot_scale": 2},
+            False,
+            True,
+        ),
         ("run-steps-keyed-click-under", "run-steps-keyed-under", {"snapshot_scale": 2}, True, True),
         (
             "run-steps-double-click-token-unknown",
@@ -4552,7 +4610,9 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
     _panel_world(agent)
     _snapshot_scale(agent, 2)
     agent.send("run", text="panelgate hold")
-    _wait(lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held during a pointer action")
+    _wait(
+        lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held during a pointer action"
+    )
     assert agent.send("panelState")["pointerActionActive"] is True
     state = agent.send("stop")
     assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
@@ -4566,7 +4626,9 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
     _panel_world(agent, click_ignore_limit=0.5)
     _snapshot_scale(agent, 2)
     agent.send("run", text="panelgate click-under")
-    _wait(lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held before the time limit")
+    _wait(
+        lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held before the time limit"
+    )
     _wait(
         lambda: agent.send("panelState")["ignoresMouseEvents"] is False,
         "panel restored by the safety time limit",
@@ -4634,7 +4696,7 @@ def test_typed_follow_up_during_a_run_reaches_the_same_turn_and_changes_it(
 
     # The panel input stays enabled during a run and submits through add.
     prompt_bar = (MAC / "PromptBar.swift").read_text(encoding="utf-8")
-    submit = prompt_bar[prompt_bar.index("private func submit(_ text: String)"):]
+    submit = prompt_bar[prompt_bar.index("private func submit(_ text: String)") :]
     submit = submit[: submit.index("private func giveBackKeyboard")]
     assert "if agent.phase == .running" in submit
     assert "agent.add(value)" in submit
@@ -4656,7 +4718,9 @@ def _draw_args(
         "pid": 100,
         "window_id": 101,
         "image_size": list(image_size),
-        "canvas": canvas if canvas is not None else {"x": 0, "y": 0, "w": image_size[0], "h": image_size[1]},
+        "canvas": canvas
+        if canvas is not None
+        else {"x": 0, "y": 0, "w": image_size[0], "h": image_size[1]},
         "strokes": strokes,
         **extra,
     }
@@ -4711,7 +4775,9 @@ def _point_segment_distance(
 def _read_draw_events(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
 
 
 def _wait_recorder(
@@ -4777,17 +4843,80 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
         ("h", "M 100 120 h 260", (100, 120), (360, 120), (100, 120, 360, 120), False),
         ("V", "M 100 120 V 380", (100, 120), (100, 380), (100, 120, 100, 380), False),
         ("v", "M 100 120 v 260", (100, 120), (100, 380), (100, 120, 100, 380), False),
-        ("C", "M 100 500 C 200 100 400 100 500 500", (100, 500), (500, 500), (100, 200, 500, 500), False),
-        ("c", "M 100 500 c 100 -400 300 -400 400 0", (100, 500), (500, 500), (100, 200, 500, 500), False),
-        ("S", "M 100 300 C 150 100 250 100 300 300 S 450 500 500 300", (100, 300), (500, 300), (100, 150, 500, 450), False),
-        ("s", "M 100 300 c 50 -200 150 -200 200 0 s 150 200 200 0", (100, 300), (500, 300), (100, 150, 500, 450), False),
+        (
+            "C",
+            "M 100 500 C 200 100 400 100 500 500",
+            (100, 500),
+            (500, 500),
+            (100, 200, 500, 500),
+            False,
+        ),
+        (
+            "c",
+            "M 100 500 c 100 -400 300 -400 400 0",
+            (100, 500),
+            (500, 500),
+            (100, 200, 500, 500),
+            False,
+        ),
+        (
+            "S",
+            "M 100 300 C 150 100 250 100 300 300 S 450 500 500 300",
+            (100, 300),
+            (500, 300),
+            (100, 150, 500, 450),
+            False,
+        ),
+        (
+            "s",
+            "M 100 300 c 50 -200 150 -200 200 0 s 150 200 200 0",
+            (100, 300),
+            (500, 300),
+            (100, 150, 500, 450),
+            False,
+        ),
         ("Q", "M 100 400 Q 300 100 500 400", (100, 400), (500, 400), (100, 250, 500, 400), False),
         ("q", "M 100 400 q 200 -300 400 0", (100, 400), (500, 400), (100, 250, 500, 400), False),
-        ("T", "M 100 400 Q 300 100 500 400 T 900 400", (100, 400), (900, 400), (100, 250, 900, 550), False),
-        ("t", "M 100 400 q 200 -300 400 0 t 400 0", (100, 400), (900, 400), (100, 250, 900, 550), False),
-        ("A", "M 100 500 A 200 200 0 0 1 500 500", (100, 500), (500, 500), (100, 300, 500, 500), False),
-        ("a", "M 100 500 a 200 200 0 0 1 400 0", (100, 500), (500, 500), (100, 300, 500, 500), False),
-        ("Z", "M 100 100 L 300 100 L 300 300 Z", (100, 100), (100, 100), (100, 100, 300, 300), True),
+        (
+            "T",
+            "M 100 400 Q 300 100 500 400 T 900 400",
+            (100, 400),
+            (900, 400),
+            (100, 250, 900, 550),
+            False,
+        ),
+        (
+            "t",
+            "M 100 400 q 200 -300 400 0 t 400 0",
+            (100, 400),
+            (900, 400),
+            (100, 250, 900, 550),
+            False,
+        ),
+        (
+            "A",
+            "M 100 500 A 200 200 0 0 1 500 500",
+            (100, 500),
+            (500, 500),
+            (100, 300, 500, 500),
+            False,
+        ),
+        (
+            "a",
+            "M 100 500 a 200 200 0 0 1 400 0",
+            (100, 500),
+            (500, 500),
+            (100, 300, 500, 500),
+            False,
+        ),
+        (
+            "Z",
+            "M 100 100 L 300 100 L 300 300 Z",
+            (100, 100),
+            (100, 100),
+            (100, 100, 300, 300),
+            True,
+        ),
         ("z", "m 100 100 l 200 0 l 0 200 z", (100, 100), (100, 100), (100, 100, 300, 300), True),
     ]
     for name, path, start, end, bbox, closed in command_cases:
@@ -4883,7 +5012,9 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 
     # A window on a second display with a negative origin.
     negative_args = _draw_args(
-        [{"path": "M 100 100 L 900 900"}], image_size=(800, 600), canvas={"x": 0, "y": 0, "w": 800, "h": 600}
+        [{"path": "M 100 100 L 900 900"}],
+        image_size=(800, 600),
+        canvas={"x": 0, "y": 0, "w": 800, "h": 600},
     )
     negative = _draw_plan(agent, negative_args, _rect(-1440, -900, 400, 300))
     negative_points = negative["subpaths"][0]
@@ -4940,9 +5071,7 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 
     # Speed changes pacing only.
     speeds = {"slow": 70, "normal": 120, "fast": 180}
-    speed_plans = {
-        speed: plan([{"path": "M 0 500 L 1000 500"}], speed=speed) for speed in speeds
-    }
+    speed_plans = {speed: plan([{"path": "M 0 500 L 1000 500"}], speed=speed) for speed in speeds}
     for speed, moves_per_second in speeds.items():
         speed_plan = speed_plans[speed]
         assert speed_plan["speed"] == speed
@@ -5067,9 +5196,7 @@ def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) ->
         canvas={"x": 0, "y": 0, "w": 800, "h": 800},
         speed="normal",
     )
-    _start_draw(
-        agent, normal_line, _rect(0, 0, 800, 800), cancel_recorder, cancelAfterDownMs=20
-    )
+    _start_draw(agent, normal_line, _rect(0, 0, 800, 800), cancel_recorder, cancelAfterDownMs=20)
     cancel_result = _draw_result(agent)
     assert cancel_result["status"] == "cancelled", cancel_result
     assert cancel_result["strokesCompleted"] == 0
@@ -5128,9 +5255,7 @@ def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) ->
         assert reply["ok"] is False and reply["status"] == "helper_failed", (name, reply)
         assert reply["strokesCompleted"] == 0, name
         events = _read_draw_events(recorder)
-        down_event = next(
-            e for e in events if e["kind"] == "down" and e["source"] == "guard"
-        )
+        down_event = next(e for e in events if e["kind"] == "down" and e["source"] == "guard")
         ups = [e for e in events if e["kind"] == "up"]
         if button_down and not owner_press_seen:
             assert len(ups) == 1, name
@@ -5240,9 +5365,7 @@ def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) ->
 
 
 @pytest.mark.macos
-def test_draw_guard_never_releases_without_a_button(
-    harness_binary: Path, tmp_path: Path
-) -> None:
+def test_draw_guard_never_releases_without_a_button(harness_binary: Path, tmp_path: Path) -> None:
     def run_guard(recorder: Path, text: str) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "DESKAGENT_DRAW_RECORD": str(recorder)}
         return subprocess.run(
@@ -5276,9 +5399,7 @@ def test_draw_guard_never_releases_without_a_button(
 
 
 @pytest.mark.macos
-def test_prompt_agent_cancel_drawing_hook_releases_the_button(
-    agent: Agent, tmp_path: Path
-) -> None:
+def test_prompt_agent_cancel_drawing_hook_releases_the_button(agent: Agent, tmp_path: Path) -> None:
     recorder = tmp_path / "prompt-cancel.jsonl"
     args = _draw_args(
         [{"path": "M 0 500 L 1000 500"}],

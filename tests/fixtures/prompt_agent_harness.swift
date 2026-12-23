@@ -733,6 +733,7 @@ enum Harness {
                 return ["generation": agent.speechGeneration,
                         "speaking": agent.speakingGate.isSpeaking]
             case "stop": agent.stop()
+            case "interruptSpeechBatch": agent.interruptSpeechBatch()
             case "new": agent.newConversation()
             case "shutdown": agent.shutdown()
             case "model": agent.model = command["value"] as! String

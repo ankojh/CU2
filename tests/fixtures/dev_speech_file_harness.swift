@@ -34,12 +34,15 @@ final class OnDeviceSpeechInput {
 }
 
 final class PromptAgent {
+    static let readOnlyTools: Set<String> = ["get_window_state", "list_windows", "list_apps"]
     enum Phase: CustomStringConvertible {
         case idle, done
         var description: String { self == .idle ? "idle" : "done" }
     }
     var phase: Phase = .done
     var message = ""
+    var gates: [ActionGate] = [PassThroughGate(), PassThroughGate()]
+    var onDevToolEvent: (([String: Any]) -> Void)?
     var newConversationCount = 0
     var stopCount = 0
     var prepareCount = 0
@@ -135,6 +138,8 @@ final class Harness {
                 "newConversationCount": agent?.newConversationCount ?? 0,
                 "stopCount": agent?.stopCount ?? 0,
                 "prepareCount": agent?.prepareCount ?? 0,
+                "gateCount": agent?.gates.count ?? 0,
+                "devToolHooked": agent?.onDevToolEvent != nil,
                 "events": agent?.events ?? [],
             ],
             "voice": [
@@ -195,6 +200,33 @@ final class Harness {
             return snapshot()
         case "state":
             return snapshot()
+        case "devEvent":
+            if let row = command["row"] as? [String: Any] { agent?.onDevToolEvent?(row) }
+            return snapshot()
+        case "gateCheck":
+            guard let agent else { return ["ok": false, "error": "no agent"] }
+            let index = (command["index"] as? NSNumber)?.intValue ?? 0
+            guard agent.gates.indices.contains(index) else {
+                return ["ok": false, "error": "no gate at index \(index)"]
+            }
+            let tool = command["tool"] as? String ?? ""
+            let arguments = command["arguments"] as? [String: Any] ?? [:]
+            var answer: GateDecision?
+            try? agent.gates[index].check(
+                tool: tool, arguments: arguments,
+                state: ActionState(stopped: false, toolUseID: nil, startedAt: 0)
+            ) { decision in answer = decision }
+            guard let answer else { return ["ok": false, "error": "gate did not answer"] }
+            let decision: [String: Any]
+            switch answer {
+            case .allow: decision = ["kind": "allow"]
+            case .allowWithChanges: decision = ["kind": "allowWithChanges"]
+            case .wait(let seconds): decision = ["kind": "wait", "seconds": seconds]
+            case .deny(let reason): decision = ["kind": "deny", "reason": reason]
+            case .denyWithCode(let reason, let code):
+                decision = ["kind": "denyWithCode", "reason": reason, "code": code]
+            }
+            return ["ok": true, "decision": decision]
         default:
             return ["ok": false, "error": "unknown command"]
         }
