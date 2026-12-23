@@ -122,7 +122,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let keyStore = KeyStore()
     private let sessionController = SessionController()
     private let promptAgent = PromptAgent()
+    #if DESKAGENT_DEV_HARNESS
+    private lazy var devSpeechFile = DevSpeechFile.requested()
+    private lazy var promptBar = PromptBar(agent: promptAgent, speech: devSpeechFile.map { $0 as SpeechSource } ?? SpeechInput.make())
+    #else
     private lazy var promptBar = PromptBar(agent: promptAgent)
+    #endif
     private var drawService: DrawService?
     private let hotKeys = GlobalHotKeys()
     private var modelMenuItems: [NSMenuItem] = []
@@ -297,7 +302,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #if DESKAGENT_DEV_HARNESS
         let autorun = (ProcessInfo.processInfo.environment["DESKAGENT_AUTORUN_PROMPT"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if autorun.isEmpty {
+        if let source = devSpeechFile {
+            source.install(agent: promptAgent, voice: promptBar.voice)
+        } else if autorun.isEmpty {
             promptAgent.prepare()
         } else {
             // Dev-harness seam: run one prompt as soon as access is verified.

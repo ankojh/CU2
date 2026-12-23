@@ -16,6 +16,7 @@ final class LiveRequestDriver {
         set { request.awaitingAnswer = newValue }
     }
     var onFinishedSpeech: ((TimeInterval) -> Void)?
+    private var lastRecognizedWords = ""
     private var latestAudioEnd: TimeInterval = 0
     private var request: LiveRequest
     private var timer: Timer?
@@ -52,8 +53,12 @@ final class LiveRequestDriver {
         switch event {
         case .started:
             latestAudioEnd = 0
+            lastRecognizedWords = ""
             agent?.captureScene()
-        case .partial(_, _, let end), .final(_, _, let end): latestAudioEnd = max(latestAudioEnd, end)
+        case .partial(let text, _, let end), .final(let text, _, let end):
+            latestAudioEnd = max(latestAudioEnd, end)
+            let words = LiveRequest.normalized(text)
+            if words != lastRecognizedWords { agent?.speakingGate.wordsChanged(); lastRecognizedWords = words }
         default: break
         }
         apply(request.receive(event))

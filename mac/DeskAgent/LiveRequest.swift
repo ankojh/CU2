@@ -168,18 +168,34 @@ struct LiveRequest {
                 let tail = Array(w.dropFirst(offset))
                 for prefix in [["open"], ["launch"], ["switch", "to"], ["go", "to"]] where tail.starts(with: prefix) {
                     let names = Array(tail.dropFirst(prefix.count))
-                    for app in installedApps where !opened.contains(app) {
-                        let appWords = Self.words(app)
-                        var aliases = [appWords]
-                        if appWords.starts(with: ["google"]), appWords.count > 1 { aliases.append(Array(appWords.dropFirst())) }
-                        if let alias = aliases.first(where: { names.starts(with: $0) }),
-                           stableUpdates >= 2 || names.count > alias.count {
-                            let collisions = installedApps.filter { candidate in
-                                let c = Self.words(candidate)
-                                return c == alias || (c.starts(with: ["google"]) && Array(c.dropFirst()) == alias)
+                    func spellings(_ app: String) -> Set<String> {
+                        let words = Self.words(app)
+                        var aliases: Set<String> = [words.joined()]
+                        if words.first == "google", words.count > 1 { aliases.insert(words.dropFirst().joined()) }
+                        return aliases
+                    }
+                    // Recognition may split camel-case display names into words.
+                    // Consume only whole spoken words, prefer the longest full name.
+                    var matches: [(app: String, count: Int)] = []
+                    if !names.isEmpty {
+                        for count in 1...min(4, names.count) {
+                            let joined = names.prefix(count).joined()
+                            for app in installedApps {
+                                let exact = spellings(app)
+                                let suffixMatch = ["s", "ed", "ing"].contains { suffix in
+                                    guard let last = names.prefix(count).last, last.count > suffix.count,
+                                          last.hasSuffix(suffix) else { return false }
+                                    return exact.contains(names.prefix(count - 1).joined() + last.dropLast(suffix.count))
+                                }
+                                if exact.contains(joined) || suffixMatch { matches.append((app, count)) }
                             }
-                            guard collisions.count == 1 else { continue }
-                            opened.insert(app); commands.append(.openApp(app)); break
+                        }
+                    }
+                    if let length = matches.map(\.count).max() {
+                        let longest = matches.filter { $0.count == length }
+                        if Set(longest.map(\.app)).count == 1, let match = longest.first,
+                           !opened.contains(match.app), stableUpdates >= 2 || names.count > length {
+                            opened.insert(match.app); commands.append(.openApp(match.app))
                         }
                     }
                 }
