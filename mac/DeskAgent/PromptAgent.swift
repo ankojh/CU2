@@ -126,6 +126,13 @@ final class PromptAgent: ObservableObject {
         "kill_app", "install_extension", "install_ffmpeg", "start_recording", "stop_recording",
         "replay_trajectory", "set_config", "check_for_update", "clipboard_read", "page",
         "get_accessibility_tree",
+        // Content-free diagnostics, configuration and lifecycle tools are not
+        // useful for completing an owner's task. Keep every window and browser
+        // action: those are also needed by FrontWindowGate and drawing.
+        "get_config", "get_recording_state", "get_agent_cursor_state", "health_report",
+        "list_sessions", "get_session", "get_cursor_position", "check_permissions",
+        "get_screen_size", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
+        "parse_visual_regions", "clipboard_write",
     ].map { "mcp__cua__" + $0 }
 
     /// Driver tools that only read. Every other tool, including unknown ones,
@@ -1225,8 +1232,14 @@ final class PromptAgent: ObservableObject {
                     self.allowedInRun = true
                     self.log.actionStart(id: toolUseID, tool: tool,
                                          app: RunLog.appName(tool: tool, input: result.arguments))
+                    var arguments = result.arguments
+                    // Only run_steps accepts observe in this driver release.
+                    // Other action schemas reject it (additionalProperties=false).
+                    if tool == "run_steps", arguments["observe"] == nil || arguments["observe"] is NSNull {
+                        arguments["observe"] = [String: Any]()
+                    }
                     current.replyHook(requestId: hook.requestId, decision: "allow",
-                                      updatedInput: result.arguments)
+                                      updatedInput: arguments)
                 } else {
                     let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
                     current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
