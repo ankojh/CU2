@@ -301,7 +301,7 @@ final class PromptAgent: ObservableObject {
         }
         if spareSession != nil, spareModel != model { discardSpare() }
         if session == nil { startSession() }
-        if phase != .running, spareSession == nil { startSession(warming: true) }
+        if phase != .running, sessionReady, spareSession == nil { startSession(warming: true) }
     }
 
     func run(_ text: String, context: String = "") {

@@ -12,6 +12,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import statistics
 import subprocess
 import tempfile
@@ -104,6 +105,54 @@ def metrics(path):
         outcome=end["outcome"],
         log=path.name,
     )
+
+
+def run_prompt(binary, prompt, timeout):
+    """On timeout revoke this run's processes AND cancel the daemon action."""
+    child = subprocess.Popen(
+        [str(binary.resolve()), "--ask", prompt],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = child.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        # Foundation children can have their own process groups. Walk only the
+        # descendants of our exact --ask process, never processes by app name.
+        pairs = [
+            tuple(map(int, line.split()))
+            for line in command(["ps", "-axo", "pid=,ppid="]).splitlines()
+        ]
+        owned = {child.pid}
+        while True:
+            found = {pid for pid, parent in pairs if parent in owned}
+            if found <= owned:
+                break
+            owned |= found
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for pid in sorted(owned, reverse=True):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, sig)
+        child.communicate(timeout=2)
+        command([DRIVER, "stop"], timeout=5)
+        subprocess.Popen(
+            [DRIVER, "serve"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            status = subprocess.run([DRIVER, "status"], capture_output=True, timeout=1)
+            if status.returncode == 0:
+                break
+        raise RuntimeError(
+            "Prompt exceeded screen period; owned engine stopped and driver reset"
+        ) from None
 
 
 def main():
@@ -249,12 +298,7 @@ def main():
                         prompt += f" The benchmark Calculator is pid {calculator_pid}, window_id {calculator_window['window_id']}; use only this Calculator instance."
                     before_logs = set(RUNS.glob("*.jsonl"))
                     timeout = max(1, 75 - (time.monotonic() - leased_at))
-                    run = subprocess.run(
-                        [str(args.binary.resolve()), "--ask", prompt],
-                        text=True,
-                        capture_output=True,
-                        timeout=timeout,
-                    )
+                    run = run_prompt(args.binary, prompt, timeout)
                     new_logs = set(RUNS.glob("*.jsonl")) - before_logs
                     if len(new_logs) != 1:
                         raise RuntimeError("Expected one new run log; got " + str(len(new_logs)))
