@@ -8,6 +8,8 @@ final class SpeakingGate: ActionGate {
     var isSpeaking = false {
         didSet { if !isSpeaking { onHold?(false) } }
     }
+    var lastWordsChangedAt: TimeInterval?
+    func wordsChanged() { lastWordsChangedAt = now() }
     var budget: () -> TimeInterval = { ActionGateRunner.limit }
     private let now: () -> TimeInterval
     private var labels: [String: String] = [:]
@@ -26,7 +28,9 @@ final class SpeakingGate: ActionGate {
         onHold?(true)
         // Leave a full second for the front-window and panel gates. The runner's
         // startedAt includes a preceding driver restart hold.
-        let remaining = min(5, max(0, budget() - 1)) - (now() - state.startedAt)
+        let changing = lastWordsChangedAt.map { now() - $0 < 1.2 } ?? false
+        let holdLimit: TimeInterval = changing ? 1 : 5
+        let remaining = min(holdLimit, max(0, budget() - 1)) - (now() - state.startedAt)
         guard remaining > 0.02 else { onHold?(false); completion(.deny(Self.holdReason)); return }
         completion(.wait(min(0.05, remaining)))
     }

@@ -107,6 +107,13 @@ final class DevSpeechFile: SpeechSource {
     /// Atomic control file: {"id":"02", "audio":"/absolute/02.aiff"}.
     /// Owner/test runner resets its own fixture before writing the next command.
     func install(agent: PromptAgent, voice: PanelVoice) {
+        if let owned = Self.option("--speech-owned-windows") {
+            let allow = Set(owned.split(separator: ",").compactMap { Int($0) })
+            let safety = DevOwnedWindowGate(allowed: allow)
+            agent.gates.insert(safety, at: min(1, agent.gates.count))
+            record(["event": "owned_windows", "allowed": Array(allow)])
+        }
+        agent.onDevToolEvent = { [weak self] row in self?.record(row) }
         let launch = { [weak self, weak agent, weak voice] in
             guard let self, let agent, let voice else { return }
             agent.newConversation()
@@ -138,6 +145,35 @@ final class DevSpeechFile: SpeechSource {
         record(["event": "ready", "events": events.path, "ax_self_trusted": AXIsProcessTrusted(),
                 "pid": Int(getpid()), "bundle_id": Bundle.main.bundleIdentifier ?? "", "executable": Bundle.main.executablePath ?? ""])
         launch()
+    }
+}
+/// Benchmark guard: only windows explicitly made by the runner may be edited.
+/// Reads and app activation remain available; missing mutation targets fail closed.
+private final class DevOwnedWindowGate: ActionGate {
+    let allowed: Set<Int>
+    init(allowed: Set<Int>) { self.allowed = allowed }
+    func check(tool: String, arguments: [String: Any], state: ActionState,
+               completion: @escaping (GateDecision) -> Void) {
+        let tool = tool.components(separatedBy: "__").last ?? tool
+        if PromptAgent.readOnlyTools.contains(tool) || ["launch_app", "bring_to_front"].contains(tool) { completion(.allow); return }
+        guard let window = (arguments["window_id"] as? NSNumber)?.intValue, allowed.contains(window) else {
+            completion(.deny("This benchmark may only change the explicitly owned fixture window. Include its window_id; do not edit any other window.")); return
+        }
+        if tool == "run_script" { completion(.deny("Scripts cannot be checked against the benchmark window.")); return }
+        if let steps = arguments["steps"] as? [[String: Any]] {
+            for step in steps {
+                let args = (step["args"] as? [String: Any]) ?? (step["arguments"] as? [String: Any]) ?? step
+                if let target = (args["window_id"] as? NSNumber)?.intValue, !allowed.contains(target) {
+                    completion(.deny("Batch step targets a window outside the owned fixture.")); return
+                }
+                for case let nested as [String: Any] in step.values {
+                    if let target = (nested["window_id"] as? NSNumber)?.intValue, !allowed.contains(target) {
+                        completion(.deny("Batch step targets a window outside the owned fixture.")); return
+                    }
+                }
+            }
+        }
+        completion(.allow)
     }
 }
 #endif

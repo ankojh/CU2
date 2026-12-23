@@ -320,6 +320,9 @@ final class PromptAgent: ObservableObject {
     }
 
     /// Internal transport for state-machine generated markers, never raw input.
+    #if DESKAGENT_DEV_HARNESS
+    var onDevToolEvent: (([String: Any]) -> Void)?
+    #endif
     var speechGeneration = 0
     func addLiveMessage(_ text: String) {
         enqueue(text, context: "", finishSpeechGeneration: text.hasPrefix("[finished speaking]") ? speechGeneration : nil)
@@ -328,7 +331,15 @@ final class PromptAgent: ObservableObject {
     func interruptSpeechBatch() {
         guard phase == .running else { return }
         gateRunner.cancelAll(reason: "The owner is correcting the request. Read the new words before continuing.")
-        if inFlightActions.values.contains(where: { !Self.readOnlyTools.contains($0) }) { beginDriverReset() }
+        let interruptible: Set<String> = ["type_text", "set_value", "click", "double_click", "right_click", "drag", "draw", "run_steps", "press_key", "hotkey", "scroll", "invoke_menu"]
+        let interrupted = inFlightActions.values.contains { interruptible.contains($0) }
+        #if DESKAGENT_DEV_HARNESS
+        onDevToolEvent?(["event": "correction_interrupt", "in_flight": Array(inFlightActions.values), "driver_reset": interrupted])
+        #endif
+        if interrupted {
+            beginDriverReset()
+            addLiveMessage("[The current step was interrupted by the owner's correction. It can be retried after reading the new words; this was not a tool failure.]")
+        }
     }
 
     private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil) {
@@ -905,6 +916,9 @@ final class PromptAgent: ObservableObject {
                     inFlightActions.removeValue(forKey: id)
                     for gate in windowGates { gate.actionResult(toolUseID: id) }
                     panelActionEnded(toolUseID: id)
+                    #if DESKAGENT_DEV_HARNESS
+                    onDevToolEvent?(["event": "tool_result", "tool_use_id": id, "result": block])
+                    #endif
                     let isError = block["is_error"] as? Bool == true
                     let length = isError ? Self.contentLength(block["content"]) : 0
                     log.actionEnd(id: id, ok: !isError, errorChars: length)
@@ -1081,6 +1095,9 @@ final class PromptAgent: ObservableObject {
             log.hookDenied(tool: tool, duration: 0, reason: "stopped")
             return
         }
+        #if DESKAGENT_DEV_HARNESS
+        onDevToolEvent?(["event": "tool_hook", "tool": tool, "arguments": hook.input, "tool_use_id": hook.toolUseID ?? ""])
+        #endif
         let startedAt = log.now()
         if !driverReady {
             holdHook(hook, tool: tool, session: current, startedAt: startedAt)

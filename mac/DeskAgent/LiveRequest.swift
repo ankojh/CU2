@@ -180,7 +180,15 @@ struct LiveRequest {
                     if !names.isEmpty {
                         for count in 1...min(4, names.count) {
                             let joined = names.prefix(count).joined()
-                            for app in installedApps where spellings(app).contains(joined) { matches.append((app, count)) }
+                            for app in installedApps {
+                                let exact = spellings(app)
+                                let suffixMatch = ["s", "ed", "ing"].contains { suffix in
+                                    guard let last = names.prefix(count).last, last.count > suffix.count,
+                                          last.hasSuffix(suffix) else { return false }
+                                    return exact.contains(names.prefix(count - 1).joined() + last.dropLast(suffix.count))
+                                }
+                                if exact.contains(joined) || suffixMatch { matches.append((app, count)) }
+                            }
                         }
                     }
                     if let length = matches.map(\.count).max() {
