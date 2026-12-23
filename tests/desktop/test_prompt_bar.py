@@ -712,6 +712,27 @@ def scenario_toolerror(gen):
     finish_turn(gen, "Tool error done.")
 
 
+def scenario_drawerror(gen):
+    with open(os.path.join(HOME, "draw_args.json")) as handle:
+        args = json.load(handle)
+    messages = [
+        "occluded: Another window covers this point. Call bring_to_front with pid and window_id, then retry.",
+        "private detail 123.45 should never reach the log",
+    ]
+    for index, text in enumerate(messages):
+        t = {"type": "tool_use", "id": f"draw-error-{index}",
+             "name": "mcp__desk__draw", "input": args}
+        say(t, message_id=f"draw-error-{index}")
+        reply = run_hook(t)
+        handle = hook_handle(t, "draw", args, reply)
+        if not reply["allowed"]:
+            finish_tool(handle)
+            finish_turn(gen, "Denied.")
+            return
+        finish_tool(handle, content=[{"type": "text", "text": text}], is_error=True)
+    finish_turn(gen, "Draw errors done.")
+
+
 def scenario_secret(gen, tokens):
     token = tokens[1]
     use_tool("launch_app", content=f"denied {token}", is_error=True, name="Notes",
@@ -1228,6 +1249,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_noid(gen)
     elif scenario == "toolerror":
         scenario_toolerror(gen)
+    elif scenario == "drawerror":
+        scenario_drawerror(gen)
     elif scenario == "secret":
         scenario_secret(gen, tokens)
     elif scenario == "logs":
@@ -2741,6 +2764,29 @@ def test_tool_error_result_logs_status_and_length_only(agent: Agent) -> None:
     assert ends[0]["tool"] == "click"
     assert ends[0]["app"] == "Notes"
     assert "permission denied" not in _latest_log(agent).read_text(encoding="utf-8")
+
+
+@pytest.mark.macos
+def test_draw_error_logs_only_a_short_fixed_code(make_agent: Callable[..., Agent]) -> None:
+    agent = make_agent().ready()
+    draw_args = _draw_args(
+        [{"path": "M 400 500 L 600 500"}],
+        image_size=(200, 200),
+        canvas={"x": 0, "y": 0, "w": 200, "h": 200},
+        speed="fast",
+    )
+    (agent.home / "draw_args.json").write_text(json.dumps(draw_args), encoding="utf-8")
+    state = agent.finish("drawerror")
+    assert state["phase"] == "done"
+    raw = "\n".join(path.read_text(encoding="utf-8") for path in _run_files(agent))
+    events = [event for path in _run_files(agent) for event in _read_log(path)]
+    ends = sorted((event for event in events if event["event"] == "action_end"), key=lambda e: e["at"])
+    ends = [event for event in ends if event["tool"] == "draw"]
+    assert len(ends) == 2, ends
+    assert all(event["ok"] is False for event in ends)
+    assert [event.get("error_code") for event in ends] == ["occluded", "draw_failed"]
+    assert "private detail" not in raw and "123.45" not in raw
+    assert "Another window" not in raw
 
 
 # Ticket 02: live engine, gates and protocol tests.
@@ -5244,6 +5290,85 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 
 
 @pytest.mark.macos
+def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[..., Any]) -> None:
+    agent = make_agent()
+    frame = _rect(100, 50, 400, 300)
+
+    def assert_inside(plan: dict[str, Any]) -> None:
+        for stroke in plan["subpaths"]:
+            for point in stroke:
+                assert 100 - 0.01 <= point[0] <= 500 + 0.01, point
+                assert 50 - 0.01 <= point[1] <= 350 + 0.01, point
+
+    # Missing image_size and canvas: fit safely inside the live window.
+    plan = _draw_plan(agent, {
+        "pid": 100, "window_id": 101,
+        "strokes": [{"path": "M 100 500 C 100 100 900 100 900 500"}],
+    }, frame)
+    assert plan["mapping"]["pixelScaleX"] == pytest.approx(1.0)
+    assert_inside(plan)
+
+    # Canvas measured in a larger screenshot grid, no image_size: infer scale.
+    plan = _draw_plan(agent, {
+        "pid": 100, "window_id": 101,
+        "canvas": {"x": 0, "y": 0, "w": 800, "h": 600},
+        "strokes": [{"path": "M 100 500 L 900 500"}],
+    }, frame)
+    assert plan["mapping"]["pixelScaleX"] == pytest.approx(2.0)
+    assert_inside(plan)
+
+    # Mismatched image_size proportions and an oversized canvas are corrected
+    # and clamped, never mapped outside the target window.
+    plan = _draw_plan(agent, _draw_args(
+        [{"ellipse": {"cx": 500, "cy": 500, "rx": 400, "ry": 300}}],
+        image_size=(1728, 1084),
+        canvas={"x": -20, "y": -20, "w": 2000, "h": 1400},
+    ), frame)
+    assert_inside(plan)
+
+    # Harmless shape variations: a single stroke object, path {d: ...}, and
+    # flat point coordinates.
+    for strokes in (
+        {"path": {"d": "M 100 500 L 900 500"}},
+        {"points": [100, 500, 900, 500], "smooth": False},
+    ):
+        plan = _draw_plan(agent, {"pid": 100, "window_id": 101, "strokes": strokes}, frame)
+        assert_inside(plan)
+
+    # A canvas wholly outside still fails with a short exact correction.
+    bad = agent.send("drawPlan", arguments=_draw_args(
+        [{"path": "M 100 500 L 900 500"}],
+        image_size=(400, 300),
+        canvas={"x": 900, "y": 0, "w": 200, "h": 200},
+    ), windowFrame=frame)
+    assert bad["ok"] is False and bad["code"] == "canvas_outside_image", bad
+    assert len(bad["message"]) < 100
+
+    # A huge invalid number cannot produce a huge error message.
+    huge = "9" * 400
+    bad = agent.send("drawPlan", arguments=_draw_args(
+        [{"path": f"M 100 500 L {huge} 500"}],
+        image_size=(400, 300),
+        canvas={"x": 0, "y": 0, "w": 400, "h": 300},
+    ), windowFrame=frame)
+    assert bad["ok"] is False and bad["code"] == "bad_path", bad
+    assert len(bad["message"]) < 80
+
+    # MCP failure text is a single short code + sentence, never a plan dump.
+    response = {
+        "ok": False, "status": "occluded", "code": "occluded",
+        "message": "Another window covers this point. Call bring_to_front with pid and window_id, then retry.",
+        "error": "Another window covers this point. Call bring_to_front with pid and window_id, then retry.",
+        "bbox": [123.45, 234.56, 345.67, 456.78], "strokes_total": 25,
+    }
+    out = agent.send("drawToolText", response=response)
+    assert out["length"] <= 150, out
+    assert out["text"].startswith("occluded: Another window covers") and "bbox" not in out["text"]
+    over = agent.send("drawToolText", response={"ok": False, "code": "bad_path", "message": "x" * 500})
+    assert over["length"] <= 150 and over["text"].startswith("bad_path: ")
+
+
+@pytest.mark.macos
 def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) -> None:
     agent = make_agent()
     line_args = _draw_args(
@@ -5634,6 +5759,27 @@ def test_draw_permit_is_issued_consumed_and_removed_on_stop(
     assert [e["kind"] for e in mismatch_events].count("up") == 1
     (active.home / "draw_go").touch()
     active.until(lambda s: s["phase"] == "done", "the second draw turn to finish")
+
+    # Missing canvas/image_size is resolved from the live window and still
+    # consumes the permit issued from the same sparse arguments.
+    sparse = make_agent().ready()
+    sparse_args = {
+        "pid": 100, "window_id": 101, "speed": "fast",
+        "strokes": [{"path": "M 400 500 L 600 500"}],
+    }
+    (sparse.home / "draw_args.json").write_text(json.dumps(sparse_args), encoding="utf-8")
+    sparse.send("run", text="drawpermit")
+    wait_hook_allowed(sparse, 1)
+    permit_state = sparse.send("drawPermitState")
+    assert permit_state["count"] == 1 and permit_state["snapshot"][0].get("canvas") is None
+    sparse_recorder = tmp_path / "permit-sparse.jsonl"
+    sparse_done = request(sparse, sparse_recorder, sparse_args)
+    assert sparse_done["ok"] is True and sparse_done["status"] == "completed", sparse_done
+    sparse_events = _read_draw_events(sparse_recorder)
+    assert [e["kind"] for e in sparse_events].count("down") == 1
+    assert [e["kind"] for e in sparse_events].count("up") == 1
+    (sparse.home / "draw_go").touch()
+    sparse.until(lambda s: s["phase"] == "done", "the sparse draw turn to finish")
 
 
 # Source checks for RunLog, --last-run and the dev packaging scripts.

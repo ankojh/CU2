@@ -74,57 +74,141 @@ enum DrawTool {
 
     // MARK: - Parsing
 
-    static func parse(_ arguments: [String: Any]) throws -> DrawRequest {
+    // MARK: - Target and geometry hints
+
+    static func target(_ arguments: [String: Any]) throws -> (pid: pid_t, windowID: Int) {
         let target = arguments["target"] as? [String: Any]
         guard let rawPid = numberOf(arguments["pid"]) ?? target.flatMap({ numberOf($0["pid"]) }),
               let rawWindow = numberOf(arguments["window_id"])
                 ?? target.flatMap({ numberOf($0["window_id"]) }) else {
-            throw DrawError("bad_target",
-                            "draw needs the target window: include pid and window_id from list_windows.")
+            throw DrawError("bad_target", "Include the target pid and window_id from list_windows.")
         }
         let pidValue = Int(rawPid)
         let windowValue = Int(rawWindow)
         guard rawPid == CGFloat(pidValue), rawWindow == CGFloat(windowValue),
               pidValue > 0, windowValue > 0 else {
-            throw DrawError("bad_target", "pid and window_id must be whole positive numbers from list_windows.")
+            throw DrawError("bad_target", "pid and window_id must be positive whole numbers.")
         }
+        return (pid_t(pidValue), windowValue)
+    }
 
-        let imageSize: CGSize
-        if let array = arguments["image_size"] as? [Any] {
+    static func rawImageSize(_ arguments: [String: Any]) throws -> CGSize? {
+        guard let value = arguments["image_size"], !(value is NSNull) else { return nil }
+        if let array = value as? [Any] {
             guard array.count == 2,
                   let w = numberOf(array[0]), let h = numberOf(array[1]),
                   w > 0, h > 0 else {
-                throw DrawError("bad_image_size", "image_size must be [width, height] in screenshot pixels, both above zero.")
+                throw DrawError("bad_image_size",
+                                "Use image_size [screenshot_width, screenshot_height] from get_window_state.")
             }
-            imageSize = CGSize(width: w, height: h)
-        } else if let object = arguments["image_size"] as? [String: Any],
-                  let w = numberOf(object["w"]) ?? numberOf(object["width"]),
-                  let h = numberOf(object["h"]) ?? numberOf(object["height"]),
-                  w > 0, h > 0 {
-            imageSize = CGSize(width: w, height: h)
+            return CGSize(width: w, height: h)
+        }
+        if let object = value as? [String: Any],
+           let w = numberOf(object["w"]) ?? numberOf(object["width"]),
+           let h = numberOf(object["h"]) ?? numberOf(object["height"]),
+           w > 0, h > 0 {
+            return CGSize(width: w, height: h)
+        }
+        throw DrawError("bad_image_size",
+                        "Use image_size [screenshot_width, screenshot_height] from get_window_state.")
+    }
+
+    static func rawCanvas(_ arguments: [String: Any]) throws -> CGRect? {
+        guard let value = arguments["canvas"], !(value is NSNull) else { return nil }
+        if let object = value as? [String: Any],
+           let x = numberOf(object["x"]) ?? numberOf(object["left"]),
+           let y = numberOf(object["y"]) ?? numberOf(object["top"]),
+           let w = numberOf(object["w"]) ?? numberOf(object["width"]),
+           let h = numberOf(object["h"]) ?? numberOf(object["height"]),
+           w > 0, h > 0, x.isFinite, y.isFinite, w.isFinite, h.isFinite {
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+        if let array = value as? [Any], array.count == 4,
+           let x = numberOf(array[0]), let y = numberOf(array[1]),
+           let w = numberOf(array[2]), let h = numberOf(array[3]),
+           w > 0, h > 0 {
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+        throw DrawError("bad_canvas", "Use canvas {x,y,w,h} of the drawing area in screenshot pixels.")
+    }
+
+    /// Fills missing geometry from the live window without ever mapping outside
+    /// that window. An explicit image_size with the right proportions is kept;
+    /// a mismatched one is rescaled to the window's aspect, and a slightly
+    /// oversized canvas is clamped to the image/window.
+    static func resolveGeometry(rawImageSize: CGSize?, rawCanvas: CGRect?,
+                                windowFrame: CGRect) throws -> (imageSize: CGSize, canvas: CGRect) {
+        guard windowFrame.width > 0, windowFrame.height > 0,
+              windowFrame.width.isFinite, windowFrame.height.isFinite else {
+            throw DrawError("window_lost", "Target window has no drawable size.")
+        }
+        let aspect = windowFrame.width / windowFrame.height
+        let imageSize: CGSize
+        if let raw = rawImageSize, raw.width > 0, raw.height > 0,
+           raw.width.isFinite, raw.height.isFinite {
+            let rawAspect = raw.width / raw.height
+            let mismatch = abs(rawAspect - aspect) / max(rawAspect, aspect)
+            if mismatch <= 0.03 {
+                imageSize = raw
+            } else {
+                let scale = max(raw.width / windowFrame.width, raw.height / windowFrame.height)
+                imageSize = CGSize(width: windowFrame.width * scale, height: windowFrame.height * scale)
+            }
+        } else if let raw = rawCanvas {
+            let scale = max(1.0, raw.maxX / windowFrame.width, raw.maxY / windowFrame.height)
+            imageSize = CGSize(width: windowFrame.width * scale, height: windowFrame.height * scale)
         } else {
+            imageSize = windowFrame.size
+        }
+        guard imageSize.width > 0, imageSize.height > 0,
+              imageSize.width.isFinite, imageSize.height.isFinite else {
             throw DrawError("bad_image_size",
-                            "image_size must be [width, height] in screenshot pixels, from the screenshot you measured.")
+                            "Use image_size [screenshot_width, screenshot_height] from get_window_state.")
+        }
+        let imageRect = CGRect(origin: .zero, size: imageSize)
+        guard let raw = rawCanvas else { return (imageSize, imageRect) }
+        let clamped = raw.intersection(imageRect)
+        guard !clamped.isNull, clamped.width >= 1, clamped.height >= 1 else {
+            throw DrawError("canvas_outside_image",
+                            "Canvas is outside the screenshot. Use canvas {x,y,w,h} inside image_size.")
+        }
+        return (imageSize, clamped)
+    }
+
+    static func parse(_ arguments: [String: Any], windowFrame: CGRect? = nil) throws -> DrawRequest {
+        let (pid, windowID) = try target(arguments)
+        let rawSize = try rawImageSize(arguments)
+        let rawCanvas = try rawCanvas(arguments)
+        let imageSize: CGSize
+        let canvas: CGRect
+        if let frame = windowFrame {
+            (imageSize, canvas) = try resolveGeometry(rawImageSize: rawSize, rawCanvas: rawCanvas,
+                                                      windowFrame: frame)
+        } else {
+            guard let size = rawSize else {
+                throw DrawError("bad_image_size",
+                                "Use image_size [screenshot_width, screenshot_height] from get_window_state.")
+            }
+            guard let rect = rawCanvas else {
+                throw DrawError("bad_canvas", "Use canvas {x,y,w,h} of the drawing area in screenshot pixels.")
+            }
+            imageSize = size
+            canvas = rect
         }
 
-        guard let canvasObject = arguments["canvas"] as? [String: Any],
-              let x = numberOf(canvasObject["x"]), let y = numberOf(canvasObject["y"]),
-              let w = numberOf(canvasObject["w"]) ?? numberOf(canvasObject["width"]),
-              let h = numberOf(canvasObject["h"]) ?? numberOf(canvasObject["height"]),
-              w > 0, h > 0 else {
-            throw DrawError("bad_canvas",
-                            "canvas must be {x, y, w, h} in screenshot pixels: the drawing area inside the screenshot you measured.")
-        }
-        let canvas = CGRect(x: x, y: y, width: w, height: h)
-
-        guard let rawStrokes = arguments["strokes"] as? [Any] else {
-            throw DrawError("bad_strokes", "strokes must be a non-empty list of path, points or ellipse strokes.")
+        let rawStrokes: [Any]
+        if let list = arguments["strokes"] as? [Any] {
+            rawStrokes = list
+        } else if let single = arguments["strokes"] as? [String: Any] {
+            rawStrokes = [single]
+        } else {
+            throw DrawError("bad_strokes", "Pass strokes: a non-empty list of path, points or ellipse objects.")
         }
         guard !rawStrokes.isEmpty else {
-            throw DrawError("bad_strokes", "strokes must contain at least one stroke.")
+            throw DrawError("bad_strokes", "Pass at least one stroke.")
         }
         guard rawStrokes.count <= maxStrokes else {
-            throw DrawError("too_many_strokes", "A draw call can have at most \(maxStrokes) strokes.")
+            throw DrawError("too_many_strokes", "A draw call allows at most \(maxStrokes) strokes.")
         }
         var strokes: [DrawStrokeSpec] = []
         strokes.reserveCapacity(rawStrokes.count)
@@ -137,22 +221,26 @@ enum DrawTool {
 
         var speed: DrawSpeed = .normal
         if let rawSpeed = arguments["speed"] {
-            guard let text = rawSpeed as? String,
-                  let parsed = DrawSpeed(rawValue: text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
-                throw DrawError("bad_speed", "speed must be \"normal\", \"fast\" or \"slow\".")
+            guard let text = rawSpeed as? String else {
+                throw DrawError("bad_speed", "speed must be normal, fast or slow.")
             }
-            speed = parsed
+            switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "normal", "medium", "default": speed = .normal
+            case "fast", "quick": speed = .fast
+            case "slow": speed = .slow
+            default: throw DrawError("bad_speed", "speed must be normal, fast or slow.")
+            }
         }
 
         var preserveAspect = true
-        if let raw = arguments["preserve_aspect"] ?? arguments["keep_aspect"] {
+        if let raw = arguments["preserve_aspect"] ?? arguments["keep_aspect"] ?? arguments["preserveAspect"] {
             guard let value = raw as? Bool else {
                 throw DrawError("bad_arguments", "preserve_aspect must be true or false.")
             }
             preserveAspect = value
         }
 
-        return DrawRequest(pid: pid_t(pidValue), windowID: windowValue, imageSize: imageSize,
+        return DrawRequest(pid: pid, windowID: windowID, imageSize: imageSize,
                            canvas: canvas, strokes: strokes, speed: speed,
                            preserveAspect: preserveAspect)
     }
@@ -168,8 +256,13 @@ enum DrawTool {
                             "\(label) must have exactly one of path, points or ellipse.")
         }
         if hasPath {
-            guard let text = dict["path"] as? String else {
-                throw DrawError("bad_path", "\(label): path must be SVG path data (a string).")
+            let text: String
+            if let value = dict["path"] as? String {
+                text = value
+            } else if let value = dict["path"] as? [String: Any], let d = value["d"] as? String {
+                text = d
+            } else {
+                throw DrawError("bad_path", "\(label): path must be an SVG path string.")
             }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
@@ -182,14 +275,19 @@ enum DrawTool {
         }
         if hasPoints {
             guard let rawPoints = dict["points"] as? [Any], !rawPoints.isEmpty else {
-                throw DrawError("bad_points", "\(label): points must be a non-empty list of [x, y] in the 0 to 1000 box.")
+                throw DrawError("bad_points", "\(label): points must be a non-empty list of [x,y].")
             }
             guard rawPoints.count <= maxInputPoints else {
                 throw DrawError("bad_points", "\(label): too many points.")
             }
+            // Flat [x1,y1,x2,y2,...] is a harmless shorthand for [[x1,y1],...].
+            var normalized = rawPoints
+            if rawPoints.allSatisfy({ numberOf($0) != nil }), rawPoints.count % 2 == 0 {
+                normalized = stride(from: 0, to: rawPoints.count, by: 2).map { [rawPoints[$0], rawPoints[$0 + 1]] }
+            }
             var points: [CGPoint] = []
-            points.reserveCapacity(rawPoints.count)
-            for raw in rawPoints {
+            points.reserveCapacity(normalized.count)
+            for raw in normalized {
                 if let pair = raw as? [Any], pair.count == 2,
                    let x = numberOf(pair[0]), let y = numberOf(pair[1]) {
                     points.append(CGPoint(x: x, y: y))
@@ -198,7 +296,7 @@ enum DrawTool {
                     points.append(CGPoint(x: x, y: y))
                 } else {
                     throw DrawError("bad_points",
-                                    "\(label): every point must be [x, y] with two finite numbers in the 0 to 1000 box.")
+                                    "\(label): each point must be [x,y] in the 0-1000 box.")
                 }
             }
             var smooth = true
@@ -212,10 +310,14 @@ enum DrawTool {
         }
         guard let ellipse = dict["ellipse"] as? [String: Any],
               let cx = numberOf(ellipse["cx"]), let cy = numberOf(ellipse["cy"]),
-              let rx = numberOf(ellipse["rx"]), let ry = numberOf(ellipse["ry"]),
-              rx > 0, ry > 0 else {
+              let rawRx = numberOf(ellipse["rx"]), let rawRy = numberOf(ellipse["ry"]) else {
             throw DrawError("bad_ellipse",
-                            "\(label): ellipse must be {cx, cy, rx, ry} in the 0 to 1000 box, with rx and ry above zero.")
+                            "\(label): use ellipse {cx,cy,rx,ry} in the 0-1000 box.")
+        }
+        let rx = abs(rawRx), ry = abs(rawRy)
+        guard rx > 0, ry > 0 else {
+            throw DrawError("bad_ellipse",
+                            "\(label): use ellipse {cx,cy,rx,ry} with rx and ry above zero.")
         }
         var rotation: CGFloat = 0
         if let raw = ellipse["rotation"] ?? ellipse["angle"] {
@@ -230,7 +332,7 @@ enum DrawTool {
     // MARK: - Plan
 
     static func buildPlan(arguments: [String: Any], windowFrame: CGRect) throws -> DrawPlan {
-        try buildPlan(try parse(arguments), windowFrame: windowFrame)
+        try buildPlan(try parse(arguments, windowFrame: windowFrame), windowFrame: windowFrame)
     }
 
     static func buildPlan(_ request: DrawRequest, windowFrame: CGRect) throws -> DrawPlan {
@@ -283,8 +385,7 @@ enum DrawTool {
             throw DrawError("bad_strokes", "No drawable strokes were given.")
         }
         guard subpaths.count <= maxStrokes else {
-            throw DrawError("too_many_strokes",
-                            "This call has \(subpaths.count) continuous strokes; a draw call can have at most \(maxStrokes).")
+            throw DrawError("too_many_strokes", "A draw call allows at most \(maxStrokes) strokes.")
         }
         guard totalSamples <= maxTotalSamples else {
             throw DrawError("too_long", "This drawing has too many points. Use fewer or simpler strokes.")
@@ -297,7 +398,7 @@ enum DrawTool {
         }
         guard estimated <= maxDuration else {
             throw DrawError("too_long",
-                            "This drawing would take \(Int(estimated.rounded(.up))) seconds, over the 60 second limit. Use fewer or simpler strokes, or speed fast.")
+                            "This drawing exceeds 60 s; use fewer strokes or speed fast.")
         }
         var minX = CGFloat.greatestFiniteMagnitude
         var minY = CGFloat.greatestFiniteMagnitude
@@ -376,46 +477,43 @@ enum DrawTool {
 struct DrawPermit: Equatable {
     let pid: pid_t
     let windowID: Int
-    let canvas: CGRect
+    let canvas: CGRect?
     let imageSize: CGSize?
 
     /// Extracts the fields the gates saw from a tool-call argument dictionary.
+    /// Missing geometry is allowed and resolved against the live window by the
+    /// service; malformed provided geometry does not issue a permit.
     static func from(arguments: [String: Any]) -> DrawPermit? {
-        let target = arguments["target"] as? [String: Any]
-        guard let rawPid = DrawTool.numberOf(arguments["pid"]) ?? target.flatMap({ DrawTool.numberOf($0["pid"]) }),
-              let rawWindow = DrawTool.numberOf(arguments["window_id"])
-                ?? target.flatMap({ DrawTool.numberOf($0["window_id"]) }),
-              let canvasObject = arguments["canvas"] as? [String: Any],
-              let x = DrawTool.numberOf(canvasObject["x"]), let y = DrawTool.numberOf(canvasObject["y"]),
-              let w = DrawTool.numberOf(canvasObject["w"]) ?? DrawTool.numberOf(canvasObject["width"]),
-              let h = DrawTool.numberOf(canvasObject["h"]) ?? DrawTool.numberOf(canvasObject["height"]),
-              w > 0, h > 0 else { return nil }
-        let pidValue = Int(rawPid), windowValue = Int(rawWindow)
-        guard rawPid == CGFloat(pidValue), rawWindow == CGFloat(windowValue),
-              pidValue > 0, windowValue > 0 else { return nil }
-        var size: CGSize?
-        if let array = arguments["image_size"] as? [Any], array.count == 2,
-           let iw = DrawTool.numberOf(array[0]), let ih = DrawTool.numberOf(array[1]), iw > 0, ih > 0 {
-            size = CGSize(width: iw, height: ih)
-        } else if let object = arguments["image_size"] as? [String: Any],
-                  let iw = DrawTool.numberOf(object["w"]) ?? DrawTool.numberOf(object["width"]),
-                  let ih = DrawTool.numberOf(object["h"]) ?? DrawTool.numberOf(object["height"]),
-                  iw > 0, ih > 0 {
-            size = CGSize(width: iw, height: ih)
+        guard let target = try? DrawTool.target(arguments) else { return nil }
+        let canvas: CGRect?
+        if arguments["canvas"] == nil || arguments["canvas"] is NSNull {
+            canvas = nil
+        } else {
+            guard let parsed = try? DrawTool.rawCanvas(arguments) else { return nil }
+            canvas = parsed
         }
-        return DrawPermit(pid: pid_t(pidValue), windowID: windowValue,
-                          canvas: CGRect(x: x, y: y, width: w, height: h), imageSize: size)
+        let imageSize: CGSize?
+        if arguments["image_size"] == nil || arguments["image_size"] is NSNull {
+            imageSize = nil
+        } else {
+            guard let parsed = try? DrawTool.rawImageSize(arguments) else { return nil }
+            imageSize = parsed
+        }
+        return DrawPermit(pid: target.pid, windowID: target.windowID,
+                          canvas: canvas, imageSize: imageSize)
     }
 
-    func matches(_ request: DrawRequest) -> Bool {
-        guard pid == request.pid, windowID == request.windowID, let size = imageSize else { return false }
+    func matches(_ request: DrawRequest, windowFrame: CGRect) -> Bool {
+        guard pid == request.pid, windowID == request.windowID,
+              let resolved = try? DrawTool.resolveGeometry(rawImageSize: imageSize, rawCanvas: canvas,
+                                                           windowFrame: windowFrame) else { return false }
         let tolerance: CGFloat = 1e-6
-        return abs(canvas.minX - request.canvas.minX) <= tolerance
-            && abs(canvas.minY - request.canvas.minY) <= tolerance
-            && abs(canvas.width - request.canvas.width) <= tolerance
-            && abs(canvas.height - request.canvas.height) <= tolerance
-            && abs(size.width - request.imageSize.width) <= tolerance
-            && abs(size.height - request.imageSize.height) <= tolerance
+        return abs(resolved.canvas.minX - request.canvas.minX) <= tolerance
+            && abs(resolved.canvas.minY - request.canvas.minY) <= tolerance
+            && abs(resolved.canvas.width - request.canvas.width) <= tolerance
+            && abs(resolved.canvas.height - request.canvas.height) <= tolerance
+            && abs(resolved.imageSize.width - request.imageSize.width) <= tolerance
+            && abs(resolved.imageSize.height - request.imageSize.height) <= tolerance
     }
 }
 
@@ -433,11 +531,11 @@ final class DrawPermitStore {
         lock.unlock()
     }
 
-    /// Uses up one permit matching this request. True only if one was waiting.
-    func consume(for request: DrawRequest) -> Bool {
+    /// Uses up one permit matching this request. True only when one was waiting.
+    func consume(for request: DrawRequest, windowFrame: CGRect) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let index = permits.firstIndex(where: { $0.matches(request) }) else { return false }
+        guard let index = permits.firstIndex(where: { $0.matches(request, windowFrame: windowFrame) }) else { return false }
         permits.remove(at: index)
         return true
     }

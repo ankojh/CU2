@@ -72,7 +72,7 @@ final class DrawService {
         guard listenFD < 0 else { return }
         let fd = DrawWire.listen(path: socketPath)
         guard fd >= 0 else {
-            throw DrawError("draw_socket", "Could not open the drawing channel at \(socketPath).")
+            throw DrawError("draw_socket", "Could not open the drawing channel.")
         }
         listenFD = fd
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: listenerQueue)
@@ -113,8 +113,7 @@ final class DrawService {
         lock.lock()
         if activeCall != nil {
             lock.unlock()
-            completion(DrawTool.errorDictionary(code: "busy",
-                                                message: "A drawing is already in progress."))
+            completion(DrawTool.errorDictionary(code: "busy", message: "A drawing is already running; wait for it to finish."))
             return
         }
         activeCall = call
@@ -188,7 +187,7 @@ final class DrawService {
         lock.lock()
         if activeCall != nil {
             lock.unlock()
-            reject(fd, code: "busy", message: "A drawing is already in progress. Wait for it to finish, then try again.")
+            reject(fd, code: "busy", message: "A drawing is already running; wait for it to finish.")
             return
         }
         activeCall = call
@@ -256,16 +255,18 @@ final class DrawService {
             }
         }
         do {
-            let request = try DrawTool.parse(arguments)
+            let target = try DrawTool.target(arguments)
+            guard let snapshot = runtime.windowLookup(target.pid, target.windowID), snapshot.onScreen else {
+                return DrawTool.errorDictionary(code: "window_lost", message: DrawEngineText.windowLostMessage)
+            }
+            let request = try DrawTool.parse(arguments, windowFrame: snapshot.bounds)
             // Nothing is drawn without a permit issued by the action gates for
-            // this exact target and canvas in the live turn. Each permit is one use.
-            guard permits.consume(for: request) else {
+            // this target and the resolved canvas in the live turn. Each permit
+            // is one use. Missing geometry is resolved the same way on both sides.
+            guard permits.consume(for: request, windowFrame: snapshot.bounds) else {
                 return DrawTool.errorDictionary(
                     code: "draw_not_authorized",
-                    message: "DeskAgent didn't approve that drawing, so nothing was drawn. Call draw again if you still need to.")
-            }
-            guard let snapshot = runtime.windowLookup(request.pid, request.windowID), snapshot.onScreen else {
-                return DrawTool.errorDictionary(code: "window_lost", message: DrawEngineText.windowLostMessage)
+                    message: "Drawing wasn't approved for this target and canvas. Ask again in this request.")
             }
             let plan = try DrawTool.buildPlan(request, windowFrame: snapshot.bounds)
             let executor = DrawExecutor(runtime: runtime)
@@ -278,7 +279,12 @@ final class DrawService {
                                                      duration: outcome.duration)
                 response["ok"] = true
             } else {
-                let message = outcome.message ?? DrawEngineText.message(for: outcome.status)
+                var message = outcome.message ?? DrawEngineText.message(for: outcome.status)
+                if outcome.status == .occluded {
+                    message = "Another window covers this point. Call bring_to_front with pid \(plan.pid), window_id \(plan.windowID), then retry."
+                } else if outcome.status == .targetNotFront {
+                    message = "Target window is not in front. Call bring_to_front with pid \(plan.pid), window_id \(plan.windowID), then retry."
+                }
                 response = DrawTool.resultDictionary(status: outcome.status.rawValue, plan: plan,
                                                      strokesCompleted: outcome.strokesCompleted,
                                                      events: outcome.eventsSent,

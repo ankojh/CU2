@@ -1460,7 +1460,8 @@ final class PromptAgent: ObservableObject {
                         self.retryApp = actionApp ?? self.currentAppContext()
                     }
                     let length = isError ? Self.contentLength(block["content"]) : 0
-                    log.actionEnd(id: id, ok: !isError, errorChars: length)
+                    let errorCode = (isError && tool == "draw") ? Self.drawErrorCode(block["content"]) : nil
+                    log.actionEnd(id: id, ok: !isError, errorChars: length, errorCode: errorCode)
                     self.handleStuckVerdict(verdict)
                 }
             }
@@ -1805,6 +1806,42 @@ final class PromptAgent: ObservableObject {
             held.timer?.cancel()
             heldHooks.removeValue(forKey: id)
         }
+    }
+
+    /// Fixed short code for a failed draw result. Never logs result text,
+    /// coordinates or arguments: unknown shapes collapse to draw_failed.
+    static let drawErrorCodes: Set<String> = [
+        "bad_target", "bad_image_size", "bad_canvas", "canvas_outside_image",
+        "image_size_mismatch", "bad_strokes", "too_many_strokes", "bad_speed",
+        "bad_arguments", "bad_path", "bad_points", "bad_ellipse", "too_complex",
+        "outside_canvas", "too_long", "draw_not_authorized", "unauthorized",
+        "bad_request", "busy", "draw_socket", "window_lost", "window_changed",
+        "target_not_front", "interrupted_by_owner", "occluded", "helper_failed",
+        "timeout", "cancelled", "accessibility_missing", "draw_unavailable",
+        "deskagent_stopped", "draw_failed",
+    ]
+
+    private static func drawErrorCode(_ content: Any?) -> String {
+        let text: String
+        if let value = content as? String {
+            text = value
+        } else if let blocks = content as? [[String: Any]] {
+            text = blocks.compactMap { $0["text"] as? String }.joined()
+        } else if let block = content as? [String: Any], let value = block["text"] as? String {
+            text = value
+        } else {
+            return "draw_failed"
+        }
+        if let data = text.data(using: .utf8),
+           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let code = object["code"] as? String, drawErrorCodes.contains(code) { return code }
+            if let status = object["status"] as? String, drawErrorCodes.contains(status) { return status }
+        }
+        if let colon = text.firstIndex(of: ":") {
+            let code = String(text[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if drawErrorCodes.contains(code) { return code }
+        }
+        return "draw_failed"
     }
 
     private static func contentLength(_ content: Any?) -> Int {

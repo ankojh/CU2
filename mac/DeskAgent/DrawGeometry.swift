@@ -66,7 +66,7 @@ struct DrawMapping: Equatable {
               canvas.maxX <= imageSize.width + tolerance,
               canvas.maxY <= imageSize.height + tolerance else {
             throw DrawError("canvas_outside_image",
-                            "The canvas rectangle lies outside the screenshot (image_size). Use the canvas recorded from the screenshot you measured.")
+                            "Canvas is outside the screenshot. Use the drawing area inside image_size.")
         }
         let sx = imageSize.width / windowFrame.width
         let sy = imageSize.height / windowFrame.height
@@ -76,7 +76,7 @@ struct DrawMapping: Equatable {
         let mismatch = abs(sx - sy) / max(sx, sy)
         guard mismatch <= 0.03 else {
             throw DrawError("image_size_mismatch",
-                            "image_size does not have the window's proportions. Take a fresh screenshot with get_window_state and use its pixel size.")
+                            "Use the screenshot's pixel size for image_size.")
         }
         pixelScaleX = sx
         pixelScaleY = sy
@@ -775,7 +775,8 @@ private struct SVGPathParser {
         }
         let text = String(chars[start..<index])
         guard let value = Double(text), value.isFinite else {
-            throw DrawError("bad_path", "Path data has an invalid number “\(text)”.")
+            let shown = text.count > 20 ? String(text.prefix(20)) + "…" : text
+            throw DrawError("bad_path", "Invalid number “\(shown)” in path.")
         }
         return CGFloat(value)
     }

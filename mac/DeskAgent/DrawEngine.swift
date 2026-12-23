@@ -531,6 +531,21 @@ final class OwnerInputMonitor: DrawOwnerMonitoring {
         lock.unlock()
     }
 
+    private func isTrustedDriverEvent(_ event: CGEvent) -> Bool {
+        let sourcePID = pid_t(event.getIntegerValueField(.eventSourceUnixProcessID))
+        guard sourcePID > 0 else { return false }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let count = proc_pidpath(sourcePID, &buffer, UInt32(buffer.count))
+        guard count > 0 else { return false }
+        let path = URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path
+        return path == Self.driverPath
+    }
+
+    private static let driverPath: String = {
+        let raw = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
+        return URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
+    }()
+
     private func handleTap(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             lock.lock()
@@ -539,6 +554,9 @@ final class OwnerInputMonitor: DrawOwnerMonitoring {
             return
         }
         if event.getIntegerValueField(.eventSourceUserData) == DrawPointerTag.value { return }
+        // Events from the pinned Cua Driver executable are our own automation,
+        // never the owner; physical/unknown origins still count as owner input.
+        if isTrustedDriverEvent(event) { return }
         lock.lock()
         defer { lock.unlock() }
         guard callActive else { return }
@@ -627,6 +645,7 @@ enum DrawStatus: String {
     case windowLost = "window_lost"
     case windowChanged = "window_changed"
     case targetNotFront = "target_not_front"
+    case occluded = "occluded"
     case helperFailed = "helper_failed"
     case timeout
 }
@@ -819,7 +838,7 @@ final class DrawExecutor {
         func occlusionFailure(at point: CGPoint) -> DrawStatus? {
             if runtime.windowAtPoint(point) != plan.windowID {
                 finishedMessage = DrawEngineText.occludedMessage
-                return .targetNotFront
+                return .occluded
             }
             return nil
         }
@@ -974,17 +993,17 @@ final class DrawExecutor {
 }
 
 enum DrawEngineText {
-    static let accessibilityMessage = "DeskAgent needs Accessibility permission to draw. Ask the owner to turn it on for DeskAgent in System Settings, then try again."
-    static let windowLostMessage = "The target window closed, so drawing stopped and the mouse button was released."
-    static let windowChangedMessage = "The target window moved or changed size, so drawing stopped and the mouse button was released."
-    static let notFrontMessage = "The target window is not in front, so nothing was drawn. Bring it to front and try again."
-    static let ownerClickedMessage = "The owner clicked, so drawing stopped and the mouse button was released. Stop and wait until the owner says to carry on."
-    static let ownerMovedMessage = "The owner moved the pointer, so drawing stopped and the mouse button was released. Stop and wait until the owner says to carry on."
-    static let ownerSwitchedMessage = "The owner switched to another app, so drawing stopped and the mouse button was released. Stop and wait until the owner says to carry on."
-    static let occludedMessage = "Another window is in front of the drawing area, so drawing stopped. Bring the target window to the front and try again."
-    static let cancelledMessage = "Drawing was cancelled and the mouse button was released."
-    static let helperMessage = "The drawing helper stopped unexpectedly; the mouse button was released."
-    static let timeoutMessage = "Drawing stopped after 60 seconds and the mouse button was released."
+    static let accessibilityMessage = "DeskAgent needs Accessibility permission to draw. Turn it on in System Settings, then retry."
+    static let windowLostMessage = "Target window closed; button released."
+    static let windowChangedMessage = "Target window moved or resized; button released."
+    static let notFrontMessage = "Target window is not in front. Call bring_to_front for its pid and window_id, then retry."
+    static let ownerClickedMessage = "Owner clicked: drawing stopped and button released. Stop; wait until the owner says carry on."
+    static let ownerMovedMessage = "Owner moved pointer: drawing stopped and button released. Stop; wait until the owner says carry on."
+    static let ownerSwitchedMessage = "Owner switched apps: drawing stopped and button released. Stop; wait until the owner says carry on."
+    static let occludedMessage = "Another window covers this point. Call bring_to_front with pid and window_id, then retry."
+    static let cancelledMessage = "Drawing cancelled; button released."
+    static let helperMessage = "Drawing helper stopped; button released."
+    static let timeoutMessage = "Drawing hit the 60 s limit; button released."
 
     static func message(for status: DrawStatus) -> String {
         switch status {
@@ -995,6 +1014,7 @@ enum DrawEngineText {
         case .windowLost: return windowLostMessage
         case .windowChanged: return windowChangedMessage
         case .targetNotFront: return notFrontMessage
+        case .occluded: return occludedMessage
         case .helperFailed: return helperMessage
         case .timeout: return timeoutMessage
         }
