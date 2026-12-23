@@ -5,7 +5,7 @@ Build the chosen revision separately; never install it over the owner's app. The
 Run from the repository root on the unlocked Mac:
 
 ```sh
-python3 -m bench.prompt_runner --binary /path/to/DeskAgent.app/Contents/MacOS/DeskAgent --output build/measurements/after.json --baseline build/measurements/baseline.json
+python3 -m bench.prompt_runner --binary /path/to/DeskAgent.app/Contents/MacOS/DeskAgent --output build/measurements/after.json --baseline bench/baselines/e9a1f25.json
 ```
 
 This single command runs each active task three times, checks its result, resets its own fixtures, archives the run logs, and prints the comparison. It resumes an existing output file automatically. Use a new output filename for a new experiment. Drawing remains defined but deferred until ticket 05; it is not silently counted as a pass.
@@ -29,3 +29,5 @@ Names: `scene`, `spare`, `tools`, `observe`, `context`, `instant`. This sets `DE
 The spare engine receives initialize only, never a provider warm-up request or a user message before promotion. It starts after initialization while idle, and refreshes on wake. Normal Stop preserves the active conversation and the existing interrupt contract. New, crash, unacknowledged-interrupt recovery, and oversized-context refresh can promote the spare after detaching the old engine. A real warm-up request is left off; its latency/usage tradeoff was not measured. First-action latency in this CLI benchmark includes cold startup; it does not measure the persistent panel's warm process reuse.
 
 The merged-build after run is still required before claiming a speed improvement, keeping/dropping changes based on measurements, or meeting the 30% target. The baseline alone is not evidence of a speedup.
+
+Completed baseline: 27 valid trials, 26 successful task checks; all valid trials preserved the TextEdit document count measured at their start (four initially, five after an owner-created document appeared). Numeric summaries, raw content-free logs, excluded fixture failures, binary SHA-256, and the 242-passing-check transcript are stored under `bench/baselines/`. No after measurements have been run.

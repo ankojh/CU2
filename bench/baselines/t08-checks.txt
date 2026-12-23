@@ -1,0 +1,22 @@
+== gates1
+23 passed, 100 deselected in 14.42s
+rc 0 15s
+== gates2
+15 passed, 108 deselected in 19.74s
+rc 0 20s
+== live_request
+95 passed in 2.58s
+rc 0 3s
+== rest1
+20 passed, 103 deselected in 12.86s
+rc 0 13s
+== rest2
+45 passed, 78 deselected in 24.40s
+rc 0 25s
+== speech_input
+24 passed in 2.04s
+rc 0 2s
+== stop
+20 passed, 103 deselected in 18.75s
+rc 0 19s
+ALL PASSED
