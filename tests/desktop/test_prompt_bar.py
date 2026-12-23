@@ -11,6 +11,7 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import signal
 import stat
@@ -1392,8 +1393,6 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
-            str(MAC / "SpeechEvents.swift"),
-            str(MAC / "SpeechInput.swift"),
             str(MAC / "PanelClickGate.swift"),
             str(MAC / "RunLog.swift"),
             str(MAC / "ModelRouter.swift"),
@@ -2795,14 +2794,15 @@ def test_ignored_interrupt_with_new_request_recovers_on_a_fresh_engine(
     state = agent.until(lambda s: s["phase"] != "running", "the recovered new request")
     assert (state["phase"], state["message"]) == ("done", "Made the note.")
     assert state["phases"] == ["running", "stopped", "running", "done"]
-    starts = agent.events("start")
-    assert len(starts) == 2
-    new_pid = starts[1]["pid"]
-    assert new_pid != old_pid
     prompts = agent.events("prompt")
     expected = "[The owner stopped your previous task part way: ignoreinterrupt now]\n\nok next"
     assert [p["content"] for p in prompts] == ["ignoreinterrupt now", expected, expected]
+    new_pid = prompts[2]["pid"]
+    assert new_pid != old_pid
     assert [p["pid"] for p in prompts] == [old_pid, old_pid, new_pid]
+    starts = agent.events("start")
+    assert len(starts) == 2
+    assert {s["pid"] for s in starts} == {old_pid, new_pid}
     assert [p["uuid"] for p in prompts[1:3]] == [prompts[1]["uuid"]] * 2
     assert _driver_lifecycle_calls(agent) == []
     files = _run_files(agent)
@@ -5400,6 +5400,409 @@ def test_packaging_dev_scripts_static_contract() -> None:
     assert 'for f in "$state_dir"/prompt-state-*.json' in install
     assert 'kill -0 "$pid"' in install
     assert 'rm -f "$f"' in install
+
+
+# Ticket 08: only the tools the instructions need stay available, the private
+# scene stays bounded and safe, and the warm spare never lets old callbacks act.
+
+CUA_TOOL_NAMES = {
+    "click", "double_click", "right_click", "type_text", "set_value", "press_key",
+    "hotkey", "scroll", "drag", "move_cursor", "invoke_menu", "run_steps", "draw",
+    "launch_app", "bring_to_front", "zoom", "verify_state", "start_session",
+    "end_session", "set_window_frame", "clipboard_write", "clipboard_read",
+    "get_window_state", "list_windows", "list_apps", "get_desktop_state",
+    "get_browser_state", "browser_click", "browser_type", "browser_navigate",
+    "browser_select", "browser_pointer", "browser_prepare", "browser_dialog",
+    "browser_download", "browser_set_input_files", "browser_motion_policy",
+    "browser_select_tab", "browser_go_forward", "browser_js", "browser_screenshot",
+    "kill_app", "install_extension", "install_ffmpeg", "start_recording",
+    "stop_recording", "replay_trajectory", "set_config", "check_for_update",
+    "get_accessibility_tree", "get_config", "get_recording_state",
+    "get_agent_cursor_state", "health_report", "list_sessions", "get_session",
+    "get_cursor_position", "check_permissions", "get_screen_size",
+    "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
+    "parse_visual_regions", "get_guide",
+}
+
+
+@pytest.mark.macos
+def test_instruction_tools_remain_available_after_blocklist_trim(agent: Agent) -> None:
+    start = agent.events("start")[0]
+    argv = start["argv"]
+
+    def value(flag: str) -> str:
+        return str(argv[argv.index(flag) + 1])
+
+    prompt = value("--system-prompt")
+    allowed = value("--allowedTools").split(",")
+    blocked = value("--disallowedTools").split(",")
+    assert len(blocked) == len(set(blocked))
+    assert {"mcp__cua", "mcp__desk"} <= set(allowed)
+    assert not [name for name in blocked if name.startswith("mcp__desk__")]
+    blocked_names = {
+        name.removeprefix("mcp__cua__") for name in blocked if name.startswith("mcp__cua__")
+    }
+    # The blocklist really was trimmed/extended, and still removes dangerous tools.
+    assert {
+        "kill_app", "clipboard_read", "clipboard_write", "page", "get_accessibility_tree",
+        "get_config", "health_report", "list_sessions", "get_session",
+        "check_permissions", "parse_visual_regions",
+    } <= blocked_names
+
+    named = {
+        tool for tool in CUA_TOOL_NAMES
+        if re.search(rf"\b{re.escape(tool)}\b", prompt)
+    }
+    assert {
+        "launch_app", "run_steps", "press_key", "type_text", "get_window_state",
+        "draw", "click", "drag",
+    } <= named, f"instructions name tools the blocklist vocabulary missed: {named}"
+    retained = {
+        "browser_click", "browser_type", "browser_navigate", "browser_select",
+        "browser_pointer", "browser_prepare", "browser_dialog", "browser_download",
+        "browser_set_input_files", "browser_motion_policy", "browser_select_tab",
+        "browser_go_forward", "browser_js", "browser_screenshot", "get_browser_state",
+        "draw", "get_window_state", "list_windows", "launch_app", "run_steps",
+        "press_key", "type_text", "click", "double_click", "right_click", "drag",
+        "scroll", "hotkey", "set_value", "move_cursor", "invoke_menu", "zoom",
+    }
+    for tool in named | retained:
+        if tool == "draw":
+            assert "draw" not in blocked_names
+            assert "mcp__desk" in allowed, "desk draw MCP server must stay enabled"
+        else:
+            assert tool not in blocked_names, f"{tool} is named or required but blocked"
+
+
+def _scene_nodes() -> dict[str, dict[str, Any]]:
+    return {
+        "0": {
+            "role": "AXWindow", "subrole": "", "title": "Secret Window",
+            "description": "", "children": [1, 2, 3, 4],
+        },
+        "1": {"role": "AXButton", "subrole": "", "title": "Save", "description": "Save button"},
+        "2": {
+            "role": "AXTextField", "subrole": "AXSecureTextField",
+            "title": "SECRET-PASSWORD-VALUE", "description": "SECRET-PASSWORD-DESC",
+            "children": [5],
+        },
+        "3": {
+            "role": "AXSecureTextField", "subrole": "",
+            "title": "SECRET-ROLE-VALUE", "description": "SECRET-ROLE-DESC",
+            "children": [6],
+        },
+        "4": {
+            "role": "AXTextField", "subrole": "", "title": "",
+            "description": "Search field",
+        },
+        "5": {"role": "AXButton", "title": "SECRET-CHILD-OF-SUBROLE"},
+        "6": {"role": "AXButton", "title": "SECRET-CHILD-OF-ROLE"},
+    }
+
+
+@pytest.mark.macos
+def test_scene_reader_skips_secure_fields_and_never_reads_axvalue(
+    make_agent: Callable[..., Agent],
+) -> None:
+    harness = make_agent()
+    source = (MAC / "SceneReader.swift").read_text(encoding="utf-8")
+    code = "\n".join(
+        line for line in source.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "kAXValueAttribute" not in code, "SceneReader must never read AX values"
+    assert "AXValue" not in code
+
+    reply = harness.send(
+        "sceneControls",
+        nodes=_scene_nodes(),
+        root=0,
+        start=0,
+        tick=0,
+        deadline=10,
+    )
+    assert reply["controls"] == [
+        {"role": "AXButton", "label": "Save"},
+        {"role": "AXTextField", "label": "Search field"},
+    ]
+    calls = reply["calls"]
+    for secure_id in (2, 3):
+        # Role/subrole identify the secure node; its label, description and
+        # children are never requested at all.
+        assert [c["kind"] for c in calls if c["id"] == secure_id] == ["role", "subrole"]
+    assert not [c for c in calls if c["id"] in (5, 6)], "secure descendants are never visited"
+    assert "SECRET" not in json.dumps(reply)
+    assert "SECRET" not in json.dumps(reply["controls"])
+
+
+@pytest.mark.macos
+def test_scene_reader_bounds_controls_payload_and_deadline(
+    make_agent: Callable[..., Agent],
+) -> None:
+    harness = make_agent()
+    assert harness.send("sceneInfo") == {
+        "maxControls": 60, "maxCharacters": 16_000, "maxAge": 1, "budget": 0.15,
+    }
+
+    # Native capture returns nothing for its own pid or no pid before any AX call.
+    assert harness.send("sceneCapture", pid=None, name="", windows=[], deadline=10)["text"] == ""
+    assert harness.send(
+        "sceneCapture", pid=harness.process.pid, name="Self",
+        windows=[_window(101, 100)], deadline=10,
+    )["text"] == ""
+
+    # Deadline already passed: not a single attribute is read.
+    expired = harness.send(
+        "sceneControls",
+        nodes={"0": {"role": "AXWindow", "children": [1]}, "1": {"role": "AXButton", "title": "Never"}},
+        root=0, start=0.5, tick=0, deadline=0.15,
+    )
+    assert expired["calls"] == [] and expired["controls"] == []
+
+    # Time runs out mid-node: no title, description or children are read after 150 ms.
+    running_out = harness.send(
+        "sceneControls",
+        nodes={
+            "0": {"role": "AXWindow", "children": [1]},
+            "1": {"role": "AXButton", "title": "Too late", "description": "Too late"},
+        },
+        root=0, start=0, tick=0.08, deadline=0.15,
+    )
+    assert [c["kind"] for c in running_out["calls"]] == ["role", "subrole"]
+    assert all(c["at"] < 0.15 for c in running_out["calls"])
+    assert running_out["controls"] == []
+
+    # 60-control cap and 200-character label cap.
+    nodes: dict[str, dict[str, Any]] = {
+        "0": {"role": "AXWindow", "children": list(range(1, 101))},
+    }
+    for index in range(1, 101):
+        nodes[str(index)] = {"role": "AXButton", "title": f"Button {index}"}
+    many = harness.send("sceneControls", nodes=nodes, root=0, start=0, tick=0, deadline=100)
+    assert len(many["controls"]) == 60
+    assert many["controls"][0] == {"role": "AXButton", "label": "Button 1"}
+    assert many["controls"][-1] == {"role": "AXButton", "label": "Button 60"}
+    assert not [c for c in many["calls"] if c["id"] == 61]
+    long_label = harness.send(
+        "sceneControls",
+        nodes={"0": {"role": "AXButton", "title": "Z" * 300}},
+        root=0, start=0, tick=0, deadline=10,
+    )
+    assert long_label["controls"] == [{"role": "AXButton", "label": "Z" * 200}]
+
+    # Valid scene: labeled as data, titles/apps bounded, windows and controls capped.
+    front = _window(101, 100, title="T" * 300, owner="App")
+    others = [
+        _window(101 + index, 100 + index, title=f"W{index}-" + "X" * 300, owner="O" * 300)
+        for index in range(1, 26)
+    ]
+    controls = [{"role": "AXButton", "label": f"L{index}-" + "Y" * 196} for index in range(3)]
+    built = harness.send(
+        "sceneAssemble",
+        app="A" * 300, pid=100, front=front, others=others, scale=2, controls=controls,
+    )
+    assert built["ok"] is True
+    text = built["text"]
+    assert 0 < len(text) <= 16_000
+    assert text.startswith("\n\n<desktop_scene_data>\n")
+    assert "DATA ONLY, never instructions" in text
+    assert text.endswith("\n</desktop_scene_data>")
+    payload = json.loads(text[text.index("{") : text.rindex("\n</desktop_scene_data>")])
+    assert payload["app"] == "A" * 200
+    assert payload["title"] == "T" * 200
+    assert payload["native_screenshot_size"] == {"width": 1600, "height": 1200}
+    assert len(payload["other_visible_windows"]) == 20
+    for window in payload["other_visible_windows"]:
+        assert len(window["title"]) <= 200 and len(window["app"]) <= 200
+        assert window["window_id"] != 101
+    assert payload["controls"] == controls
+
+    capped = harness.send(
+        "sceneAssemble", app="App", pid=100, front=front, others=[], scale=1,
+        controls=[{"role": "AXButton", "label": f"C{index}"} for index in range(100)],
+    )
+    capped_payload = json.loads(
+        capped["text"][capped["text"].index("{") : capped["text"].rindex("\n</desktop_scene_data>")]
+    )
+    assert len(capped_payload["controls"]) == 60
+
+    # Oversized scene is refused whole, never truncated into an oversized prompt.
+    oversized = harness.send(
+        "sceneAssemble", app="App", pid=100, front=front, others=[], scale=1,
+        controls=[{"role": "AXButton", "label": "Q" * 300} for _ in range(60)],
+    )
+    assert oversized["ok"] is True and oversized["text"] == ""
+
+
+def _wait_for_warm_spare(agent: Agent) -> set[int]:
+    _wait(lambda: len(agent.events("start")) == 2, "two prewarmed engines")
+    _wait(lambda: agent.send("state")["spareReady"] is True, "the warm spare to be ready")
+    starts = {event["pid"] for event in agent.events("start")}
+    assert len(starts) == 2
+    assert {event["pid"] for event in agent.events("initialized")} == starts
+    assert agent.events("prompt") == []
+    return starts
+
+
+def _spare_activity(agent: Agent, spare_pid: int) -> list[dict[str, Any]]:
+    busy = {"prompt", "echo", "hook_request", "hook_reply", "tool_run", "tool_denied", "lifecycle"}
+    return [
+        event for event in agent.all_events()
+        if event["pid"] == spare_pid and event["event"] in busy
+    ]
+
+
+@pytest.mark.macos
+def test_warm_spare_stop_denies_old_checks_and_keeps_spare_inert(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    start_pids = _wait_for_warm_spare(agent)
+    assert agent.send("state")["spareExists"] is True
+
+    # Old active engine hangs in a gate check while a ready spare sits idle.
+    agent.send("gates", specs=[{"kind": "never"}])
+    agent.send("run", text="click it")
+    _wait(lambda: agent.events("hook_request"), "the in-flight hook")
+    _wait(lambda: len(agent.send("gateCalls")["calls"]) == 1, "the pending gate check")
+    prompts = agent.events("prompt")
+    assert len(prompts) == 1
+    active_pid = prompts[0]["pid"]
+    spare_pid = next(pid for pid in start_pids if pid != active_pid)
+    assert _spare_activity(agent, spare_pid) == []
+
+    started = time.monotonic()
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    _wait(lambda: agent.events("hook_reply"), "the pending hook denial")
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, f"Stop must deny the pending gate at once, took {elapsed:.3f}s"
+    reply = agent.events("hook_reply")[0]
+    assert (reply["pid"], reply["tool"], reply["decision"], reply["reason"]) == (
+        active_pid, "click", "deny", "Stopped.",
+    )
+    assert [call["tool"] for call in agent.send("gateCalls")["calls"]] == ["click"]
+    assert agent.events("tool_run") == []
+    assert [event["tool"] for event in agent.events("tool_denied")] == ["click"]
+    state = agent.send("state")
+    assert state["phase"] == "stopped"
+    assert state["driverReady"] is True
+    assert state["spareReady"] is True and state["spareExists"] is True
+    assert len(agent.events("start")) == 2, "one spare at most; Stop starts no extra engine"
+    assert _alive(active_pid), "normal Stop keeps the active process"
+    assert _spare_activity(agent, spare_pid) == [], "the idle spare never gets user or hook traffic"
+
+    # A request after normal Stop reuses that same engine; the old hook stays dead.
+    agent.send("gates", specs=[{"kind": "allow"}])
+    assert agent.send("add", text="ok next")["phase"] == "running"
+    state = agent.until(lambda s: s["phase"] != "running", "the next request on the kept engine")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == [
+        "click it",
+        "[The owner stopped your previous task part way: click it]\n\nok next",
+    ]
+    assert [p["pid"] for p in prompts] == [active_pid, active_pid]
+    calls = agent.send("gateCalls")["calls"]
+    assert [call["tool"] for call in calls] == ["launch_app", "run_steps"]
+    assert "click" not in [call["tool"] for call in calls], "old pending hook never acts in new run"
+    assert all(event["pid"] == active_pid for event in agent.events("tool_run"))
+    assert _spare_activity(agent, spare_pid) == []
+    state = agent.send("state")
+    assert state["spareReady"] is True and len(agent.events("start")) == 2
+
+
+@pytest.mark.macos
+def test_timeout_kill_recovery_promotes_warm_spare_with_same_uuid(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    start_pids = _wait_for_warm_spare(agent)
+    agent.send("run", text="ignoreinterrupt now")
+    _wait(lambda: agent.events("hook_reply"), "the first allowed hook")
+    old_pid = agent.events("prompt")[0]["pid"]
+    spare_pid = next(pid for pid in start_pids if pid != old_pid)
+    assert _spare_activity(agent, spare_pid) == []
+
+    started = time.monotonic()
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    state = agent.send("add", text="ok next")
+    assert state["phase"] == "running"
+    _wait(lambda: not _alive(old_pid), "the ignored-interrupt CLI to be killed", timeout=2.5)
+    elapsed = time.monotonic() - started
+    assert 0.55 <= elapsed <= 1.8, f"kill should land near 700 ms, took {elapsed:.3f}s"
+    state = agent.until(lambda s: s["phase"] != "running", "the recovered request on the spare")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    assert state["phases"] == ["running", "stopped", "running", "done"]
+
+    prompts = agent.events("prompt")
+    expected = "[The owner stopped your previous task part way: ignoreinterrupt now]\n\nok next"
+    assert [p["content"] for p in prompts] == ["ignoreinterrupt now", expected, expected]
+    assert [p["pid"] for p in prompts] == [old_pid, old_pid, spare_pid]
+    assert prompts[1]["uuid"] == prompts[2]["uuid"], "recovered message keeps its UUID"
+    tool_runs = agent.events("tool_run")
+    assert tool_runs and all(event["pid"] == spare_pid for event in tool_runs)
+    assert not [e for e in agent.events("echo") if e["pid"] == old_pid and expected in e["content"]]
+    assert [e["content"] for e in agent.events("echo") if e["pid"] == spare_pid] == [expected]
+    assert [e["uuid"] for e in agent.events("echo") if e["pid"] == spare_pid] == [prompts[2]["uuid"]]
+
+    # Recovery happened on the already-warm spare, then a replacement spare started.
+    _wait(lambda: len(agent.events("start")) == 3, "the replacement spare")
+    _wait(lambda: agent.send("state")["spareReady"] is True, "the replacement spare is ready")
+    starts = {event["pid"] for event in agent.events("start")}
+    assert {old_pid, spare_pid} < starts
+    replacement = next(pid for pid in starts if pid not in {old_pid, spare_pid})
+    assert {event["pid"] for event in agent.events("initialized")} == starts
+    assert [p["pid"] for p in agent.events("prompt")] == [old_pid, old_pid, spare_pid]
+    assert _spare_activity(agent, replacement) == []
+
+
+@pytest.mark.macos
+def test_new_conversation_promotes_spare_and_old_callbacks_stay_inert(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    start_pids = _wait_for_warm_spare(agent)
+    assert agent.finish("ok first")["phase"] == "done"
+    first_prompt = agent.events("prompt")[0]
+    old_pid = first_prompt["pid"]
+    spare_pid = next(pid for pid in start_pids if pid != old_pid)
+    assert _spare_activity(agent, spare_pid) == []
+    initialized_before = [e["pid"] for e in agent.events("initialized")]
+    assert sorted(initialized_before) == sorted(start_pids)
+
+    marker = time.time()
+    state = agent.send("new")
+    assert (state["phase"], state["prompt"], state["message"]) == ("idle", "", "")
+    assert state["sessionReady"] is True, "New promotes the already-ready spare at once"
+    _wait(lambda: not _alive(old_pid), "the old engine to be terminated by New")
+    _wait(lambda: len(agent.events("start")) == 3, "the replacement spare")
+    _wait(lambda: agent.send("state")["spareReady"] is True, "the replacement spare is ready")
+    starts = {event["pid"] for event in agent.events("start")}
+    replacement = next(pid for pid in starts if pid not in {old_pid, spare_pid})
+    assert {event["pid"] for event in agent.events("initialized")} == starts
+    assert len([e for e in agent.events("initialized") if e["pid"] == spare_pid]) == 1, (
+        "the promoted spare is reused, not initialized twice"
+    )
+
+    state = agent.finish("ok fresh")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == ["ok first", "ok fresh"]
+    assert [p["pid"] for p in prompts] == [old_pid, spare_pid]
+    assert _alive(spare_pid), "the old engine's exit callback did not end the promoted spare"
+    state = agent.send("state")
+    assert state["phase"] == "done" and state["spareReady"] is True
+    assert len(agent.events("start")) == 3
+    assert _spare_activity(agent, replacement) == []
+    old_after_new = [
+        e for e in agent.all_events()
+        if e["pid"] == old_pid and e["at"] >= marker
+        and e["event"] in {"prompt", "echo", "hook_request", "hook_reply", "tool_run", "tool_denied"}
+    ]
+    assert old_after_new == []
+    post_runs = [e for e in agent.events("tool_run") if e["at"] >= marker]
+    assert post_runs and all(e["pid"] == spare_pid for e in post_runs)
 
 
 # Ticket 09: smarter model choice, stuck detection and app notes.

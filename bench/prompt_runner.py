@@ -107,10 +107,13 @@ def metrics(path):
     )
 
 
-def run_prompt(binary, prompt, timeout):
+def run_prompt(binary, prompt, timeout, disabled):
     """On timeout revoke this run's processes AND cancel the daemon action."""
+    environment = dict(os.environ)
+    environment["DESKAGENT_DISABLE_PERFORMANCE"] = ",".join(disabled)
     child = subprocess.Popen(
         [str(binary.resolve()), "--ask", prompt],
+        env=environment,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -160,8 +163,17 @@ def main():
     p.add_argument("--binary", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--tasks", nargs="*")
+    p.add_argument(
+        "--baseline", type=Path, help="Print matched before/after table after the full run"
+    )
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--max-runs", type=int, default=27)
+    p.add_argument(
+        "--disable",
+        nargs="*",
+        default=[],
+        choices=["scene", "spare", "tools", "observe", "context"],
+    )
     args = p.parse_args()
     tasks = json.loads(Path(__file__).with_name("prompt_tasks.json").read_text())
     rows = json.loads(args.output.read_text()) if args.output.exists() else []
@@ -194,7 +206,11 @@ def main():
                     if time.monotonic() > deadline or screen()["locked"]:
                         raise SystemExit("BLOCKED: owner active or screen locked; rerun later.")
                     time.sleep(1)
-                command([str(LEASE), "acquire", "08", "1"])
+                command([str(LEASE), "acquire", "08", "55"], timeout=60)
+                current_screen = screen()
+                if current_screen["locked"] or current_screen["idle"] < 20:
+                    command([str(LEASE), "release", "08"])
+                    raise SystemExit("BLOCKED: owner resumed or Mac locked while waiting for lease")
                 original = screen()["front"]
                 owned = base / f"{task['id']}-{repeat}"
                 owned.mkdir()
@@ -214,7 +230,14 @@ def main():
                     before_docs = int(apple('tell application "TextEdit" to count documents'))
                     kind = task["id"]
                     if kind in ("calculator", "two_apps"):
-                        old_pids = {w["pid"] for w in windows()}
+                        existing_windows = windows()
+                        if kind == "calculator" and any(
+                            w.get("app_name", "").lower() == "calculator" for w in existing_windows
+                        ):
+                            raise RuntimeError(
+                                "Owner Calculator window is open; leave it alone and retry later"
+                            )
+                        old_pids = {w["pid"] for w in existing_windows}
                         subprocess.run(["open", "-n", "-a", "Calculator"], check=True)
                         until = time.monotonic() + 5
                         while time.monotonic() < until:
@@ -294,11 +317,11 @@ def main():
                         if not browser_windows:
                             raise RuntimeError("Owned clean Chrome window did not appear")
                         prompt += f" Use only browser pid {chrome.pid}, window_id {browser_windows[0]['window_id']}. Never attach to or act on another browser process."
-                    if calculator_pid:
+                    if calculator_pid and kind != "calculator":
                         prompt += f" The benchmark Calculator is pid {calculator_pid}, window_id {calculator_window['window_id']}; use only this Calculator instance."
                     before_logs = set(RUNS.glob("*.jsonl"))
                     timeout = max(1, 75 - (time.monotonic() - leased_at))
-                    run = run_prompt(args.binary, prompt, timeout)
+                    run = run_prompt(args.binary, prompt, timeout, args.disable)
                     new_logs = set(RUNS.glob("*.jsonl")) - before_logs
                     if len(new_logs) != 1:
                         raise RuntimeError("Expected one new run log; got " + str(len(new_logs)))
@@ -391,6 +414,11 @@ def main():
                 runs=len(selected),
             ),
         )
+
+    if args.baseline:
+        from bench.prompt_report import print_report
+
+        print_report(args.baseline, args.output)
 
 
 if __name__ == "__main__":
