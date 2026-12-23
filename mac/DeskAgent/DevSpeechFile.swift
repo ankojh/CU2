@@ -124,8 +124,14 @@ final class DevSpeechFile: SpeechSource {
             }
             guard let control = self.control, let data = try? Data(contentsOf: control),
                   let row = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let id = row["id"] as? String, id != self.identifier,
-                  let audio = row["audio"] as? String, audio.hasPrefix("/") else { return }
+                  let id = row["id"] as? String, id != self.identifier else { return }
+            if row["stop"] as? Bool == true {
+                voice.stopListening(); agent.stop(); self.stop(); self.identifier = id
+                self.record(["event": "stopped"])
+                if row["quit"] as? Bool == true { NSApplication.shared.terminate(nil) }
+                return
+            }
+            guard let audio = row["audio"] as? String, audio.hasPrefix("/") else { return }
             voice.stopListening(); agent.stop(); self.identifier = id; self.audio = URL(fileURLWithPath: audio)
             self.record(["event": "reset"]); launch()
         }
