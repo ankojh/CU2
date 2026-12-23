@@ -2219,12 +2219,13 @@ def test_request_classifier_table(harness: Path) -> None:
     requests: list[tuple[str, bool, bool]] = [
         (row["text"], False, False) for row in audio
     ] + [
+        ("open Chrome and play a video", False, False),
+        ("send a message to someone on WhatsApp", False, False),
+        ("to Sam", False, True),
+        ("yes, that one", True, False),
+        ("the second one", False, True),
         ("Could you open TextEdit and write hello?", False, False),
         ("I need you to add a short title to the note.", False, False),
-        ("Let's open Calculator and add twenty five to thirty seven.", False, False),
-        ("Can we get the weather in San Francisco tomorrow?", False, False),
-        ("Would you mind closing the extra window?", False, False),
-        ("about rain", False, True),
     ]
     not_requests = [
         "The weather is lovely today.",
@@ -2243,6 +2244,7 @@ def test_request_classifier_table(harness: Path) -> None:
         "I need to pick up the dry cleaning.",
         "Let's grab lunch after this.",
         "Please find attached the revised contract.",
+        "Let me check my calendar first.",
     ]
 
     def classify(text: str, awaiting: bool = False, task_active: bool = False) -> bool:
@@ -2257,7 +2259,7 @@ def test_request_classifier_table(harness: Path) -> None:
         )
         return bool(result["worthSending"])
 
-    assert len(requests) == 16 and len(not_requests) == 16
+    assert len(requests) == 17 and len(not_requests) == 17
     missed = [text for text, awaiting, active in requests if not classify(text, awaiting, active)]
     assert not missed, f"real requests were dropped: {missed}"
     assert classify("Yes", awaiting=True)

@@ -144,6 +144,17 @@ struct LiveRequest {
             "leave", "use", "try", "help",
         ]
         if verbs.contains(first) { return true }
+        // Short follow-ups and answers ("to Sam", "yes, that one", "the second
+        // one") are never dropped when they stand alone as a brief phrase.
+        if raw.count >= 2, raw.count <= 4 {
+            let shortStarts: Set<String> = [
+                "to", "for", "with", "about", "from", "at", "in", "on", "of", "and",
+                "or", "plus", "yes", "yeah", "yep", "no", "nope", "ok", "okay",
+                "sure", "right", "correct", "exactly", "that", "this", "it", "him",
+                "her", "them", "those", "these", "the", "one", "both",
+            ]
+            if shortStarts.contains(first) { return true }
+        }
         let questions: Set<String> = ["what", "whats", "who", "whose", "when", "where", "which", "how", "why"]
         if questions.contains(first), w.count >= 3 { return true }
         return false
