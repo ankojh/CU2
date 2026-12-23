@@ -5337,6 +5337,7 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[..., Any]) -> None:
     agent = make_agent()
     frame = _rect(100, 50, 400, 300)
+    inside = {"x": 20, "y": 80, "w": 360, "h": 200}
 
     def assert_inside(plan: dict[str, Any]) -> None:
         for stroke in plan["subpaths"]:
@@ -5344,15 +5345,8 @@ def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[...,
                 assert 100 - 0.01 <= point[0] <= 500 + 0.01, point
                 assert 50 - 0.01 <= point[1] <= 350 + 0.01, point
 
-    # Missing image_size and canvas: fit safely inside the live window.
-    plan = _draw_plan(agent, {
-        "pid": 100, "window_id": 101,
-        "strokes": [{"path": "M 100 500 C 100 100 900 100 900 500"}],
-    }, frame)
-    assert plan["mapping"]["pixelScaleX"] == pytest.approx(1.0)
-    assert_inside(plan)
-
-    # Canvas measured in a larger screenshot grid, no image_size: infer scale.
+    # Canvas measured in a larger screenshot grid, no image_size: infer a
+    # uniform scale that maps the whole canvas inside the live window.
     plan = _draw_plan(agent, {
         "pid": 100, "window_id": 101,
         "canvas": {"x": 0, "y": 0, "w": 800, "h": 600},
@@ -5361,12 +5355,11 @@ def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[...,
     assert plan["mapping"]["pixelScaleX"] == pytest.approx(2.0)
     assert_inside(plan)
 
-    # Mismatched image_size proportions and an oversized canvas are corrected
-    # and clamped, never mapped outside the target window.
+    # Small overshoot of the canvas (under 5% per side) is clamped safely.
     plan = _draw_plan(agent, _draw_args(
         [{"ellipse": {"cx": 500, "cy": 500, "rx": 400, "ry": 300}}],
-        image_size=(1728, 1084),
-        canvas={"x": -20, "y": -20, "w": 2000, "h": 1400},
+        image_size=(400, 300),
+        canvas={"x": -10, "y": -10, "w": 415, "h": 315},
     ), frame)
     assert_inside(plan)
 
@@ -5376,24 +5369,45 @@ def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[...,
         {"path": {"d": "M 100 500 L 900 500"}},
         {"points": [100, 500, 900, 500], "smooth": False},
     ):
-        plan = _draw_plan(agent, {"pid": 100, "window_id": 101, "strokes": strokes}, frame)
+        plan = _draw_plan(agent, {
+            "pid": 100, "window_id": 101, "image_size": [400, 300],
+            "canvas": inside, "strokes": strokes,
+        }, frame)
         assert_inside(plan)
 
-    # A canvas wholly outside still fails with a short exact correction.
+    # Missing canvas is never guessed from the window (it includes browser
+    # chrome in Chrome); it returns a short correction instead.
+    bad = agent.send("drawPlan", arguments={
+        "pid": 100, "window_id": 101, "image_size": [400, 300],
+        "strokes": [{"path": "M 100 500 L 900 500"}],
+    }, windowFrame=frame)
+    assert bad["ok"] is False and bad["code"] == "bad_canvas", bad
+    assert len(bad["message"]) < 100
+
+    # Oversized by more than ~5% per side is rejected, not clamped to window.
     bad = agent.send("drawPlan", arguments=_draw_args(
         [{"path": "M 100 500 L 900 500"}],
         image_size=(400, 300),
-        canvas={"x": 900, "y": 0, "w": 200, "h": 200},
+        canvas={"x": -30, "y": -30, "w": 460, "h": 360},
     ), windowFrame=frame)
-    assert bad["ok"] is False and bad["code"] == "canvas_outside_image", bad
+    assert bad["ok"] is False and bad["code"] == "bad_canvas", bad
     assert len(bad["message"]) < 100
+
+    # A badly mismatched image_size shape is rejected instead of guessed.
+    bad = agent.send("drawPlan", arguments=_draw_args(
+        [{"path": "M 100 500 L 900 500"}],
+        image_size=(1728, 1084),
+        canvas=inside,
+    ), windowFrame=frame)
+    assert bad["ok"] is False and bad["code"] == "bad_image_size", bad
+    assert len(bad["message"]) < 110
 
     # A huge invalid number cannot produce a huge error message.
     huge = "9" * 400
     bad = agent.send("drawPlan", arguments=_draw_args(
         [{"path": f"M 100 500 L {huge} 500"}],
         image_size=(400, 300),
-        canvas={"x": 0, "y": 0, "w": 400, "h": 300},
+        canvas=inside,
     ), windowFrame=frame)
     assert bad["ok"] is False and bad["code"] == "bad_path", bad
     assert len(bad["message"]) < 80
@@ -5410,6 +5424,48 @@ def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[...,
     assert out["text"].startswith("occluded: Another window covers") and "bbox" not in out["text"]
     over = agent.send("drawToolText", response={"ok": False, "code": "bad_path", "message": "x" * 500})
     assert over["length"] <= 150 and over["text"].startswith("bad_path: ")
+
+
+@pytest.mark.macos
+def test_draw_unsafe_canvas_sends_no_press_and_web_area_bounds(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    frame = _rect(100, 50, 400, 300)
+    web = {"x": 0, "y": 90, "width": 400, "height": 210}
+    base = {
+        "pid": 100, "window_id": 101, "image_size": [400, 300],
+        "strokes": [{"path": "M 100 500 L 900 500"}], "speed": "fast",
+    }
+    rejected = [
+        ("missing-canvas", {**base}, "bad_canvas"),
+        ("whole-window-canvas", {**base, "canvas": {"x": 0, "y": 0, "w": 400, "h": 300}}, "bad_canvas"),
+        ("oversized-canvas", {**base, "canvas": {"x": -40, "y": 90, "w": 340, "h": 200}}, "bad_canvas"),
+        ("bad-image-size", {**base, "image_size": [400, 200],
+                            "canvas": {"x": 10, "y": 100, "w": 300, "h": 180}}, "bad_image_size"),
+    ]
+    for name, arguments, expected in rejected:
+        recorder = tmp_path / f"{name}.jsonl"
+        reply = agent.send(
+            "drawServiceRequest", arguments=arguments, windowFrame=frame,
+            webContentFrame=web, recorderPath=str(recorder),
+            directory=str(tmp_path / f"svc-{name}"),
+        )
+        assert reply["ok"] is False and reply["code"] == expected, (name, reply)
+        assert len(reply["message"]) < 110, (name, reply)
+        assert _read_draw_events(recorder) == [], name
+
+    # A canvas inside the AXWebArea still draws, and no event touches the
+    # browser chrome above the page content (web y=90 -> global y=140).
+    recorder = tmp_path / "inside-web.jsonl"
+    valid = {**base, "canvas": {"x": 10, "y": 100, "w": 300, "h": 180}}
+    reply = agent.send(
+        "drawRun", arguments=valid, windowFrame=frame, webContentFrame=web,
+        recorderPath=str(recorder),
+    )
+    assert reply["ok"] is True and reply["status"] == "completed", reply
+    events = _read_draw_events(recorder)
+    assert events and all(event["y"] >= 140 - 0.01 for event in events), events
 
 
 @pytest.mark.macos
@@ -5804,18 +5860,19 @@ def test_draw_permit_is_issued_consumed_and_removed_on_stop(
     (active.home / "draw_go").touch()
     active.until(lambda s: s["phase"] == "done", "the second draw turn to finish")
 
-    # Missing canvas/image_size is resolved from the live window and still
-    # consumes the permit issued from the same sparse arguments.
+    # Missing image_size is resolved from the explicit canvas/live window and
+    # still consumes the permit issued from the same sparse arguments.
     sparse = make_agent().ready()
     sparse_args = {
         "pid": 100, "window_id": 101, "speed": "fast",
+        "canvas": {"x": 0, "y": 0, "w": 200, "h": 200},
         "strokes": [{"path": "M 400 500 L 600 500"}],
     }
     (sparse.home / "draw_args.json").write_text(json.dumps(sparse_args), encoding="utf-8")
     sparse.send("run", text="drawpermit")
     wait_hook_allowed(sparse, 1)
     permit_state = sparse.send("drawPermitState")
-    assert permit_state["count"] == 1 and permit_state["snapshot"][0].get("canvas") is None
+    assert permit_state["count"] == 1 and "image_size" not in permit_state["snapshot"][0]
     sparse_recorder = tmp_path / "permit-sparse.jsonl"
     sparse_done = request(sparse, sparse_recorder, sparse_args)
     assert sparse_done["ok"] is True and sparse_done["status"] == "completed", sparse_done

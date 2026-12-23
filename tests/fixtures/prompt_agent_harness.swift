@@ -709,7 +709,9 @@ enum Harness {
                   let windowFrame = fixtureRect(frameDict) else {
                 throw DrawError("bad_window_frame", "windowFrame must be {x,y,width,height}.")
             }
-            let plan = try DrawTool.buildPlan(arguments: arguments, windowFrame: windowFrame)
+            let webFrame = (command["webContentFrame"] as? [String: Any]).flatMap(fixtureRect)
+            let plan = try DrawTool.buildPlan(arguments: arguments, windowFrame: windowFrame,
+                                              webContentFrame: webFrame)
             let rawRecorder = command["recorderPath"] as? String
             let recorderPath = (rawRecorder?.isEmpty ?? true) ? nil : rawRecorder
             let failure = command["windowFailure"] as? [String: Any]
@@ -751,6 +753,7 @@ enum Harness {
                 frontmostPid: { targetPid },
                 pointerLocation: { nil },
                 windowAtPoint: { _ in fixtureInt(arguments["window_id"]) ?? 0 },
+                webContentFrame: { _, _, _ in webFrame },
                 makeMonitor: { DrawFixtureMonitor(reason: ownerReason, afterUpdates: ownerAfter,
                                                   pressSeen: ownerPressSeen) },
                 now: { ProcessInfo.processInfo.systemUptime },
@@ -1343,6 +1346,7 @@ enum Harness {
                 let recorderPath = (rawRecorder?.isEmpty ?? true) ? nil : rawRecorder
                 let targetPid = pid_t(fixtureInt(arguments["pid"]) ?? 0)
                 let targetWindow = fixtureInt(arguments["window_id"]) ?? 0
+                let webFrame = (command["webContentFrame"] as? [String: Any]).flatMap(fixtureRect)
                 let runtime = DrawRuntime(
                     executablePath: Bundle.main.executablePath ?? CommandLine.arguments[0],
                     recorderPath: recorderPath,
@@ -1353,6 +1357,7 @@ enum Harness {
                     frontmostPid: { targetPid },
                     pointerLocation: { nil },
                     windowAtPoint: { _ in targetWindow },
+                    webContentFrame: { _, _, _ in webFrame },
                     makeMonitor: { DrawFixtureMonitor(reason: nil, afterUpdates: 0) },
                     now: { ProcessInfo.processInfo.systemUptime },
                     systemLeftButtonDown: { false },

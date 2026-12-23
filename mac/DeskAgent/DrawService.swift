@@ -259,11 +259,14 @@ final class DrawService {
             guard let snapshot = runtime.windowLookup(target.pid, target.windowID), snapshot.onScreen else {
                 return DrawTool.errorDictionary(code: "window_lost", message: DrawEngineText.windowLostMessage)
             }
-            let request = try DrawTool.parse(arguments, windowFrame: snapshot.bounds)
+            let webFrame = runtime.webContentFrame(target.pid, target.windowID, snapshot.bounds)
+            let request = try DrawTool.parse(arguments, windowFrame: snapshot.bounds,
+                                             webContentFrame: webFrame)
             // Nothing is drawn without a permit issued by the action gates for
             // this target and the resolved canvas in the live turn. Each permit
             // is one use. Missing geometry is resolved the same way on both sides.
-            guard permits.consume(for: request, windowFrame: snapshot.bounds) else {
+            guard permits.consume(for: request, windowFrame: snapshot.bounds,
+                                  webContentFrame: webFrame) else {
                 return DrawTool.errorDictionary(
                     code: "draw_not_authorized",
                     message: "Drawing wasn't approved for this target and canvas. Ask again in this request.")
