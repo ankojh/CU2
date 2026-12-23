@@ -12,6 +12,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     let voice: PanelVoice
     let ui = PanelUI()
     private let panel: SidePanelWindow
+    private var liveSpeechListener: UUID?
     private var keyMonitor: Any?
     private var lastPanelKeyAt: TimeInterval?
     private let clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -30,9 +31,9 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     /// placement never follows whatever app happens to be in front.
     private var placementTarget: CGRect?
 
-    init(agent: PromptAgent, speech: PanelSpeechSource = StubSpeechSource()) {
+    init(agent: PromptAgent, speech: SpeechSource = SpeechInput.make()) {
         self.agent = agent
-        self.voice = PanelVoice(source: speech)
+        self.voice = PanelVoice(speechSource: speech)
         panel = SidePanelWindow(
             contentRect: NSRect(x: 0, y: 0, width: PanelMetrics.width,
                                 height: PanelMetrics.collapsedSize.height),
@@ -66,6 +67,12 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         let root = PanelRootView(agent: agent, voice: voice, ui: ui, actions: actions)
         panel.contentView = NSHostingView(rootView: root)
 
+        // Ticket 07: PanelVoice (ticket 06) owns recognition; the live driver owns submission.
+        agent.liveRequestDriver.panelUI = ui
+        agent.liveRequestDriver.onFinishedSpeech = { [weak voice] end in voice?.beginNextTranscript(after: end) }
+        liveSpeechListener = voice.addEventListener { [weak agent] event in
+            agent?.liveRequestDriver.receive(event)
+        }
         agent.panelKeyboard = self
         agent.panelShield = self
         ui.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -133,6 +140,28 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     // MARK: - Show, hide, focus
 
     var isVisible: Bool { panel.isVisible }
+
+    #if DESKAGENT_DEV_HARNESS
+    // No access probe, prewarm or agent run in the isolated speech check.
+    func showForSpeechCheck() {
+        ui.ownerExpanded = true
+        ui.inputOpen = true
+        panel.makeKeyAndOrderFront(nil)
+        ui.panelIsKey = panel.isKeyWindow
+        positionInitialIfNeeded()
+        requestInput()
+    }
+    func typeForSpeechCheck(_ value: String) -> Bool {
+        guard let field = panel.firstResponder as? NSTextView else { return false }
+        field.insertText(value, replacementRange: NSRange(location: NSNotFound, length: 0))
+        return field.string == value
+    }
+    #endif
+
+    func toggleSpeech() {
+        if voice.isActive { voice.stopListening() }
+        else { show(); if voice.isAvailable { voice.startListening() } }
+    }
 
     func toggle() {
         if panel.isVisible && panel.isKeyWindow && agent.phase != .running {
@@ -204,9 +233,8 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
     private func toggleListening() {
         agent.captureScene()
-        voice.toggleListening()
-        // Starting or stopping speech puts the transcript on the line, not the text cursor.
-        ui.blurTick += 1
+        toggleSpeech()
+        // The field keeps its focus and typed draft while speech changes.
     }
 
     private func resume() {
@@ -561,3 +589,6 @@ final class GlobalHotKeys {
         return true
     }
 }
+
+// Keeps the driver independent of SwiftUI, including in the fake CLI harness.
+extension PanelUI: LiveRequestPanel {}

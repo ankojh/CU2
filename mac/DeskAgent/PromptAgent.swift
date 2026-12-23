@@ -37,6 +37,8 @@ final class PromptAgent: ObservableObject {
     /// The side panel, so the click gate can make it ignore the mouse while a
     /// pointer action runs under it.
     weak var panelShield: PanelMouseShield?
+    let speakingGate = SpeakingGate()
+    lazy var liveRequestDriver = LiveRequestDriver(agent: self)
     /// Draw socket path and per-instance token for the CLI's `--mcp-tools`
     /// child. Given only through the environment, never argv or the run log.
     var drawEnvironment: () -> [String: String] = { [:] }
@@ -67,7 +69,13 @@ final class PromptAgent: ObservableObject {
         self.log = log
         let gate = FrontWindowGate(log: log)
         let clickGate = PanelClickGate()
-        self.gates = gates ?? [gate, clickGate]
+        self.gates = gates ?? [speakingGate, gate, clickGate]
+        speakingGate.budget = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
+        speakingGate.isDocumentTarget = { args in
+            guard let pid = (args["pid"] as? NSNumber)?.int32Value,
+                  let app = NSRunningApplication(processIdentifier: pid) else { return false }
+            return ["com.apple.TextEdit", "com.apple.Notes", "com.apple.iWork.Pages", "com.apple.Stickies"].contains(app.bundleIdentifier ?? "")
+        }
         gate.onPause = { [weak self] in self?.pause() }
         gate.isPaused = { [weak self] in self?.paused ?? false }
         gate.onInterruptBatch = { [weak self] in self?.batchWasInterrupted() }
@@ -190,17 +198,15 @@ final class PromptAgent: ObservableObject {
     Do not fake curves with many drag, click or type calls.
     - Plan the whole picture in the 0 to 1000 box first: large shapes, then features, then small details. \
     Use curves (path, points or ellipse) for anything organic, and straight lines only for things that are straight.
-    - In the drawing app choose the freehand pen or brush (not a shape or text tool), then take one screenshot \
-    with get_window_state to find the drawing area. Pass the screenshot's pixel size (screenshot_width and \
-    screenshot_height from get_window_state) as image_size, and the drawing area as canvas {x,y,w,h} in the same pixel grid.
+    - Use the drawing app that is already open: if a browser window showing Excalidraw is open, work in that window and do not open another. Otherwise open https://excalidraw.com/ in a browser window. Excalidraw is the chosen page: its canvas fills the window and strokes stay smooth and clearly visible, unlike jspaint's small canvas and hairline strokes. macOS has no built-in paint app.
+    - In Excalidraw press 7 (or click the pen tool) to choose the free draw pen, then take one screenshot with get_window_state to find the white drawing area. Pass the screenshot's pixel size (screenshot_width and screenshot_height from get_window_state) as image_size, and the drawing area as canvas {x,y,w,h} in the same pixel grid.
     - Send the drawing in a few draw calls so the owner sees progress stroke by stroke.
     - Look at the result once. Fix at most two clear problems, then stop.
-    - Use the drawing app that is already open. Otherwise use a web drawing page with a freehand pen. macOS has no built-in paint app.
     - If draw says Accessibility is missing, tell the owner to turn on Accessibility for DeskAgent in System Settings, then stop. Never fall back to drag calls.
     - If draw returns interrupted_by_owner, stop at once and wait until the owner says to carry on. Do not draw again in the same turn.
     """
 
-    static let systemPrompt = instructions + "\n\n" + drawingInstructions
+    static let systemPrompt = instructions + "\n\n" + drawingInstructions + "\n\n" + liveRequestInstructions
 
     /// Test seam for the check limit; production uses `ActionGateRunner.limit`.
     var gateLimit: TimeInterval {
@@ -223,6 +229,7 @@ final class PromptAgent: ObservableObject {
     private struct Outgoing {
         let uuid: String
         let text: String
+        var finishSpeechGeneration: Int? = nil
         /// When the message was written to the CLI.
         var sentAt: TimeInterval?
         /// When the CLI proved receipt with a `command_lifecycle` event.
@@ -337,6 +344,22 @@ final class PromptAgent: ObservableObject {
     /// Adds a message to the current turn while running, or starts a new run
     /// when idle. This is what `run` and the mid-turn path both use.
     func add(_ text: String, context: String = "") {
+        enqueue(LiveRequest.sanitize(text), context: LiveRequest.sanitize(context))
+    }
+
+    /// Internal transport for state-machine generated markers, never raw input.
+    var speechGeneration = 0
+    func addLiveMessage(_ text: String) {
+        enqueue(text, context: "", finishSpeechGeneration: text.hasPrefix("[finished speaking]") ? speechGeneration : nil)
+    }
+
+    func interruptSpeechBatch() {
+        guard phase == .running else { return }
+        gateRunner.cancelAll(reason: "The owner is correcting the request. Read the new words before continuing.")
+        beginDriverReset()
+    }
+
+    private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let resuming = paused
@@ -344,7 +367,7 @@ final class PromptAgent: ObservableObject {
         if phase == .running {
             var content = text
             if !context.isEmpty { content += "\n\n[\(context)]" }
-            let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content)
+            let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content, finishSpeechGeneration: finishSpeechGeneration)
             if sessionReady, let current = session {
                 send(item, on: current)
             } else {
@@ -358,7 +381,8 @@ final class PromptAgent: ObservableObject {
         steps = []
         stepByTool = [:]
         message = ""
-        beginLog(text)
+        let speechMessage = text.hasPrefix("[still speaking]") || text.hasPrefix("[finished speaking]") || text.hasPrefix("[correction]")
+        beginLog(text, input: speechMessage ? "speech" : "typed")
         guard driverVerified != false else {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
@@ -375,7 +399,7 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         turnID += 1
         allowedInRun = false
-        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content)]
+        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content, finishSpeechGeneration: finishSpeechGeneration)]
         setPhase(.running)
         if let current = session {
             // If initialize is still in flight, its completion flushes the outbox.
@@ -389,7 +413,11 @@ final class PromptAgent: ObservableObject {
     /// conversation. Pending gate checks and later actions from this turn are
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
-        guard phase == .running else { return }
+        liveRequestDriver.cancelUtterance()
+        guard phase == .running else {
+            finishLog(outcome: "stopped", ok: false)
+            return
+        }
         paused = false
         for gate in windowGates {
             gate.cancelWatchers()
@@ -735,6 +763,7 @@ final class PromptAgent: ObservableObject {
 
     private func sessionEnded(_ current: ClaudeSession) {
         guard session === current else { return }
+        liveRequestDriver.cancelUtterance()
         session = nil
         sessionReady = false
         sessionModel = nil
@@ -776,7 +805,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         let carried = (runSent.isEmpty ? (pendingAcks + outbox) : runSent)
-            .map { Outgoing(uuid: $0.uuid, text: $0.text) }
+            .map { Outgoing(uuid: $0.uuid, text: $0.text, finishSpeechGeneration: $0.finishSpeechGeneration) }
         cancelWatchdog()
         pendingAcks = []
         runSent = []
@@ -914,10 +943,18 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Events
 
-    private func beginLog(_ text: String) {
+    private func beginLog(_ text: String, input: String = "typed") {
         guard !runLogged else { return }
-        log.startRun(input: "typed", chars: text.count, model: model, text: text)
+        log.startRun(input: input, chars: text.count, model: model, text: text)
         runLogged = true
+    }
+
+    func recordInstantOpen(_ name: String) -> String {
+        beginLog("", input: "speech")
+        return log.actionStart(id: nil, tool: "launch_app", app: name)
+    }
+    func recordInstantOpenResult(_ id: String, ok: Bool) {
+        log.actionEnd(id: id, ok: ok, errorChars: 0)
     }
 
     private func finishLog(outcome: String, ok: Bool) {
@@ -1021,7 +1058,8 @@ final class PromptAgent: ObservableObject {
         // Echoes we don't recognise are ignored: a stopped message's late echo
         // must never make the new request look delivered.
         guard let uuid, let index = pendingAcks.firstIndex(where: { $0.uuid == uuid }) else { return }
-        pendingAcks.remove(at: index)
+        let delivered = pendingAcks.remove(at: index)
+        if delivered.finishSpeechGeneration == speechGeneration { speakingGate.isSpeaking = false }
         awaitingResult = true
         turnLive = true
         awaitingInterruptResult = false
@@ -1072,9 +1110,10 @@ final class PromptAgent: ObservableObject {
         let finish = { [weak self] in
             guard let self, self.turnID == id, self.phase == .running else { return }
             guard self.pendingAcks.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
-            self.message = text.isEmpty ? "Finished." : text
+            self.liveRequestDriver.awaitingAnswer = text.hasSuffix("?")
+            self.message = text == "[no action]" ? "" : (text.isEmpty ? "Finished." : text)
             self.finishLog(outcome: "done", ok: true)
-            self.setPhase(.done)
+            self.setPhase(text == "[no action]" ? .idle : .done)
             self.prewarm()
             if !Self.performanceDisabled("context"), self.contextTokens > 80_000 {
                 func line(_ value: String) -> String {
@@ -1197,6 +1236,7 @@ final class PromptAgent: ObservableObject {
             session?.replyPostHook(requestId: hook.requestId)
             return
         }
+        speakingGate.observe(tool: tool, input: hook.input, response: hook.toolResponse)
         let observers = gates.compactMap { $0 as? FrontWindowObserving }
         guard !observers.isEmpty else {
             current.replyPostHook(requestId: hook.requestId)
@@ -1251,6 +1291,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         let toolUseID = hook.toolUseID
+        let checkedSpeechGeneration = speechGeneration
         gateRunner.run(
             gates: gates, tool: tool, arguments: hook.input,
             state: { [weak self] in
@@ -1263,6 +1304,13 @@ final class PromptAgent: ObservableObject {
             completion: { [weak self, weak current] result in
                 guard let self, let current, self.session === current else { return }
                 let duration = self.log.now() - startedAt
+                // Speech may begin while front-window raising is asynchronous.
+                // Re-enter from the speaking gate with the original deadline.
+                if result.allowed, self.speechGeneration != checkedSpeechGeneration {
+                    self.runGates(for: hook, tool: tool, session: current,
+                                  startedAt: startedAt, budget: self.gateLimit - duration)
+                    return
+                }
                 if result.allowed, self.turnLive, self.phase == .running {
                     if tool == "draw", let store = self.drawPermits,
                        let permit = DrawPermit.from(arguments: result.arguments) {
@@ -1369,6 +1417,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func fail(_ text: String) {
+        liveRequestDriver.cancelUtterance()
         resetTurn()
         message = text
         finishLog(outcome: "failed", ok: false)
