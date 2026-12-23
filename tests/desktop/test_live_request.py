@@ -995,6 +995,74 @@ def test_switch_and_go_to_open_exact_installed_app_after_two_updates(
 
 
 @pytest.mark.parametrize(
+    ("phrase", "app"), [("Open Text Edit", "TextEdit"), ("open Face Time", "FaceTime")]
+)
+def test_spaced_app_name_matches_installed_display_name(
+    harness: Path, phrase: str, app: str
+) -> None:
+    payload: dict[str, Any] = {
+        "kind": "live",
+        "apps": ["TextEdit", "FaceTime", "Notes"],
+        "steps": [
+            started(1050.0),
+            partial(1050.1, phrase, 0.0, 0.5),
+            partial(1050.2, phrase, 0.0, 0.6),
+        ],
+    }
+    result = call(harness, payload)
+    first = result["steps"][1]["commands"]
+    second = result["steps"][2]["commands"]
+    assert all(command["type"] != "openApp" for command in first)
+    assert second[0] == open_app(app)
+    assert sum(command["type"] == "openApp" for command in second) == 1
+
+
+def test_spaced_app_name_with_another_word_opens_immediately(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [started(1060.0), partial(1060.1, "launch Text Edit now", 0.0, 0.5)],
+        },
+    )
+    assert result["steps"][1]["commands"] == [
+        speaking(True),
+        WARM,
+        INSPECT,
+        open_app("TextEdit"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("apps", "phrase"),
+    [
+        (["TextEdit"], "open text"),
+        (["TextEdit"], "open texted"),
+        (["TextEdit", "Text Edit"], "open text edit"),
+    ],
+)
+def test_spaced_app_name_requires_whole_unique_match(
+    harness: Path, apps: list[str], phrase: str
+) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": apps,
+            "steps": [
+                started(1070.0),
+                partial(1070.1, phrase, 0.0, 0.5),
+                partial(1070.2, phrase, 0.0, 0.6),
+                final(1070.3, phrase, 0.0, 0.7),
+            ],
+        },
+    )
+    for step in result["steps"]:
+        assert all(command["type"] != "openApp" for command in step["commands"]), result
+
+
+@pytest.mark.parametrize(
     ("apps", "phrase"),
     [
         (["TextEdit"], "open TextEd please"),
