@@ -669,3 +669,142 @@ def test_owned_windows_gate_limits_writes_to_declared_windows(
         assert decision["kind"] == expected, (tool, arguments, decision)
         if expected == "deny":
             assert decision.get("reason")
+
+
+def test_owned_windows_gate_restricts_launch_urls_and_names_allowed_windows(
+    harness_factory: Any, tmp_path: Path
+) -> None:
+    harness = harness_factory(["--speech-owned-windows", "202,101"])
+    harness.send(
+        "install",
+        audio=str(tmp_path / "initial.wav"),
+        control=str(tmp_path / "url-control.json"),
+        events=str(tmp_path / "url-events.jsonl"),
+    )
+    local_file = tmp_path / "fixture.html"
+    local_file.write_text("<h1>local</h1>", encoding="utf-8")
+
+    cases = [
+        ("launch_app", {"bundle_id": "com.google.Chrome"}, "allow"),
+        ("launch_app", {"bundle_id": "com.google.Chrome", "urls": []}, "allow"),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": ["http://127.0.0.1:50775/"]},
+            "allow",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": ["http://localhost:8000/watch/x"]},
+            "allow",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": ["http://[::1]:8000/"]},
+            "allow",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": [local_file.as_uri()]},
+            "allow",
+        ),
+        (
+            "launch_app",
+            {
+                "bundle_id": "com.google.Chrome",
+                "urls": ["https://www.youtube.com/results?search_query=sourdough"],
+            },
+            "deny",
+        ),
+        (
+            "launch_app",
+            {
+                "bundle_id": "com.google.Chrome",
+                "urls": ["http://127.0.0.1:8000/", "https://youtube.com"],
+            },
+            "deny",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "url": "https://example.com"},
+            "deny",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": "http://127.0.0.1:8000/"},
+            "deny",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": ["http://127.0.0.1.evil.com/"]},
+            "deny",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": ["http://localhost@evil.com/"]},
+            "deny",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": ["chrome://settings"]},
+            "deny",
+        ),
+        (
+            "launch_app",
+            {"bundle_id": "com.google.Chrome", "urls": ["file:///etc/passwd"]},
+            "deny",
+        ),
+        (
+            "launch_app",
+            {
+                "bundle_id": "com.google.Chrome",
+                "additional_arguments": ["--new-window", "https://youtube.com"],
+            },
+            "deny",
+        ),
+        ("browser_prepare", {"pid": 9937, "window_id": 8210}, "deny"),
+        ("browser_navigate", {"pid": 9937, "window_id": 8210, "url": "https://youtube.com"}, "deny"),
+        ("hotkey", {"pid": 9937, "window_id": 8210, "keys": ["cmd", "t"]}, "deny"),
+        ("hotkey", {"pid": 9937, "window_id": 8210, "keys": ["cmd", "l"]}, "deny"),
+        ("hotkey", {"pid": 100, "window_id": 101, "keys": ["cmd", "t"]}, "allow"),
+        ("open", {"url": "https://youtube.com"}, "deny"),
+        ("run_script", {"window_id": 101, "script": "open https://youtube.com"}, "deny"),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [
+                    {
+                        "tool": "launch_app",
+                        "args": {"urls": ["https://www.youtube.com/"]},
+                    }
+                ],
+            },
+            "deny",
+        ),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [
+                    {
+                        "tool": "launch_app",
+                        "args": {"urls": ["http://127.0.0.1:8000/"]},
+                    }
+                ],
+            },
+            "allow",
+        ),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [{"tool": "run_script", "args": {"script": "open x"}}],
+            },
+            "deny",
+        ),
+    ]
+    for tool, arguments, expected in cases:
+        decision = harness.send("gateCheck", index=1, tool=tool, arguments=arguments)["decision"]
+        assert decision["kind"] == expected, (tool, arguments, decision)
+        if expected == "deny":
+            assert "[101, 202]" in decision.get("reason", ""), (tool, arguments, decision)
