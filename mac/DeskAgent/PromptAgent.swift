@@ -229,6 +229,7 @@ final class PromptAgent: ObservableObject {
     private struct Outgoing {
         let uuid: String
         let text: String
+        var includeScene = false
         var finishSpeechGeneration: Int? = nil
         /// When the message was written to the CLI.
         var sentAt: TimeInterval?
@@ -262,6 +263,10 @@ final class PromptAgent: ObservableObject {
     private var outbox: [Outgoing] = []
     /// Messages written to stdin that have not been echoed as delivered yet.
     private var pendingAcks: [Outgoing] = []
+    /// Unsent messages remain here during asynchronous scene preparation.
+    /// Following messages cannot overtake the turn's first message.
+    private var sceneOutbox: [Outgoing] = []
+    private var preparingScene = false
     /// Every message written for the current run (also after its echo), so a
     /// fresh engine can be given the request if the old one is lost.
     private var runSent: [Outgoing] = []
@@ -399,7 +404,8 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         turnID += 1
         allowedInRun = false
-        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content, finishSpeechGeneration: finishSpeechGeneration)]
+        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content, includeScene: true,
+                           finishSpeechGeneration: finishSpeechGeneration)]
         setPhase(.running)
         if let current = session {
             // If initialize is still in flight, its completion flushes the outbox.
@@ -430,6 +436,8 @@ final class PromptAgent: ObservableObject {
         awaitingResult = false
         outbox = []
         pendingAcks = []
+        sceneOutbox = []
+        preparingScene = false
         runSent = []
         cancelWatchdog()
         turnID += 1
@@ -714,15 +722,29 @@ final class PromptAgent: ObservableObject {
     }
 
     private func send(_ item: Outgoing, on current: ClaudeSession) {
-        if Self.performanceDisabled("scene") {
+        sceneOutbox.append(item)
+        drainSceneOutbox(on: current)
+    }
+
+    private func drainSceneOutbox(on current: ClaudeSession) {
+        guard !preparingScene, session === current, phase == .running,
+              let item = sceneOutbox.first else { return }
+        if !item.includeScene || Self.performanceDisabled("scene") {
+            sceneOutbox.removeFirst()
             sendWithScene(item, scene: "", on: current)
+            drainSceneOutbox(on: current)
             return
         }
+        preparingScene = true
         let generation = turnID
         sceneReader.read { [weak self, weak current] scene in
             guard let self, let current, self.session === current,
-                  self.turnID == generation, self.phase == .running else { return }
+                  self.turnID == generation, self.phase == .running,
+                  self.sceneOutbox.first?.uuid == item.uuid else { return }
+            self.preparingScene = false
+            self.sceneOutbox.removeFirst()
             self.sendWithScene(item, scene: scene, on: current)
+            self.drainSceneOutbox(on: current)
         }
     }
 
@@ -804,10 +826,17 @@ final class PromptAgent: ObservableObject {
             prewarm()
             return
         }
-        let carried = (runSent.isEmpty ? (pendingAcks + outbox) : runSent)
-            .map { Outgoing(uuid: $0.uuid, text: $0.text, finishSpeechGeneration: $0.finishSpeechGeneration) }
+        var seen: Set<String> = []
+        let carried = (runSent + pendingAcks + sceneOutbox + outbox)
+            .filter { seen.insert($0.uuid).inserted }
+            .map { Outgoing(uuid: $0.uuid, text: $0.text, includeScene: $0.includeScene,
+                            finishSpeechGeneration: $0.finishSpeechGeneration) }
+        sceneOutbox = []
+        preparingScene = false
         cancelWatchdog()
         pendingAcks = []
+        sceneOutbox = []
+        preparingScene = false
         runSent = []
         awaitingResult = false
         turnLive = false
@@ -967,6 +996,8 @@ final class PromptAgent: ObservableObject {
         cancelWatchdog()
         outbox = []
         pendingAcks = []
+        sceneOutbox = []
+        preparingScene = false
         runSent = []
         awaitingResult = false
         lastTurnEndedAt = nil
@@ -1098,7 +1129,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         awaitingResult = false
-        if !pendingAcks.isEmpty || !outbox.isEmpty {
+        if !pendingAcks.isEmpty || !sceneOutbox.isEmpty || !outbox.isEmpty {
             // A message was sent just as the turn ended. The CLI starts another
             // turn for it; wait for its echo before calling the run done.
             lastTurnEndedAt = log.now()
@@ -1109,7 +1140,7 @@ final class PromptAgent: ObservableObject {
         let id = turnID
         let finish = { [weak self] in
             guard let self, self.turnID == id, self.phase == .running else { return }
-            guard self.pendingAcks.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
+            guard self.pendingAcks.isEmpty, self.sceneOutbox.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
             self.liveRequestDriver.awaitingAnswer = text.hasSuffix("?")
             self.message = text == "[no action]" ? "" : (text.isEmpty ? "Finished." : text)
             self.finishLog(outcome: "done", ok: true)
