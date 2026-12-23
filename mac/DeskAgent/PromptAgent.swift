@@ -49,6 +49,9 @@ final class PromptAgent: ObservableObject {
     var drawPermits: DrawPermitStore?
     /// True when a draw was refused because DeskAgent itself lacks Accessibility.
     @Published private(set) var drawAccessMissing = false
+    /// Briefly true after speech that was not a request stayed on this Mac.
+    @Published private(set) var heardNotSent = false
+    private var heardNotSentTimer: DispatchWorkItem?
     private var drawAccessTimer: Timer?
     /// Allows the benchmark to measure each improvement independently. This
     /// never disables an action gate or any of the original blocked tools.
@@ -476,6 +479,16 @@ final class PromptAgent: ObservableObject {
         cancelNoteLearning()
     }
 
+    /// Shows "Heard, not sent" in the panel for a few seconds after speech
+    /// that was dropped locally instead of going to the model.
+    func noteHeardNotSent() {
+        heardNotSent = true
+        heardNotSentTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.heardNotSent = false }
+        heardNotSentTimer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: item)
+    }
+
     func interruptSpeechBatch() {
         guard phase == .running else { return }
         gateRunner.cancelAll(reason: "The owner is correcting the request. Read the new words before continuing.")
@@ -822,6 +835,8 @@ final class PromptAgent: ObservableObject {
 
     func shutdown() {
         shuttingDown = true
+        heardNotSentTimer?.cancel()
+        heardNotSentTimer = nil
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil
         discardSpare()

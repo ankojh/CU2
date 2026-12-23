@@ -4,9 +4,12 @@ import Foundation
 /// themselves. All time is injected and all effects are returned as commands.
 struct LiveRequest {
     enum Command: Equatable {
-        case warm, inspectFront, openApp(String), send(String), interrupt, stop, speaking(Bool)
+        case warm, inspectFront, openApp(String), send(String), interrupt, stop, speaking(Bool), dropped
     }
     var awaitingAnswer = false
+    /// True while PromptAgent is running a task; corrections and additions
+    /// during a task are always sent, never dropped as background speech.
+    var taskActive = false
     var needsTimer: Bool { active || suppressUtterance }
     private let installedApps: [String]
     private let now: () -> TimeInterval
@@ -64,15 +67,101 @@ struct LiveRequest {
         }
         return w
     }
-    private func isRequest(_ text: String) -> Bool {
-        if awaitingAnswer { return !Self.words(text).isEmpty }
-        let verbs: Set<String> = ["open", "launch", "switch", "go", "write", "type", "draft", "draw", "make", "create", "find", "search", "show", "read", "email", "send", "click", "calculate", "play", "stop", "close", "delete", "buy", "set", "add", "put", "move", "turn", "change", "save", "look", "check", "start", "run", "tell", "explain", "summarize", "copy", "rename", "scroll", "select", "bring", "fill", "count", "pause"]
-        let questions: Set<String> = ["what", "who", "when", "where", "which", "how", "why"]
-        return text.components(separatedBy: CharacterSet(charactersIn: ".?!;,\n")).contains { sentence in
-            let w = requestWords(sentence)
-            guard let first = w.first else { return false }
-            return (w.count >= 2 && verbs.contains(first)) || (w.count >= 3 && questions.contains(first))
+    /// Context-free local rule: is this utterance addressed to DeskAgent as
+    /// a request? Conservative in favour of sending: polite/indirect forms
+    /// and imperative verbs are never dropped.
+    static func looksLikeRequest(_ text: String) -> Bool {
+        let cleaned = sanitize(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+        return cleaned.components(separatedBy: CharacterSet(charactersIn: ".?!;,\n"))
+            .contains { looksLikeRequestSegment($0) }
+    }
+
+    private static func looksLikeRequestSegment(_ text: String) -> Bool {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = words(cleaned)
+        guard !raw.isEmpty else { return false }
+        let lower = cleaned.lowercased()
+        func contains(_ phrase: [String]) -> Bool {
+            guard raw.count >= phrase.count else { return false }
+            for start in 0...(raw.count - phrase.count)
+            where Array(raw[start..<(start + phrase.count)]) == phrase { return true }
+            return false
         }
+        // Polite and indirect requests are always sent, wherever they appear.
+        let anywhere: [[String]] = [
+            ["could", "you"], ["could", "u"], ["would", "you"], ["would", "u"],
+            ["can", "you"], ["can", "u"], ["could", "we"], ["can", "we"],
+            ["i", "need", "you"], ["i", "want", "you"], ["we", "need", "you"],
+        ]
+        if anywhere.contains(where: contains) { return true }
+        if lower.hasPrefix("please ") || lower == "please" { return true }
+        // Leading greetings, fillers and politeness do not hide the request.
+        var w = raw
+        let fillers: [[String]] = [
+            ["hey", "deskagent"], ["hi", "deskagent"], ["ok", "deskagent"], ["okay", "deskagent"],
+            ["deskagent"], ["hey"], ["hi"], ["hello"], ["ok"], ["okay"], ["so"], ["um"],
+            ["uh"], ["well"], ["oh"], ["now"], ["then"], ["and"], ["also"], ["please"],
+            ["actually"], ["wait"], ["no"],
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in fillers where w.starts(with: prefix) {
+                w.removeFirst(prefix.count)
+                changed = true
+                break
+            }
+        }
+        guard let first = w.first else { return false }
+        let direct: [[String]] = [
+            ["i", "need"], ["we", "need"], ["i", "want"], ["we", "want"],
+            ["i", "would", "like"], ["i", "d", "like"], ["id", "like"],
+            ["i", "would", "love"], ["i", "d", "love"], ["id", "love"],
+            ["we", "would", "like"], ["we", "d", "like"], ["we", "d", "love"],
+            ["let", "s"], ["lets"], ["let", "us"], ["would", "you", "mind"],
+            ["do", "you", "mind"], ["will", "you"], ["won", "t", "you"],
+            ["help", "me"], ["i", "m", "asking", "you", "to"], ["i", "am", "asking", "you", "to"],
+            ["you", "should"], ["you", "need", "to"], ["you", "have", "to"],
+            ["you", "must"], ["go", "ahead", "and"], ["do", "me", "a", "favor", "and"],
+            ["i", "was", "wondering", "if", "you", "could"],
+            ["i", "was", "wondering", "if", "you", "can"],
+        ]
+        if direct.contains(where: { w.starts(with: $0) }) { return true }
+        let verbs: Set<String> = [
+            "open", "launch", "switch", "go", "write", "type", "draft", "draw", "make",
+            "create", "find", "search", "show", "read", "email", "send", "click",
+            "double", "tap", "press", "calculate", "compute", "play", "stop", "close",
+            "delete", "remove", "erase", "buy", "set", "add", "subtract", "multiply",
+            "divide", "put", "move", "resize", "drag", "turn", "change", "save", "look",
+            "check", "start", "run", "tell", "explain", "summarize", "summarise",
+            "translate", "copy", "paste", "cut", "rename", "scroll", "select", "bring",
+            "fill", "count", "pause", "resume", "continue", "undo", "clear", "edit",
+            "replace", "insert", "zoom", "navigate", "visit", "browse", "download",
+            "upload", "print", "share", "reply", "forward", "call", "schedule",
+            "cancel", "quit", "hide", "minimize", "maximize", "focus", "highlight",
+            "format", "sort", "filter", "increase", "decrease", "ask", "give", "keep",
+            "leave", "use", "try", "help",
+        ]
+        if verbs.contains(first) { return true }
+        let questions: Set<String> = ["what", "whats", "who", "whose", "when", "where", "which", "how", "why"]
+        if questions.contains(first), w.count >= 3 { return true }
+        return false
+    }
+
+    /// True when this utterance belongs to DeskAgent rather than background
+    /// speech or dictation into another app. Context always wins.
+    static func worthSending(_ text: String, awaitingAnswer: Bool = false,
+                             taskActive: Bool = false) -> Bool {
+        let clean = sanitize(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words(clean).isEmpty else { return false }
+        if awaitingAnswer { return true }
+        if taskActive { return true }
+        return looksLikeRequest(clean)
+    }
+
+    private func isRequest(_ text: String) -> Bool {
+        Self.worthSending(text, awaitingAnswer: awaitingAnswer, taskActive: taskActive)
     }
     private func correction(_ text: String) -> Bool {
         let w = Self.words(text)
@@ -265,12 +354,14 @@ struct LiveRequest {
     private mutating func finish() -> [Command] {
         guard active else { return [] }
         var commands: [Command] = []
-        // Ambiguous/background speech goes to the model only after speaking ends;
-        // its instructions require no action when there is no request.
-        if requested || Self.words(complete).count >= 2 {
+        // Only requests, answers and follow-ups are sent. Other complete
+        // speech stays on this Mac and the panel says "Heard, not sent".
+        if requested {
             let done = opened.subtracting(reported).sorted().map { "Opened and brought \($0) to front." }.joined(separator: " ")
             if !done.isEmpty { commands.append(.send("[still speaking] [already done] \(done)")); reported.formUnion(opened) }
             commands.append(.send("[finished speaking] \(complete)"))
+        } else if Self.words(complete).count >= 2 {
+            commands.append(.dropped)
         }
         finishedThrough = phrases.values.map(\.end).max() ?? finishedThrough
         finishedText = complete

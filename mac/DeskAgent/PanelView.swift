@@ -140,6 +140,7 @@ struct PanelPresentation: Equatable {
     var micAvailable = true
     var micOn = false
     var listening = false
+    var heardNotSent = false
     var showStop = false
     var showContinue = false
 }
@@ -153,6 +154,7 @@ extension PanelPresentation {
         p.speechStatus = voice.status
         p.speechDenied = voice.permissionDenied
         p.listening = voice.isListening
+        p.heardNotSent = agent.heardNotSent
         if !voice.transcript.isEmpty { p.transcript = voice.transcript }
         switch state {
         case .collapsed(let on):
@@ -409,6 +411,24 @@ struct PanelCardView: View {
             if (state == .ready || state == .listening) && presentation.inputActive, let transcript = presentation.transcript,
                !transcript.isEmpty {
                 TranscriptLine(transcript: transcript, secondary: false)
+            }
+            if presentation.heardNotSent {
+                HStack(spacing: 6) {
+                    Image(systemName: "speaker.slash.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("Heard, not sent")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(0.07))
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Heard, not sent")
             }
             if let status = presentation.speechStatus {
                 HStack {

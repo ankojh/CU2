@@ -7181,9 +7181,14 @@ def test_clear_listening_state_is_visible_in_panel() -> None:
     assert "listeningBanner" in panel
     assert "presentation.listening" in panel
     assert "Listening — speak now" in panel
+    assert "p.heardNotSent = agent.heardNotSent" in panel
+    assert "Heard, not sent" in panel
     bar = (MAC / "PromptBar.swift").read_text(encoding="utf-8")
     hide = bar[bar.index("func hide()") : bar.index("private func focusExistingInput")]
     assert "voice.stopListening()" in hide, "a hidden panel can never leave the mic on"
+    driver = (MAC / "LiveRequestDriver.swift").read_text(encoding="utf-8")
+    assert "case .dropped:" in driver and "noteHeardNotSent()" in driver
+    assert "func noteHeardNotSent()" in (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
 
 
 def test_hard_prompt_tasks_have_bench_shape_and_fixtures() -> None:

@@ -25,6 +25,7 @@ private func encodeCommand(_ command: LiveRequest.Command) -> [String: Any] {
     case .interrupt: return ["type": "interrupt"]
     case .stop: return ["type": "stop"]
     case .speaking(let on): return ["type": "speaking", "on": on]
+    case .dropped: return ["type": "dropped"]
     }
 }
 
@@ -83,6 +84,7 @@ private func runLive(_ request: [String: Any]) throws -> [String: Any] {
     let clock = Clock()
     let box = LiveBox(LiveRequest(installedApps: apps, now: { clock.now }))
     if let awaiting = request["awaitingAnswer"] as? Bool { box.live.awaitingAnswer = awaiting }
+    if let active = request["taskActive"] as? Bool { box.live.taskActive = active }
     let source = ScriptedSpeechSource()
     source.onEvent = { event in _ = box.receive(event) }
     var outputs: [[String: Any]] = []
@@ -103,6 +105,8 @@ private func runLive(_ request: [String: Any]) throws -> [String: Any] {
             commands = box.live.tick()
         case "setAwaitingAnswer":
             box.live.awaitingAnswer = rawStep["value"] as? Bool ?? false
+        case "setTaskActive":
+            box.live.taskActive = rawStep["value"] as? Bool ?? false
         case "cancelUtterance":
             box.live.cancelUtterance()
         default:
@@ -221,6 +225,15 @@ private struct LiveRequestHarness {
                     emit(try runLive(raw))
                 case "gate":
                     emit(try runGate(raw))
+                case "classify":
+                    let text = raw["text"] as? String ?? ""
+                    let awaiting = raw["awaitingAnswer"] as? Bool ?? false
+                    let active = raw["taskActive"] as? Bool ?? false
+                    emit([
+                        "worthSending": LiveRequest.worthSending(
+                            text, awaitingAnswer: awaiting, taskActive: active),
+                        "looksLikeRequest": LiveRequest.looksLikeRequest(text),
+                    ])
                 default:
                     throw HarnessError("unknown command kind: \(kind)")
                 }

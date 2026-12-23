@@ -52,6 +52,7 @@ final class LiveRequestDriver {
     }
     deinit { timer?.invalidate() }
     func receive(_ event: SpeechEvent) {
+        request.taskActive = agent?.phase == .running
         switch event {
         case .started:
             agent?.ownerStartedSpeaking()
@@ -74,7 +75,11 @@ final class LiveRequestDriver {
             timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
         }
     }
-    func tick() { apply(request.tick()); updateTimer() }
+    func tick() {
+        request.taskActive = agent?.phase == .running
+        apply(request.tick())
+        updateTimer()
+    }
     func cancelUtterance() {
         request.cancelUtterance()
         agent?.speechGeneration += 1
@@ -128,6 +133,8 @@ final class LiveRequestDriver {
                 } else if !finished {
                     agent?.speakingGate.isSpeaking = false
                 }
+            case .dropped:
+                agent?.noteHeardNotSent()
             }
         }
     }

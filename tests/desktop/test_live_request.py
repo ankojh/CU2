@@ -112,6 +112,7 @@ WARM = {"type": "warm"}
 INSPECT = {"type": "inspectFront"}
 INTERRUPT = {"type": "interrupt"}
 STOP = {"type": "stop"}
+DROPPED = {"type": "dropped"}
 
 
 def speaking(on: bool) -> dict[str, Any]:
@@ -480,7 +481,7 @@ LIVE_CASES: list[tuple[str, list[str], list[dict[str, Any]], list[list[Any]]]] =
             [speaking(True), WARM, INSPECT],
             [],
             [],
-            [send("[finished speaking] The weather is lovely today."), speaking(False)],
+            [DROPPED, speaking(False)],
             [speaking(True), WARM, INSPECT],
             [speaking(False)],
         ],
@@ -2208,3 +2209,61 @@ def test_earlier_word_spelling_fix_does_not_retrigger_old_correction(harness: Pa
     assert any(
         cmd.get("type") == "send" and "[correction]" in cmd.get("text", "") for cmd in commands[5]
     )
+
+
+def test_request_classifier_table(harness: Path) -> None:
+    """Half real requests (including all ten 07-audio requests), half not for DeskAgent."""
+    audio = json.loads(
+        (REPO_ROOT / "tests/fixtures/live_request/requests.json").read_text(encoding="utf-8")
+    )
+    requests: list[tuple[str, bool, bool]] = [
+        (row["text"], False, False) for row in audio
+    ] + [
+        ("Could you open TextEdit and write hello?", False, False),
+        ("I need you to add a short title to the note.", False, False),
+        ("Let's open Calculator and add twenty five to thirty seven.", False, False),
+        ("Can we get the weather in San Francisco tomorrow?", False, False),
+        ("Would you mind closing the extra window?", False, False),
+        ("about rain", False, True),
+    ]
+    not_requests = [
+        "The weather is lovely today.",
+        "This is a great idea for the report.",
+        "I think the design looks good.",
+        "The meeting is moved to Thursday.",
+        "I'll send the slides after lunch.",
+        "That sounds good to me.",
+        "Let me finish this paragraph first.",
+        "The deadline is next Friday.",
+        "Thanks, that helps a lot.",
+        "I was saying that the project is late.",
+        "We should order pizza tonight.",
+        "The cat sat on the mat.",
+        "Could you believe they canceled the meeting?",
+        "I need to pick up the dry cleaning.",
+        "Let's grab lunch after this.",
+        "Please find attached the revised contract.",
+    ]
+
+    def classify(text: str, awaiting: bool = False, task_active: bool = False) -> bool:
+        result = call(
+            harness,
+            {
+                "kind": "classify",
+                "text": text,
+                "awaitingAnswer": awaiting,
+                "taskActive": task_active,
+            },
+        )
+        return bool(result["worthSending"])
+
+    assert len(requests) == 16 and len(not_requests) == 16
+    missed = [text for text, awaiting, active in requests if not classify(text, awaiting, active)]
+    assert not missed, f"real requests were dropped: {missed}"
+    assert classify("Yes", awaiting=True)
+    assert classify("No", awaiting=True)
+    assert classify("cancel") and classify("Stop.")
+    assert classify("The weather is lovely today.", task_active=True), "follow-ups during a task send"
+    through = [text for text in not_requests if classify(text)]
+    assert len(through) <= 6, f"too many non-requests sent: {through}"
+    print(f"not for DeskAgent still sent: {len(through)}/{len(not_requests)}: {through}")
