@@ -466,6 +466,7 @@ final class OwnerInputMonitor: DrawOwnerMonitoring {
     private var callActive = false
     private var hasExpected = false
     private var expected = CGPoint.zero
+    private var strokeBeganAt: TimeInterval = 0
     private var ownerClicked = false
     private var ownerMoved: CGFloat = 0
     private(set) var tapInstalled = false
@@ -573,6 +574,7 @@ final class OwnerInputMonitor: DrawOwnerMonitoring {
         lock.lock()
         self.expected = expected
         hasExpected = true
+        strokeBeganAt = ProcessInfo.processInfo.systemUptime
         lock.unlock()
     }
 
@@ -594,7 +596,10 @@ final class OwnerInputMonitor: DrawOwnerMonitoring {
         guard callActive else { return nil }
         if ownerClicked { return "owner_clicked" }
         if ownerMoved > Self.movementLimit { return "owner_moved_pointer" }
+        // Give the posted cursor move/down a moment to land before comparing
+        // the system pointer position with the first sample.
         if let actualPointer, hasExpected,
+           ProcessInfo.processInfo.systemUptime - strokeBeganAt > 0.22,
            DrawGeometry.distance(actualPointer, expected) > Self.movementLimit {
             return "owner_moved_pointer"
         }
@@ -662,11 +667,18 @@ enum DrawWindowHitTest {
             return nil
         }
         let own = getpid()
+        let driverPIDs = Set(NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.trycua.driver")
+            .map(\.processIdentifier))
         for entry in raw {
             let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
             guard layer == 0 else { continue }
             let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
             if pid == own { continue }
+            // Cua Driver's full-screen layer-0 helper/overlay window is not an app window.
+            if driverPIDs.contains(pid) { continue }
+            let owner = entry[kCGWindowOwnerName as String] as? String ?? ""
+            if owner == "Cua Driver" { continue }
             let onScreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
             guard onScreen else { continue }
             guard let dictionary = entry[kCGWindowBounds as String] as? NSDictionary,
@@ -868,13 +880,23 @@ final class DrawExecutor {
             eventsSent += 1
             monitor.beginStroke(at: first)
 
-            let strokeStart = runtime.now()
             let interval = plan.speed.interval
+            // Pause one extra move interval after the press before the first drag,
+            // so a busy page never merges the first drag into the press.
+            let strokeStart = runtime.now() + interval
+            var lastSentAt = strokeStart
+            var nextLivenessCheck = strokeStart + 0.2
             var interrupted: DrawStatus?
             if points.count > 1 {
                 for index in 1..<points.count {
                     let point = points[index]
-                    let target = strokeStart + Double(index) * interval
+                    var target = strokeStart + Double(index) * interval
+                    // A slow liveness check must not produce a burst of moves
+                    // that the system or the page could merge. After a late
+                    // move, resume at the normal interval instead of catching up.
+                    if target < lastSentAt + interval * 0.75 {
+                        target = lastSentAt + interval
+                    }
                     var stopWait = false
                     while true {
                         let now = runtime.now()
@@ -887,7 +909,8 @@ final class DrawExecutor {
                             stopWait = true; break
                         }
                         if let status = ownerFailure() { finished = status; stopWait = true; break }
-                        if index % Self.windowCheckEvery == 0 {
+                        if now >= nextLivenessCheck {
+                            nextLivenessCheck = now + 0.2
                             if let status = windowFailure() { finished = status; stopWait = true; break }
                             if let status = frontFailure() { finished = status; stopWait = true; break }
                         }
@@ -906,6 +929,7 @@ final class DrawExecutor {
                         break
                     }
                     lastPosted = point
+                    lastSentAt = runtime.now()
                     eventsSent += 1
                     monitor.updateExpected(point)
                 }

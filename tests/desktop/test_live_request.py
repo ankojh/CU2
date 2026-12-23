@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.swift_cache import cached_swift_harness
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAC = REPO_ROOT / "mac" / "DeskAgent"
@@ -28,14 +29,13 @@ HOLD_REASON = "The owner is still speaking. Prepare this step but do not do it y
 
 
 @pytest.fixture(scope="session")
-def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def harness() -> Path:
     swiftc = shutil.which("swiftc")
     if sys.platform != "darwin" or swiftc is None:
         pytest.skip("needs macOS with swiftc")
-    binary = tmp_path_factory.mktemp("live-request-harness") / "harness"
-    built = subprocess.run(
+    return cached_swift_harness(
+        swiftc,
         [
-            swiftc,
             "-parse-as-library",
             "-Onone",
             str(MAC / "SpeechEvents.swift"),
@@ -44,15 +44,9 @@ def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "ActionGate.swift"),
             str(MAC / "SpeakingGate.swift"),
             str(HARNESS),
-            "-o",
-            str(binary),
         ],
-        capture_output=True,
-        text=True,
         timeout=120,
     )
-    assert built.returncode == 0, built.stderr
-    return binary
 
 
 def call(binary: Path, payload: dict[str, Any]) -> dict[str, Any]:

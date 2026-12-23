@@ -26,12 +26,14 @@ final class LiveRequestDriver {
 
     init(agent: PromptAgent, installedApps: [String]? = nil,
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         openApp: ((String) -> Void)? = nil) {
+         openApp: ((String) -> Void)? = nil,
+         openAppAsync: ((String, @escaping (Bool) -> Void) -> Void)? = nil) {
         self.agent = agent
         let apps = Self.installedApplications()
         appNames = installedApps ?? Array(apps.keys)
         request = LiveRequest(installedApps: appNames, now: now)
         self.openApp = { name, done in
+            if let openAppAsync { openAppAsync(name, done); return }
             if let openApp { openApp(name); done(true); return }
             guard let url = apps[name] else { done(false); return }
             let config = NSWorkspace.OpenConfiguration()
@@ -52,10 +54,12 @@ final class LiveRequestDriver {
     func receive(_ event: SpeechEvent) {
         switch event {
         case .started:
+            agent?.ownerStartedSpeaking()
             latestAudioEnd = 0
             lastRecognizedWords = ""
             agent?.captureScene()
         case .partial(let text, _, let end), .final(let text, _, let end):
+            agent?.ownerStartedSpeaking()
             latestAudioEnd = max(latestAudioEnd, end)
             let words = LiveRequest.normalized(text)
             if words != lastRecognizedWords { agent?.speakingGate.wordsChanged(); lastRecognizedWords = words }
@@ -117,8 +121,13 @@ final class LiveRequestDriver {
             case .interrupt: agent?.interruptSpeechBatch()
             case .stop: agent?.stop()
             case .speaking(let speaking):
-                if speaking { agent?.speechGeneration += 1; agent?.speakingGate.isSpeaking = true }
-                else if !finished { agent?.speakingGate.isSpeaking = false }
+                if speaking {
+                    agent?.ownerStartedSpeaking()
+                    agent?.speechGeneration += 1
+                    agent?.speakingGate.isSpeaking = true
+                } else if !finished {
+                    agent?.speakingGate.isSpeaking = false
+                }
             }
         }
     }

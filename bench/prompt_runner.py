@@ -21,6 +21,11 @@ import time
 import urllib.parse
 from pathlib import Path
 
+try:
+    from bench import prompt_hard
+except ImportError:  # running as a script
+    import prompt_hard
+
 DRIVER = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
 LEASE = Path(
     "/Users/ankojh/.traycer/epics/58ef6b5d-e9f0-4825-9d16-2d66718693f4/scratch/v2-run/screen.sh"
@@ -163,6 +168,7 @@ def main():
     p.add_argument("--binary", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--tasks", nargs="*")
+    p.add_argument("--tasks-file", type=Path, help="Task JSON (default: prompt_tasks.json)")
     p.add_argument(
         "--baseline", type=Path, help="Print matched before/after table after the full run"
     )
@@ -175,7 +181,8 @@ def main():
         choices=["scene", "spare", "tools", "observe", "context", "instant"],
     )
     args = p.parse_args()
-    tasks = json.loads(Path(__file__).with_name("prompt_tasks.json").read_text())
+    tasks_path = args.tasks_file or Path(__file__).with_name("prompt_tasks.json")
+    tasks = json.loads(tasks_path.read_text())
     rows = json.loads(args.output.read_text()) if args.output.exists() else []
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="desk-prompt-bench-") as tmp:
@@ -215,10 +222,12 @@ def main():
             owned = base / f"{task['id']}-{repeat}"
             owned.mkdir()
             note = owned / "Benchmark.txt"
-            note.write_text("Benchmark seed\n")
+            note.write_text(prompt_hard.note_seed(task))
             (owned / "rename-me.txt").write_text("Owned benchmark fixture\n")
+            hard = prompt_hard.plan(task)
             chrome = None
             server = None
+            received = []
             note_open = False
             calculator_pid = None
             calculator_window = None
@@ -228,7 +237,7 @@ def main():
             leased_at = time.monotonic()
             try:
                 before_docs = int(apple('tell application "TextEdit" to count documents'))
-                kind = task["id"]
+                kind = prompt_hard.fixture_kind(task, hard)
                 if kind in ("calculator", "two_apps"):
                     existing_windows = windows()
                     if kind == "calculator" and any(
@@ -303,6 +312,25 @@ def main():
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+                if hard and hard.get("web"):
+                    received = []
+                    server = prompt_hard.make_server(hard, received)
+                    threading.Thread(target=server.serve_forever, daemon=True).start()
+                    base_url = f"http://127.0.0.1:{server.server_port}"
+                    url = base_url + hard["pages"][0]
+                    chrome = subprocess.Popen(
+                        [
+                            CHROME,
+                            "--user-data-dir=" + str(owned / "chrome"),
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                            "--remote-debugging-port=0",
+                            "--new-window",
+                            *[base_url + page for page in hard["pages"]],
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
                 prompt = task["prompt"].format(root=owned, note=note, url=url)
                 if chrome:
                     until = time.monotonic() + 5
@@ -330,7 +358,25 @@ def main():
                 archive.mkdir(exist_ok=True)
                 shutil.copy2(log, archive / log.name)
                 check, expected = task["check"].split(":", 1)
-                if check == "note":
+                if hard and prompt_hard.handles(check):
+                    ok = prompt_hard.check(
+                        hard,
+                        check,
+                        expected,
+                        {
+                            "owned": owned,
+                            "note": note,
+                            "received": received,
+                            "calculator_pid": calculator_pid,
+                            "run": run,
+                            "windows": windows,
+                            "calc_result": calc_result,
+                            "call": call,
+                            "chrome": chrome,
+                            "apple": apple,
+                        },
+                    )
+                elif check == "note":
                     record["observed_note"] = note.read_text().strip()
                     ok = record["observed_note"] == expected
                 elif check == "calculator":
@@ -390,6 +436,16 @@ def main():
                     record["textedit_count_after"] = after_docs
                     if before_docs != after_docs:
                         record.update(success=False, reset_error="TextEdit document count changed")
+                    prompt_hard.cleanup(
+                        hard,
+                        {
+                            "owned": owned,
+                            "quote": quote,
+                            "apple": apple,
+                            "windows": windows,
+                            "call": call,
+                        },
+                    )
                     if original:
                         subprocess.run(["open", "-b", original], capture_output=True)
                 except Exception as error:

@@ -464,6 +464,66 @@ final class DrawHarnessState {
     }
 }
 
+private func fixtureNoteSource(_ raw: String?) -> NoteSource {
+    guard let raw else { return .verifiedRetry }
+    switch raw {
+    case "verifiedRetry": return .verifiedRetry
+    case "screenText": return .screenText
+    case "ownerText": return .ownerText
+    case "webPage": return .webPage
+    default: return .other
+    }
+}
+
+private func fixtureStuckOutcome(_ raw: String?) -> StuckOutcome {
+    switch raw {
+    case "succeeded": return .succeeded
+    case "failed": return .failed
+    case "deniedByOwnGate": return .deniedByOwnGate
+    case "slow": return .slow
+    default: return .failed
+    }
+}
+
+private func fixtureStuckReasonName(_ reason: StuckReason) -> String {
+    switch reason {
+    case .sameActionFailedTwice: return "sameActionFailedTwice"
+    case .noVisibleChange: return "noVisibleChange"
+    case .returnedToEarlierState: return "returnedToEarlierState"
+    }
+}
+
+private func fixtureStuckState(_ detector: StuckDetector,
+                               _ verdict: StuckVerdict? = nil) -> [String: Any] {
+    var out: [String: Any] = [
+        "steppedUp": detector.steppedUp,
+        "retriedSucceeded": detector.retriedSucceeded,
+        "triedSummary": detector.triedSummary(),
+    ]
+    if let verdict {
+        switch verdict {
+        case .fine:
+            out["verdict"] = "fine"
+        case .stepUp(let reason):
+            out["verdict"] = "stepUp"
+            out["reason"] = fixtureStuckReasonName(reason)
+            out["plain"] = reason.plain
+        case .stop(let reason):
+            out["verdict"] = "stop"
+            out["reason"] = fixtureStuckReasonName(reason)
+            out["plain"] = reason.plain
+        }
+    }
+    return out
+}
+
+private func fixtureStuckAction(_ command: [String: Any]) -> StuckAction {
+    StuckAction.make(
+        tool: command["tool"] as? String ?? "click",
+        input: command["input"] as? [String: Any] ?? [:],
+        isActing: (command["isActing"] as? Bool) ?? true)
+}
+
 /// Deterministic fake AX tree for a SceneProbe: records every attribute read.
 private final class SceneProbeFixture {
     let nodes: [Int: [String: Any]]
@@ -583,12 +643,16 @@ enum Harness {
         agent.onPhaseChanged = { phases.append("\($0)") }
         agent.onStep = { onSteps.append($0) }
         var fakeNow = 1000.0
+        var stuckNow = 0.0
+        var stuckDetector = StuckDetector(clock: { stuckNow })
         var testLog: RunLog?
         var frontWorld: FakeFrontWorld?
         var panelShield: FakePanelMouseShield?
         var clickGate: PanelClickGate?
         var gateCalls: [[String: Any]] = []
         let sceneReads = SceneReadFixture()
+        var pendingOpens: [(String, (Bool) -> Void)] = []
+        var openCalls: [String] = []
 
         func installGates(_ specs: [[String: Any]]) {
             gateCalls = []
@@ -605,6 +669,10 @@ enum Harness {
                     ])
                 }
             }
+        }
+
+        func fixtureStuckDetector(_ agent: PromptAgent) -> StuckDetector? {
+            Mirror(reflecting: agent).children.first(where: { $0.label == "stuckDetector" })?.value as? StuckDetector
         }
 
         func mirrorBool(_ name: String) -> Bool {
@@ -627,6 +695,9 @@ enum Harness {
                 "phases": phases, "onSteps": onSteps, "model": agent.model,
                 "sessionReady": mirrorBool("sessionReady"), "driverReady": mirrorBool("driverReady"),
                 "spareReady": mirrorBool("spareReady"), "spareExists": mirrorNonNil("spareSession"),
+                "desiredModel": agent.desiredModel, "isSpeaking": agent.speakingGate.isSpeaking,
+                "speechGeneration": agent.speechGeneration,
+                "stuckSteppedUp": fixtureStuckDetector(agent)?.steppedUp as Any? ?? NSNull(),
             ]
         }
 
@@ -696,6 +767,40 @@ enum Harness {
             case "refreshAccess": agent.refreshAccess()
             case "run": agent.run(command["text"] as! String, context: command["context"] as? String ?? "")
             case "add": agent.add(command["text"] as! String, context: command["context"] as? String ?? "")
+            case "addLive": agent.addLiveMessage(command["text"] as! String)
+            case "typedOpenHold":
+                LiveRequestDriver.enableTypedOpen = true
+                openCalls = []
+                pendingOpens = []
+                agent.liveRequestDriver = LiveRequestDriver(
+                    agent: agent,
+                    installedApps: ["Calculator"],
+                    openAppAsync: { name, done in
+                        openCalls.append(name)
+                        pendingOpens.append((name, done))
+                    })
+                return ["ok": true]
+            case "typedOpenComplete":
+                guard !pendingOpens.isEmpty else {
+                    return ["ok": false, "pending": 0]
+                }
+                let (name, done) = pendingOpens.removeFirst()
+                done(command["ok"] as? Bool ?? true)
+                return ["ok": true, "completed": name, "pending": pendingOpens.count]
+            case "typedOpenState":
+                return ["calls": openCalls, "pending": pendingOpens.map { $0.0 }]
+            case "speakSet":
+                if let generation = fixtureInt(command["generation"]) {
+                    agent.speechGeneration = generation
+                }
+                if let speaking = command["speaking"] as? Bool {
+                    agent.speakingGate.isSpeaking = speaking
+                }
+                return ["generation": agent.speechGeneration,
+                        "speaking": agent.speakingGate.isSpeaking]
+            case "speakState":
+                return ["generation": agent.speechGeneration,
+                        "speaking": agent.speakingGate.isSpeaking]
             case "stop": agent.stop()
             case "interruptSpeechBatch": agent.interruptSpeechBatch()
             case "new": agent.newConversation()
@@ -791,6 +896,165 @@ enum Harness {
             case "gateCalls":
                 return ["calls": gateCalls]
             case "state": break
+            case "route":
+                let text = command["text"] as! String
+                let preference = command["preference"] as? String
+                let route = ModelRouter.route(text, preference: preference)
+                return [
+                    "alias": route.alias,
+                    "involvesDrawing": route.involvesDrawing,
+                    "partCount": ModelRouter.partCount(text),
+                    "needsSonnet": ModelRouter.needsSonnet(text),
+                    "preference": ModelRouter.normalizedPreference(preference),
+                    "clean": ModelRouter.withoutVoiceMarkers(text),
+                ]
+            case "useSpeakingGate":
+                if !agent.gates.contains(where: { $0 is SpeakingGate }) {
+                    agent.gates = [agent.speakingGate] + agent.gates
+                }
+                return state()
+            case "speaking":
+                if (command["generation"] as? Bool) == true { agent.speechGeneration += 1 }
+                agent.speakingGate.isSpeaking = (command["on"] as? Bool) ?? true
+                return state()
+            case "ownerSpeaks":
+                agent.ownerStartedSpeaking()
+                return state()
+            case "addLive":
+                agent.addLiveMessage(command["text"] as! String)
+                return state()
+            case "fingerprint":
+                let fingerprint = StuckDetector.observationFingerprint(
+                    tool: command["tool"] as! String, content: command["content"])
+                return ["fingerprint": fingerprint.map { $0 as Any } ?? NSNull()]
+            case "promptTexts":
+                return [
+                    "instructions": PromptAgent.instructions,
+                    "careInstructions": PromptAgent.careInstructions,
+                    "drawingInstructions": PromptAgent.drawingInstructions,
+                    "liveRequestInstructions": liveRequestInstructions,
+                    "systemPrompt": PromptAgent.systemPrompt,
+                ]
+            case "stuck":
+                let op = command["op"] as? String ?? ""
+                switch op {
+                case "new":
+                    stuckNow = 0
+                    let slow = fixtureDouble(command["slowPageSeconds"]) ?? 8.0
+                    stuckDetector = StuckDetector(clock: { stuckNow }, slowPageSeconds: slow)
+                    return fixtureStuckState(stuckDetector)
+                case "clock":
+                    if let at = fixtureDouble(command["at"]) {
+                        stuckNow = at
+                    } else {
+                        stuckNow += fixtureDouble(command["advance"]) ?? 0
+                    }
+                    return ["now": stuckNow]
+                case "begin":
+                    stuckDetector.begin(id: command["id"] as? String ?? "a",
+                                        action: fixtureStuckAction(command))
+                    return fixtureStuckState(stuckDetector)
+                case "finish":
+                    let verdict = stuckDetector.finish(
+                        id: command["id"] as? String ?? "a",
+                        outcome: fixtureStuckOutcome(command["outcome"] as? String),
+                        state: command["state"] as? String)
+                    return fixtureStuckState(stuckDetector, verdict)
+                case "record":
+                    let verdict = stuckDetector.record(
+                        action: fixtureStuckAction(command),
+                        outcome: fixtureStuckOutcome(command["outcome"] as? String),
+                        state: command["state"] as? String,
+                        duration: fixtureDouble(command["duration"]) ?? 0)
+                    return fixtureStuckState(stuckDetector, verdict)
+                case "reset":
+                    stuckDetector.reset()
+                    return fixtureStuckState(stuckDetector)
+                case "ownGate":
+                    return ["ownGate": StuckDetector.isOwnGateDenial(command["reason"] as? String ?? "")]
+                case "state":
+                    return fixtureStuckState(stuckDetector)
+                default:
+                    return ["ok": false, "error": "unknown stuck op"]
+                }
+            case "appnotes":
+                let op = command["op"] as? String ?? ""
+                let support = (command["support"] as? String).map { URL(fileURLWithPath: $0) }
+                let source = fixtureNoteSource(command["source"] as? String)
+                let ownerText = command["ownerText"] as? String ?? ""
+                let screenText = command["screenText"] as? String ?? ""
+                let bundleID = command["bundleID"] as? String
+                    ?? command["bundle"] as? String ?? ""
+                switch op {
+                case "validate":
+                    return ["ok": AppNotes.validate(
+                        command["candidate"] as? String ?? "", source: source,
+                        ownerText: ownerText, screenText: screenText)]
+                case "accepted":
+                    return ["accepted": AppNotes.acceptedFacts(
+                        command["candidates"] as? [String] ?? [], source: source,
+                        ownerText: ownerText, screenText: screenText)]
+                case "learn":
+                    return ["accepted": AppNotes.learn(
+                        bundleID: bundleID,
+                        candidates: command["candidates"] as? [String] ?? [],
+                        source: source, ownerText: ownerText, screenText: screenText,
+                        support: support)]
+                case "learnFromReply":
+                    return ["accepted": AppNotes.learnFromReply(
+                        bundleID: bundleID, reply: command["reply"] as? String ?? "",
+                        source: source, ownerText: ownerText, screenText: screenText,
+                        support: support)]
+                case "parseCandidates":
+                    return ["candidates": AppNotes.parseCandidates(
+                        command["reply"] as? String ?? "")]
+                case "validBundleID":
+                    return ["ok": AppNotes.validBundleID(bundleID)]
+                case "noteURL":
+                    do {
+                        let url = try AppNotes.noteURL(bundleID: bundleID, support: support)
+                        let path: Any = url?.path ?? NSNull()
+                        return ["ok": url != nil, "path": path]
+                    } catch {
+                        return ["ok": false, "path": NSNull(), "error": "\(error)"]
+                    }
+                case "save":
+                    do {
+                        try AppNotes.save(bundleID: bundleID,
+                                          note: command["note"] as? String ?? "",
+                                          support: support)
+                        return ["ok": true]
+                    } catch {
+                        return ["ok": false, "error": "\(error)"]
+                    }
+                case "load":
+                    return ["text": AppNotes.load(bundleID: bundleID, support: support)]
+                case "merged":
+                    let text = AppNotes.merged(
+                        existing: command["existing"] as? String ?? "",
+                        facts: command["facts"] as? [String] ?? [])
+                    return ["text": text, "count": text.count]
+                case "ensureStarterNotes":
+                    AppNotes.ensureStarterNotes(support: support)
+                    return ["ok": true]
+                case "starterNotes":
+                    let starters = AppNotes.starterNotes
+                    let drawingID: Any = AppNotes.drawingAppBundleID.map { $0 as Any } ?? NSNull()
+                    return [
+                        "ids": starters.keys.sorted(),
+                        "count": starters.count,
+                        "drawingAppBundleID": drawingID,
+                        "drawingAppStarterNote": AppNotes.drawingAppStarterNote,
+                    ]
+                case "promptSection":
+                    let section = AppNotes.promptSection(
+                        bundleID: bundleID,
+                        appName: command["appName"] as? String,
+                        support: support)
+                    return ["section": section.map { $0 as Any } ?? NSNull()]
+                default:
+                    return ["ok": false, "error": "unknown appnotes op"]
+                }
             case "describe":
                 return ["labels": PromptAgent.describe(command["tool"] as! String,
                                                        command["input"] as! [String: Any])]
