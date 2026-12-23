@@ -222,6 +222,11 @@ final class PromptAgent: ObservableObject {
 
     private let gateRunner = ActionGateRunner()
     private var session: ClaudeSession?
+    private var spareSession: ClaudeSession?
+    private var spareReady = false
+    private var spareModel: String?
+    private var wakeObserver: NSObjectProtocol?
+    private var shuttingDown = false
     private var sessionReady = false
     /// The model the running session is actually using.
     private var sessionModel: String?
@@ -275,8 +280,17 @@ final class PromptAgent: ObservableObject {
     /// Start the CLI ahead of time so the first prompt does not wait for it.
     /// Nothing is sent to the provider until a prompt is submitted.
     func prewarm() {
-        guard session == nil, driverVerified == true, hasAccess == true else { return }
-        startSession()
+        guard !shuttingDown, driverVerified == true, hasAccess == true else { return }
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.discardSpare()
+                self?.prewarm()
+            }
+        }
+        if session == nil { startSession() }
+        if spareSession == nil { startSession(warming: true) }
     }
 
     func run(_ text: String, context: String = "") {
@@ -430,6 +444,7 @@ final class PromptAgent: ObservableObject {
         message = reason
         finishLog(outcome: "stopped", ok: false)
         setPhase(.stopped)
+        prewarm()
     }
 
     func newConversation() {
@@ -458,6 +473,10 @@ final class PromptAgent: ObservableObject {
     }
 
     func shutdown() {
+        shuttingDown = true
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
+        discardSpare()
         accessTimer?.invalidate()
         drawAccessTimer?.invalidate()
         drawAccessTimer = nil
@@ -494,8 +513,54 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Session
 
-    private func startSession() {
-        guard session == nil else { return }
+    private func discardSpare() {
+        let old = spareSession
+        spareSession = nil
+        spareReady = false
+        spareModel = nil
+        old?.onEnded = nil
+        old?.terminate()
+    }
+
+    private func bindActive(_ current: ClaudeSession) {
+        current.onEvent = { [weak self, weak current] event in
+            guard let self, let current, self.session === current else { return }
+            self.handle(event)
+        }
+        current.onHook = { [weak self, weak current] hook in
+            guard let self, let current else { return }
+            guard self.session === current else {
+                current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+                return
+            }
+            self.handleHook(hook)
+        }
+        current.onEnded = { [weak self, weak current] in
+            guard let current else { return }
+            self?.sessionEnded(current)
+        }
+    }
+
+    private func startSession(warming: Bool = false) {
+        guard !shuttingDown else { return }
+        if warming {
+            guard spareSession == nil else { return }
+        } else {
+            guard session == nil else { return }
+            if let spare = spareSession, spareReady, spareModel == model {
+                spareSession = nil
+                spareReady = false
+                spareModel = nil
+                session = spare
+                sessionReady = true
+                sessionModel = model
+                bindActive(spare)
+                flushOutbox(on: spare)
+                startSession(warming: true)
+                return
+            }
+            discardSpare()
+        }
         guard let claude = Self.claudePath() else {
             if phase == .running {
                 fail("Claude Code isn't installed. Install it, sign in once, then try again.")
@@ -537,17 +602,39 @@ final class PromptAgent: ObservableObject {
             if phase == .running { fail(error.localizedDescription) }
             return
         }
-        session = current
-        sessionReady = false
-        sessionModel = model
-        current.onEvent = { [weak self] event in self?.handle(event) }
-        current.onHook = { [weak self] hook in self?.handleHook(hook) }
-        current.onEnded = { [weak self] in self?.sessionEnded(current) }
+        if warming {
+            spareSession = current
+            spareReady = false
+            spareModel = model
+            // A spare has received no user message and is never allowed to act.
+            current.onHook = { [weak current] hook in
+                current?.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+            }
+            current.onEnded = { [weak self, weak current] in
+                guard let self, let current, self.spareSession === current else { return }
+                self.spareSession = nil
+                self.spareReady = false
+                self.spareModel = nil
+            }
+        } else {
+            session = current
+            sessionReady = false
+            sessionModel = model
+            bindActive(current)
+        }
         current.initialize { [weak self, weak current] result in
-            guard let self, let current, self.session === current else { return }
+            guard let self, let current else { return }
+            if warming {
+                guard self.spareSession === current else { return }
+                if case .success = result { self.spareReady = true }
+                else { self.discardSpare() }
+                return
+            }
+            guard self.session === current else { return }
             switch result {
             case .success:
                 self.sessionReady = true
+                self.prewarm()
                 self.flushOutbox(on: current)
             case .failure, .timeout:
                 // Never run without the gate in place.
@@ -634,6 +721,7 @@ final class PromptAgent: ObservableObject {
         if phase == .running {
             fail("Claude Code stopped unexpectedly. Try again.")
         }
+        prewarm()
     }
 
     /// An existing non-target window of the same app came to the front while a
