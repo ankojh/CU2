@@ -1550,8 +1550,6 @@ def harness_binary() -> Path:
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
-            str(MAC / "SpeechEvents.swift"),
-            str(MAC / "SpeechLiveCheck.swift"),
             str(MAC / "SpeechInput.swift"),
             str(MAC / "PanelClickGate.swift"),
             str(MAC / "RunLog.swift"),

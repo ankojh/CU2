@@ -7,6 +7,16 @@ protocol SpeechStatusSource: AnyObject { var onStatus: ((String?) -> Void)? { ge
 
 enum SpeechInput {
     static var isSupported: Bool { if #available(macOS 26, *) { return true }; return false }
+    /// Read-only: never prompts; reports DeskAgent's own microphone authorization.
+    static func microphoneAuthorizationStatus() -> String {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return "authorized"
+        case .denied: return "denied"
+        case .notDetermined: return "not_determined"
+        case .restricted: return "restricted"
+        @unknown default: return "unknown"
+        }
+    }
     static func make() -> SpeechSource {
         if #available(macOS 26, *) { return OnDeviceSpeechInput() }
         return UnavailableSpeechInput()
