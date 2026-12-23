@@ -21,13 +21,9 @@ def summarize(rows, task):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("before", type=Path)
-    parser.add_argument("after", type=Path, nargs="?")
-    args = parser.parse_args()
-    before = json.loads(args.before.read_text())
-    after = json.loads(args.after.read_text()) if args.after else []
+def print_report(before_path: Path, after_path: Path | None = None):
+    before = json.loads(before_path.read_text())
+    after = json.loads(after_path.read_text()) if after_path else []
     tasks = json.loads(Path(__file__).with_name("prompt_tasks.json").read_text())
     print(
         "| Task | Before median / worst | Trips | Tokens | Success | After median / worst | Trips | Tokens | Success |"
@@ -55,6 +51,14 @@ def main():
         print(
             "Overall reduction: unmeasured (requires three successful runs per active task in both sets)."
         )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path, nargs="?")
+    args = parser.parse_args()
+    print_report(args.before, args.after)
 
 
 if __name__ == "__main__":

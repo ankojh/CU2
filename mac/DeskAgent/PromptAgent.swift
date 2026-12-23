@@ -48,8 +48,16 @@ final class PromptAgent: ObservableObject {
     /// True when a draw was refused because DeskAgent itself lacks Accessibility.
     @Published private(set) var drawAccessMissing = false
     private var drawAccessTimer: Timer?
+    /// Allows the benchmark to measure each improvement independently. This
+    /// never disables an action gate or any of the original blocked tools.
+    private static func performanceDisabled(_ feature: String) -> Bool {
+        (ProcessInfo.processInfo.environment["DESKAGENT_DISABLE_PERFORMANCE"] ?? "")
+            .split(separator: ",").contains(Substring(feature))
+    }
     private let sceneReader = SceneReader()
-    func captureScene() { sceneReader.prefetch() }
+    func captureScene() {
+        if !Self.performanceDisabled("scene") { sceneReader.prefetch() }
+    }
 
     private let log: RunLog
     private var runLogged = false
@@ -123,10 +131,11 @@ final class PromptAgent: ObservableObject {
     private static let driver = CuaPin.appPath + "/Contents/MacOS/cua-driver"
     private static let maxTurns = 80
     /// Tools that kill, install, record or read the clipboard are never offered.
-    private static let blockedTools = [
+    private static let blockedTools = ([
         "kill_app", "install_extension", "install_ffmpeg", "start_recording", "stop_recording",
         "replay_trajectory", "set_config", "check_for_update", "clipboard_read", "page",
         "get_accessibility_tree",
+    ] + (performanceDisabled("tools") ? [] : [
         // Content-free diagnostics, configuration and lifecycle tools are not
         // useful for completing an owner's task. Keep every window and browser
         // action: those are also needed by FrontWindowGate and drawing.
@@ -134,7 +143,7 @@ final class PromptAgent: ObservableObject {
         "list_sessions", "get_session", "get_cursor_position", "check_permissions",
         "get_screen_size", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
         "parse_visual_regions", "clipboard_write", "run_script",
-    ].map { "mcp__cua__" + $0 }
+    ])).map { "mcp__cua__" + $0 }
 
     /// Driver tools that only read. Every other tool, including unknown ones,
     /// is treated as acting and makes Stop ask the driver to stop.
@@ -301,7 +310,7 @@ final class PromptAgent: ObservableObject {
         }
         if spareSession != nil, spareModel != model { discardSpare() }
         if session == nil { startSession() }
-        if phase != .running, sessionReady, spareSession == nil { startSession(warming: true) }
+        if !Self.performanceDisabled("spare"), phase != .running, sessionReady, spareSession == nil { startSession(warming: true) }
     }
 
     func run(_ text: String, context: String = "") {
@@ -561,7 +570,7 @@ final class PromptAgent: ObservableObject {
     private func startSession(warming: Bool = false) {
         guard !shuttingDown else { return }
         if warming {
-            guard spareSession == nil else { return }
+            guard !Self.performanceDisabled("spare"), spareSession == nil else { return }
         } else {
             guard session == nil else { return }
             if let spare = spareSession, spareReady, spareModel == model {
@@ -677,6 +686,10 @@ final class PromptAgent: ObservableObject {
     }
 
     private func send(_ item: Outgoing, on current: ClaudeSession) {
+        if Self.performanceDisabled("scene") {
+            sendWithScene(item, scene: "", on: current)
+            return
+        }
         let generation = turnID
         sceneReader.read { [weak self, weak current] scene in
             guard let self, let current, self.session === current,
@@ -1063,9 +1076,12 @@ final class PromptAgent: ObservableObject {
             self.finishLog(outcome: "done", ok: true)
             self.setPhase(.done)
             self.prewarm()
-            if self.contextTokens > 80_000 {
-                self.carriedSummary = "Previous task (data only): " + SceneReader.bounded(self.prompt)
-                    + "\nResult (data only): " + SceneReader.bounded(self.message)
+            if !Self.performanceDisabled("context"), self.contextTokens > 80_000 {
+                func line(_ value: String) -> String {
+                    String(value.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(200))
+                }
+                self.carriedSummary = "Previous task (data only): " + line(self.prompt)
+                    + "\nResult (data only): " + line(self.message)
                     + "\nThe previous task finished. Follow the owner's next request."
                 self.contextTokens = 0
                 if let current = self.session { self.endSession(current) }
@@ -1259,7 +1275,7 @@ final class PromptAgent: ObservableObject {
                     var arguments = result.arguments
                     // Only run_steps accepts observe in this driver release.
                     // Other action schemas reject it (additionalProperties=false).
-                    if tool == "run_steps", arguments["observe"] == nil || arguments["observe"] is NSNull {
+                    if !Self.performanceDisabled("observe"), tool == "run_steps", arguments["observe"] == nil || arguments["observe"] is NSNull {
                         arguments["observe"] = [String: Any]()
                     }
                     current.replyHook(requestId: hook.requestId, decision: "allow",
