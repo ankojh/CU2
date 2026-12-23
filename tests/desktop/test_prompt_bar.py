@@ -5469,6 +5469,29 @@ def test_draw_unsafe_canvas_sends_no_press_and_web_area_bounds(
 
 
 @pytest.mark.macos
+def test_draw_browser_without_web_area_refuses_without_press(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    frame = _rect(100, 50, 400, 300)
+    arguments = {
+        "pid": 100, "window_id": 101, "image_size": [400, 300],
+        "canvas": {"x": 10, "y": 100, "w": 300, "h": 180},
+        "strokes": [{"path": "M 100 500 L 900 500"}], "speed": "fast",
+    }
+    for bundle in ("com.google.Chrome", "com.apple.Safari", "com.brave.Browser"):
+        recorder = tmp_path / f"{bundle}.jsonl"
+        reply = agent.send(
+            "drawServiceRequest", arguments=arguments, windowFrame=frame,
+            appBundleID=bundle, recorderPath=str(recorder),
+            directory=str(tmp_path / f"svc-{bundle}"),
+        )
+        assert reply["ok"] is False and reply["code"] == "web_area_unavailable", (bundle, reply)
+        assert "try" in reply["message"].lower() and len(reply["message"]) < 110, reply
+        assert _read_draw_events(recorder) == [], bundle
+
+
+@pytest.mark.macos
 def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) -> None:
     agent = make_agent()
     line_args = _draw_args(

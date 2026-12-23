@@ -790,6 +790,9 @@ struct DrawRuntime {
     /// Window-local screen points of the page's web content (AXWebArea), when
     /// the target is a browser page. Used only as a safety boundary/clamp.
     var webContentFrame: (pid_t, Int, CGRect) -> CGRect? = { _, _, _ in nil }
+    /// Bundle identifier of the target process, used to require the web-area
+    /// boundary for browser apps instead of silently skipping it.
+    var appBundleID: (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
     var makeMonitor: () -> DrawOwnerMonitoring = { OwnerInputMonitor() }
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     /// Reports the system left button state (used if a press may have landed).

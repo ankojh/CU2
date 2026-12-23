@@ -1892,7 +1892,7 @@ final class PromptAgent: ObservableObject {
         "bad_request", "busy", "draw_socket", "window_lost", "window_changed",
         "target_not_front", "interrupted_by_owner", "occluded", "helper_failed",
         "timeout", "cancelled", "accessibility_missing", "draw_unavailable",
-        "deskagent_stopped", "draw_failed",
+        "deskagent_stopped", "web_area_unavailable", "draw_failed",
     ]
 
     private static func drawErrorCode(_ content: Any?) -> String {

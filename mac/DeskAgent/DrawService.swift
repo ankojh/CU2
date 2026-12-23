@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -260,6 +261,12 @@ final class DrawService {
                 return DrawTool.errorDictionary(code: "window_lost", message: DrawEngineText.windowLostMessage)
             }
             let webFrame = runtime.webContentFrame(target.pid, target.windowID, snapshot.bounds)
+            if webFrame == nil,
+               Self.isBrowserBundle(runtime.appBundleID(target.pid)) {
+                return DrawTool.errorDictionary(
+                    code: "web_area_unavailable",
+                    message: "Browser page area isn't available yet. Try draw again in a moment.")
+            }
             let request = try DrawTool.parse(arguments, windowFrame: snapshot.bounds,
                                              webContentFrame: webFrame)
             // Nothing is drawn without a permit issued by the action gates for
@@ -307,6 +314,24 @@ final class DrawService {
         } catch {
             return DrawTool.errorDictionary(code: "draw_failed", message: "The drawing could not be made.")
         }
+    }
+
+    private static let browserBundleIDs: Set<String> = [
+        "com.google.chrome", "com.google.chrome.beta", "com.google.chrome.canary", "com.google.chrome.dev",
+        "com.apple.safari", "com.apple.safaritechnologypreview",
+        "com.microsoft.edgemac", "com.microsoft.edgemac.beta", "com.microsoft.edgemac.dev",
+        "com.microsoft.edgemac.canary",
+        "com.brave.browser", "com.brave.browser.beta", "com.brave.browser.nightly",
+        "company.thebrowser.browser",
+        "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly",
+        "org.chromium.chromium",
+    ]
+
+    static func isBrowserBundle(_ identifier: String?) -> Bool {
+        guard let identifier = identifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return browserBundleIDs.contains(identifier)
     }
 
     static func partialBBox(plan: DrawPlan, completed: Int) -> CGRect? {
