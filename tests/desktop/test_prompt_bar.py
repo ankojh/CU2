@@ -5932,8 +5932,11 @@ def test_smarter_prompt_agent_follow_up_keeps_model_and_overrides_work(
     assert follow_up.startswith("ok draw a cat")
     assert "Drawing (when the owner" in follow_up
     assert agent.events("set_model") == [], "a follow-up never changes the model"
-    assert len(agent.events("start")) == 1
-    argv = agent.events("start")[0]["argv"]
+    prompts = agent.events("prompt")
+    assert len(prompts) == 2 and prompts[0]["pid"] == prompts[1]["pid"], (
+        "the follow-up stays on the active process"
+    )
+    argv = next(e for e in agent.events("start") if e["pid"] == prompts[0]["pid"])["argv"]
     assert argv[argv.index("--model") + 1] == "haiku"
     state = agent.send("state")
     assert state["model"] == "auto"

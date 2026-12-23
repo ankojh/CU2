@@ -53,12 +53,14 @@ enum AppNotes {
         - launch_app with a web url in urls opens the page in Safari.
         - Browser windows are controlled with the browser tools, naming pid and window_id.
         - Only the visible tab of a browser window can be controlled; select the tab first.
+        - Excalidraw at excalidraw.com works for drawing; press 7 or click the pen tool for the free draw pen.
         """,
         "com.google.Chrome": """
         # Chrome
         - launch_app with a web url in urls opens the page in Chrome.
         - Browser windows are controlled with the browser tools, naming pid and window_id.
         - Only the visible tab of a browser window can be controlled; select the tab first.
+        - Excalidraw at excalidraw.com works for drawing; press 7 or click the pen tool for the free draw pen.
         """,
         "com.apple.calculator": """
         # Calculator
@@ -67,14 +69,16 @@ enum AppNotes {
         """,
     ]
 
-    /// DRAWING APP SLOT (ticket 05): ticket 05 chooses the web drawing app
-    /// that works better (Excalidraw or jspaint) and records its bundle id
-    /// here. Its starter note then ships with the rest.
+    /// DRAWING APP SLOT (ticket 05 chose Excalidraw, a web page opened in a
+    /// browser window, so it has no separate bundle id). Its starter note
+    /// ships with the browser notes; set drawingAppBundleID if a native drawing
+    /// app is ever chosen.
     static let drawingAppBundleID: String? = nil
     static let drawingAppStarterNote = """
-    # Drawing app
-    - Use the desk draw tool directly for drawn shapes and curves.
-    - Choose the freehand pen or brush, then call get_window_state once to find the canvas.
+    # Excalidraw (drawing page)
+    - Open excalidraw.com in a browser window and use the existing Excalidraw window when one is open.
+    - Press 7 or click the pen tool for the free draw pen, then call get_window_state once to find the white drawing area.
+    - Use the desk draw tool for strokes; send the drawing in a few calls so the owner sees progress.
     """
 
     static var starterNotes: [String: String] {
