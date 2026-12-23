@@ -1048,6 +1048,9 @@ final class PromptAgent: ObservableObject {
         pendingAcks.append(sent)
         runSent.append(sent)
         log.messageSent(chars: sent.text.count, text: sent.text)
+        #if DESKAGENT_DEV_HARNESS
+        onDevToolEvent?(["event": "message_sent", "uuid": sent.uuid, "text": sent.text, "chars": sent.text.count, "scene_chars": scene.count])
+        #endif
         scheduleWatchdog()
     }
 
