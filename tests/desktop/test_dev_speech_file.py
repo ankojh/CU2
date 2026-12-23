@@ -1,0 +1,408 @@
+"""Dev-only --speak-file route: compile guard, fake file source and control file.
+
+These tests compile ``DevSpeechFile.swift`` with ``-D DESKAGENT_DEV_HARNESS``
+against stubs in ``tests/fixtures/dev_speech_file_harness.swift``. They never
+start a microphone, request speech permission or run a real recognizer.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MAC = REPO_ROOT / "mac" / "DeskAgent"
+HARNESS = REPO_ROOT / "tests" / "fixtures" / "dev_speech_file_harness.swift"
+
+pytestmark = pytest.mark.macos
+
+
+def _float32_wav(path: Path, samples: list[float], rate: int) -> None:
+    data = struct.pack(f"<{len(samples)}f", *samples)
+    header = (
+        b"RIFF"
+        + struct.pack("<I", 36 + len(data))
+        + b"WAVE"
+        + b"fmt "
+        + struct.pack("<IHHIIHH", 16, 3, 1, rate, rate * 4, 4, 32)
+        + b"data"
+        + struct.pack("<I", len(data))
+        + data
+    )
+    path.write_bytes(header + data)
+
+
+def _voiced_wav(path: Path) -> Path:
+    samples = [0.0] * 1000
+    samples[20] = 0.007  # below 0.008 threshold
+    for index in range(100, 150):
+        samples[index] = 0.02
+    for index in range(400, 450):
+        samples[index] = -0.03
+    samples[800] = -0.02
+    _float32_wav(path, samples, 1000)
+    return path
+
+
+def _silent_wav(path: Path) -> Path:
+    _float32_wav(path, [0.0] * 500, 1000)
+    return path
+
+
+class Harness:
+    def __init__(self, binary: Path, args: list[str] | None = None) -> None:
+        self.process = subprocess.Popen(
+            [str(binary), *(args or [])],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    def send(self, cmd: str, require_ok: bool = True, **fields: Any) -> dict[str, Any]:
+        assert self.process.stdin is not None and self.process.stdout is not None
+        self.process.stdin.write(json.dumps({"cmd": cmd, **fields}) + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            _, error = self.process.communicate(timeout=5)
+            raise AssertionError(f"dev speech harness exited early: {error}")
+        reply: dict[str, Any] = json.loads(line)
+        if require_ok:
+            assert reply.get("ok") is True, reply
+        return reply
+
+    def state(self) -> dict[str, Any]:
+        return self.send("state")
+
+    def wait_for(self, predicate: Any, timeout: float = 2.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        state = self.state()
+        while not predicate(state):
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"timed out waiting for state: {state}")
+            time.sleep(0.02)
+            state = self.state()
+        return state
+
+    def close(self) -> None:
+        if self.process.stdin is not None:
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        for stream in (self.process.stdout, self.process.stderr):
+            if stream is not None:
+                stream.close()
+
+
+@pytest.fixture(scope="session")
+def dev_harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    swiftc = shutil.which("swiftc")
+    if sys.platform != "darwin" or swiftc is None:
+        pytest.skip("needs macOS with swiftc")
+    binary = tmp_path_factory.mktemp("dev-speech-file") / "harness"
+    built = subprocess.run(
+        [
+            swiftc,
+            "-parse-as-library",
+            "-Onone",
+            "-D",
+            "DESKAGENT_DEV_HARNESS",
+            str(MAC / "SpeechEvents.swift"),
+            str(MAC / "DevSpeechFile.swift"),
+            str(HARNESS),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert built.returncode == 0, built.stderr
+    return binary
+
+
+@pytest.fixture
+def harness_factory(dev_harness_binary: Path) -> Any:
+    created: list[Harness] = []
+
+    def make(args: list[str] | None = None) -> Harness:
+        instance = Harness(dev_harness_binary, args)
+        created.append(instance)
+        return instance
+
+    yield make
+    for instance in created:
+        instance.close()
+
+
+def _dev_only_line_numbers(text: str) -> set[int]:
+    frames: list[list[bool]] = []  # [parent_is_dev, branch_is_dev]
+    result: set[int] = set()
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("#if"):
+            parent = frames[-1][1] if frames else False
+            is_dev = "DESKAGENT_DEV_HARNESS" in stripped and "!" not in stripped
+            frames.append([parent, parent or is_dev])
+        elif stripped.startswith("#elseif"):
+            if frames:
+                parent = frames[-1][0]
+                is_dev = "DESKAGENT_DEV_HARNESS" in stripped and "!" not in stripped
+                frames[-1][1] = parent or is_dev
+        elif stripped.startswith("#else"):
+            if frames:
+                frames[-1][1] = frames[-1][0]
+        elif stripped.startswith("#endif"):
+            if frames:
+                frames.pop()
+        elif frames and frames[-1][1]:
+            result.add(number)
+    return result
+
+
+def test_dev_speech_file_compile_guard_and_source_gating(tmp_path: Path) -> None:
+    source = (MAC / "DevSpeechFile.swift").read_text(encoding="utf-8")
+    non_empty = [line.strip() for line in source.splitlines() if line.strip()]
+    assert non_empty[0] == "#if DESKAGENT_DEV_HARNESS"
+    assert non_empty[-1] == "#endif"
+    assert sum(line.startswith("#if") for line in non_empty) == 1
+    assert sum(line.startswith("#endif") for line in non_empty) == 1
+
+    flag_files = [
+        path.name
+        for path in sorted(MAC.glob("*.swift"))
+        if "--speak-file" in path.read_text(encoding="utf-8")
+    ]
+    assert flag_files == ["DevSpeechFile.swift"]
+
+    app = (MAC / "App.swift").read_text(encoding="utf-8")
+    dev_lines = _dev_only_line_numbers(app)
+    dev_refs = [
+        number
+        for number, line in enumerate(app.splitlines(), 1)
+        if "DevSpeechFile" in line or "devSpeechFile" in line
+    ]
+    assert dev_refs, "App.swift must route the dev speech source"
+    for number in dev_refs:
+        assert number in dev_lines, f"App.swift line {number} uses DevSpeechFile outside dev guard"
+    assert "private lazy var promptBar = PromptBar(agent: promptAgent)" in app
+
+    speech_input = (MAC / "SpeechInput.swift").read_text(encoding="utf-8")
+    input_dev_lines = _dev_only_line_numbers(speech_input)
+    clock_refs = [
+        number for number, line in enumerate(speech_input.splitlines(), 1) if "onFileClock" in line
+    ]
+    assert clock_refs
+    for number in clock_refs:
+        assert number in input_dev_lines, (
+            f"SpeechInput.swift line {number} uses onFileClock outside dev guard"
+        )
+
+    swiftc = shutil.which("swiftc")
+    assert swiftc is not None
+    probe = tmp_path / "probe.swift"
+    probe.write_text(
+        "import Foundation\nfunc probe() { _ = DevSpeechFile.self }\n", encoding="utf-8"
+    )
+    built = subprocess.run(
+        [swiftc, "-typecheck", str(MAC / "DevSpeechFile.swift"), str(probe)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert built.returncode != 0, "non-dev compilation must not contain DevSpeechFile"
+    assert "cannot find 'DevSpeechFile' in scope" in built.stderr
+
+
+def test_dev_speech_wrapper_never_starts_microphone(dev_harness_binary: Path) -> None:
+    source = (MAC / "DevSpeechFile.swift").read_text(encoding="utf-8")
+    assert ".start()" not in source
+    assert "AVAudioEngine(" not in source
+    assert "source.transcribe(file: file" in source
+
+
+def test_bounds_and_audio_event_measure_first_and_last_voiced_samples(
+    harness_factory: Any, tmp_path: Path
+) -> None:
+    audio = _voiced_wav(tmp_path / "voiced.wav")
+    harness = harness_factory()
+    bounds = harness.send("bounds", audio=str(audio))
+    assert bounds["first"] == pytest.approx(0.1, abs=1e-6)
+    assert bounds["last"] == pytest.approx(0.801, abs=1e-6)
+    assert bounds["duration"] == pytest.approx(1.0, abs=1e-6)
+
+    events_path = tmp_path / "events.jsonl"
+    harness.send("start", audio=str(audio), events=str(events_path), feedClock=1000.0)
+    state = harness.wait_for(lambda s: "ended:stopped" in s["forwarded"], timeout=2.0)
+    assert state["sourceListening"] is False
+    assert state["stub"]["micStarts"] == 0
+    assert state["stub"]["transcribeCalls"] == 1
+    assert state["stub"]["lastPath"] == str(audio)
+    assert state["stub"]["lastLocale"] == "en-US"
+    assert state["forwarded"] == [
+        "started",
+        "partial:hel:0.0:0.5",
+        "final:hello world:0.0:1.0",
+        "ended:stopped",
+    ]
+    rows = state["events"]
+    audio_rows = [row for row in rows if row.get("event") == "audio"]
+    assert len(audio_rows) == 1
+    row = audio_rows[0]
+    assert row["id"] == "initial"
+    assert row["path"] == str(audio)
+    assert row["feed_start"] == pytest.approx(1000.0, abs=1e-6)
+    assert row["speech_start"] == pytest.approx(1000.1, abs=1e-6)
+    assert row["speech_end"] == pytest.approx(1000.801, abs=1e-6)
+    assert row["duration"] == pytest.approx(1.0, abs=1e-6)
+    transcripts = [row for row in rows if row.get("event") == "transcript"]
+    assert [row["text"] for row in transcripts] == ["hel", "hello world"]
+    assert any(row.get("event") == "ended" and row["reason"] == "stopped" for row in rows)
+
+
+def test_speak_file_requested_flag_and_invalid_input_never_falls_back_to_mic(
+    harness_factory: Any, tmp_path: Path
+) -> None:
+    audio = _voiced_wav(tmp_path / "voiced.wav")
+
+    plain = harness_factory()
+    assert plain.send("requested")["requested"] is False
+
+    events_path = tmp_path / "requested-events.jsonl"
+    dev = harness_factory(["--speak-file", str(audio), "--speech-events", str(events_path)])
+    assert dev.send("requested")["requested"] is True
+    dev.send("startRequested", events=str(events_path))
+    state = dev.wait_for(lambda s: "ended:stopped" in s["forwarded"], timeout=2.0)
+    assert state["stub"]["micStarts"] == 0
+    assert state["stub"]["transcribeCalls"] == 1
+    assert state["stub"]["lastPath"] == str(audio)
+    assert any(row.get("event") == "audio" for row in state["events"])
+
+    missing_value = harness_factory(["--speak-file"])
+    assert missing_value.send("requested")["requested"] is True
+    missing_value.send("startRequested", events=str(tmp_path / "missing-events.jsonl"))
+    failed = missing_value.wait_for(lambda s: "ended:failed" in s["forwarded"], timeout=2.0)
+    assert failed["stub"]["micStarts"] == 0
+    assert failed["stub"]["transcribeCalls"] == 0
+    assert failed["sourceListening"] is False
+
+    silent = _silent_wav(tmp_path / "silent.wav")
+    silent_harness = harness_factory()
+    silent_events = tmp_path / "silent-events.jsonl"
+    assert silent_harness.send("bounds", require_ok=False, audio=str(silent))["ok"] is False
+    silent_harness.send("start", audio=str(silent), events=str(silent_events))
+    silent_state = silent_harness.wait_for(lambda s: "ended:failed" in s["forwarded"], timeout=2.0)
+    assert silent_state["stub"]["micStarts"] == 0
+    assert silent_state["stub"]["transcribeCalls"] == 0
+    assert silent_state["sourceListening"] is False
+    assert any(row.get("event") == "failed" for row in silent_state["events"])
+
+    bad_path = harness_factory()
+    bad_events = tmp_path / "bad-path-events.jsonl"
+    bad_path.send("start", audio="/", events=str(bad_events))
+    bad_state = bad_path.wait_for(lambda s: "ended:failed" in s["forwarded"], timeout=2.0)
+    assert bad_state["stub"]["micStarts"] == 0
+    assert bad_state["stub"]["transcribeCalls"] == 0
+
+
+def _event_time(events: list[dict[str, Any]], name: str) -> float:
+    matches = [event["at"] for event in events if event.get("name") == name]
+    assert matches, f"missing {name} event in {events}"
+    return float(matches[-1])
+
+
+def test_control_file_validation_repeats_and_delays_voice_start(
+    harness_factory: Any, tmp_path: Path
+) -> None:
+    control = tmp_path / "control.json"
+    events_path = tmp_path / "control-events.jsonl"
+    harness = harness_factory()
+    installed = harness.send(
+        "install",
+        audio=str(tmp_path / "initial.wav"),
+        control=str(control),
+        events=str(events_path),
+    )
+    assert installed["voice"]["startCount"] == 0
+    assert installed["agent"]["newConversationCount"] == 1
+    assert installed["agent"]["prepareCount"] == 1
+    ready = [row for row in installed["events"] if row.get("event") == "ready"]
+    assert len(ready) == 1
+    assert ready[0]["events"] == str(events_path)
+    assert ready[0]["pid"] == harness.process.pid
+    assert isinstance(ready[0]["ax_self_trusted"], bool)
+    assert "bundle_id" in ready[0] and "executable" in ready[0]
+    assert installed["agent"]["events"][0]["name"] == "newConversation"
+
+    started = harness.wait_for(lambda s: s["voice"]["startCount"] >= 1, timeout=2.0)
+    delay = _event_time(started["voice"]["events"], "startListening") - _event_time(
+        started["agent"]["events"], "prepare"
+    )
+    assert 0.9 <= delay <= 1.6, f"initial start delay was {delay}"
+
+    def counters(state: dict[str, Any]) -> tuple[int, int, int, int]:
+        return (
+            state["agent"]["newConversationCount"],
+            state["agent"]["stopCount"],
+            state["voice"]["stopCount"],
+            state["voice"]["startCount"],
+        )
+
+    baseline = counters(started)
+    assert baseline == (1, 0, 0, 1)
+    invalid_controls = [
+        "not json",
+        json.dumps({"id": "02"}),
+        json.dumps({"id": "02", "audio": "relative/a.wav"}),
+        json.dumps({"id": "initial", "audio": "/tmp/a.wav"}),
+        json.dumps({"id": 2, "audio": "/tmp/a.wav"}),
+    ]
+    for payload in invalid_controls:
+        control.write_text(payload, encoding="utf-8")
+        time.sleep(0.35)
+        state = harness.state()
+        assert counters(state) == baseline, payload
+        assert not [row for row in state["events"] if row.get("event") == "reset"], payload
+
+    audio_two = tmp_path / "two.wav"
+    control.write_text(json.dumps({"id": "02", "audio": str(audio_two)}), encoding="utf-8")
+    reset_two = harness.wait_for(lambda s: s["agent"]["newConversationCount"] >= 2, timeout=1.5)
+    assert reset_two["agent"]["stopCount"] == 1
+    assert reset_two["voice"]["stopCount"] == 1
+    assert reset_two["voice"]["startCount"] == 1, "voice must wait after reset"
+    assert any(row.get("event") == "reset" and row.get("id") == "02" for row in reset_two["events"])
+    started_two = harness.wait_for(lambda s: s["voice"]["startCount"] >= 2, timeout=2.0)
+    delay_two = _event_time(started_two["voice"]["events"], "startListening") - _event_time(
+        started_two["agent"]["events"], "prepare"
+    )
+    assert 0.9 <= delay_two <= 1.6, f"second start delay was {delay_two}"
+
+    audio_three = tmp_path / "three.wav"
+    control.write_text(json.dumps({"id": "03", "audio": str(audio_three)}), encoding="utf-8")
+    reset_three = harness.wait_for(lambda s: s["agent"]["newConversationCount"] >= 3, timeout=1.5)
+    assert reset_three["agent"]["stopCount"] == 2
+    assert reset_three["voice"]["stopCount"] == 2
+    assert reset_three["voice"]["startCount"] == 2, "voice must wait after second reset"
+    started_three = harness.wait_for(lambda s: s["voice"]["startCount"] >= 3, timeout=2.0)
+    delay_three = _event_time(started_three["voice"]["events"], "startListening") - _event_time(
+        started_three["agent"]["events"], "prepare"
+    )
+    assert 0.9 <= delay_three <= 1.6, f"third start delay was {delay_three}"
+    assert counters(started_three) == (3, 2, 2, 3)
+    assert started_three["agent"]["prepareCount"] == 3
+    resets = [row for row in started_three["events"] if row.get("event") == "reset"]
+    assert [row["id"] for row in resets] == ["02", "03"]
+    assert all(row["at"] > 0 for row in resets)
