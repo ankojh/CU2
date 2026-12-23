@@ -1243,13 +1243,52 @@ enum PromptCommand {
             agent.shutdown()
             Darwin.exit(phase == .done ? 0 : 5)
         }
+        if Self.screenIsLocked() {
+            line("The Mac is locked. Unlock it, then try again.")
+            Darwin.exit(5)
+        }
+        let stopForLock = {
+            if agent.phase == .running {
+                agent.stop(reason: "Stopped because the Mac locked.")
+            } else {
+                line("Stopped because the Mac locked.")
+                agent.shutdown()
+                Darwin.exit(5)
+            }
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        let distributed = DistributedNotificationCenter.default()
+        var lockObservers: [NSObjectProtocol] = []
+        lockObservers.append(workspace.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+        ) { _ in stopForLock() })
+        for name in ["com.apple.screenIsLocked", "com.apple.screensaver.didstart"] {
+            lockObservers.append(distributed.addObserver(
+                forName: Notification.Name(name), object: nil, queue: .main
+            ) { _ in stopForLock() })
+        }
         agent.prepare {
             if agent.hasAccess == false {
                 line("Open DeskAgent and choose Turn On Access first.")
                 Darwin.exit(3)
             }
+            if Self.screenIsLocked() {
+                line("The Mac is locked. Unlock it, then try again.")
+                agent.shutdown()
+                Darwin.exit(5)
+            }
             agent.run(prompt)
         }
-        dispatchMain()
+        // A real main run loop (not dispatchMain) keeps AppKit's frontmost-app
+        // and activation state current for the front-window gate.
+        withExtendedLifetime(lockObservers) {
+            RunLoop.main.run()
+        }
+        Darwin.exit(0)
+    }
+
+    static func screenIsLocked() -> Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return (session?["CGSSessionScreenIsLocked"] as? Bool) == true
     }
 }

@@ -74,6 +74,160 @@ final class ConfiguredGate: ActionGate {
     }
 }
 
+final class FakeWindowRaiser: WindowRaising {
+    private(set) var brings: [[String: Any]] = []
+    private(set) var listCalls: [[String: Any]] = []
+    var windowList: () -> [FrontWindowInfo] = { [] }
+    var bringHandler: ((Int, Int) -> Bool)?
+
+    func bringToFront(pid: Int, windowID: Int, completion: @escaping (Bool) -> Void) {
+        brings.append(["pid": pid, "window_id": windowID])
+        completion(bringHandler?(pid, windowID) ?? false)
+    }
+
+    func listWindows(pid: Int?, completion: @escaping ([FrontWindowInfo]) -> Void) {
+        var call: [String: Any] = [:]
+        if let pid { call["pid"] = pid }
+        listCalls.append(call)
+        let list = windowList()
+        completion(pid.map { target in list.filter { Int($0.pid) == target } } ?? list)
+    }
+}
+
+final class FakePanelKeyboard: PanelKeyboardState {
+    var hasKeyboard: Bool
+    var lastKey: TimeInterval?
+    let releaseOnHandBack: Bool
+    private(set) var handBacks = 0
+
+    init(hasKeyboard: Bool, lastKey: TimeInterval?, releaseOnHandBack: Bool) {
+        self.hasKeyboard = hasKeyboard
+        self.lastKey = lastKey
+        self.releaseOnHandBack = releaseOnHandBack
+    }
+
+    func secondsSinceLastKey() -> TimeInterval? { lastKey }
+
+    func handBackKeyboard() {
+        handBacks += 1
+        if releaseOnHandBack { hasKeyboard = false }
+    }
+}
+
+private func fixtureInt(_ value: Any?) -> Int? {
+    if let number = value as? NSNumber { return number.intValue }
+    if let value = value as? Int { return value }
+    if let text = value as? String { return Int(text) }
+    return nil
+}
+
+private func fixtureDouble(_ value: Any?) -> Double? {
+    if let number = value as? NSNumber { return number.doubleValue }
+    if let value = value as? Double { return value }
+    if let value = value as? Int { return Double(value) }
+    return nil
+}
+
+private func fixtureWindow(_ raw: [String: Any]) -> FrontWindowInfo? {
+    guard let wid = fixtureInt(raw["window_id"]), let pid = fixtureInt(raw["pid"]) else {
+        return nil
+    }
+    return FrontWindowInfo(
+        windowID: wid, pid: pid_t(pid), layer: fixtureInt(raw["layer"]) ?? 0,
+        bounds: CGRect(x: fixtureDouble(raw["x"]) ?? 0, y: fixtureDouble(raw["y"]) ?? 0,
+                       width: fixtureDouble(raw["width"]) ?? 0,
+                       height: fixtureDouble(raw["height"]) ?? 0),
+        isOnScreen: (raw["is_on_screen"] as? Bool) ?? true,
+        ownerName: raw["owner"] as? String, title: raw["title"] as? String,
+        zIndex: fixtureInt(raw["z_index"]))
+}
+
+private func fixtureRect(_ raw: [String: Any]) -> CGRect? {
+    guard let width = fixtureDouble(raw["width"]), let height = fixtureDouble(raw["height"]) else {
+        return nil
+    }
+    return CGRect(x: fixtureDouble(raw["x"]) ?? 0, y: fixtureDouble(raw["y"]) ?? 0,
+                  width: width, height: height)
+}
+
+private func fixtureApp(_ raw: [String: Any]) -> FrontRunningApp? {
+    guard let pid = fixtureInt(raw["pid"]) else { return nil }
+    return FrontRunningApp(pid: pid_t(pid), name: raw["name"] as? String ?? "",
+                           bundleID: raw["bundle"] as? String)
+}
+
+private func fixtureWindowJSON(_ window: FrontWindowInfo) -> [String: Any] {
+    return [
+        "window_id": window.windowID, "pid": Int(window.pid), "layer": window.layer,
+        "x": window.bounds.origin.x, "y": window.bounds.origin.y,
+        "width": window.bounds.width, "height": window.bounds.height,
+        "is_on_screen": window.isOnScreen,
+        "owner": window.ownerName.map { $0 as Any } ?? NSNull(),
+        "title": window.title.map { $0 as Any } ?? NSNull(),
+    ]
+}
+
+/// Fake window world for a real FrontWindowGate: no real windows, no driver.
+final class FakeFrontWorld {
+    let gate: FrontWindowGate
+    let raiser = FakeWindowRaiser()
+    var frontPid: pid_t
+    var windows: [FrontWindowInfo]
+    var screens: [CGRect]
+    var runningApps: [FrontRunningApp]
+    var panel: FakePanelKeyboard?
+    let raiseBehavior: String
+
+    init(frontPid: pid_t, windows: [FrontWindowInfo], screens: [CGRect],
+         runningApps: [FrontRunningApp], panel: FakePanelKeyboard?, bringLimit: TimeInterval?,
+         raiseBehavior: String = "none") {
+        self.frontPid = frontPid
+        self.windows = windows
+        self.screens = screens
+        self.runningApps = runningApps
+        self.panel = panel
+        self.raiseBehavior = raiseBehavior
+        let gate = FrontWindowGate()
+        self.gate = gate
+        raiser.windowList = { [weak self] in self?.windows ?? [] }
+        raiser.bringHandler = { [weak self] pid, windowID in
+            guard let self, self.raiseBehavior != "none" else { return false }
+            guard let index = self.windows.firstIndex(where: {
+                $0.pid == pid_t(pid) && $0.windowID == windowID
+            }) else { return false }
+            let window = self.windows.remove(at: index)
+            // "front" puts the target first; "sheet" models a sheet staying above it.
+            let position = self.raiseBehavior == "sheet" ? min(1, self.windows.count) : 0
+            self.windows.insert(window, at: position)
+            return true
+        }
+        if let bringLimit { gate.bringLimit = bringLimit }
+        gate.frontmostPid = { [weak self] in self?.frontPid }
+        gate.windows = { [weak self] in self?.windows ?? [] }
+        gate.allWindows = { [weak self] in self?.windows ?? [] }
+        gate.screens = { [weak self] in self?.screens ?? [] }
+        gate.runningApps = { [weak self] in self?.runningApps ?? [] }
+        gate.raiser = raiser
+        gate.panel = { [weak self] in self?.panel }
+        gate.isPaused = { false }
+        gate.onPause = {}
+        gate.appNameForPid = { [weak self] pid in
+            self?.runningApps.first(where: { $0.pid == pid })?.name
+        }
+    }
+
+    func snapshot() -> [String: Any] {
+        return [
+            "frontPid": Int(frontPid),
+            "windows": windows.map(fixtureWindowJSON),
+            "brings": raiser.brings,
+            "listCalls": raiser.listCalls,
+            "handBacks": panel?.handBacks ?? 0,
+            "panelHasKeyboard": panel?.hasKeyboard ?? false,
+        ]
+    }
+}
+
 @main
 enum Harness {
     static func main() {
@@ -91,13 +245,16 @@ enum Harness {
             exit(3)
         }
 
-        let agent = PromptAgent()
+        // Existing behaviour tests use their own ConfiguredGate specs or pass everything
+        // through; window-gate tests install a FrontWindowGate with fakes.
+        let agent = PromptAgent(gates: [PassThroughGate()])
         var phases: [String] = []
         var onSteps: [String] = []
         agent.onPhaseChanged = { phases.append("\($0)") }
         agent.onStep = { onSteps.append($0) }
         var fakeNow = 1000.0
         var testLog: RunLog?
+        var frontWorld: FakeFrontWorld?
         var gateCalls: [[String: Any]] = []
 
         func installGates(_ specs: [[String: Any]]) {
@@ -152,6 +309,49 @@ enum Harness {
                 if let value = command["gateLimit"] as? Double { agent.gateLimit = value }
             case "gates":
                 installGates(command["specs"] as? [[String: Any]] ?? [])
+            case "frontGate":
+                let windows = (command["windows"] as? [[String: Any]] ?? [])
+                    .compactMap(fixtureWindow)
+                let screens = (command["screens"] as? [[String: Any]] ?? [])
+                    .compactMap(fixtureRect)
+                let apps = (command["runningApps"] as? [[String: Any]] ?? [])
+                    .compactMap(fixtureApp)
+                let panel = (command["panel"] as? [String: Any]).map { spec in
+                    FakePanelKeyboard(
+                        hasKeyboard: (spec["hasKeyboard"] as? Bool) ?? false,
+                        lastKey: fixtureDouble(spec["lastKey"]),
+                        releaseOnHandBack: (spec["releaseOnHandBack"] as? Bool) ?? false)
+                }
+                let world = FakeFrontWorld(
+                    frontPid: pid_t(fixtureInt(command["frontPid"]) ?? 0),
+                    windows: windows, screens: screens, runningApps: apps, panel: panel,
+                    bringLimit: fixtureDouble(command["bringLimit"]),
+                    raiseBehavior: command["raise"] as? String ?? "none")
+                frontWorld = world
+                world.gate.onInterruptBatch = { [weak agent] in agent?.batchWasInterrupted() }
+                world.gate.log = Mirror(reflecting: agent).children
+                    .first(where: { $0.label == "log" })?.value as? RunLog
+                agent.gates = [world.gate]
+                return ["ok": true]
+            case "frontSwap":
+                guard let world = frontWorld else { return ["ok": false] }
+                if let raw = command["windows"] as? [[String: Any]] {
+                    world.windows = raw.compactMap(fixtureWindow)
+                }
+                if let pid = fixtureInt(command["frontPid"]) {
+                    world.frontPid = pid_t(pid)
+                }
+                return ["ok": true]
+            case "frontSnapshot":
+                guard let world = frontWorld else { return ["ok": false] }
+                world.gate.postToolUse(
+                    tool: "get_window_state", toolUseID: nil,
+                    input: command["input"] as? [String: Any] ?? [:],
+                    response: command["response"] as? [String: Any],
+                    completion: {})
+                return ["ok": true]
+            case "frontState":
+                return frontWorld?.snapshot() ?? [:]
             case "gateCalls":
                 return ["calls": gateCalls]
             case "state": break

@@ -21,6 +21,10 @@ final class ClaudeSession {
         let toolName: String
         let toolUseID: String?
         let input: [String: Any]
+        /// "PreToolUse" (the default) or "PostToolUse".
+        let eventName: String
+        /// The CLI's tool_response on PostToolUse.
+        let toolResponse: Any?
     }
 
     enum ControlResult {
@@ -122,13 +126,20 @@ final class ClaudeSession {
         }
     }
 
-    /// Sets up the PreToolUse hook for every tool. Without this handshake no
-    /// action is allowed to run.
+    /// Sets up the PreToolUse hook (the gate) and PostToolUse hook (results
+    /// used to remember element tokens and raise the window opened by
+    /// launch_app) for every tool. Without the PreToolUse handshake no action is
+    /// allowed to run.
     func initialize(completion: @escaping (ControlResult) -> Void) {
         let hooks: [String: Any] = [
             "PreToolUse": [[
                 "matcher": ".*",
                 "hookCallbackIds": ["pre"],
+                "timeout": Self.hookTimeout,
+            ]],
+            "PostToolUse": [[
+                "matcher": ".*",
+                "hookCallbackIds": ["post"],
                 "timeout": Self.hookTimeout,
             ]],
         ]
@@ -164,6 +175,21 @@ final class ClaudeSession {
                 "subtype": "success",
                 "request_id": requestId,
                 "response": ["hookSpecificOutput": output],
+            ],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
+        try? input?.write(contentsOf: data + Data([0x0A]))
+    }
+
+    /// Acknowledges a PostToolUse hook. The tool already ran; nothing here can
+    /// change its result.
+    func replyPostHook(requestId: String) {
+        let body: [String: Any] = [
+            "type": "control_response",
+            "response": [
+                "subtype": "success",
+                "request_id": requestId,
+                "response": ["hookSpecificOutput": ["hookEventName": "PostToolUse"]],
             ],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
@@ -206,11 +232,15 @@ final class ClaudeSession {
                   request["subtype"] as? String == "hook_callback",
                   let requestId = object["request_id"] as? String else { return }
             let payload = request["input"] as? [String: Any] ?? [:]
+            let eventName = payload["hook_event_name"] as? String
+                ?? (payload["tool_response"] != nil ? "PostToolUse" : "PreToolUse")
             onHook?(HookCallback(
                 requestId: requestId,
                 toolName: payload["tool_name"] as? String ?? "",
                 toolUseID: payload["tool_use_id"] as? String,
-                input: payload["tool_input"] as? [String: Any] ?? [:]))
+                input: payload["tool_input"] as? [String: Any] ?? [:],
+                eventName: eventName,
+                toolResponse: payload["tool_response"]))
         default:
             onEvent?(object)
         }

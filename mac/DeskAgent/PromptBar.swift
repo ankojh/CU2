@@ -3,11 +3,14 @@ import Carbon.HIToolbox
 import SwiftUI
 
 /// The floating "What do you want me to do?" bar.
-final class PromptBar: NSObject, NSWindowDelegate {
+final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState {
     let agent: PromptAgent
     private let panel: PromptPanel
     private let focus = PromptFocus()
     private var top: CGPoint?
+    private var keyMonitor: Any?
+    private var lastPanelKeyAt: TimeInterval?
+    private let clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     init(agent: PromptAgent) {
         self.agent = agent
@@ -33,6 +36,34 @@ final class PromptBar: NSObject, NSWindowDelegate {
             close: { [weak self] in self?.hide() },
             resized: { [weak self] in self?.resize(to: $0) })
         panel.contentView = NSHostingView(rootView: view)
+        agent.panelKeyboard = self
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            if let self, event.window === self.panel {
+                self.lastPanelKeyAt = self.clock()
+            }
+            return event
+        }
+    }
+
+    deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+    }
+
+    // MARK: - PanelKeyboardState
+
+    var hasKeyboard: Bool { panel.isKeyWindow }
+
+    func secondsSinceLastKey() -> TimeInterval? {
+        guard let lastPanelKeyAt else { return nil }
+        return clock() - lastPanelKeyAt
+    }
+
+    func handBackKeyboard() {
+        panel.resignKey()
+        if panel.isKeyWindow {
+            panel.orderOut(nil)
+            panel.orderFrontRegardless()
+        }
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -114,7 +145,10 @@ struct PromptBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             inputRow
-            if agent.hasAccess == false {
+            if agent.paused && agent.hasAccess != false {
+                Divider()
+                pausedRow
+            } else if agent.hasAccess == false {
                 Divider()
                 accessRow
             } else if agent.phase != .idle {
@@ -136,6 +170,7 @@ struct PromptBarView: View {
     private var running: Bool { agent.phase == .running }
 
     private var placeholder: String {
+        if agent.paused { return "Say or press continue" }
         if running { return "Working…" }
         return agent.phase == .idle ? "What do you want me to do?" : "Reply, or ask for something else"
     }
@@ -146,9 +181,13 @@ struct PromptBarView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 20))
                 .focused($typing)
-                .disabled(running || agent.hasAccess == false)
+                .disabled((running && !agent.paused) || agent.hasAccess == false)
                 .onSubmit(send)
                 .accessibilityLabel("What do you want me to do?")
+            if agent.paused && agent.hasAccess != false {
+                Button("Continue") { agent.resume() }
+                    .buttonStyle(.borderedProminent)
+            }
             if running {
                 ProgressView().controlSize(.small)
                 Button("Stop") { agent.stop() }
@@ -166,6 +205,15 @@ struct PromptBarView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 18)
+    }
+
+    private var pausedRow: some View {
+        Text("Paused. Say or press continue.")
+            .font(.system(size: 15))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
     }
 
     private var accessRow: some View {
@@ -206,7 +254,7 @@ struct PromptBarView: View {
 
     private func send() {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, !running else { return }
+        guard !value.isEmpty, !running || agent.paused else { return }
         text = ""
         submit(value)
     }

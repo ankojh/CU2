@@ -245,11 +245,33 @@ final class RunLog {
         emit { _ in ["event": "hook_wait", "at": at, "tool": tool, "duration": duration] }
     }
 
+    /// Fixed reason codes allowed in the run log for hook_deny. Anything else
+    /// is written as "denied", so free text can never reach the log.
+    static let hookDenyCodes: Set<String> = [
+        "stopped", "timeout", "gate_error", "denied", "paused", "look_again", "no_target",
+        "bad_token", "multi_app", "multi_window", "bad_batch", "bad_tool", "desktop_scope",
+        "own_panel", "owner_typing", "panel_keyboard", "not_front", "background_tab",
+        "driver_not_ready",
+    ]
+
     /// A gate or a stop denied this tool call after `duration` seconds. Tool
-    /// name and duration only: never the arguments or the reason.
-    func hookDenied(tool: String, duration: Double) {
+    /// name, duration and a short fixed code only: never the arguments or any
+    /// free text.
+    func hookDenied(tool: String, duration: Double, reason code: String) {
         let at = clock()
-        emit { _ in ["event": "hook_deny", "at": at, "tool": tool, "duration": duration] }
+        let fixed = Self.hookDenyCodes.contains(code) ? code : "denied"
+        emit { _ in ["event": "hook_deny", "at": at, "tool": tool, "duration": duration, "reason": fixed] }
+    }
+
+    /// The front-window check for one acting tool call: tool, validated app
+    /// name, whether a window switch was needed and how long the check took.
+    /// Never the window title, typed text or URL.
+    func frontCheck(tool: String, app: String?, switched: Bool, duration: Double) {
+        let at = clock()
+        emit { _ in
+            ["event": "front_check", "at": at, "tool": tool, "app": app ?? NSNull(),
+             "switched": switched, "duration": duration]
+        }
     }
 
     @discardableResult

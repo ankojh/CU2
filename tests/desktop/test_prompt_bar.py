@@ -803,6 +803,112 @@ def scenario_mystery(gen):
     finish_turn(gen, "Mystery done." if h["allowed"] else "Mystery denied.")
 
 
+def scenario_frontgate(gen, tokens):
+    case = tokens[1] if len(tokens) > 1 else ""
+    if case == "cannotbring":
+        h = use_tool("type_text", content="typed", pid=200, window_id=201, text="hello")
+    elif case == "batchapps":
+        h = use_tool(
+            "run_steps",
+            content="ran",
+            steps=[
+                {"tool": "click", "args": {"app": "Notes", "name": "Save"}},
+                {"tool": "click", "args": {"app": "Calculator", "name": "One"}},
+            ],
+        )
+    elif case == "panelkeyboard":
+        h = use_tool("type_text", content="typed", pid=100, window_id=101, text="hello")
+    elif case == "foreground":
+        h = use_tool("click", content="clicked", pid=100, window_id=101, name="Save")
+    elif case == "read":
+        h = use_tool("get_window_state", content="{}", pid=300, window_id=301)
+    elif case == "panelbatch":
+        h = use_tool(
+            "run_steps",
+            content="ran",
+            pid=100,
+            window_id=101,
+            steps=[
+                {"tool": "click", "args": {"role": "button", "name": "Save"}},
+                {"tool": "type_text", "args": {"text": "hello"}},
+            ],
+        )
+    elif case == "batchcase":
+        with open(os.path.join(HOME, "batch_case.json")) as handle:
+            payload = json.load(handle)
+        h = use_tool("run_steps", content="ran", **payload)
+    elif case == "keycase":
+        with open(os.path.join(HOME, "key_case.json")) as handle:
+            payload = json.load(handle)
+        h = use_tool(payload["tool"], content="done", **payload["args"])
+    elif case == "launchsanitize":
+        use_tool(
+            "launch_app",
+            content="opened",
+            name="Notes",
+            creates_new_application_instance=True,
+            additional_arguments=["--x"],
+            webkit_inspector_port=9222,
+        )
+        h = use_tool("launch_app", content="opened", name="Notes")
+    elif case == "sheetsmall":
+        use_tool("click", content="clicked", pid=100, window_id=101, name="Save")
+        with open(os.path.join(HOME, "sheet_ready"), "w") as handle:
+            handle.write("ready")
+        deadline = time.time() + 3.0
+        while not os.path.exists(os.path.join(HOME, "sheet_go")) and time.time() < deadline:
+            time.sleep(0.005)
+        h = use_tool("click", content="clicked", pid=100, window_id=101, name="Save")
+    elif case == "sheetsheet":
+        use_tool("click", content="clicked", pid=100, window_id=101, name="Save")
+        h = use_tool("click", content="clicked", pid=100, window_id=101, name="Save")
+    elif case == "watch":
+        first = tool(
+            "run_steps",
+            pid=100,
+            window_id=101,
+            steps=[{"tool": "click", "args": {"name": "Save"}}],
+        )
+        say(first, message_id="watch-1")
+        reply = run_hook(first)
+        handle = hook_handle(first, "run_steps", first["input"], reply)
+        if not handle["allowed"]:
+            finish_tool(handle)
+            finish_turn(gen, "First batch denied.")
+            return
+        msg = take_message(timeout=3.0)
+        if msg is None:
+            finish_tool(handle, "ran")
+            finish_turn(gen, "No interruption message.", is_error=True)
+            return
+        echo_message(msg, why="mid-turn")
+        finish_tool(handle, "ran")
+        use_tool("type_text", content="typed", pid=100, window_id=101, text="hello")
+        use_tool("get_window_state", content="{}", pid=100, window_id=102)
+        use_tool("type_text", content="typed", pid=100, window_id=102, text="hello")
+        second = tool(
+            "run_steps",
+            pid=100,
+            window_id=102,
+            steps=[{"tool": "click", "args": {"name": "Save"}}],
+        )
+        say(second, message_id="watch-2")
+        reply2 = run_hook(second)
+        handle2 = hook_handle(second, "run_steps", second["input"], reply2)
+        if not handle2["allowed"]:
+            finish_tool(handle2)
+            finish_turn(gen, "Second batch denied.")
+            return
+        time.sleep(0.8)
+        finish_tool(handle2, "ran")
+        finish_turn(gen, "Watch done.")
+        return
+    else:
+        finish_turn(gen, "Unknown front gate case.")
+        return
+    finish_turn(gen, "Allowed." if h["allowed"] else "Denied.")
+
+
 def run_scenario(scenario, tokens, msg, gen):
     if scenario == "ok":
         scenario_ok(gen)
@@ -876,6 +982,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_click(gen)
     elif scenario == "mystery":
         scenario_mystery(gen)
+    elif scenario == "frontgate":
+        scenario_frontgate(gen, tokens)
     else:
         finish_turn(gen, "Unknown scenario.")
 
@@ -1124,6 +1232,7 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "PromptAgent.swift"),
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "ActionGate.swift"),
+            str(MAC / "FrontWindow.swift"),
             str(MAC / "RunLog.swift"),
             str(HARNESS),
             "-o",
@@ -1420,9 +1529,10 @@ def test_late_hook_after_stop_and_add_is_denied_in_the_new_run_log(agent: Agent)
     new_events = _read_log(by_outcome["done"])
     denies = [e for e in new_events if e["event"] == "hook_deny"]
     assert len(denies) == 1
-    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert set(denies[0]) == {"event", "at", "tool", "duration", "reason"}
     assert denies[0]["tool"] == "click"
     assert denies[0]["duration"] == 0
+    assert denies[0]["reason"] == "stopped"
     stays = [e for e in new_events if e["event"] == "action_start"]
     assert [e["tool"] for e in stays] == ["launch_app", "run_steps"]
     kinds = [e["event"] for e in new_events]
@@ -1636,6 +1746,11 @@ def test_describe_labels_run_steps_in_both_shapes(make_agent: Callable[..., Agen
     assert labels("launch_app", bundle_id="com.apple.notes") == ["Opening Notes"]
     assert labels("launch_app", urls=["https://example.com"]) == ["Opening https://example.com"]
     assert labels("type_text", text="a" * 100) == [f"Typing “{'a' * 60}…”"]
+    assert labels("press_key", key="8", modifiers=["shift"]) == ["Pressing shift+8"]
+    assert labels(
+        "run_steps",
+        steps=[{"press_key": {"key": "8", "modifiers": ["shift"]}}],
+    ) == ["Pressing shift+8"]
 
 
 # Source checks: these need no Mac.
@@ -2551,8 +2666,9 @@ def test_stop_during_a_pending_gate_wait_denies_immediately(agent: Agent) -> Non
     assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "stopped")
     denies = [e for e in events if e["event"] == "hook_deny"]
     assert len(denies) == 1
-    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert set(denies[0]) == {"event", "at", "tool", "duration", "reason"}
     assert denies[0]["tool"] == "click"
+    assert denies[0]["reason"] == "stopped"
     waits = [e for e in events if e["event"] == "hook_wait"]
     assert len(waits) == 1 and waits[0]["tool"] == "click"
     agent.send("gates", specs=[])
@@ -2583,9 +2699,10 @@ def test_unanswered_gate_times_out_and_denies(agent: Agent) -> None:
     assert not [e for e in events if e["event"] == "action_start"]
     denies = [e for e in events if e["event"] == "hook_deny"]
     assert len(denies) == 1
-    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert set(denies[0]) == {"event", "at", "tool", "duration", "reason"}
     assert denies[0]["tool"] == "click"
     assert denies[0]["duration"] >= 0.05
+    assert denies[0]["reason"] == "timeout"
 
 
 @pytest.mark.macos
@@ -2603,8 +2720,9 @@ def test_throwing_gate_denies_with_plain_reason(agent: Agent) -> None:
     assert not [e for e in events if e["event"] == "action_start"]
     denies = [e for e in events if e["event"] == "hook_deny"]
     assert len(denies) == 1
-    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert set(denies[0]) == {"event", "at", "tool", "duration", "reason"}
     assert denies[0]["tool"] == "click"
+    assert denies[0]["reason"] == "gate_error"
     assert "The safety check failed" not in _latest_log(agent).read_text(encoding="utf-8")
 
 
@@ -2635,6 +2753,7 @@ def test_late_gate_answer_after_the_limit_is_ignored(agent: Agent) -> None:
     assert not [e for e in events if e["event"] == "action_start"]
     denies = [e for e in events if e["event"] == "hook_deny"]
     assert len(denies) == 1 and denies[0]["tool"] == "click"
+    assert denies[0]["reason"] == "timeout"
 
 
 @pytest.mark.macos
@@ -2742,9 +2861,10 @@ def test_gate_deny_reason_reaches_the_cli_without_running_the_action(
     assert not [e for e in events if e["event"] == "action_start"]
     denies = [e for e in events if e["event"] == "hook_deny"]
     assert len(denies) == 1
-    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert set(denies[0]) == {"event", "at", "tool", "duration", "reason"}
     assert denies[0]["tool"] == "click"
     assert denies[0]["duration"] >= 0
+    assert denies[0]["reason"] == "denied"
     raw = _latest_log(agent).read_text(encoding="utf-8")
     assert reason not in raw and "Save" not in raw
 
@@ -2769,6 +2889,7 @@ def test_unknown_tool_name_still_goes_through_the_gate(agent: Agent) -> None:
     assert not [e for e in events if e["event"] == "action_start"]
     denies = [e for e in events if e["event"] == "hook_deny"]
     assert len(denies) == 1 and denies[0]["tool"] == "mystery"
+    assert denies[0]["reason"] == "denied"
 
 
 @pytest.mark.macos
@@ -2913,8 +3034,9 @@ def test_stopped_turn_events_and_old_echo_do_not_leak_into_the_new_run(agent: Ag
     ]
     denies = [e for e in events if e["event"] == "hook_deny"]
     assert len(denies) == 1
-    assert set(denies[0]) == {"event", "at", "tool", "duration"}
+    assert set(denies[0]) == {"event", "at", "tool", "duration", "reason"}
     assert denies[0]["tool"] == "click" and denies[0]["duration"] == 0
+    assert denies[0]["reason"] == "stopped"
 
     (agent.home / "leak_finish").touch()
     state = agent.until(lambda s: s["phase"] != "running", "the new turn after the late events")
@@ -2970,6 +3092,786 @@ def test_stop_requests_driver_stop_only_for_acting_action_in_flight(
         assert _driver_lifecycle_calls(agent) == []
         assert agent.send("state")["driverReady"] is True
     assert _alive(pid)
+
+
+# Ticket 03: front-window gate tests. A real FrontWindowGate runs against the
+# harness's fake windows, fake raiser and fake panel; no driver or window is touched.
+
+
+def _window(window_id: int, pid: int, **extra: Any) -> dict[str, Any]:
+    return {
+        "window_id": window_id,
+        "pid": pid,
+        "layer": 0,
+        "x": 0,
+        "y": 0,
+        "width": 800,
+        "height": 600,
+        "is_on_screen": True,
+        "owner": "App",
+        "title": "Window",
+        **extra,
+    }
+
+
+def _front_world(
+    agent: Agent,
+    *,
+    front_pid: int,
+    windows: list[dict[str, Any]],
+    running_apps: list[dict[str, Any]],
+    panel: dict[str, Any] | None = None,
+    bring_limit: float | None = None,
+    raise_mode: str | None = None,
+) -> None:
+    fields: dict[str, Any] = {
+        "frontPid": front_pid,
+        "windows": windows,
+        "screens": [{"x": 0, "y": 0, "width": 1440, "height": 900}],
+        "runningApps": running_apps,
+    }
+    if panel is not None:
+        fields["panel"] = panel
+    if bring_limit is not None:
+        fields["bringLimit"] = bring_limit
+    if raise_mode is not None:
+        fields["raise"] = raise_mode
+    assert agent.send("frontGate", **fields) == {"ok": True}
+
+
+@pytest.mark.macos
+def test_front_gate_denies_unbringable_target_without_typing_anywhere(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=500,
+        windows=[
+            _window(501, 500, owner="Finder", title="Desktop"),
+            _window(201, 200, owner="Notes", title="Notes"),
+        ],
+        running_apps=[
+            {"pid": 500, "name": "Finder", "bundle": "com.apple.finder"},
+            {"pid": 200, "name": "Notes", "bundle": "com.apple.Notes"},
+        ],
+        bring_limit=0.12,
+    )
+    started = time.monotonic()
+    state = agent.finish("frontgate cannotbring")
+    elapsed = time.monotonic() - started
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    assert elapsed < 2.0, f"bringLimit should fail the action quickly, took {elapsed:.3f}s"
+    reason = (
+        "Couldn't bring the target window to the front, so nothing was sent to any window. "
+        "Bring the window into view or try again."
+    )
+    reply = agent.events("hook_reply")[0]
+    assert reply["tool"] == "type_text"
+    assert reply["decision"] == "deny"
+    assert reply["allowed"] is False
+    assert reply["reason"] == reason
+    assert reply["updatedInput"] is None
+    assert reply["effective"] == {"pid": 200, "window_id": 201, "text": "hello"}
+    assert agent.events("tool_run") == [], "nothing is typed anywhere else"
+    denied = agent.events("tool_denied")
+    assert [(d["tool"], d["reason"]) for d in denied] == [("type_text", reason)]
+    world = agent.send("frontState")
+    assert world["frontPid"] == 500
+    assert world["brings"] == [{"pid": 200, "window_id": 201}]
+
+
+@pytest.mark.macos
+def test_front_gate_denies_run_steps_naming_two_apps(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[_window(101, 100, owner="Notes", title="Notes")],
+        running_apps=[
+            {"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"},
+            {"pid": 200, "name": "Calculator", "bundle": "com.apple.calculator"},
+        ],
+    )
+    state = agent.finish("frontgate batchapps")
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    reason = (
+        "A run_steps batch may only work in one app. "
+        "Use one batch per app, naming pid and window_id."
+    )
+    reply = agent.events("hook_reply")[0]
+    assert reply["tool"] == "run_steps"
+    assert reply["decision"] == "deny"
+    assert reply["allowed"] is False
+    assert reply["reason"] == reason
+    assert reply["updatedInput"] is None
+    assert agent.events("tool_run") == []
+    denied = agent.events("tool_denied")
+    assert [(d["tool"], d["reason"]) for d in denied] == [("run_steps", reason)]
+    world = agent.send("frontState")
+    assert world["brings"] == [], "a denied batch never tries to raise a window"
+    assert world["frontPid"] == 100
+
+
+@pytest.mark.macos
+def test_front_gate_denies_keyboard_action_while_panel_has_keyboard(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[_window(101, 100, owner="Notes", title="Notes")],
+        running_apps=[{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}],
+        panel={"hasKeyboard": True, "lastKey": 10, "releaseOnHandBack": False},
+    )
+    state = agent.finish("frontgate panelkeyboard")
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    reason = "DeskAgent's panel still has the keyboard, so nothing was typed. Try again."
+    reply = agent.events("hook_reply")[0]
+    assert reply["tool"] == "type_text"
+    assert reply["decision"] == "deny"
+    assert reply["allowed"] is False
+    assert reply["reason"] == reason
+    assert reply["updatedInput"] is None
+    assert agent.events("tool_run") == []
+    denied = agent.events("tool_denied")
+    assert [(d["tool"], d["reason"]) for d in denied] == [("type_text", reason)]
+    world = agent.send("frontState")
+    assert world["handBacks"] == 1, "the gate tried to take the keyboard back from the panel"
+    assert world["panelHasKeyboard"] is True
+    assert world["brings"] == []
+
+
+@pytest.mark.macos
+def test_front_gate_sets_foreground_mode_on_the_action_that_reaches_the_cli(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[_window(101, 100, owner="Notes", title="Notes")],
+        running_apps=[{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}],
+    )
+    original = {"pid": 100, "window_id": 101, "name": "Save"}
+    expected = {**original, "delivery_mode": "foreground"}
+    state = agent.finish("frontgate foreground")
+    assert (state["phase"], state["message"]) == ("done", "Allowed.")
+    reply = agent.events("hook_reply")[0]
+    assert reply["tool"] == "click"
+    assert reply["decision"] == "allow"
+    assert reply["allowed"] is True
+    assert reply["updatedInput"] == expected
+    assert reply["effective"] == expected
+    run = agent.events("tool_run")[0]
+    assert run["tool"] == "click"
+    assert run["arguments"] == expected
+    world = agent.send("frontState")
+    assert world["brings"] == []
+    assert world["frontPid"] == 100
+
+
+@pytest.mark.macos
+def test_front_gate_read_does_not_move_windows(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[
+            _window(101, 100, owner="Notes", title="Notes"),
+            _window(301, 300, owner="Safari", title="Safari"),
+        ],
+        running_apps=[
+            {"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"},
+            {"pid": 300, "name": "Safari", "bundle": "com.apple.Safari"},
+        ],
+    )
+    before = agent.send("frontState")
+    original = {"pid": 300, "window_id": 301}
+    state = agent.finish("frontgate read")
+    assert (state["phase"], state["message"]) == ("done", "Allowed.")
+    reply = agent.events("hook_reply")[0]
+    assert reply["tool"] == "get_window_state"
+    assert reply["decision"] == "allow"
+    assert reply["allowed"] is True
+    assert reply["updatedInput"] == original
+    assert reply["effective"] == original
+    assert "delivery_mode" not in reply["effective"]
+    run = agent.events("tool_run")[0]
+    assert (run["tool"], run["arguments"]) == ("get_window_state", original)
+    after = agent.send("frontState")
+    assert after["brings"] == [], "a read never asks the driver to raise a window"
+    assert after["listCalls"] == []
+    assert after["frontPid"] == before["frontPid"] == 100
+    assert after["windows"] == before["windows"]
+
+
+_BATCH_UNREADABLE = (
+    "DeskAgent couldn't read that run_steps batch, so it was not run. "
+    "Each step must name a tool, or contain only wait_for, expect or timeout_ms checks."
+)
+_BATCH_EMPTY = "run_steps needs at least one step."
+_BATCH_UNKNOWN = (
+    "That tool can't run inside run_steps. A batch step may only use click, double_click, "
+    "right_click, set_value, type_text, press_key, hotkey, scroll, drag, move_cursor, "
+    "get_window_state or zoom. Call other tools directly."
+)
+_PANEL_KEYBOARD = "DeskAgent's panel still has the keyboard, so nothing was typed. Try again."
+
+
+@pytest.mark.macos
+def test_front_gate_denies_keyboard_batch_while_panel_has_keyboard(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[_window(101, 100, owner="Notes", title="Notes")],
+        running_apps=[{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}],
+        panel={"hasKeyboard": True, "lastKey": 10, "releaseOnHandBack": False},
+    )
+    state = agent.finish("frontgate panelbatch")
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    reply = agent.events("hook_reply")[0]
+    assert reply["tool"] == "run_steps"
+    assert reply["decision"] == "deny"
+    assert reply["allowed"] is False
+    assert reply["reason"] == _PANEL_KEYBOARD
+    assert reply["updatedInput"] is None
+    assert agent.events("tool_run") == []
+    denied = agent.events("tool_denied")
+    assert [(d["tool"], d["reason"]) for d in denied] == [("run_steps", _PANEL_KEYBOARD)]
+    world = agent.send("frontState")
+    assert world["handBacks"] == 1
+    assert world["panelHasKeyboard"] is True
+    assert world["brings"] == []
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize(
+    ("payload", "reason", "expected_args"),
+    [
+        pytest.param({}, _BATCH_UNREADABLE, None, id="missing-steps"),
+        pytest.param({"steps": {"tool": "click"}}, _BATCH_UNREADABLE, None, id="steps-not-a-list"),
+        pytest.param({"steps": []}, _BATCH_EMPTY, None, id="empty-steps"),
+        pytest.param(
+            {"steps": [{"tool": "click", "args": {"name": "Save"}}, "oops"]},
+            _BATCH_UNREADABLE,
+            None,
+            id="non-dict-entry",
+        ),
+        pytest.param({"steps": [{}]}, _BATCH_UNREADABLE, None, id="empty-step"),
+        pytest.param({"steps": [{"foo": 1}]}, _BATCH_UNREADABLE, None, id="unknown-only-step"),
+        pytest.param(
+            {"steps": [{"tool": "run_steps", "args": {"steps": []}}]},
+            _BATCH_UNKNOWN,
+            None,
+            id="nested-run-steps",
+        ),
+        pytest.param(
+            {"steps": [{"tool": "bring_to_front", "args": {"pid": 100}}]},
+            _BATCH_UNKNOWN,
+            None,
+            id="bring-to-front-in-batch",
+        ),
+        pytest.param(
+            {"steps": [{"tool": "launch_app", "args": {"name": "Notes"}}]},
+            _BATCH_UNKNOWN,
+            None,
+            id="launch-app-in-batch",
+        ),
+        pytest.param(
+            {"steps": [{"tool": "mystery", "args": {"pid": 100}}]},
+            _BATCH_UNKNOWN,
+            None,
+            id="unknown-tool-in-batch",
+        ),
+        pytest.param(
+            {
+                "pid": 100,
+                "steps": [
+                    {
+                        "tool": "click",
+                        "args": {"window_id": 101, "role": "button", "name": "Save"},
+                    }
+                ],
+            },
+            None,
+            {
+                "pid": 100,
+                "window_id": 101,
+                "delivery_mode": "foreground",
+                "steps": [
+                    {
+                        "tool": "click",
+                        "args": {
+                            "window_id": 101,
+                            "role": "button",
+                            "name": "Save",
+                            "pid": 100,
+                            "delivery_mode": "foreground",
+                        },
+                    }
+                ],
+            },
+            id="step-window-id-inherits-top-pid",
+        ),
+        pytest.param(
+            {
+                "app": "Notes",
+                "steps": [
+                    {
+                        "tool": "click",
+                        "args": {"window": "Draft", "role": "button", "name": "Save"},
+                    }
+                ],
+            },
+            None,
+            {
+                "pid": 100,
+                "window_id": 101,
+                "delivery_mode": "foreground",
+                "steps": [
+                    {
+                        "tool": "click",
+                        "args": {
+                            "role": "button",
+                            "name": "Save",
+                            "pid": 100,
+                            "window_id": 101,
+                            "delivery_mode": "foreground",
+                        },
+                    }
+                ],
+            },
+            id="step-window-title-inherits-top-app",
+        ),
+        pytest.param(
+            {"steps": [{"wait_for": {"window_title": "Draft"}}]},
+            None,
+            {"steps": [{"wait_for": {"window_title": "Draft"}}]},
+            id="check-only-step",
+        ),
+    ],
+)
+def test_front_gate_run_steps_batch_cases(
+    agent: Agent,
+    payload: dict[str, Any],
+    reason: str | None,
+    expected_args: dict[str, Any] | None,
+) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[_window(101, 100, owner="Notes", title="Draft")],
+        running_apps=[{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}],
+    )
+    (agent.home / "batch_case.json").write_text(json.dumps(payload), encoding="utf-8")
+    state = agent.finish("frontgate batchcase")
+    assert (state["phase"], state["message"]) == (
+        "done",
+        "Denied." if reason is not None else "Allowed.",
+    )
+    reply = agent.events("hook_reply")[0]
+    assert reply["tool"] == "run_steps"
+    if reason is not None:
+        assert reply["decision"] == "deny"
+        assert reply["reason"] == reason
+        assert reply["updatedInput"] is None
+        assert agent.events("tool_run") == []
+        denied = agent.events("tool_denied")
+        assert [(d["tool"], d["reason"]) for d in denied] == [("run_steps", reason)]
+    else:
+        assert reply["decision"] == "allow"
+        assert reply["updatedInput"] == expected_args
+        run = agent.events("tool_run")[0]
+        assert (run["tool"], run["arguments"]) == ("run_steps", expected_args)
+    assert agent.send("frontState")["brings"] == []
+
+
+@pytest.mark.macos
+def test_front_gate_interrupts_batch_when_existing_same_app_window_comes_forward(
+    agent: Agent,
+) -> None:
+    target = _window(101, 100, owner="Notes", title="Draft")
+    other = _window(102, 100, owner="Notes", title="Notes")
+    fresh = _window(103, 100, owner="Notes", title="New Note")
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[target, other],
+        running_apps=[{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}],
+    )
+    agent.send("run", text="frontgate watch")
+    _wait(
+        lambda: [e for e in agent.events("hook_reply") if e["tool"] == "run_steps"],
+        "the first batch hook reply",
+    )
+    assert agent.send("frontSwap", windows=[other, target]) == {"ok": True}
+    interruption = (
+        "[DeskAgent stopped that batch because another window of the same app came to the "
+        "front. Look at the window again before the next action.]"
+    )
+    _wait(
+        lambda: [e for e in agent.events("prompt") if e["content"] == interruption],
+        "the interruption message reaching the CLI",
+    )
+    _wait(lambda: ["stop"] in agent.driver_calls(), "the driver stop")
+    _wait(lambda: ["serve"] in agent.driver_calls(), "the driver serve")
+    _wait(
+        lambda: len([e for e in agent.events("hook_reply") if e["tool"] == "run_steps"]) == 2,
+        "the second batch hook reply",
+    )
+    assert agent.send("frontSwap", windows=[fresh, other, target]) == {"ok": True}
+    time.sleep(0.2)
+    calls = agent.driver_calls()
+    assert [c for c in calls if c == ["stop"]] == [["stop"]], "a new window must not interrupt"
+    assert len([e for e in agent.events("prompt") if e["content"] == interruption]) == 1
+    state = agent.until(lambda s: s["phase"] != "running", "the watched turn")
+    assert (state["phase"], state["message"]) == ("done", "Watch done.")
+
+    replies = agent.events("hook_reply")
+    assert [r["tool"] for r in replies] == [
+        "run_steps",
+        "type_text",
+        "get_window_state",
+        "type_text",
+        "run_steps",
+    ]
+    first, denied, read, allowed, second = replies
+    assert first["decision"] == "allow"
+    assert first["updatedInput"]["delivery_mode"] == "foreground"
+    assert denied["decision"] == "deny"
+    assert denied["reason"] == (
+        "The last batch was stopped because another window of the same app came to the front. "
+        "Read the window again with get_window_state or list_windows before the next action, "
+        "because it may show something different."
+    )
+    assert read["decision"] == "allow"
+    assert read["updatedInput"] == {"pid": 100, "window_id": 102}
+    assert allowed["decision"] == "allow"
+    assert allowed["updatedInput"]["delivery_mode"] == "foreground"
+    assert second["decision"] == "allow"
+    runs = agent.events("tool_run")
+    assert [r["tool"] for r in runs] == [
+        "run_steps",
+        "get_window_state",
+        "type_text",
+        "run_steps",
+    ]
+    assert [d["tool"] for d in agent.events("tool_denied")] == ["type_text"]
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == ["frontgate watch", interruption]
+    world = agent.send("frontState")
+    assert world["frontPid"] == 100
+    assert world["windows"][0]["window_id"] == 103
+
+
+@pytest.mark.macos
+def test_front_gate_sanitizes_launch_app_arguments(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[_window(101, 100, owner="Notes", title="Notes")],
+        running_apps=[{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}],
+    )
+    state = agent.finish("frontgate launchsanitize")
+    assert (state["phase"], state["message"]) == ("done", "Allowed.")
+    replies = agent.events("hook_reply")
+    assert [r["tool"] for r in replies] == ["launch_app", "launch_app"]
+    sanitized, unchanged = replies
+    assert sanitized["decision"] == "allow"
+    assert sanitized["updatedInput"] == {"name": "Notes"}
+    assert sanitized["effective"] == {"name": "Notes"}
+    assert unchanged["decision"] == "allow"
+    assert unchanged["updatedInput"] == {"name": "Notes"}
+    assert unchanged["effective"] == {"name": "Notes"}
+    runs = agent.events("tool_run")
+    assert [(r["tool"], r["arguments"]) for r in runs] == [
+        ("launch_app", {"name": "Notes"}),
+        ("launch_app", {"name": "Notes"}),
+    ]
+
+
+@pytest.mark.macos
+def test_front_gate_small_window_inside_target_is_not_a_confirmed_sheet(agent: Agent) -> None:
+    target = _window(101, 100, owner="Notes", title="Draft", x=100, y=100, width=800, height=600)
+    small = _window(102, 100, owner="Notes", title="Popover", x=300, y=130, width=400, height=300)
+    apps = [{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}]
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[small, target],
+        running_apps=apps,
+        raise_mode="front",
+    )
+    agent.send("run", text="frontgate sheetsmall")
+    _wait(lambda: (agent.home / "sheet_ready").exists(), "the first raise")
+    assert agent.send("frontSwap", windows=[small, target]) == {"ok": True}
+    (agent.home / "sheet_go").touch()
+    state = agent.until(lambda s: s["phase"] != "running", "the small-window turns")
+    assert (state["phase"], state["message"]) == ("done", "Allowed.")
+    replies = agent.events("hook_reply")
+    assert [r["decision"] for r in replies] == ["allow", "allow"]
+    assert len(agent.events("tool_run")) == 2
+    world = agent.send("frontState")
+    assert world["brings"] == [
+        {"pid": 100, "window_id": 101},
+        {"pid": 100, "window_id": 101},
+    ]
+    assert [w["window_id"] for w in world["windows"]] == [101, 102]
+    events = _read_log(_latest_log(agent))
+    checks = [e for e in events if e["event"] == "front_check"]
+    assert [(c["tool"], c["switched"]) for c in checks] == [
+        ("click", True),
+        ("click", True),
+    ]
+
+    # A real centred sheet that stays above after a successful raise is confirmed.
+    sheet = _window(102, 100, owner="Notes", title="Sheet", x=300, y=130, width=400, height=300)
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[sheet, target],
+        running_apps=apps,
+        raise_mode="sheet",
+    )
+    old_logs = set(_run_files(agent))
+    reply_offset = len(agent.events("hook_reply"))
+    run_offset = len(agent.events("tool_run"))
+    state = agent.finish("frontgate sheetsheet")
+    assert (state["phase"], state["message"]) == ("done", "Allowed.")
+    replies = agent.events("hook_reply")[reply_offset:]
+    assert [r["decision"] for r in replies] == ["allow", "allow"]
+    assert len(agent.events("tool_run")[run_offset:]) == 2
+    world = agent.send("frontState")
+    assert world["brings"] == [{"pid": 100, "window_id": 101}]
+    assert [w["window_id"] for w in world["windows"]] == [102, 101]
+    new_logs = [p for p in _run_files(agent) if p not in old_logs]
+    assert len(new_logs) == 1
+    events = _read_log(new_logs[0])
+    checks = [e for e in events if e["event"] == "front_check"]
+    assert [(c["tool"], c["switched"]) for c in checks] == [
+        ("click", True),
+        ("click", False),
+    ]
+
+
+@pytest.mark.macos
+def test_front_gate_normalises_symbol_keys_and_keeps_modified_keys_plain(
+    make_agent: Callable[..., Agent],
+) -> None:
+    apps = [{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}]
+    at = {"pid": 100, "window_id": 101}
+    converted = {"pid": 100, "window_id": 101, "text": "*", "delivery_mode": "foreground"}
+    cases: list[dict[str, Any]] = [
+        {
+            "name": "direct-multiply",
+            "tool": "press_key",
+            "args": {**at, "key": "multiply"},
+            "expected": converted,
+        },
+        {
+            "name": "direct-symbol",
+            "tool": "press_key",
+            "args": {**at, "key": "*"},
+            "expected": converted,
+        },
+        {
+            "name": "target-object",
+            "tool": "press_key",
+            "args": {"target": at, "key": "multiply"},
+            "expected": {
+                "target": at,
+                "text": "*",
+                "pid": 100,
+                "window_id": 101,
+                "delivery_mode": "foreground",
+            },
+        },
+        {
+            "name": "element-token",
+            "tool": "press_key",
+            "args": {"element_token": "snap1:e1", "key": "multiply"},
+            "snapshot": True,
+            "expected": {
+                "element_token": "snap1:e1",
+                "text": "*",
+                "pid": 100,
+                "window_id": 101,
+                "delivery_mode": "foreground",
+            },
+        },
+        {
+            "name": "hotkey-shift-8",
+            "tool": "hotkey",
+            "args": {**at, "keys": ["shift", "8"]},
+            "expected": {
+                **at,
+                "keys": ["shift", "8"],
+                "delivery_mode": "foreground",
+            },
+        },
+        {
+            "name": "hotkey-cmd-c",
+            "tool": "hotkey",
+            "args": {**at, "keys": ["cmd", "c"]},
+            "expected": {**at, "keys": ["cmd", "c"], "delivery_mode": "foreground"},
+        },
+        {
+            "name": "press-key-cmd-c",
+            "tool": "press_key",
+            "args": {**at, "key": "c", "modifiers": ["cmd"]},
+            "expected": {
+                **at,
+                "key": "c",
+                "modifiers": ["cmd"],
+                "delivery_mode": "foreground",
+            },
+        },
+        {
+            "name": "press-key-shift-8",
+            "tool": "press_key",
+            "args": {**at, "key": "8", "modifiers": ["shift"]},
+            "expected": {
+                **at,
+                "key": "8",
+                "modifiers": ["shift"],
+                "delivery_mode": "foreground",
+            },
+        },
+        {
+            "name": "batch-multiply-then-text",
+            "tool": "run_steps",
+            "args": {
+                **at,
+                "steps": [
+                    {"tool": "press_key", "args": {"key": "multiply"}},
+                    {"tool": "type_text", "args": {"text": "x"}},
+                ],
+            },
+            "expected": {
+                **at,
+                "delivery_mode": "foreground",
+                "steps": [
+                    {
+                        "tool": "type_text",
+                        "args": {
+                            **at,
+                            "text": "*",
+                            "delivery_mode": "foreground",
+                            "post_action_wait": "none",
+                        },
+                    },
+                    {
+                        "tool": "type_text",
+                        "args": {
+                            **at,
+                            "text": "x",
+                            "delivery_mode": "foreground",
+                        },
+                    },
+                ],
+            },
+        },
+        {
+            "name": "batch-cmd-n-not-plain",
+            "tool": "run_steps",
+            "args": {
+                **at,
+                "steps": [
+                    {"tool": "press_key", "args": {"key": "n", "modifiers": ["cmd"]}},
+                    {"tool": "type_text", "args": {"text": "a"}},
+                    {"tool": "type_text", "args": {"text": "b"}},
+                ],
+            },
+            "expected": {
+                **at,
+                "delivery_mode": "foreground",
+                "steps": [
+                    {
+                        "tool": "press_key",
+                        "args": {
+                            **at,
+                            "key": "n",
+                            "modifiers": ["cmd"],
+                            "delivery_mode": "foreground",
+                        },
+                    },
+                    {
+                        "tool": "type_text",
+                        "args": {
+                            **at,
+                            "text": "a",
+                            "delivery_mode": "foreground",
+                            "post_action_wait": "none",
+                        },
+                    },
+                    {
+                        "tool": "type_text",
+                        "args": {
+                            **at,
+                            "text": "b",
+                            "delivery_mode": "foreground",
+                        },
+                    },
+                ],
+            },
+        },
+        {
+            "name": "batch-shift-letter-plain",
+            "tool": "run_steps",
+            "args": {
+                **at,
+                "steps": [
+                    {
+                        "tool": "press_key",
+                        "args": {"key": "a", "modifiers": ["shift"]},
+                    },
+                    {"tool": "type_text", "args": {"text": "b"}},
+                ],
+            },
+            "expected": {
+                **at,
+                "delivery_mode": "foreground",
+                "steps": [
+                    {
+                        "tool": "press_key",
+                        "args": {
+                            **at,
+                            "key": "a",
+                            "modifiers": ["shift"],
+                            "delivery_mode": "foreground",
+                            "post_action_wait": "none",
+                        },
+                    },
+                    {
+                        "tool": "type_text",
+                        "args": {
+                            **at,
+                            "text": "b",
+                            "delivery_mode": "foreground",
+                        },
+                    },
+                ],
+            },
+        },
+    ]
+    for case in cases:
+        agent = make_agent().ready()
+        _front_world(
+            agent,
+            front_pid=100,
+            windows=[_window(101, 100, owner="Notes", title="Draft")],
+            running_apps=apps,
+        )
+        if case.get("snapshot"):
+            assert agent.send(
+                "frontSnapshot",
+                response={"snapshot_id": "snap1", "pid": 100, "window_id": 101},
+            ) == {"ok": True}
+        (agent.home / "key_case.json").write_text(
+            json.dumps({"tool": case["tool"], "args": case["args"]}),
+            encoding="utf-8",
+        )
+        state = agent.finish("frontgate keycase")
+        label = case["name"]
+        assert (state["phase"], state["message"]) == ("done", "Allowed."), label
+        reply = agent.events("hook_reply")[0]
+        assert reply["decision"] == "allow", label
+        assert reply["updatedInput"] == case["expected"], label
+        assert reply["effective"] == case["expected"], label
+        run = agent.events("tool_run")[0]
+        assert run["tool"] == case["tool"], label
+        assert run["arguments"] == case["expected"], label
 
 
 # Source checks for RunLog, --last-run and the dev packaging scripts.

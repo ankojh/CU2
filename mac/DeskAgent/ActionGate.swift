@@ -20,6 +20,9 @@ enum GateDecision {
     case wait(TimeInterval)
     /// Do not run the action, and tell the model why.
     case deny(String)
+    /// Do not run the action; tell the model why, and attach a short fixed
+    /// reason code for the run log (never free text).
+    case denyWithCode(String, code: String)
 }
 
 /// Checks every action before the CLI runs it. Called on the main thread.
@@ -47,6 +50,8 @@ struct GateResult {
     let arguments: [String: Any]
     /// Why the action was denied, in plain words for the model.
     let reason: String?
+    /// A short fixed code for the run log when denied (never free text).
+    let code: String
 }
 
 /// Runs the gates in order for one action and enforces the time limit.
@@ -115,7 +120,7 @@ final class ActionGateRunner {
         let deadline = startedAt + duration
         let timeoutItem = DispatchWorkItem { [weak self] in
             self?.finish(id: id, result: GateResult(
-                allowed: false, arguments: arguments, reason: Self.timeoutReason))
+                allowed: false, arguments: arguments, reason: Self.timeoutReason, code: "timeout"))
         }
         checks[id] = Check(
             tool: tool, gates: gates, state: state, startedAt: startedAt, deadline: deadline,
@@ -129,18 +134,18 @@ final class ActionGateRunner {
     func cancelAll(reason: String) {
         for id in Array(checks.keys) {
             guard let check = checks[id] else { continue }
-            finish(id: id, result: GateResult(allowed: false, arguments: check.arguments, reason: reason))
+            finish(id: id, result: GateResult(allowed: false, arguments: check.arguments, reason: reason, code: "stopped"))
         }
     }
 
     private func advance(id: Int) {
         guard var check = checks[id] else { return }
         if now() >= check.deadline {
-            finish(id: id, result: GateResult(allowed: false, arguments: check.arguments, reason: Self.timeoutReason))
+            finish(id: id, result: GateResult(allowed: false, arguments: check.arguments, reason: Self.timeoutReason, code: "timeout"))
             return
         }
         guard check.gateIndex < check.gates.count else {
-            finish(id: id, result: GateResult(allowed: true, arguments: check.arguments, reason: nil))
+            finish(id: id, result: GateResult(allowed: true, arguments: check.arguments, reason: nil, code: "allowed"))
             return
         }
         check.generation += 1
@@ -155,7 +160,7 @@ final class ActionGateRunner {
                 self?.decide(id: id, generation: generation, decision: decision)
             }
         } catch {
-            finish(id: id, result: GateResult(allowed: false, arguments: arguments, reason: Self.failedReason))
+            finish(id: id, result: GateResult(allowed: false, arguments: arguments, reason: Self.failedReason, code: "gate_error"))
         }
     }
 
@@ -175,11 +180,16 @@ final class ActionGateRunner {
             let text = reason.trimmingCharacters(in: .whitespacesAndNewlines)
             finish(id: id, result: GateResult(
                 allowed: false, arguments: check.arguments,
-                reason: text.isEmpty ? "The action was not allowed." : text))
+                reason: text.isEmpty ? "The action was not allowed." : text, code: "denied"))
+        case .denyWithCode(let reason, let code):
+            let text = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            finish(id: id, result: GateResult(
+                allowed: false, arguments: check.arguments,
+                reason: text.isEmpty ? "The action was not allowed." : text, code: code))
         case .wait(let seconds):
             let remaining = check.deadline - now()
             if remaining <= 0 {
-                finish(id: id, result: GateResult(allowed: false, arguments: check.arguments, reason: Self.timeoutReason))
+                finish(id: id, result: GateResult(allowed: false, arguments: check.arguments, reason: Self.timeoutReason, code: "timeout"))
                 return
             }
             let delay = min(max(seconds, Self.minimumWait), remaining)

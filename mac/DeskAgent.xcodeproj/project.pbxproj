@@ -21,6 +21,7 @@
 		A1000000000000000000000D /* RunLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000D /* RunLog.swift */; };
 		A1000000000000000000000E /* ClaudeSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000E /* ClaudeSession.swift */; };
 		A1000000000000000000000F /* ActionGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000F /* ActionGate.swift */; };
+		A10000000000000000000010 /* FrontWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000010 /* FrontWindow.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -43,6 +44,7 @@
 		B1000000000000000000000D /* RunLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunLog.swift; sourceTree = "<group>"; };
 		B1000000000000000000000E /* ClaudeSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeSession.swift; sourceTree = "<group>"; };
 		B1000000000000000000000F /* ActionGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionGate.swift; sourceTree = "<group>"; };
+		B10000000000000000000010 /* FrontWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrontWindow.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -87,6 +89,7 @@
 				B1000000000000000000000D /* RunLog.swift */,
 				B1000000000000000000000E /* ClaudeSession.swift */,
 				B1000000000000000000000F /* ActionGate.swift */,
+				B10000000000000000000010 /* FrontWindow.swift */,
 				B1000000000000000000000A /* SessionController.swift */,
 				B10000000000000000000008 /* Info.plist */,
 				B10000000000000000000009 /* DeskAgent.entitlements */,
@@ -220,6 +223,7 @@
 				A1000000000000000000000D /* RunLog.swift in Sources */,
 				A1000000000000000000000E /* ClaudeSession.swift in Sources */,
 				A1000000000000000000000F /* ActionGate.swift in Sources */,
+				A10000000000000000000010 /* FrontWindow.swift in Sources */,
 				A10000000000000000000008 /* SessionController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

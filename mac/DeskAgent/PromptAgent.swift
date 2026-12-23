@@ -24,15 +24,39 @@ final class PromptAgent: ObservableObject {
     /// nil until checked. False shows the one-time access button.
     @Published private(set) var hasAccess: Bool?
     @Published private(set) var requestingAccess = false
+    /// True after the owner switched away twice within 10 s. Acting tools are denied
+    /// with a plain reason until the owner says or presses continue.
+    @Published private(set) var paused = false
 
     var onPhaseChanged: ((Phase) -> Void)?
     var onStep: ((String) -> Void)?
 
+    /// The prompt bar, so the gate can see when DeskAgent's panel has the keyboard
+    /// and hand it back before typing.
+    weak var panelKeyboard: PanelKeyboardState?
     private let log: RunLog
     private var runLogged = false
 
-    init(runLog: RunLog? = nil) {
-        self.log = runLog ?? RunLog()
+    init(runLog: RunLog? = nil, gates: [ActionGate]? = nil) {
+        let log = runLog ?? RunLog()
+        self.log = log
+        let gate = FrontWindowGate(log: log)
+        self.gates = gates ?? [gate]
+        gate.onPause = { [weak self] in self?.pause() }
+        gate.isPaused = { [weak self] in self?.paused ?? false }
+        gate.onInterruptBatch = { [weak self] in self?.batchWasInterrupted() }
+        gate.panel = { [weak self] in self?.panelKeyboard }
+        gate.gateLimit = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
+        gate.appNameForPid = { pid in
+            RunLog.appName(tool: "click", input: ["pid": Int(pid)])
+        }
+    }
+
+    /// Default gate list is wired in `init(runLog:gates:)`.
+    var gates: [ActionGate]
+
+    private var windowGates: [FrontWindowGate] {
+        gates.compactMap { $0 as? FrontWindowGate }
     }
 
     static let models = [("haiku", "Fast"), ("sonnet", "Smart")]
@@ -77,11 +101,12 @@ final class PromptAgent: ObservableObject {
     Speed:
     - Act at once. Do not explain a plan first. Say nothing between actions unless it matters to the owner.
     - Prefer launch_app, with urls when you need a web page or a folder, then run_steps with every action you \
-    already know and observe set to {}. Batch steps; target controls by role and name.
+    already know and observe set to {}. Batch all known steps for one window together in run_steps, keys included; target controls by role and name.
+    - Work happens in the window in front, where the owner can see it. Always name pid and window_id, and use \
+    one run_steps batch per app. launch_app opens a window in the background and DeskAgent brings it to front for you.
+    - press_key takes letters, digits and named keys such as return, escape, tab and space; enter symbols such as * or $ with type_text.
     - Read windows with a narrow query and include_screenshot false. Take a screenshot only when the tree is \
-    not enough. After acting use the returned diff instead of reading again.
-    - Work in the background. Bring an app to the front only if background input is refused or the owner asked \
-    to see something. When the result is something to look at, bring that window to the front at the end.
+    not enough. After acting use the returned diff instead of reading again. Reads never move windows.
     - If something fails, try a different way instead of repeating it. Give up after three different attempts.
 
     Judgement:
@@ -98,8 +123,6 @@ final class PromptAgent: ObservableObject {
     if it did not work or you are unsure.
     """
 
-    /// Gates that check every action, in order. Each sees the previous gate's changes.
-    var gates: [ActionGate] = [PassThroughGate()]
     /// Test seam for the check limit; production uses `ActionGateRunner.limit`.
     var gateLimit: TimeInterval {
         get { gateRunner.maxDuration }
@@ -198,11 +221,29 @@ final class PromptAgent: ObservableObject {
         add(text, context: context)
     }
 
+    /// Pauses the current task: acting tools are denied with a plain reason until
+    /// the owner says or presses continue. Stop still works while paused.
+    func pause() {
+        guard phase == .running, !paused else { return }
+        paused = true
+        for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
+    }
+
+    /// Leaves the paused state and asks the model to carry on with the task.
+    func resume() {
+        guard paused else { return }
+        paused = false
+        guard !prompt.isEmpty else { return }
+        add("continue")
+    }
+
     /// Adds a message to the current turn while running, or starts a new run
     /// when idle. This is what `run` and the mid-turn path both use.
     func add(_ text: String, context: String = "") {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        let resuming = paused
+        if paused { paused = false }
         if phase == .running {
             var content = text
             if !context.isEmpty { content += "\n\n[\(context)]" }
@@ -215,7 +256,8 @@ final class PromptAgent: ObservableObject {
             }
             return
         }
-        prompt = text
+        let continuing = resuming && text.lowercased() == "continue" && !prompt.isEmpty
+        if !continuing { prompt = text }
         steps = []
         stepByTool = [:]
         message = ""
@@ -247,6 +289,11 @@ final class PromptAgent: ObservableObject {
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
         guard phase == .running else { return }
+        paused = false
+        for gate in windowGates {
+            gate.cancelWatchers()
+            gate.resetOwnerTracking()
+        }
         let interruptedAt = log.now()
         interrupted = prompt
         stoppedUnanswered = Set(pendingAcks.map(\.uuid))
@@ -323,6 +370,7 @@ final class PromptAgent: ObservableObject {
 
     func newConversation() {
         guard phase != .running else { return }
+        paused = false
         denyHeldHooks(reason: "Stopped.")
         if let current = session { endSession(current) }
         interruptKill?.cancel()
@@ -482,6 +530,7 @@ final class PromptAgent: ObservableObject {
         interruptGeneration += 1
         interruptAwaitingAck = false
         gateRunner.cancelAll(reason: "Stopped.")
+        for gate in windowGates { gate.cancelWatchers() }
         dropHeldHooks(for: current)
     }
 
@@ -497,10 +546,20 @@ final class PromptAgent: ObservableObject {
         awaitingInterruptResult = false
         stoppedUnanswered = []
         gateRunner.cancelAll(reason: "Claude Code stopped unexpectedly.")
+        for gate in windowGates { gate.cancelWatchers() }
         dropHeldHooks(for: current)
         if phase == .running {
             fail("Claude Code stopped unexpectedly. Try again.")
         }
+    }
+
+    /// An existing non-target window of the same app came to the front while a
+    /// run_steps batch was running. Stop the driver (the same stop Stop uses),
+    /// and tell the model to look again before its next action.
+    func batchWasInterrupted() {
+        guard phase == .running else { return }
+        beginDriverReset()
+        add("[DeskAgent stopped that batch because another window of the same app came to the front. Look at the window again before the next action.]")
     }
 
     /// The old CLI was ended while a request sent right after Stop may be
@@ -544,6 +603,7 @@ final class PromptAgent: ObservableObject {
         driverResetActive = true
         driverResetGeneration += 1
         let generation = driverResetGeneration
+        for gate in windowGates { gate.driverDidReset() }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let stop = Process()
             stop.executableURL = URL(fileURLWithPath: PromptAgent.driver)
@@ -673,6 +733,10 @@ final class PromptAgent: ObservableObject {
         lastTurnEndedAt = nil
         turnLive = false
         inFlightActions = [:]
+        for gate in windowGates {
+            gate.cancelWatchers()
+            gate.resetOwnerTracking()
+        }
     }
 
     private func handle(_ event: [String: Any]) {
@@ -720,6 +784,7 @@ final class PromptAgent: ObservableObject {
                 for block in blocks where block["type"] as? String == "tool_result" {
                     guard let id = block["tool_use_id"] as? String else { continue }
                     inFlightActions.removeValue(forKey: id)
+                    for gate in windowGates { gate.actionResult(toolUseID: id) }
                     let isError = block["is_error"] as? Bool == true
                     let length = isError ? Self.contentLength(block["content"]) : 0
                     log.actionEnd(id: id, ok: !isError, errorChars: length)
@@ -772,6 +837,7 @@ final class PromptAgent: ObservableObject {
         let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isError = event["is_error"] as? Bool == true || subtype != "success"
         turnLive = false
+        for gate in windowGates { gate.cancelWatchers() }
         if isError {
             let changedModel = model != sessionModel
             if let current = session { endSession(current) }
@@ -881,11 +947,15 @@ final class PromptAgent: ObservableObject {
     // MARK: - Gates
 
     private func handleHook(_ hook: ClaudeSession.HookCallback) {
-        let tool = hook.toolName.replacingOccurrences(of: "mcp__cua__", with: "")
+        if hook.eventName == "PostToolUse" {
+            handlePostHook(hook)
+            return
+        }
+        let tool = FrontWindowGate.shortTool(hook.toolName)
         guard let current = session, sessionReady, turnLive, phase == .running else {
             // A callback from a stopped or finished turn: deny at once.
             session?.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
-            log.hookDenied(tool: tool, duration: 0)
+            log.hookDenied(tool: tool, duration: 0, reason: "stopped")
             return
         }
         let startedAt = log.now()
@@ -894,6 +964,31 @@ final class PromptAgent: ObservableObject {
             return
         }
         runGates(for: hook, tool: tool, session: current, startedAt: startedAt, budget: gateLimit)
+    }
+
+    /// A tool finished. Tell the front-window gate so it learns snapshot ids and
+    /// browser tabs, and lets it raise the window opened by launch_app before the
+    /// CLI hears the hook is done.
+    private func handlePostHook(_ hook: ClaudeSession.HookCallback) {
+        let tool = FrontWindowGate.shortTool(hook.toolName)
+        guard let current = session, sessionReady, turnLive, phase == .running else {
+            session?.replyPostHook(requestId: hook.requestId)
+            return
+        }
+        guard let observer = gates.compactMap({ $0 as? FrontWindowObserving }).first else {
+            current.replyPostHook(requestId: hook.requestId)
+            return
+        }
+        var replied = false
+        let reply = { [weak self, weak current] in
+            guard !replied else { return }
+            replied = true
+            guard let self, let current, self.session === current else { return }
+            current.replyPostHook(requestId: hook.requestId)
+        }
+        observer.postToolUse(tool: tool, toolUseID: hook.toolUseID, input: hook.input,
+                             response: hook.toolResponse, completion: reply)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { reply() }
     }
 
     /// Holds a hook until the driver is back up, for at most the gate limit.
@@ -907,7 +1002,7 @@ final class PromptAgent: ObservableObject {
             self.heldHooks.removeValue(forKey: hook.requestId)
             let duration = self.log.now() - startedAt
             current?.replyHook(requestId: hook.requestId, decision: "deny", reason: Self.driverNotReadyReason)
-            self.log.hookDenied(tool: tool, duration: duration)
+            self.log.hookDenied(tool: tool, duration: duration, reason: "driver_not_ready")
         }
         heldHooks[hook.requestId] = HeldHook(hook: hook, tool: tool, session: current,
                                              startedAt: startedAt, timer: timer)
@@ -918,12 +1013,12 @@ final class PromptAgent: ObservableObject {
                           session current: ClaudeSession, startedAt: TimeInterval, budget: TimeInterval) {
         guard session === current, sessionReady, turnLive, phase == .running else {
             current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
-            log.hookDenied(tool: tool, duration: log.now() - startedAt)
+            log.hookDenied(tool: tool, duration: log.now() - startedAt, reason: "stopped")
             return
         }
         guard budget > 0 else {
             current.replyHook(requestId: hook.requestId, decision: "deny", reason: Self.driverNotReadyReason)
-            log.hookDenied(tool: tool, duration: log.now() - startedAt)
+            log.hookDenied(tool: tool, duration: log.now() - startedAt, reason: "driver_not_ready")
             return
         }
         let toolUseID = hook.toolUseID
@@ -949,7 +1044,8 @@ final class PromptAgent: ObservableObject {
                 } else {
                     let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
                     current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
-                    self.log.hookDenied(tool: tool, duration: duration)
+                    self.log.hookDenied(tool: tool, duration: duration,
+                                        reason: result.allowed ? "stopped" : result.code)
                 }
             })
     }
@@ -962,7 +1058,7 @@ final class PromptAgent: ObservableObject {
             held.timer?.cancel()
             guard let current = session, current === held.session else { continue }
             current.replyHook(requestId: held.hook.requestId, decision: "deny", reason: reason)
-            log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt)
+            log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt, reason: "stopped")
         }
     }
 
@@ -1100,7 +1196,10 @@ final class PromptAgent: ObservableObject {
         case "right_click": return ["Right-clicking" + target]
         case "type_text", "browser_type": return ["Typing" + (text("text").map { " “\($0)”" } ?? "")]
         case "set_value": return ["Entering" + (text("value").map { " “\($0)”" } ?? " a value")]
-        case "press_key": return ["Pressing \(text("key") ?? "a key")"]
+        case "press_key":
+            let key = text("key") ?? "a key"
+            let modifiers = (input["modifiers"] as? [String] ?? []).map { $0.lowercased() }
+            return ["Pressing " + (modifiers.isEmpty ? key : (modifiers + [key]).joined(separator: "+"))]
         case "hotkey": return ["Pressing \((input["keys"] as? [String])?.joined(separator: "+") ?? "a shortcut")"]
         case "invoke_menu": return ["Using a menu"]
         case "scroll": return ["Scrolling"]
