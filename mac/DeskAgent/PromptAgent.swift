@@ -48,6 +48,9 @@ final class PromptAgent: ObservableObject {
     /// True when a draw was refused because DeskAgent itself lacks Accessibility.
     @Published private(set) var drawAccessMissing = false
     private var drawAccessTimer: Timer?
+    private let sceneReader = SceneReader()
+    func captureScene() { sceneReader.prefetch() }
+
     private let log: RunLog
     private var runLogged = false
 
@@ -570,8 +573,17 @@ final class PromptAgent: ObservableObject {
     }
 
     private func send(_ item: Outgoing, on current: ClaudeSession) {
+        let generation = turnID
+        sceneReader.read { [weak self, weak current] scene in
+            guard let self, let current, self.session === current,
+                  self.turnID == generation, self.phase == .running else { return }
+            self.sendWithScene(item, scene: scene, on: current)
+        }
+    }
+
+    private func sendWithScene(_ item: Outgoing, scene: String, on current: ClaudeSession) {
         do {
-            try current.sendUser(text: item.text, uuid: item.uuid)
+            try current.sendUser(text: item.text + scene, uuid: item.uuid)
         } catch {
             endSession(current)
             if phase == .running { fail("Claude Code stopped unexpectedly. Try again.") }
