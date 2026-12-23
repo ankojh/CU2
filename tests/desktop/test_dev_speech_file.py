@@ -419,16 +419,67 @@ def test_results_script_pairs_actions_with_the_same_run_file_and_local_id(
     assert request["next_useful"]["run_file"] == str(ok_run)
 
 
+def _standard_world() -> dict[str, Any]:
+    return {
+        "windows": [
+            {"window": 101, "pid": 100, "ownerName": "Google Chrome"},
+            {"window": 150, "pid": 100, "ownerName": "Google Chrome"},
+            {"window": 8210, "pid": 9937, "ownerName": "Google Chrome"},
+            {"window": 202, "pid": 200, "ownerName": "Notes"},
+            {"window": 5001, "pid": 2193, "ownerName": "WhatsApp"},
+            {"window": 5002, "pid": 2194, "ownerName": "Messages"},
+            {"window": 5003, "pid": 2195, "ownerName": "Mail"},
+            {"window": 7443, "pid": 2196, "ownerName": "TextEdit"},
+        ],
+        "identities": {
+            "100": {"name": "Google Chrome", "bundleID": "com.google.Chrome"},
+            "9937": {"name": "Google Chrome", "bundleID": "com.google.Chrome"},
+            "200": {"name": "Notes", "bundleID": "com.apple.Notes"},
+            "2193": {"name": "WhatsApp", "bundleID": "net.whatsapp.WhatsApp"},
+            "2194": {"name": "Messages", "bundleID": "com.apple.MobileSMS"},
+            "2195": {"name": "Mail", "bundleID": "com.apple.mail"},
+            "2196": {"name": "TextEdit", "bundleID": "com.apple.TextEdit"},
+            "2197": {"name": "Calculator", "bundleID": "com.apple.calculator"},
+        },
+        "appBundles": {
+            "Google Chrome": "com.google.Chrome",
+            "Notes": "com.apple.Notes",
+            "WhatsApp": "net.whatsapp.WhatsApp",
+            "Messages": "com.apple.MobileSMS",
+            "Mail": "com.apple.mail",
+            "TextEdit": "com.apple.TextEdit",
+            "Calculator": "com.apple.calculator",
+        },
+        "bundleNames": {
+            "com.google.Chrome": "Google Chrome",
+            "com.apple.Notes": "Notes",
+            "net.whatsapp.WhatsApp": "WhatsApp",
+            "com.apple.MobileSMS": "Messages",
+            "com.apple.mail": "Mail",
+            "com.apple.TextEdit": "TextEdit",
+            "com.apple.calculator": "Calculator",
+        },
+    }
+
+
 def test_owned_windows_gate_allows_new_windows_of_owned_apps(
     harness_factory: Any, tmp_path: Path
 ) -> None:
     harness = harness_factory(["--speech-owned-windows", "101"])
     baseline = [
-        {"window": 101, "pid": 100},
-        {"window": 150, "pid": 100},
-        {"window": 202, "pid": 200},
+        {"window": 101, "pid": 100, "ownerName": "Google Chrome"},
+        {"window": 150, "pid": 100, "ownerName": "Google Chrome"},
+        {"window": 202, "pid": 200, "ownerName": "Notes"},
     ]
-    harness.send("setWorld", windows=baseline)
+    harness.send(
+        "setWorld",
+        windows=baseline,
+        identities={
+            "100": {"name": "Google Chrome", "bundleID": "com.google.Chrome"},
+            "200": {"name": "Notes", "bundleID": "com.apple.Notes"},
+            "300": {"name": "Safari", "bundleID": "com.apple.Safari"},
+        },
+    )
     installed = harness.send(
         "install",
         audio=str(tmp_path / "initial.wav"),
@@ -440,9 +491,9 @@ def test_owned_windows_gate_allows_new_windows_of_owned_apps(
         "setWorld",
         windows=[
             *baseline,
-            {"window": 301, "pid": 100},
-            {"window": 302, "pid": 100},
-            {"window": 401, "pid": 300},
+            {"window": 301, "pid": 100, "ownerName": "Google Chrome"},
+            {"window": 302, "pid": 100, "ownerName": "Google Chrome"},
+            {"window": 401, "pid": 300, "ownerName": "Safari"},
         ],
     )
     cases = [
@@ -450,6 +501,9 @@ def test_owned_windows_gate_allows_new_windows_of_owned_apps(
         ("click", {"name": "Save", "window_id": 101}, "allow"),
         ("click", {"name": "Save", "window_id": 301}, "allow"),
         ("click", {"name": "Save", "window_id": 401}, "deny"),
+        ("get_window_state", {"window_id": 150}, "deny"),
+        ("get_window_state", {"window_id": 301}, "allow"),
+        ("get_window_state", {"window_id": 401}, "deny"),
         (
             "run_steps",
             {
@@ -474,6 +528,8 @@ def test_owned_windows_gate_allows_new_windows_of_owned_apps(
     for tool, arguments, expected in cases:
         decision = harness.send("gateCheck", index=1, tool=tool, arguments=arguments)["decision"]
         assert decision["kind"] == expected, (tool, arguments, decision)
+        if expected == "deny":
+            assert "[101]" in decision.get("reason", ""), (tool, arguments, decision)
 
 
 def _event_time(events: list[dict[str, Any]], name: str) -> float:
@@ -587,6 +643,7 @@ def test_owned_windows_gate_limits_writes_to_declared_windows(
     control = tmp_path / "owned-control.json"
     events_path = tmp_path / "owned-events.jsonl"
     harness = harness_factory(["--speech-owned-windows", "101,202"])
+    harness.send("setWorld", **_standard_world())
     installed = harness.send(
         "install",
         audio=str(tmp_path / "initial.wav"),
@@ -597,16 +654,24 @@ def test_owned_windows_gate_limits_writes_to_declared_windows(
     owned_rows = [row for row in installed["events"] if row.get("event") == "owned_windows"]
     assert len(owned_rows) == 1
     assert sorted(owned_rows[0]["allowed"]) == [101, 202]
+    assert "com.google.chrome" in owned_rows[0]["allowed_apps"]
+    assert "com.apple.notes" in owned_rows[0]["allowed_apps"]
 
     cases = [
-        ("get_window_state", {}, "allow"),
+        ("get_window_state", {}, "deny"),
+        ("get_window_state", {"window_id": 101}, "allow"),
         ("mcp__cua__list_windows", {}, "allow"),
+        ("list_apps", {}, "allow"),
         ("launch_app", {"name": "Notes"}, "allow"),
-        ("bring_to_front", {"pid": 1}, "allow"),
+        ("launch_app", {"name": "WhatsApp"}, "deny"),
+        ("bring_to_front", {"pid": 200}, "allow"),
+        ("bring_to_front", {"pid": 100}, "deny"),
+        ("bring_to_front", {"pid": 100, "window_id": 101}, "allow"),
+        ("bring_to_front", {"pid": 1}, "deny"),
         ("click", {"name": "Save"}, "deny"),
         ("click", {"name": "Save", "window_id": 999}, "deny"),
         ("click", {"name": "Save", "window_id": 101}, "allow"),
-        ("mcp__cua__type_text", {"pid": 1, "window_id": 202, "text": "hi"}, "allow"),
+        ("mcp__cua__type_text", {"pid": 200, "window_id": 202, "text": "hi"}, "allow"),
         ("run_script", {"window_id": 101}, "deny"),
         (
             "run_steps",
@@ -668,13 +733,14 @@ def test_owned_windows_gate_limits_writes_to_declared_windows(
         decision = harness.send("gateCheck", index=1, tool=tool, arguments=arguments)["decision"]
         assert decision["kind"] == expected, (tool, arguments, decision)
         if expected == "deny":
-            assert decision.get("reason")
+            assert "[101, 202]" in decision.get("reason", ""), (tool, arguments, decision)
 
 
 def test_owned_windows_gate_restricts_launch_urls_and_names_allowed_windows(
     harness_factory: Any, tmp_path: Path
 ) -> None:
     harness = harness_factory(["--speech-owned-windows", "202,101"])
+    harness.send("setWorld", **_standard_world())
     harness.send(
         "install",
         audio=str(tmp_path / "initial.wav"),
@@ -775,7 +841,10 @@ def test_owned_windows_gate_restricts_launch_urls_and_names_allowed_windows(
                 "steps": [
                     {
                         "tool": "launch_app",
-                        "args": {"urls": ["https://www.youtube.com/"]},
+                        "args": {
+                            "bundle_id": "com.google.Chrome",
+                            "urls": ["https://www.youtube.com/"],
+                        },
                     }
                 ],
             },
@@ -788,11 +857,27 @@ def test_owned_windows_gate_restricts_launch_urls_and_names_allowed_windows(
                 "steps": [
                     {
                         "tool": "launch_app",
-                        "args": {"urls": ["http://127.0.0.1:8000/"]},
+                        "args": {
+                            "bundle_id": "com.google.Chrome",
+                            "urls": ["http://127.0.0.1:8000/"],
+                        },
                     }
                 ],
             },
             "allow",
+        ),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [
+                    {
+                        "tool": "launch_app",
+                        "args": {"urls": ["http://127.0.0.1:8000/"]},
+                    }
+                ],
+            },
+            "deny",
         ),
         (
             "run_steps",
@@ -808,3 +893,174 @@ def test_owned_windows_gate_restricts_launch_urls_and_names_allowed_windows(
         assert decision["kind"] == expected, (tool, arguments, decision)
         if expected == "deny":
             assert "[101, 202]" in decision.get("reason", ""), (tool, arguments, decision)
+
+
+def test_owned_windows_gate_blocks_private_apps_foreign_reads_and_desktop_captures(
+    harness_factory: Any, tmp_path: Path
+) -> None:
+    harness = harness_factory(["--speech-owned-windows", "101"])
+    harness.send("setWorld", **_standard_world())
+    harness.send(
+        "install",
+        audio=str(tmp_path / "initial.wav"),
+        control=str(tmp_path / "privacy-control.json"),
+        events=str(tmp_path / "privacy-events.jsonl"),
+    )
+
+    cases = [
+        # WhatsApp, Messages, and Mail refused for launch, raise, and read.
+        ("launch_app", {"name": "WhatsApp"}, "deny"),
+        ("launch_app", {"bundle_id": "net.whatsapp.WhatsApp"}, "deny"),
+        ("launch_app", {"pid": 2193}, "deny"),
+        ("launch_app", {"path": "/Applications/WhatsApp.app"}, "deny"),
+        ("launch_app", {"name": "Messages"}, "deny"),
+        ("launch_app", {"bundle_id": "com.apple.MobileSMS"}, "deny"),
+        ("launch_app", {"pid": 2194}, "deny"),
+        ("launch_app", {"name": "Mail"}, "deny"),
+        ("launch_app", {"bundle_id": "com.apple.mail"}, "deny"),
+        ("launch_app", {"pid": 2195}, "deny"),
+        ("launch_app", {"bundle_id": "com.google.Chrome", "name": "WhatsApp"}, "deny"),
+        ("launch_app", {}, "deny"),
+        ("bring_to_front", {"name": "WhatsApp"}, "deny"),
+        ("bring_to_front", {"bundle_id": "net.whatsapp.WhatsApp"}, "deny"),
+        ("bring_to_front", {"pid": 2193}, "deny"),
+        ("bring_to_front", {"pid": 2193, "window_id": 5001}, "deny"),
+        ("bring_to_front", {"name": "Messages"}, "deny"),
+        ("bring_to_front", {"bundle_id": "com.apple.MobileSMS", "window_id": 5002}, "deny"),
+        ("bring_to_front", {"pid": 2194}, "deny"),
+        ("bring_to_front", {"name": "Mail"}, "deny"),
+        ("bring_to_front", {"bundle_id": "com.apple.mail", "window_id": 5003}, "deny"),
+        ("bring_to_front", {"pid": 2195}, "deny"),
+        ("bring_to_front", {"name": "Google Chrome"}, "deny"),
+        ("bring_to_front", {"pid": 9937, "window_id": 8210}, "deny"),
+        ("bring_to_front", {"pid": 100}, "deny"),
+        ("bring_to_front", {"pid": 100, "window_id": 101}, "allow"),
+        ("get_window_state", {"pid": 2193, "window_id": 5001}, "deny"),
+        ("get_browser_state", {"pid": 2193, "window_id": 5001}, "deny"),
+        ("get_window_state", {"pid": 2194, "window_id": 5002}, "deny"),
+        ("get_window_state", {"pid": 2195, "window_id": 5003}, "deny"),
+        ("get_page_text", {"pid": 2195, "window_id": 5003}, "deny"),
+        ("zoom", {"pid": 2193, "window_id": 5001}, "deny"),
+        ("verify_state", {"pid": 2194, "window_id": 5002}, "deny"),
+        # Owner's other Chrome windows refused for read (same PID and separate PID).
+        ("get_window_state", {"pid": 100, "window_id": 150}, "deny"),
+        ("get_window_state", {"pid": 9937, "window_id": 8210}, "deny"),
+        ("get_browser_state", {"pid": 9937, "window_id": 8210}, "deny"),
+        ("zoom", {"pid": 9937, "window_id": 8210}, "deny"),
+        ("page", {"window_id": 8210}, "deny"),
+        ("get_window_state", {"pid": 9937, "window_id": 101}, "deny"),
+        ("get_window_state", {"window_id": 101, "include_screenshot": True}, "allow"),
+        ("get_browser_state", {"pid": 100, "window_id": 101}, "allow"),
+        ("zoom", {"pid": 100, "window_id": 101}, "allow"),
+        ("verify_state", {"pid": 100, "window_id": 101}, "allow"),
+        ("browser_dialog", {"action": "inspect", "window_id": 8210}, "deny"),
+        ("browser_dialog", {"action": "inspect", "window_id": 101}, "allow"),
+        # Whole-desktop captures refused even with an owned window_id.
+        ("get_desktop_state", {}, "deny"),
+        ("get_desktop_state", {"window_id": 101}, "deny"),
+        ("screenshot", {}, "deny"),
+        ("capture_screen", {"window_id": 101}, "deny"),
+        ("take_screenshot", {}, "deny"),
+        ("get_screenshot", {"window_id": 101}, "deny"),
+        ("desktop_screenshot", {}, "deny"),
+        ("get_accessibility_tree", {"window_id": 101}, "deny"),
+        # list_windows / list_apps allowed without foreign filter.
+        ("list_windows", {}, "allow"),
+        ("list_apps", {}, "allow"),
+        ("list_windows", {"pid": 100}, "allow"),
+        ("list_windows", {"pid": 2193}, "deny"),
+        ("list_windows", {"pid": 9937}, "deny"),
+        ("list_windows", {"app": "WhatsApp"}, "deny"),
+        # run_steps cannot sneak private launch/read/desktop capture.
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [{"tool": "get_window_state", "args": {"window_id": 8210}}],
+            },
+            "deny",
+        ),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [{"tool": "get_desktop_state", "args": {}}],
+            },
+            "deny",
+        ),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [{"tool": "launch_app", "args": {"name": "WhatsApp"}}],
+            },
+            "deny",
+        ),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [{"tool": "bring_to_front", "args": {"pid": 2194}}],
+            },
+            "deny",
+        ),
+    ]
+    for tool, arguments, expected in cases:
+        decision = harness.send("gateCheck", index=1, tool=tool, arguments=arguments)["decision"]
+        assert decision["kind"] == expected, (tool, arguments, decision)
+        if expected == "deny":
+            assert "[101]" in decision.get("reason", ""), (tool, arguments, decision)
+
+
+def test_owned_windows_gate_extra_allowed_apps_allows_new_windows_only(
+    harness_factory: Any, tmp_path: Path
+) -> None:
+    harness = harness_factory(
+        ["--speech-owned-windows", "101", "--speech-owned-apps", "TextEdit,com.apple.calculator"]
+    )
+    world = _standard_world()
+    harness.send("setWorld", **world)
+    installed = harness.send(
+        "install",
+        audio=str(tmp_path / "initial.wav"),
+        control=str(tmp_path / "extra-control.json"),
+        events=str(tmp_path / "extra-events.jsonl"),
+    )
+    owned_rows = [row for row in installed["events"] if row.get("event") == "owned_windows"]
+    assert "com.apple.textedit" in owned_rows[0]["allowed_apps"]
+    assert "com.apple.calculator" in owned_rows[0]["allowed_apps"]
+
+    # Add newly created TextEdit and Calculator windows after install.
+    harness.send(
+        "setWorld",
+        windows=[
+            *world["windows"],
+            {"window": 9001, "pid": 2196, "ownerName": "TextEdit"},
+            {"window": 9002, "pid": 2197, "ownerName": "Calculator"},
+        ],
+    )
+    cases = [
+        ("launch_app", {"name": "TextEdit"}, "allow"),
+        ("launch_app", {"bundle_id": "com.apple.TextEdit"}, "allow"),
+        ("launch_app", {"name": "Calculator"}, "allow"),
+        ("launch_app", {"bundle_id": "com.apple.calculator"}, "allow"),
+        ("launch_app", {"name": "WhatsApp"}, "deny"),
+        ("launch_app", {"name": "Messages"}, "deny"),
+        ("launch_app", {"name": "Mail"}, "deny"),
+        # Preexisting owner TextEdit window 7443 stays blocked.
+        ("get_window_state", {"pid": 2196, "window_id": 7443}, "deny"),
+        ("type_text", {"pid": 2196, "window_id": 7443, "text": "x"}, "deny"),
+        ("bring_to_front", {"pid": 2196}, "deny"),
+        ("bring_to_front", {"pid": 2196, "window_id": 7443}, "deny"),
+        # Newly created TextEdit & Calculator windows allowed.
+        ("get_window_state", {"pid": 2196, "window_id": 9001}, "allow"),
+        ("type_text", {"pid": 2196, "window_id": 9001, "text": "hello"}, "allow"),
+        ("bring_to_front", {"pid": 2196, "window_id": 9001}, "allow"),
+        ("bring_to_front", {"pid": 2197}, "allow"),
+        ("click", {"pid": 2197, "window_id": 9002, "name": "7"}, "allow"),
+    ]
+    for tool, arguments, expected in cases:
+        decision = harness.send("gateCheck", index=1, tool=tool, arguments=arguments)["decision"]
+        assert decision["kind"] == expected, (tool, arguments, decision)
+        if expected == "deny":
+            assert "[101]" in decision.get("reason", ""), (tool, arguments, decision)

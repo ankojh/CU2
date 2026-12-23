@@ -9,14 +9,19 @@ struct FrontWindowInfo {
     let pid: pid_t
     let bounds: CGRect
     let layer: Int
-    static var world: [(window: Int, pid: Int)] = []
+    let ownerName: String?
+    static var world: [(window: Int, pid: Int, ownerName: String?)] = []
+    static var identities: [pid_t: (name: String?, bundleID: String?)] = [:]
+    static var appBundles: [String: String] = [:]
+    static var bundleNames: [String: String] = [:]
     static func list(optionOnScreenOnly: Bool) -> [FrontWindowInfo] {
         world.map {
             FrontWindowInfo(
                 windowID: $0.window,
                 pid: pid_t($0.pid),
                 bounds: .zero,
-                layer: 0
+                layer: 0,
+                ownerName: $0.ownerName
             )
         }
     }
@@ -53,7 +58,12 @@ final class OnDeviceSpeechInput {
 }
 
 final class PromptAgent {
-    static let readOnlyTools: Set<String> = ["get_window_state", "list_windows", "list_apps"]
+    static let readOnlyTools: Set<String> = [
+        "list_windows", "list_apps", "get_window_state", "get_desktop_state", "get_browser_state",
+        "list_sessions", "get_session", "get_cursor_position", "get_screen_size", "get_config",
+        "check_permissions", "get_recording_state", "get_agent_cursor_state", "health_report",
+        "get_guide",
+    ]
     enum Phase: CustomStringConvertible {
         case idle, done
         var description: String { self == .idle ? "idle" : "done" }
@@ -224,7 +234,35 @@ final class Harness {
             FrontWindowInfo.world = rows.compactMap { row in
                 guard let window = (row["window"] as? NSNumber)?.intValue,
                       let pid = (row["pid"] as? NSNumber)?.intValue else { return nil }
-                return (window: window, pid: pid)
+                return (window: window, pid: pid, ownerName: row["ownerName"] as? String)
+            }
+            if let ids = command["identities"] as? [String: [String: String]] {
+                var parsed: [pid_t: (name: String?, bundleID: String?)] = [:]
+                for (key, value) in ids {
+                    if let pid = Int32(key) {
+                        parsed[pid] = (name: value["name"], bundleID: value["bundleID"])
+                    }
+                }
+                FrontWindowInfo.identities = parsed
+            }
+            if let bundles = command["appBundles"] as? [String: String] {
+                FrontWindowInfo.appBundles = Dictionary(
+                    uniqueKeysWithValues: bundles.map { ($0.key.lowercased(), $0.value.lowercased()) }
+                )
+            }
+            if let names = command["bundleNames"] as? [String: String] {
+                FrontWindowInfo.bundleNames = Dictionary(
+                    uniqueKeysWithValues: names.map { ($0.key.lowercased(), $0.value.lowercased()) }
+                )
+            }
+            DevOwnedWindowGate.appIdentityLookup = { pid in
+                FrontWindowInfo.identities[pid] ?? (nil, nil)
+            }
+            DevOwnedWindowGate.bundleLookupForAppName = { name in
+                FrontWindowInfo.appBundles[name.lowercased()]
+            }
+            DevOwnedWindowGate.nameLookupForBundleID = { bundleID in
+                FrontWindowInfo.bundleNames[bundleID.lowercased()]
             }
             return ["ok": true]
         case "devEvent":
