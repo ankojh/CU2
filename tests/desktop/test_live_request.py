@@ -1072,6 +1072,51 @@ def test_app_name_suffix_rejects_nonmatch_and_ambiguity(
         assert all(command["type"] != "openApp" for command in step["commands"]), result
 
 
+def test_instant_open_defers_model_send_until_trailing_request_is_useful(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [
+                started(1500.0),
+                partial(1500.1, "open text edited and", 0.0, 0.5),
+                partial(1500.2, "open text edited and", 0.0, 0.6),
+                partial(1500.4, "open text edited and write three", 0.0, 0.9),
+                partial(1500.5, "open text edited and write three", 0.0, 1.0),
+                partial(
+                    1500.6,
+                    "open text edited and write three startup ideas",
+                    0.0,
+                    1.4,
+                ),
+            ],
+        },
+    )
+    expected = [
+        [WARM, INSPECT],
+        [speaking(True), WARM, INSPECT, open_app("TextEdit")],
+        [],
+        [],
+        [],
+        [
+            send(
+                "[still speaking] [already done] Opened and brought TextEdit to front.\n"
+                "open text edited and write three startup ideas"
+            )
+        ],
+    ]
+    for index, (step, want) in enumerate(zip(result["steps"], expected, strict=True)):
+        assert_commands(step["commands"], want, f"deferred open send step {index}")
+    opens = [
+        command
+        for step in result["steps"]
+        for command in step["commands"]
+        if command["type"] == "openApp"
+    ]
+    assert opens == [open_app("TextEdit")], "the app opens once, never duplicated"
+
+
 @pytest.mark.parametrize(
     ("phrase", "app"), [("Open Text Edit", "TextEdit"), ("open Face Time", "FaceTime")]
 )

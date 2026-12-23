@@ -162,6 +162,7 @@ struct LiveRequest {
         requested = requested || isRequest(full) || isRequest(text)
         guard requested else { return commands }
         let w = requestWords(full)
+        var openedPrefixEnd: Int?
         // A negated open is never an instant action. App aliases must resolve uniquely.
         if !w.contains("don") && !w.contains("not") && !w.contains("never") {
             for offset in w.indices where offset == 0 || ["and", "then"].contains(w[offset - 1]) {
@@ -194,15 +195,22 @@ struct LiveRequest {
                     if let length = matches.map(\.count).max() {
                         let longest = matches.filter { $0.count == length }
                         if Set(longest.map(\.app)).count == 1, let match = longest.first,
-                           !opened.contains(match.app), stableUpdates >= 2 || names.count > length {
-                            opened.insert(match.app); commands.append(.openApp(match.app))
+                           stableUpdates >= 2 || names.count > length {
+                            if !opened.contains(match.app) { opened.insert(match.app); commands.append(.openApp(match.app)) }
+                            if offset == 0 { openedPrefixEnd = prefix.count + length }
                         }
                     }
                 }
             }
         }
         let clause = full.hasSuffix(",") || ["and", "then"].contains(w.last ?? "")
-        let usable = final || clause || (sent.isEmpty && w.count >= 3 && stableUpdates >= 2)
+        var usable = final || clause || (sent.isEmpty && w.count >= 3 && stableUpdates >= 2)
+        if !final, sent.isEmpty, let end = openedPrefixEnd {
+            let remaining = requestWords(w.dropFirst(end).joined(separator: " "))
+            // The app is already open. Sending only that completed clause burns
+            // a model turn and can end it before the actual task reaches stdin.
+            usable = remaining.count >= 3 && isRequest(remaining.joined(separator: " ")) && stableUpdates >= 2
+        }
         if usable && (sent.isEmpty || now() - lastSend >= 0.7) { commands += emit(full) }
         return commands
     }

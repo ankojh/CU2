@@ -35,8 +35,8 @@ def main():
         end = audio[index + 1]['feed_start'] if index + 1 < len(audio) else max(r['at'] for r in events) + 0.05
         acts = sorted((r for r in logs if r.get('event') == 'action_start' and r.get('tool') not in read_only and clip['feed_start'] <= r.get('at', -1) < end), key=lambda r: r['at'])
         first = acts[0] if acts else None
-        endings = {r.get('id'): r for r in logs if r.get('event') == 'action_end' and clip['feed_start'] <= r.get('at', -1) < end}
-        successes = [r for r in acts if endings.get(r.get('id'), {}).get('ok') is True]
+        endings = {(r.get('run_file'), r.get('id')): r for r in logs if r.get('event') == 'action_end' and clip['feed_start'] <= r.get('at', -1) < end}
+        successes = [r for r in acts if endings.get((r.get('run_file'), r.get('id')), {}).get('ok') is True]
         successful = successes[0] if successes else None
         useful = next((r for r in successes if r.get('tool') not in {'launch_app', 'bring_to_front', 'move_cursor'}), None)
         row = {'id': clip['id'], 'duration': clip['speech_end'] - clip['speech_start'], 'speech_start': clip['speech_start'], 'speech_end': clip['speech_end'], 'first_action': first, 'latency': first['at'] - clip['speech_start'] if first else None, 'early': first['at'] < clip['speech_end'] if first else False}
