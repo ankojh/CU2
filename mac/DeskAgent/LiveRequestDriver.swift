@@ -19,6 +19,7 @@ final class LiveRequestDriver {
     private var latestAudioEnd: TimeInterval = 0
     private var request: LiveRequest
     private var timer: Timer?
+    private let appNames: [String]
     private let openApp: (String, @escaping (Bool) -> Void) -> Void
     var inspectFront: () -> Void = { _ = FrontWindowInfo.onScreen() }
 
@@ -27,7 +28,8 @@ final class LiveRequestDriver {
          openApp: ((String) -> Void)? = nil) {
         self.agent = agent
         let apps = Self.installedApplications()
-        request = LiveRequest(installedApps: installedApps ?? Array(apps.keys), now: now)
+        appNames = installedApps ?? Array(apps.keys)
+        request = LiveRequest(installedApps: appNames, now: now)
         self.openApp = { name, done in
             if let openApp { openApp(name); done(true); return }
             guard let url = apps[name] else { done(false); return }
@@ -48,7 +50,9 @@ final class LiveRequestDriver {
     deinit { timer?.invalidate() }
     func receive(_ event: SpeechEvent) {
         switch event {
-        case .started: latestAudioEnd = 0
+        case .started:
+            latestAudioEnd = 0
+            agent?.captureScene()
         case .partial(_, _, let end), .final(_, _, let end): latestAudioEnd = max(latestAudioEnd, end)
         default: break
         }
@@ -65,6 +69,27 @@ final class LiveRequestDriver {
         panelUI?.holdingRiskyStep = false
         panelUI?.holdMessage = nil
     }
+    /// Exact, unambiguous app-only requests share the speech launch path.
+    /// Anything containing another instruction stays with the model.
+    #if DESKAGENT_DEV_HARNESS
+    static var enableTypedOpen = false
+    #endif
+    func typedOpenApp(_ text: String) -> String? {
+        #if DESKAGENT_DEV_HARNESS
+        guard Self.enableTypedOpen else { return nil }
+        #endif
+        let words = LiveRequest.words(text)
+        let prefixes = [["open"], ["launch"], ["switch", "to"], ["go", "to"]]
+        let matches = appNames.filter { name in
+            prefixes.contains { words == $0 + LiveRequest.words(name) }
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    func openExactApp(_ name: String, completion: @escaping (Bool) -> Void) {
+        openApp(name, completion)
+    }
+
     private func apply(_ commands: [LiveRequest.Command]) {
         let finished = commands.contains { if case .send(let text) = $0 { return text.hasPrefix("[finished speaking]") }; return false }
         for command in commands {

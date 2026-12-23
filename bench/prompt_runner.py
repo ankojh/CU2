@@ -178,7 +178,7 @@ def main():
         "--disable",
         nargs="*",
         default=[],
-        choices=["scene", "spare", "tools", "observe", "context"],
+        choices=["scene", "spare", "tools", "observe", "context", "instant"],
     )
     args = p.parse_args()
     tasks_path = args.tasks_file or Path(__file__).with_name("prompt_tasks.json")
