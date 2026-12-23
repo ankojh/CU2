@@ -613,6 +613,14 @@ def scenario_lateresult(gen):
     threading.Thread(target=late, daemon=True).start()
 
 
+def scenario_openready(gen):
+    marker = os.path.join(HOME, "openready_go")
+    deadline = time.time() + 3.0
+    while not os.path.exists(marker) and time.time() < deadline:
+        time.sleep(0.001)
+    finish_turn(gen, "Launch noted.")
+
+
 def scenario_errduring(gen):
     finish_turn(gen, "", subtype="error_during_execution", is_error=True)
 
@@ -1101,6 +1109,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_delayedresult(gen, tokens)
     elif scenario == "lateresult":
         scenario_lateresult(gen)
+    elif scenario == "openready":
+        scenario_openready(gen)
     elif scenario == "errduring":
         scenario_errduring(gen)
     elif scenario == "error":
@@ -1162,8 +1172,15 @@ def run_scenario(scenario, tokens, msg, gen):
 def start_turn(msg):
     raw = msg["content"]
     content = strip_owner_prefix(raw)
-    tokens = content.split()
-    scenario = tokens[0] if tokens else ""
+    if content.startswith("[already done] Opened and brought Calculator to front."):
+        tokens = ["openready"]
+        scenario = "openready"
+    else:
+        scenario_content = content
+        if scenario_content.startswith("[finished speaking] "):
+            scenario_content = scenario_content[len("[finished speaking] "):]
+        tokens = scenario_content.split()
+        scenario = tokens[0] if tokens else ""
     with _turn_lock:
         _turn["gen"] += 1
         gen = _turn["gen"]
@@ -5789,6 +5806,116 @@ def test_scene_pending_late_result_cannot_finish_or_drop_midturn_sentences(
     echoes = agent.events("echo")
     assert [e["content"] for e in echoes] == [p["content"] for p in prompts]
     assert [e["uuid"] for e in echoes] == [p["uuid"] for p in prompts]
+
+
+@pytest.mark.macos
+def test_delayed_typed_open_queues_owner_requests_until_launch_completes(
+    agent: Agent,
+) -> None:
+    assert agent.send("typedOpenHold") == {"ok": True}
+    assert agent.send("speakSet", generation=9, speaking=True) == {
+        "generation": 9, "speaking": True,
+    }
+
+    state = agent.send("run", text="open Calculator")
+    assert (state["phase"], state["prompt"], state["message"]) == (
+        "running", "open Calculator", "",
+    )
+    assert state["steps"] == ["Opening Calculator"]
+    assert agent.send("typedOpenState") == {
+        "calls": ["Calculator"], "pending": ["Calculator"],
+    }
+    # The native launch is still pending: no CLI turn started, one log is open.
+    time.sleep(0.05)
+    assert agent.events("prompt") == []
+    assert agent.events("echo") == []
+    assert agent.events("hook_request") == []
+    files = _run_files(agent)
+    assert len(files) == 1
+    log_path = files[0]
+    agent.send("runlogFlush")
+    before = _read_log(log_path)
+    assert [e["event"] for e in before] == ["run_start", "action_start"]
+    assert before[0]["input"] == "typed"
+    assert (before[1]["tool"], before[1]["app"]) == ("launch_app", "Calculator")
+    assert _state_files(agent)
+
+    # Owner requests typed and spoken while the app is opening wait in the outbox.
+    assert agent.send("add", text="after second sentence")["phase"] == "running"
+    assert agent.send("addLive", text="[finished speaking] after third sentence")["phase"] == "running"
+    time.sleep(0.05)
+    assert agent.events("prompt") == []
+    assert agent.send("speakState") == {"generation": 9, "speaking": True}
+    assert agent.send("typedOpenState") == {
+        "calls": ["Calculator"], "pending": ["Calculator"],
+    }
+
+    # Complete the native open successfully: one launch, marker then queued work.
+    assert agent.send("typedOpenComplete", ok=True) == {
+        "ok": True, "completed": "Calculator", "pending": 0,
+    }
+    assert agent.send("typedOpenState") == {"calls": ["Calculator"], "pending": []}
+    _wait(lambda: len(agent.events("prompt")) == 3, "the launch marker and queued requests")
+    launch_marker = (
+        "[already done] Opened and brought Calculator to front. Do not open it again."
+    )
+    expected_prompts = [
+        launch_marker,
+        "after second sentence",
+        "[finished speaking] after third sentence",
+    ]
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == expected_prompts
+    assert [p["pid"] for p in prompts] == [prompts[0]["pid"]] * 3
+    assert len({p["uuid"] for p in prompts}) == 3
+    assert sum(p["content"].count("[already done]") for p in prompts) == 1
+    assert [p["content"].count("[finished speaking]") for p in prompts] == [0, 0, 1]
+
+    # The held first model turn must not finish or close the log prematurely.
+    state = agent.send("state")
+    assert (state["phase"], state["message"]) == ("running", "")
+    assert agent.send("typedOpenState") == {"calls": ["Calculator"], "pending": []}
+    agent.send("runlogFlush")
+    midway = _read_log(log_path)
+    assert [e["event"] for e in midway].count("result") == 0
+    assert [e["event"] for e in midway].count("action_start") == 1
+    action_ends = [e for e in midway if e["event"] == "action_end"]
+    assert len(action_ends) == 1
+    assert (action_ends[0]["tool"], action_ends[0]["app"], action_ends[0]["ok"]) == (
+        "launch_app", "Calculator", True,
+    )
+    assert [e["event"] for e in midway].count("message") == 3
+    assert _run_files(agent) == [log_path]
+    assert _state_files(agent), "the run log stays open until the model result arrives"
+
+    # Release the model: the queued requests complete the same run and log.
+    (agent.home / "openready_go").touch()
+    state = agent.until(lambda s: s["phase"] != "running", "the model result to finish")
+    assert (state["phase"], state["message"]) == ("done", "Race second turn.")
+    assert state["phases"] == ["running", "done"]
+    assert agent.send("typedOpenState") == {"calls": ["Calculator"], "pending": []}
+    assert agent.send("speakState") == {"generation": 9, "speaking": False}
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == expected_prompts
+    echoes = agent.events("echo")
+    assert [e["content"] for e in echoes] == expected_prompts
+    assert [e["uuid"] for e in echoes] == [p["uuid"] for p in prompts]
+
+    assert _run_files(agent) == [log_path]
+    agent.send("runlogFlush")
+    final_events = _read_log(log_path)
+    kinds = [e["event"] for e in final_events]
+    assert kinds[0] == "run_start" and kinds[-1] == "result"
+    assert kinds.count("run_start") == kinds.count("result") == 1
+    assert kinds.count("action_start") == kinds.count("action_end") == 1
+    assert kinds.index("action_start") < kinds.index("action_end") < kinds.index("message")
+    assert kinds.count("message") == 3
+    result = final_events[-1]
+    assert (result["outcome"], result["ok"], result["run"]) == (
+        "done", True, final_events[0]["run"],
+    )
+    assert agent.send("runlogLatest")["file"] == log_path.name
+    _wait(lambda: _state_files(agent) == [], "the finished run state file to be removed")
 
 
 def _assert_spare_idle(agent: Agent, active_pid: int, *, expected_starts: int = 2) -> None:
