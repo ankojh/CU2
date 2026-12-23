@@ -7,6 +7,7 @@ handles(), check() and cleanup() only when a task id starts with "hard_".
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
 import time
@@ -278,7 +279,5 @@ def cleanup(hard, ctx):
             "end tell\n"
             "end if"
         )
-        try:
+        with contextlib.suppress(Exception):
             ctx["apple"](script)
-        except Exception:
-            pass

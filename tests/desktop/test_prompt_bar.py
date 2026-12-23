@@ -6544,3 +6544,26 @@ def test_smarter_sources_are_in_the_app_target_and_have_drawing_slot() -> None:
         assert f"path = {name};" in project
         assert f"/* {name} in Sources */ = {{isa = PBXBuildFile;" in project
         assert f"/* {name} in Sources */," in project
+
+
+def test_hard_prompt_tasks_have_bench_shape_and_fixtures() -> None:
+    from bench import prompt_hard
+
+    tasks = json.loads((REPO_ROOT / "bench" / "prompt_tasks_hard.json").read_text(encoding="utf-8"))
+    assert len(tasks) == 10
+    assert len({task["id"] for task in tasks}) == 10
+    allowed_checks = {"both", "multi", "file", "blocked", "unchanged_honest", "layout", "note"}
+    for task in tasks:
+        assert set(task) == {"id", "prompt", "check", "reset"}, task["id"]
+        assert task["id"].startswith("hard_")
+        assert task["reset"]
+        plan = prompt_hard.plan(task)
+        assert plan and plan.get("kind"), task["id"]
+        assert task["check"].split(":", 1)[0] in allowed_checks, task["id"]
+        assert prompt_hard.note_seed(task)
+    ids = {task["id"] for task in tasks}
+    for required in ("multi_app", "multi_part", "unfamiliar", "blocked", "impossible"):
+        assert any(required in task_id for task_id in ids), required
+    # Easy tasks keep their original file untouched by the hard task set.
+    easy = json.loads((REPO_ROOT / "bench" / "prompt_tasks.json").read_text(encoding="utf-8"))
+    assert len(easy) == 10 and all(not task["id"].startswith("hard_") for task in easy)
