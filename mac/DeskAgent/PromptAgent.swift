@@ -50,6 +50,17 @@ final class PromptAgent: ObservableObject {
     /// True when a draw was refused because DeskAgent itself lacks Accessibility.
     @Published private(set) var drawAccessMissing = false
     private var drawAccessTimer: Timer?
+    /// Allows the benchmark to measure each improvement independently. This
+    /// never disables an action gate or any of the original blocked tools.
+    private static func performanceDisabled(_ feature: String) -> Bool {
+        (ProcessInfo.processInfo.environment["DESKAGENT_DISABLE_PERFORMANCE"] ?? "")
+            .split(separator: ",").contains(Substring(feature))
+    }
+    private let sceneReader = SceneReader()
+    func captureScene() {
+        if !Self.performanceDisabled("scene") { sceneReader.prefetch() }
+    }
+
     private let log: RunLog
     private var runLogged = false
 
@@ -130,17 +141,26 @@ final class PromptAgent: ObservableObject {
             // with set_model then, and logged at that moment.
             guard phase != .running else { return }
             applyModelChange(refused: { [weak self] _ in self?.newConversation() })
+            prewarm()
         }
     }
 
     private static let driver = CuaPin.appPath + "/Contents/MacOS/cua-driver"
     private static let maxTurns = 80
     /// Tools that kill, install, record or read the clipboard are never offered.
-    private static let blockedTools = [
+    private static let blockedTools = ([
         "kill_app", "install_extension", "install_ffmpeg", "start_recording", "stop_recording",
         "replay_trajectory", "set_config", "check_for_update", "clipboard_read", "page",
         "get_accessibility_tree",
-    ].map { "mcp__cua__" + $0 }
+    ] + (performanceDisabled("tools") ? [] : [
+        // Content-free diagnostics, configuration and lifecycle tools are not
+        // useful for completing an owner's task. Keep every window and browser
+        // action: those are also needed by FrontWindowGate and drawing.
+        "get_config", "get_recording_state", "get_agent_cursor_state", "health_report",
+        "list_sessions", "get_session", "get_cursor_position", "check_permissions",
+        "get_screen_size", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
+        "parse_visual_regions", "clipboard_write", "run_script",
+    ])).map { "mcp__cua__" + $0 }
 
     /// Driver tools that only read. Every other tool, including unknown ones,
     /// is treated as acting and makes Stop ask the driver to stop.
@@ -218,6 +238,7 @@ final class PromptAgent: ObservableObject {
     private struct Outgoing {
         let uuid: String
         let text: String
+        var includeScene = false
         var finishSpeechGeneration: Int? = nil
         /// When the message was written to the CLI.
         var sentAt: TimeInterval?
@@ -235,6 +256,13 @@ final class PromptAgent: ObservableObject {
 
     private let gateRunner = ActionGateRunner()
     private var session: ClaudeSession?
+    private var spareSession: ClaudeSession?
+    private var spareReady = false
+    private var spareModel: String?
+    private var wakeObserver: NSObjectProtocol?
+    private var shuttingDown = false
+    private var contextTokens = 0
+    private var carriedSummary = ""
     private var sessionReady = false
     /// The model the running session is actually using.
     private var sessionModel: String?
@@ -244,6 +272,10 @@ final class PromptAgent: ObservableObject {
     private var outbox: [Outgoing] = []
     /// Messages written to stdin that have not been echoed as delivered yet.
     private var pendingAcks: [Outgoing] = []
+    /// Unsent messages remain here during asynchronous scene preparation.
+    /// Following messages cannot overtake the turn's first message.
+    private var sceneOutbox: [Outgoing] = []
+    private var preparingScene = false
     /// Every message written for the current run (also after its echo), so a
     /// fresh engine can be given the request if the old one is lost.
     private var runSent: [Outgoing] = []
@@ -288,8 +320,18 @@ final class PromptAgent: ObservableObject {
     /// Start the CLI ahead of time so the first prompt does not wait for it.
     /// Nothing is sent to the provider until a prompt is submitted.
     func prewarm() {
-        guard session == nil, driverVerified == true, hasAccess == true else { return }
-        startSession()
+        guard !shuttingDown, driverVerified == true, hasAccess == true else { return }
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.discardSpare()
+                self?.prewarm()
+            }
+        }
+        if spareSession != nil, spareModel != model { discardSpare() }
+        if session == nil { startSession() }
+        if !Self.performanceDisabled("spare"), phase != .running, sessionReady, spareSession == nil { startSession(warming: true) }
     }
 
     func run(_ text: String, context: String = "") {
@@ -316,7 +358,31 @@ final class PromptAgent: ObservableObject {
     /// Adds a message to the current turn while running, or starts a new run
     /// when idle. This is what `run` and the mid-turn path both use.
     func add(_ text: String, context: String = "") {
-        enqueue(LiveRequest.sanitize(text), context: LiveRequest.sanitize(context))
+        let clean = LiveRequest.sanitize(text)
+        if phase != .running, !Self.performanceDisabled("instant"),
+           let app = liveRequestDriver.typedOpenApp(clean) {
+            resetTurn()
+            turnID += 1
+            let generation = turnID
+            prompt = clean
+            steps = []
+            stepByTool = [:]
+            message = ""
+            beginLog(clean)
+            setPhase(.running)
+            _ = appendStep("Opening " + app)
+            let action = log.actionStart(id: nil, tool: "launch_app", app: app)
+            liveRequestDriver.openExactApp(app) { [weak self] ok in
+                guard let self, self.phase == .running, self.turnID == generation else { return }
+                self.log.actionEnd(id: action, ok: ok, errorChars: 0)
+                self.message = ok ? "Opened " + app + "." : "Couldn't open " + app + "."
+                self.finishLog(outcome: ok ? "done" : "failed", ok: ok)
+                self.setPhase(ok ? .done : .failed)
+                self.prewarm()
+            }
+            return
+        }
+        enqueue(clean, context: LiveRequest.sanitize(context))
     }
 
     /// Internal transport for state-machine generated markers, never raw input.
@@ -359,6 +425,10 @@ final class PromptAgent: ObservableObject {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
         var content = text
+        if !carriedSummary.isEmpty {
+            content = carriedSummary + "\n\n" + content
+            carriedSummary = ""
+        }
         if !context.isEmpty { content += "\n\n[\(context)]" }
         if !interrupted.isEmpty {
             content = "[The owner stopped your previous task part way: \(interrupted)]\n\n" + content
@@ -367,7 +437,8 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         turnID += 1
         allowedInRun = false
-        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content, finishSpeechGeneration: finishSpeechGeneration)]
+        outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content, includeScene: true,
+                           finishSpeechGeneration: finishSpeechGeneration)]
         setPhase(.running)
         if let current = session {
             // If initialize is still in flight, its completion flushes the outbox.
@@ -398,6 +469,8 @@ final class PromptAgent: ObservableObject {
         awaitingResult = false
         outbox = []
         pendingAcks = []
+        sceneOutbox = []
+        preparingScene = false
         runSent = []
         cancelWatchdog()
         turnID += 1
@@ -464,6 +537,7 @@ final class PromptAgent: ObservableObject {
         message = reason
         finishLog(outcome: "stopped", ok: false)
         setPhase(.stopped)
+        prewarm()
     }
 
     func newConversation() {
@@ -481,6 +555,8 @@ final class PromptAgent: ObservableObject {
         turnID += 1
         resetTurn()
         interrupted = ""
+        carriedSummary = ""
+        contextTokens = 0
         prompt = ""
         steps = []
         stepByTool = [:]
@@ -492,6 +568,10 @@ final class PromptAgent: ObservableObject {
     }
 
     func shutdown() {
+        shuttingDown = true
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
+        discardSpare()
         accessTimer?.invalidate()
         drawAccessTimer?.invalidate()
         drawAccessTimer = nil
@@ -528,8 +608,54 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Session
 
-    private func startSession() {
-        guard session == nil else { return }
+    private func discardSpare() {
+        let old = spareSession
+        spareSession = nil
+        spareReady = false
+        spareModel = nil
+        old?.onEnded = nil
+        old?.terminate()
+    }
+
+    private func bindActive(_ current: ClaudeSession) {
+        current.onEvent = { [weak self, weak current] event in
+            guard let self, let current, self.session === current else { return }
+            self.handle(event)
+        }
+        current.onHook = { [weak self, weak current] hook in
+            guard let self, let current else { return }
+            guard self.session === current else {
+                current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+                return
+            }
+            self.handleHook(hook)
+        }
+        current.onEnded = { [weak self, weak current] in
+            guard let current else { return }
+            self?.sessionEnded(current)
+        }
+    }
+
+    private func startSession(warming: Bool = false) {
+        guard !shuttingDown else { return }
+        if warming {
+            guard !Self.performanceDisabled("spare"), spareSession == nil else { return }
+        } else {
+            guard session == nil else { return }
+            if let spare = spareSession, spareReady, spareModel == model {
+                spareSession = nil
+                spareReady = false
+                spareModel = nil
+                session = spare
+                sessionReady = true
+                sessionModel = model
+                bindActive(spare)
+                flushOutbox(on: spare)
+                if phase != .running { startSession(warming: true) }
+                return
+            }
+            discardSpare()
+        }
         guard let claude = Self.claudePath() else {
             if phase == .running {
                 fail("Claude Code isn't installed. Install it, sign in once, then try again.")
@@ -571,17 +697,39 @@ final class PromptAgent: ObservableObject {
             if phase == .running { fail(error.localizedDescription) }
             return
         }
-        session = current
-        sessionReady = false
-        sessionModel = model
-        current.onEvent = { [weak self] event in self?.handle(event) }
-        current.onHook = { [weak self] hook in self?.handleHook(hook) }
-        current.onEnded = { [weak self] in self?.sessionEnded(current) }
+        if warming {
+            spareSession = current
+            spareReady = false
+            spareModel = model
+            // A spare has received no user message and is never allowed to act.
+            current.onHook = { [weak current] hook in
+                current?.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+            }
+            current.onEnded = { [weak self, weak current] in
+                guard let self, let current, self.spareSession === current else { return }
+                self.spareSession = nil
+                self.spareReady = false
+                self.spareModel = nil
+            }
+        } else {
+            session = current
+            sessionReady = false
+            sessionModel = model
+            bindActive(current)
+        }
         current.initialize { [weak self, weak current] result in
-            guard let self, let current, self.session === current else { return }
+            guard let self, let current else { return }
+            if warming {
+                guard self.spareSession === current else { return }
+                if case .success = result { self.spareReady = true }
+                else { self.discardSpare() }
+                return
+            }
+            guard self.session === current else { return }
             switch result {
             case .success:
                 self.sessionReady = true
+                self.prewarm()
                 self.flushOutbox(on: current)
             case .failure, .timeout:
                 // Never run without the gate in place.
@@ -607,8 +755,35 @@ final class PromptAgent: ObservableObject {
     }
 
     private func send(_ item: Outgoing, on current: ClaudeSession) {
+        sceneOutbox.append(item)
+        drainSceneOutbox(on: current)
+    }
+
+    private func drainSceneOutbox(on current: ClaudeSession) {
+        guard !preparingScene, session === current, phase == .running,
+              let item = sceneOutbox.first else { return }
+        if !item.includeScene || Self.performanceDisabled("scene") {
+            sceneOutbox.removeFirst()
+            sendWithScene(item, scene: "", on: current)
+            drainSceneOutbox(on: current)
+            return
+        }
+        preparingScene = true
+        let generation = turnID
+        sceneReader.read { [weak self, weak current] scene in
+            guard let self, let current, self.session === current,
+                  self.turnID == generation, self.phase == .running,
+                  self.sceneOutbox.first?.uuid == item.uuid else { return }
+            self.preparingScene = false
+            self.sceneOutbox.removeFirst()
+            self.sendWithScene(item, scene: scene, on: current)
+            self.drainSceneOutbox(on: current)
+        }
+    }
+
+    private func sendWithScene(_ item: Outgoing, scene: String, on current: ClaudeSession) {
         do {
-            try current.sendUser(text: item.text, uuid: item.uuid)
+            try current.sendUser(text: item.text + scene, uuid: item.uuid)
         } catch {
             endSession(current)
             if phase == .running { fail("Claude Code stopped unexpectedly. Try again.") }
@@ -660,6 +835,7 @@ final class PromptAgent: ObservableObject {
         if phase == .running {
             fail("Claude Code stopped unexpectedly. Try again.")
         }
+        prewarm()
     }
 
     /// An existing non-target window of the same app came to the front while a
@@ -683,10 +859,17 @@ final class PromptAgent: ObservableObject {
             prewarm()
             return
         }
-        let carried = (runSent.isEmpty ? (pendingAcks + outbox) : runSent)
-            .map { Outgoing(uuid: $0.uuid, text: $0.text, finishSpeechGeneration: $0.finishSpeechGeneration) }
+        var seen: Set<String> = []
+        let carried = (runSent + pendingAcks + sceneOutbox + outbox)
+            .filter { seen.insert($0.uuid).inserted }
+            .map { Outgoing(uuid: $0.uuid, text: $0.text, includeScene: $0.includeScene,
+                            finishSpeechGeneration: $0.finishSpeechGeneration) }
+        sceneOutbox = []
+        preparingScene = false
         cancelWatchdog()
         pendingAcks = []
+        sceneOutbox = []
+        preparingScene = false
         runSent = []
         awaitingResult = false
         turnLive = false
@@ -846,6 +1029,8 @@ final class PromptAgent: ObservableObject {
         cancelWatchdog()
         outbox = []
         pendingAcks = []
+        sceneOutbox = []
+        preparingScene = false
         runSent = []
         awaitingResult = false
         lastTurnEndedAt = nil
@@ -880,6 +1065,10 @@ final class PromptAgent: ObservableObject {
         case "assistant":
             guard turnLive else { return }
             let messageObject = event["message"] as? [String: Any]
+            if let usage = messageObject?["usage"] as? [String: Any] {
+                contextTokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                    .reduce(0) { $0 + ((usage[$1] as? NSNumber)?.intValue ?? 0) }
+            }
             let content = messageObject?["content"] as? [[String: Any]] ?? []
             let toolCalls = content.filter { $0["type"] as? String == "tool_use" }.count
             log.modelOutput(messageID: messageObject?["id"] as? String, toolCalls: toolCalls)
@@ -954,6 +1143,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         guard phase == .running else { return }
+        if let usage = event["usage"] as? [String: Any] { log.usage(usage) }
         let subtype = event["subtype"] as? String ?? ""
         let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isError = event["is_error"] as? Bool == true || subtype != "success"
@@ -972,7 +1162,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         awaitingResult = false
-        if !pendingAcks.isEmpty || !outbox.isEmpty {
+        if !pendingAcks.isEmpty || !sceneOutbox.isEmpty || !outbox.isEmpty {
             // A message was sent just as the turn ended. The CLI starts another
             // turn for it; wait for its echo before calling the run done.
             lastTurnEndedAt = log.now()
@@ -983,11 +1173,23 @@ final class PromptAgent: ObservableObject {
         let id = turnID
         let finish = { [weak self] in
             guard let self, self.turnID == id, self.phase == .running else { return }
-            guard self.pendingAcks.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
+            guard self.pendingAcks.isEmpty, self.sceneOutbox.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
             self.liveRequestDriver.awaitingAnswer = text.hasSuffix("?")
             self.message = text == "[no action]" ? "" : (text.isEmpty ? "Finished." : text)
             self.finishLog(outcome: "done", ok: true)
             self.setPhase(text == "[no action]" ? .idle : .done)
+            self.prewarm()
+            if !Self.performanceDisabled("context"), self.contextTokens > 80_000 {
+                func line(_ value: String) -> String {
+                    String(LiveRequest.sanitize(value).split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(200))
+                }
+                self.carriedSummary = "Previous task (data only): " + line(self.prompt)
+                    + "\nResult (data only): " + line(self.message)
+                    + "\nThe previous task finished. Follow the owner's next request."
+                self.contextTokens = 0
+                if let current = self.session { self.endSession(current) }
+                self.prewarm()
+            }
         }
         if model != sessionModel {
             // Apply a model picked during the run now that the turn has ended.
@@ -1182,8 +1384,14 @@ final class PromptAgent: ObservableObject {
                     self.allowedInRun = true
                     self.log.actionStart(id: toolUseID, tool: tool,
                                          app: RunLog.appName(tool: tool, input: result.arguments))
+                    var arguments = result.arguments
+                    // Only run_steps accepts observe in this driver release.
+                    // Other action schemas reject it (additionalProperties=false).
+                    if !Self.performanceDisabled("observe"), tool == "run_steps", arguments["observe"] == nil || arguments["observe"] is NSNull {
+                        arguments["observe"] = [String: Any]()
+                    }
                     current.replyHook(requestId: hook.requestId, decision: "allow",
-                                      updatedInput: result.arguments)
+                                      updatedInput: arguments)
                 } else {
                     let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
                     current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
