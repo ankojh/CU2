@@ -697,6 +697,7 @@ enum Harness {
             case "run": agent.run(command["text"] as! String, context: command["context"] as? String ?? "")
             case "add": agent.add(command["text"] as! String, context: command["context"] as? String ?? "")
             case "stop": agent.stop()
+            case "interruptSpeechBatch": agent.interruptSpeechBatch()
             case "new": agent.newConversation()
             case "shutdown": agent.shutdown()
             case "model": agent.model = command["value"] as! String

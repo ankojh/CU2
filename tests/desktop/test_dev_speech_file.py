@@ -121,6 +121,7 @@ def dev_harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "-D",
             "DESKAGENT_DEV_HARNESS",
             str(MAC / "SpeechEvents.swift"),
+            str(MAC / "ActionGate.swift"),
             str(MAC / "DevSpeechFile.swift"),
             str(HARNESS),
             "-o",
@@ -209,6 +210,19 @@ def test_dev_speech_file_compile_guard_and_source_gating(tmp_path: Path) -> None
     for number in clock_refs:
         assert number in input_dev_lines, (
             f"SpeechInput.swift line {number} uses onFileClock outside dev guard"
+        )
+
+    prompt_agent = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    agent_dev_lines = _dev_only_line_numbers(prompt_agent)
+    diagnostic_refs = [
+        number
+        for number, line in enumerate(prompt_agent.splitlines(), 1)
+        if "onDevToolEvent" in line
+    ]
+    assert diagnostic_refs
+    for number in diagnostic_refs:
+        assert number in agent_dev_lines, (
+            f"PromptAgent.swift line {number} uses onDevToolEvent outside dev guard"
         )
 
     swiftc = shutil.which("swiftc")
@@ -346,6 +360,13 @@ def test_control_file_validation_repeats_and_delays_voice_start(
     assert isinstance(ready[0]["ax_self_trusted"], bool)
     assert "bundle_id" in ready[0] and "executable" in ready[0]
     assert installed["agent"]["events"][0]["name"] == "newConversation"
+    assert installed["agent"]["devToolHooked"] is True
+    diagnostic = harness.send(
+        "devEvent", row={"event": "correction_interrupt", "tool": "type_text"}
+    )
+    diag_rows = [row for row in diagnostic["events"] if row.get("event") == "correction_interrupt"]
+    assert len(diag_rows) == 1
+    assert diag_rows[0]["id"] == "initial" and diag_rows[0]["tool"] == "type_text"
 
     started = harness.wait_for(lambda s: s["voice"]["startCount"] >= 1, timeout=2.0)
     delay = _event_time(started["voice"]["events"], "startListening") - _event_time(
@@ -406,3 +427,69 @@ def test_control_file_validation_repeats_and_delays_voice_start(
     resets = [row for row in started_three["events"] if row.get("event") == "reset"]
     assert [row["id"] for row in resets] == ["02", "03"]
     assert all(row["at"] > 0 for row in resets)
+
+    control.write_text(json.dumps({"id": "04", "stop": True}), encoding="utf-8")
+    stopped = harness.wait_for(lambda s: s["agent"]["stopCount"] >= 3, timeout=1.5)
+    assert stopped["agent"]["newConversationCount"] == 3
+    assert stopped["voice"]["stopCount"] == 3
+    assert stopped["voice"]["startCount"] == 3, "stop must not schedule another start"
+    stopped_rows = [row for row in stopped["events"] if row.get("event") == "stopped"]
+    assert [row["id"] for row in stopped_rows] == ["04"]
+
+
+def test_owned_windows_gate_limits_writes_to_declared_windows(
+    harness_factory: Any, tmp_path: Path
+) -> None:
+    control = tmp_path / "owned-control.json"
+    events_path = tmp_path / "owned-events.jsonl"
+    harness = harness_factory(["--speech-owned-windows", "101,202"])
+    installed = harness.send(
+        "install",
+        audio=str(tmp_path / "initial.wav"),
+        control=str(control),
+        events=str(events_path),
+    )
+    assert installed["agent"]["gateCount"] == 3, "owned-window gate is inserted after SpeakingGate"
+    owned_rows = [row for row in installed["events"] if row.get("event") == "owned_windows"]
+    assert len(owned_rows) == 1
+    assert sorted(owned_rows[0]["allowed"]) == [101, 202]
+
+    cases = [
+        ("get_window_state", {}, "allow"),
+        ("mcp__cua__list_windows", {}, "allow"),
+        ("launch_app", {"name": "Notes"}, "allow"),
+        ("bring_to_front", {"pid": 1}, "allow"),
+        ("click", {"name": "Save"}, "deny"),
+        ("click", {"name": "Save", "window_id": 999}, "deny"),
+        ("click", {"name": "Save", "window_id": 101}, "allow"),
+        ("mcp__cua__type_text", {"pid": 1, "window_id": 202, "text": "hi"}, "allow"),
+        ("run_script", {"window_id": 101}, "deny"),
+        (
+            "run_steps",
+            {"window_id": 101, "steps": [{"tool": "click", "args": {"name": "Ok"}}]},
+            "allow",
+        ),
+        (
+            "run_steps",
+            {
+                "window_id": 101,
+                "steps": [{"tool": "click", "args": {"name": "Ok", "window_id": 999}}],
+            },
+            "deny",
+        ),
+        (
+            "run_steps",
+            {"window_id": 101, "steps": [{"click": {"window_id": 303}}]},
+            "deny",
+        ),
+        (
+            "run_steps",
+            {"window_id": 101, "steps": [{"tool": "click", "args": {"window_id": 202}}]},
+            "allow",
+        ),
+    ]
+    for tool, arguments, expected in cases:
+        decision = harness.send("gateCheck", index=1, tool=tool, arguments=arguments)["decision"]
+        assert decision["kind"] == expected, (tool, arguments, decision)
+        if expected == "deny":
+            assert decision.get("reason")

@@ -157,7 +157,7 @@ private final class DevOwnedWindowGate: ActionGate {
         let tool = tool.components(separatedBy: "__").last ?? tool
         if PromptAgent.readOnlyTools.contains(tool) || ["launch_app", "bring_to_front"].contains(tool) { completion(.allow); return }
         guard let window = (arguments["window_id"] as? NSNumber)?.intValue, allowed.contains(window) else {
-            completion(.deny("This benchmark may only change the explicitly owned fixture window. Include its window_id; do not edit any other window.")); return
+            completion(.deny("This benchmark may only change owned fixture window_id(s) \(allowed.sorted()). Read that window and include its window_id; do not edit any other window.")); return
         }
         if tool == "run_script" { completion(.deny("Scripts cannot be checked against the benchmark window.")); return }
         if let steps = arguments["steps"] as? [[String: Any]] {

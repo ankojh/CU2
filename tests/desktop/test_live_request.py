@@ -995,6 +995,84 @@ def test_switch_and_go_to_open_exact_installed_app_after_two_updates(
 
 
 @pytest.mark.parametrize(
+    ("phrase", "app"),
+    [
+        ("open Text Edited", "TextEdit"),
+        ("open Text Edits", "TextEdit"),
+        ("open Text Editing", "TextEdit"),
+        ("open Face Timeing", "FaceTime"),
+    ],
+)
+def test_app_name_accepts_last_word_suffixes(harness: Path, phrase: str, app: str) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit", "FaceTime", "Notes"],
+            "steps": [
+                started(1075.0),
+                partial(1075.1, phrase, 0.0, 0.5),
+                partial(1075.2, phrase, 0.0, 0.6),
+            ],
+        },
+    )
+    first = result["steps"][1]["commands"]
+    second = result["steps"][2]["commands"]
+    assert all(command["type"] != "openApp" for command in first)
+    assert second[0] == open_app(app)
+    assert sum(command["type"] == "openApp" for command in second) == 1
+
+
+def test_app_name_suffix_with_another_word_opens_immediately(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [
+                started(1078.0),
+                partial(1078.1, "open Text Edited and write notes", 0.0, 0.6),
+            ],
+        },
+    )
+    assert result["steps"][1]["commands"] == [
+        speaking(True),
+        WARM,
+        INSPECT,
+        open_app("TextEdit"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("apps", "phrase"),
+    [
+        (["FaceTime"], "open Face Timing"),
+        (["TextEdit", "TextEdited"], "open text edited"),
+        (["TextEdit", "TextEdits"], "open text edits"),
+        (["TextEdit"], "open text ed"),
+    ],
+)
+def test_app_name_suffix_rejects_nonmatch_and_ambiguity(
+    harness: Path, apps: list[str], phrase: str
+) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": apps,
+            "steps": [
+                started(1079.0),
+                partial(1079.1, phrase, 0.0, 0.5),
+                partial(1079.2, phrase, 0.0, 0.6),
+                final(1079.3, phrase, 0.0, 0.7),
+            ],
+        },
+    )
+    for step in result["steps"]:
+        assert all(command["type"] != "openApp" for command in step["commands"]), result
+
+
+@pytest.mark.parametrize(
     ("phrase", "app"), [("Open Text Edit", "TextEdit"), ("open Face Time", "FaceTime")]
 )
 def test_spaced_app_name_matches_installed_display_name(
@@ -1322,12 +1400,32 @@ def test_driver_timer_and_interruption_wiring() -> None:
     start = agent.index("func interruptSpeechBatch()")
     body = agent[start : agent.index("private func enqueue", start)]
     assert "gateRunner.cancelAll" in body
-    # A correction restarts the driver for typing and pointer work, but must
-    # never kill a harmless launch or raise that is already under way.
-    interruptible = body[body.index("let interruptible") : body.index("]", body.index("let interruptible"))]
-    assert all(f'"{tool}"' in interruptible for tool in ("type_text", "click", "draw", "run_steps"))
-    assert not any(tool in interruptible for tool in ("launch_app", "bring_to_front"))
-    assert body.index("if interrupted {") < body.index("beginDriverReset()")
+    interruptible = next(line for line in body.splitlines() if "let interruptible" in line)
+    for harmless in ("launch_app", "bring_to_front"):
+        assert harmless not in interruptible
+    assert "readOnlyTools" not in interruptible
+    assert (
+        "let interrupted = inFlightActions.values.contains { interruptible.contains($0) }" in body
+    )
+    if_start = body.index("if interrupted {")
+    depth = 0
+    end = len(body)
+    for index in range(if_start, len(body)):
+        if body[index] == "{":
+            depth += 1
+        elif body[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    reset_block = body[if_start:end]
+    assert "beginDriverReset()" in reset_block
+    retry = (
+        "[The current step was interrupted by the owner's correction. It can be retried "
+        "after reading the new words; this was not a tool failure.]"
+    )
+    assert retry in reset_block, "retry message is sent only when the driver is reset"
+    assert body.count(retry) == 1
     assert "NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle)" in agent
     assert "bundleIdentifier == bundle" in agent
 
@@ -1571,6 +1669,43 @@ def test_gate_holds_up_to_five_seconds_then_denies_with_hold_reason(harness: Pat
     assert_decision(result["steps"][0]["decision"], Wait(), "start")
     assert_decision(result["steps"][1]["decision"], Wait(), "4.9s")
     assert_decision(result["steps"][2]["decision"], DeniedWith(HOLD_REASON), "5.0s")
+
+
+def test_gate_recent_word_changes_shorten_wait_limit_to_one_second(harness: Path) -> None:
+    tool, arguments = "click", {"name": "Send", "role": "AXButton"}
+    recent = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "steps": [
+                {"t": 100.0, "op": "wordsChanged"},
+                check(100.0, tool, arguments, started_at=100.0),
+                check(100.9, tool, arguments, started_at=100.0),
+                check(101.0, tool, arguments, started_at=100.0),
+            ],
+        },
+    )
+    assert_decision(recent["steps"][1]["decision"], Wait(), "recent start")
+    assert_decision(recent["steps"][2]["decision"], Wait(), "recent 0.9s")
+    assert_decision(recent["steps"][3]["decision"], DeniedWith(HOLD_REASON), "recent 1.0s")
+
+    stale = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "steps": [
+                {"t": 100.0, "op": "wordsChanged"},
+                check(101.3, tool, arguments, started_at=101.3),
+                check(105.9, tool, arguments, started_at=101.3),
+                check(106.3, tool, arguments, started_at=101.3),
+            ],
+        },
+    )
+    assert_decision(stale["steps"][1]["decision"], Wait(), "stale start")
+    assert_decision(stale["steps"][2]["decision"], Wait(), "stale 4.6s")
+    assert_decision(stale["steps"][3]["decision"], DeniedWith(HOLD_REASON), "stale 5.0s")
 
 
 def test_gate_denies_run_script_immediately_while_speaking(harness: Path) -> None:
