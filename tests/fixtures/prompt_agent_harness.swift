@@ -506,6 +506,36 @@ private final class SceneProbeFixture {
     }
 }
 
+/// Dev-only asynchronous scene read fixture: retains completions until released.
+private final class SceneReadFixture {
+    var callbacks: [(String) -> Void] = []
+    var reads = 0
+
+    func hold() {
+        callbacks = []
+        reads = 0
+        SceneReader.testRead = { [weak self] completion in
+            guard let self else { return }
+            self.callbacks.append(completion)
+            self.reads += 1
+        }
+    }
+
+    func reset() {
+        SceneReader.testRead = nil
+        SceneReader.testCapture = { "" }
+        callbacks = []
+        reads = 0
+    }
+
+    func release(_ text: String) -> Bool {
+        guard !callbacks.isEmpty else { return false }
+        let completion = callbacks.removeFirst()
+        completion(text)
+        return true
+    }
+}
+
 private func fixtureWaitRecorderKind(_ path: String, kind: String, timeout: TimeInterval) -> Bool {
     let needle = "\"kind\":\"\(kind)\""
     let deadline = Date().addingTimeInterval(timeout)
@@ -558,6 +588,7 @@ enum Harness {
         var panelShield: FakePanelMouseShield?
         var clickGate: PanelClickGate?
         var gateCalls: [[String: Any]] = []
+        let sceneReads = SceneReadFixture()
 
         func installGates(_ specs: [[String: Any]]) {
             gateCalls = []
@@ -770,6 +801,18 @@ enum Harness {
                 return ["lines": out]
             case "sanitize":
                 return ["text": RunLog.sanitize(command["text"] as! String)]
+            case "sceneHold":
+                sceneReads.hold()
+                return ["ok": true]
+            case "sceneRelease":
+                let released = sceneReads.release(command["text"] as? String ?? "")
+                return ["ok": released, "released": released,
+                        "pending": sceneReads.callbacks.count, "reads": sceneReads.reads]
+            case "sceneReadState":
+                return ["reads": sceneReads.reads, "pending": sceneReads.callbacks.count]
+            case "sceneAuto":
+                sceneReads.reset()
+                return ["ok": true]
             case "sceneInfo":
                 return [
                     "maxControls": SceneReader.maxControls,
