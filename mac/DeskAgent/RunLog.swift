@@ -158,6 +158,18 @@ final class RunLog {
         }
     }
 
+    /// Records the concrete model name the CLI alias resolved to (for example
+    /// sonnet -> claude-sonnet-5-5), without changing the alias tracked in the run.
+    func modelResolved(alias: String, resolved: String) {
+        let at = clock()
+        let currentSink = sink
+        guard currentSink != nil else { return }
+        let entry: [String: Any] = [
+            "event": "model_resolved", "at": at, "alias": alias, "model": resolved,
+        ]
+        queue.async { currentSink?.write(Self.encode(entry)) }
+    }
+
     func modelChanged(_ model: String) {
         let at = clock()
         lock.lock()

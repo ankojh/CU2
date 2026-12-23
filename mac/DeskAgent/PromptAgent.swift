@@ -98,23 +98,39 @@ final class PromptAgent: ObservableObject {
         return nil
     }
 
-    static let models = [("haiku", "Fast"), ("sonnet", "Smart")]
+    static let models = [("auto", "Auto"), ("haiku", "Fast"), ("sonnet", "Smart")]
+    /// The owner's choice: Auto by default, or a Fast/Smart override. Auto
+    /// resolves per task through `ModelRouter` without an extra model call.
     var model: String {
         get {
-            let stored = UserDefaults.standard.string(forKey: "promptModel") ?? "haiku"
-            return Self.models.contains { $0.0 == stored } ? stored : "haiku"
+            return ModelRouter.normalizedPreference(
+                UserDefaults.standard.string(forKey: "promptModel"))
         }
         set {
             let previous = model
-            UserDefaults.standard.set(newValue, forKey: "promptModel")
+            let normalized = ModelRouter.normalizedPreference(newValue)
+            UserDefaults.standard.set(normalized, forKey: "promptModel")
             objectWillChange.send()
-            guard previous != newValue else { return }
+            guard previous != normalized else { return }
             // During a run the change takes effect when the turn ends: applied
             // with set_model then, and logged at that moment.
             guard phase != .running else { return }
             applyModelChange(refused: { [weak self] _ in self?.newConversation() })
         }
     }
+
+    /// Model alias the current task should use. The prompt only changes when a
+    /// new task starts, so a mid-turn follow-up never flips or resets it.
+    var desiredModel: String {
+        if let stuckModelOverride { return stuckModelOverride }
+        let preference = model
+        if preference != ModelRouter.auto { return preference }
+        return ModelRouter.route(prompt, preference: preference).alias
+    }
+
+    /// True when the current task asks for drawing (ticket 05 uses this to
+    /// decide whether the drawing section goes with the request).
+    var involvesDrawing: Bool { ModelRouter.involvesDrawing(prompt) }
 
     private static let driver = CuaPin.appPath + "/Contents/MacOS/cua-driver"
     private static let maxTurns = 80
@@ -180,7 +196,15 @@ final class PromptAgent: ObservableObject {
     - If draw returns interrupted_by_owner, stop at once and wait until the owner says to carry on. Do not draw again in the same turn.
     """
 
-    static let systemPrompt = instructions + "\n\n" + drawingInstructions
+    /// Kept short: every extra word is sent on every trip.
+    static let careInstructions = """
+    Check before saying done: for a request with several parts, compare each part with what is on screen; if one part failed, say which.
+    Ask well: ask only when a missing detail would change the outcome, and offer the likely answer, such as "Send it to Alex Kim?".
+    """
+
+    /// The running system prompt stays small and fixed; the drawing section is
+    /// attached to a message only when that request involves drawing.
+    static let systemPrompt = instructions + "\n\n" + careInstructions
 
     /// Test seam for the check limit; production uses `ActionGateRunner.limit`.
     var gateLimit: TimeInterval {
@@ -222,6 +246,13 @@ final class PromptAgent: ObservableObject {
     private var sessionReady = false
     /// The model the running session is actually using.
     private var sessionModel: String?
+    private let stuckDetector = StuckDetector()
+    private var stuckModelOverride: String?
+    private var continuingAfterStepUp = false
+    private var noteLearning: (bundleID: String, ownerText: String, screenText: String)?
+    /// Bounded plain text from recent tool results, used only so a learned
+    /// fact copied from the screen can be rejected. Never logged.
+    private var recentScreenText = ""
     private var applyingModel: String?
     private var modelWaiters: [() -> Void] = []
     /// Messages waiting for the hook setup to finish before they are written.
@@ -307,6 +338,9 @@ final class PromptAgent: ObservableObject {
         if phase == .running {
             var content = text
             if !context.isEmpty { content += "\n\n[\(context)]" }
+            if ModelRouter.involvesDrawing(text) {
+                content += "\n\n" + Self.drawingInstructions
+            }
             let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content)
             if sessionReady, let current = session {
                 send(item, on: current)
@@ -317,6 +351,12 @@ final class PromptAgent: ObservableObject {
             return
         }
         let continuing = resuming && text.lowercased() == "continue" && !prompt.isEmpty
+        if !continuing && !continuingAfterStepUp {
+            stuckDetector.reset()
+            stuckModelOverride = nil
+            recentScreenText = ""
+        }
+        continuingAfterStepUp = false
         if !continuing { prompt = text }
         steps = []
         stepByTool = [:]
@@ -327,6 +367,12 @@ final class PromptAgent: ObservableObject {
         }
         var content = text
         if !context.isEmpty { content += "\n\n[\(context)]" }
+        if !continuing, let notes = appNotesSection(for: context) {
+            content += "\n\n" + notes
+        }
+        if !continuing, ModelRouter.involvesDrawing(text) {
+            content += "\n\n" + Self.drawingInstructions
+        }
         if !interrupted.isEmpty {
             content = "[The owner stopped your previous task part way: \(interrupted)]\n\n" + content
             interrupted = ""
@@ -337,11 +383,37 @@ final class PromptAgent: ObservableObject {
         outbox = [Outgoing(uuid: UUID().uuidString.lowercased(), text: content)]
         setPhase(.running)
         if let current = session {
-            // If initialize is still in flight, its completion flushes the outbox.
-            if sessionReady { flushOutbox(on: current) }
+            if !sessionReady {
+                if desiredModel != sessionModel {
+                    endSession(current)
+                    startSession()
+                }
+            } else if desiredModel != sessionModel {
+                applyModelChange(refused: { [weak self] current in
+                    self?.recoverAfterEngineLoss(current)
+                }, then: { [weak self, weak current] in
+                    guard let self, let current, self.session === current else { return }
+                    self.flushOutbox(on: current)
+                })
+            } else {
+                // If initialize is still in flight, its completion flushes the outbox.
+                flushOutbox(on: current)
+            }
         } else {
             startSession()
         }
+    }
+
+    /// Note for the app in use, labelled as data. Only when the request's
+    /// context names that same frontmost app, so a stale or absent context
+    /// never attaches another app's note.
+    private func appNotesSection(for context: String) -> String? {
+        guard !context.isEmpty, let app = NSWorkspace.shared.frontmostApplication,
+              let bundle = app.bundleIdentifier else { return nil }
+        let name = app.localizedName ?? ""
+        guard context.localizedCaseInsensitiveContains(name)
+                || context.localizedCaseInsensitiveContains(bundle) else { return nil }
+        return AppNotes.promptSection(bundleID: bundle, appName: name.isEmpty ? nil : name)
     }
 
     /// Stops the current turn without killing the process or forgetting the
@@ -413,7 +485,7 @@ final class PromptAgent: ObservableObject {
             }
         }
         // 4. A model picked during this run takes effect when the turn ends.
-        if model != sessionModel, sessionReady {
+        if desiredModel != sessionModel, sessionReady {
             applyModelChange(refused: { [weak self] current in
                 guard let self else { return }
                 if self.phase == .running {
@@ -516,7 +588,7 @@ final class PromptAgent: ObservableObject {
         let arguments = [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--replay-user-messages",
-            "--model", model, "--effort", "low", "--max-turns", String(Self.maxTurns),
+            "--model", desiredModel, "--effort", "low", "--max-turns", String(Self.maxTurns),
             "--tools", "", "--strict-mcp-config", "--mcp-config", configText,
             "--allowedTools", "mcp__cua,mcp__desk", "--disallowedTools", Self.blockedTools.joined(separator: ","),
             "--setting-sources", "", "--no-session-persistence", "--system-prompt", Self.systemPrompt,
@@ -536,7 +608,7 @@ final class PromptAgent: ObservableObject {
         }
         session = current
         sessionReady = false
-        sessionModel = model
+        sessionModel = desiredModel
         current.onEvent = { [weak self] event in self?.handle(event) }
         current.onHook = { [weak self] hook in self?.handleHook(hook) }
         current.onEnded = { [weak self] in self?.sessionEnded(current) }
@@ -590,6 +662,7 @@ final class PromptAgent: ObservableObject {
         session = nil
         sessionReady = false
         sessionModel = nil
+        noteLearning = nil
         current.onEvent = nil
         current.onHook = nil
         current.onEnded = nil
@@ -609,6 +682,7 @@ final class PromptAgent: ObservableObject {
         session = nil
         sessionReady = false
         sessionModel = nil
+        noteLearning = nil
         interruptKill?.cancel()
         interruptKill = nil
         interruptGeneration += 1
@@ -738,7 +812,7 @@ final class PromptAgent: ObservableObject {
     /// accepts set_model. The change is logged only when it takes effect.
     private func applyModelChange(refused: @escaping (ClaudeSession) -> Void,
                                   then completion: (() -> Void)? = nil) {
-        let target = model
+        let target = desiredModel
         guard target != sessionModel else { completion?(); return }
         guard let current = session else { completion?(); return }
         guard sessionReady else {
@@ -763,6 +837,14 @@ final class PromptAgent: ObservableObject {
             self.applyingModel = nil
             self.sessionModel = target
             self.log.modelChanged(target)
+            let reported: String?
+            if case .success(let response) = result {
+                reported = response["model"] as? String
+            } else {
+                reported = nil
+            }
+            self.log.modelResolved(alias: target,
+                                   resolved: ModelRouter.resolvedName(alias: target, reported: reported))
             if case .success = result {
                 self.drainModelWaiters()
                 completion?()
@@ -786,7 +868,9 @@ final class PromptAgent: ObservableObject {
 
     private func beginLog(_ text: String) {
         guard !runLogged else { return }
-        log.startRun(input: "typed", chars: text.count, model: model, text: text)
+        log.startRun(input: "typed", chars: text.count, model: desiredModel, text: text)
+        log.modelResolved(alias: desiredModel,
+                          resolved: ModelRouter.resolvedName(alias: desiredModel))
         runLogged = true
     }
 
@@ -815,6 +899,15 @@ final class PromptAgent: ObservableObject {
     private func handle(_ event: [String: Any]) {
         let type = event["type"] as? String ?? ""
         if type == "result" {
+            if let learning = noteLearning {
+                noteLearning = nil
+                let reply = event["result"] as? String ?? ""
+                _ = AppNotes.learnFromReply(bundleID: learning.bundleID, reply: reply,
+                                            source: .verifiedRetry,
+                                            ownerText: learning.ownerText,
+                                            screenText: learning.screenText)
+                return
+            }
             handleResult(event)
             return
         }
@@ -860,8 +953,15 @@ final class PromptAgent: ObservableObject {
                     for gate in windowGates { gate.actionResult(toolUseID: id) }
                     panelActionEnded(toolUseID: id)
                     let isError = block["is_error"] as? Bool == true
+                    let fingerprint = StuckDetector.stateFingerprint(block["content"])
+                    if let fingerprint {
+                        recentScreenText = String((recentScreenText + "\n" + fingerprint).suffix(8000))
+                    }
+                    let verdict = self.stuckDetector.finish(
+                        id: id, outcome: isError ? .failed : .succeeded, state: fingerprint)
                     let length = isError ? Self.contentLength(block["content"]) : 0
                     log.actionEnd(id: id, ok: !isError, errorChars: length)
+                    self.handleStuckVerdict(verdict)
                 }
             }
         default:
@@ -914,11 +1014,13 @@ final class PromptAgent: ObservableObject {
         drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers() }
         if isError {
-            let changedModel = model != sessionModel
+            let changedModel = desiredModel != sessionModel
             if let current = session { endSession(current) }
             if changedModel {
-                sessionModel = model
-                log.modelChanged(model)
+                sessionModel = desiredModel
+                log.modelChanged(desiredModel)
+                log.modelResolved(alias: desiredModel,
+                                  resolved: ModelRouter.resolvedName(alias: desiredModel))
             }
             fail(Self.explain(text, subtype: subtype))
             prewarm()
@@ -940,8 +1042,9 @@ final class PromptAgent: ObservableObject {
             self.message = text.isEmpty ? "Finished." : text
             self.finishLog(outcome: "done", ok: true)
             self.setPhase(.done)
+            self.beginNoteLearningIfNeeded()
         }
-        if model != sessionModel {
+        if desiredModel != sessionModel {
             // Apply a model picked during the run now that the turn has ended.
             applyModelChange(refused: { [weak self] current in
                 guard let self else { return }
@@ -1121,7 +1224,13 @@ final class PromptAgent: ObservableObject {
                        let permit = DrawPermit.from(arguments: result.arguments) {
                         store.issue(permit)
                     }
-                    if let id = toolUseID { self.inFlightActions[id] = tool }
+                    if let id = toolUseID {
+                        self.inFlightActions[id] = tool
+                        self.stuckDetector.begin(
+                            id: id,
+                            action: StuckAction.make(tool: tool, input: result.arguments,
+                                                     isActing: !Self.readOnlyTools.contains(tool)))
+                    }
                     self.allowedInRun = true
                     self.log.actionStart(id: toolUseID, tool: tool,
                                          app: RunLog.appName(tool: tool, input: result.arguments))
@@ -1213,6 +1322,47 @@ final class PromptAgent: ObservableObject {
         steps.append(Step(id: stepCounter, text: text))
         onStep?(text)
         return stepCounter
+    }
+
+    /// After a verified success that needed a retry, ask the engine once for
+    /// at most two short facts about the app in use. The reply is validated
+    /// and stored by AppNotes; the tool gates stay closed (turnLive is false)
+    /// so a learning turn can never act.
+    private func beginNoteLearningIfNeeded() {
+        guard stuckDetector.retriedSucceeded, noteLearning == nil,
+              let app = NSWorkspace.shared.frontmostApplication,
+              let bundle = app.bundleIdentifier, AppNotes.validBundleID(bundle),
+              let current = session, sessionReady else { return }
+        let question = AppNotes.learningPrompt(appName: app.localizedName ?? bundle)
+        noteLearning = (bundle, prompt, recentScreenText)
+        do {
+            try current.sendUser(text: question, uuid: UUID().uuidString.lowercased())
+        } catch {
+            noteLearning = nil
+        }
+    }
+
+    /// Acts on one stuck verdict. First time in a task: interrupt, switch to
+    /// Sonnet and continue with a short summary of what was tried. Second
+    /// time: stop and say what is blocking it.
+    private func handleStuckVerdict(_ verdict: StuckVerdict) {
+        guard phase == .running else { return }
+        switch verdict {
+        case .fine:
+            break
+        case .stepUp(let reason):
+            guard stuckModelOverride == nil else { return }
+            let original = prompt
+            let summary = "A different approach is needed: \(reason.plain). Tried: \(stuckDetector.triedSummary()). Continue the task another way without repeating those actions. The task was: \(original)"
+            stuckModelOverride = ModelRouter.smart
+            stop()
+            interrupted = ""
+            continuingAfterStepUp = true
+            add(summary)
+        case .stop(let reason):
+            stop(reason: "I'm stuck: \(reason.plain).")
+            interrupted = ""
+        }
     }
 
     private func fail(_ text: String) {

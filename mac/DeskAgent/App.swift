@@ -274,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startPromptBar() {
+        AppNotes.ensureStarterNotes()
         promptAgent.onPhaseChanged = { [weak self] _ in self?.updateMenuPresentation() }
         hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
             self?.promptBar.toggle()
@@ -345,13 +346,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(stop)
         menu.addItem(.separator())
         for (model, name) in PromptAgent.models {
-            let choice = NSMenuItem(title: name == "Fast" ? "Fast Model" : "Smart Model (Slower)",
+            let title: String
+            switch model {
+            case ModelRouter.auto: title = "Auto Model"
+            case ModelRouter.fast: title = "Fast Model"
+            default: title = "Smart Model (Slower)"
+            }
+            let choice = NSMenuItem(title: title,
                                     action: #selector(modelMenuClicked(_:)), keyEquivalent: "")
             choice.representedObject = model
             choice.target = self
             modelMenuItems.append(choice)
             menu.addItem(choice)
         }
+        let notes = NSMenuItem(title: "Open Notes Folder", action: #selector(openNotesMenuClicked(_:)),
+                               keyEquivalent: "")
+        notes.target = self
+        menu.addItem(notes)
         menu.addItem(.separator())
 
         // The approval-based worker session, kept apart from everyday use.
@@ -778,6 +789,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let model = sender.representedObject as? String else { return }
         promptAgent.model = model
         updateMenuPresentation()
+    }
+
+    @objc private func openNotesMenuClicked(_ sender: NSMenuItem) {
+        AppNotes.openFolder()
     }
 
     @objc private func stopMenuClicked() {
