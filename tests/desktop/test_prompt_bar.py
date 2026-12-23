@@ -5476,6 +5476,8 @@ def test_instruction_tools_remain_available_after_blocklist_trim(agent: Agent) -
         "check_permissions", "parse_visual_regions",
     } <= blocked_names
 
+    texts = agent.send("promptTexts")
+    prompt = value("--system-prompt") + "\n" + texts["drawingInstructions"]
     named = {
         tool for tool in CUA_TOOL_NAMES
         if re.search(rf"\b{re.escape(tool)}\b", prompt)

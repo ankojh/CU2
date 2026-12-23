@@ -373,6 +373,7 @@ def main():
                             "calc_result": calc_result,
                             "call": call,
                             "chrome": chrome,
+                            "apple": apple,
                         },
                     )
                 elif check == "note":

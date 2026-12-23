@@ -142,6 +142,18 @@ def _window_frame(window):
                 )
             except (TypeError, ValueError):
                 pass
+    position = window.get("position", window.get("origin"))
+    size = window.get("size")
+    if isinstance(position, dict) and isinstance(size, dict):
+        try:
+            return (
+                float(position["x"]),
+                float(position["y"]),
+                float(size["width"]),
+                float(size["height"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            pass
     for keys in (
         ("x", "y", "width", "height"),
         ("x", "y", "w", "h"),
@@ -152,6 +164,31 @@ def _window_frame(window):
                 return tuple(float(window[key]) for key in keys)
             except (TypeError, ValueError):
                 pass
+    return None
+
+
+def _apple_frame(ctx, app_name, marker, by_pid):
+    """Fallback bounds from System Events for the owned window only."""
+    if by_pid:
+        target = f"first process whose unix id is {int(marker)}"
+        script = (
+            'tell application "System Events" to tell '
+            f"({target}) to get {{position, size}} of window 1"
+        )
+    else:
+        script = (
+            'tell application "System Events" to tell process '
+            f'"{app_name}" to get {{position, size}} of (first window whose title contains "{marker}")'
+        )
+    try:
+        raw = ctx["apple"](script)
+        numbers = []
+        for part in raw.replace("{", "").replace("}", "").split(","):
+            numbers.append(float(part.strip()))
+        if len(numbers) >= 4:
+            return (numbers[0], numbers[1], numbers[2], numbers[3])
+    except Exception:
+        pass
     return None
 
 
@@ -215,8 +252,8 @@ def check(hard, check, expected, ctx):
         )
         if not editor or not calculator:
             return False
-        a = _window_frame(editor)
-        b = _window_frame(calculator)
+        a = _window_frame(editor) or _apple_frame(ctx, left_app, "Benchmark", by_pid=False)
+        b = _window_frame(calculator) or _apple_frame(ctx, right_app, ctx["calculator_pid"], by_pid=True)
         if not a or not b:
             return False
         side_by_side = a[0] + a[2] <= b[0] + 2 and a[0] < b[0]

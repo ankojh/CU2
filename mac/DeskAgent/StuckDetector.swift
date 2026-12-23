@@ -210,7 +210,11 @@ final class StuckDetector {
             return nil
         }
         let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return clean.isEmpty ? nil : String(clean.prefix(2000))
+        // Short acknowledgements ("ok", "clicked") are not an observed screen
+        // state; counting them as identical states would call every good run
+        // stuck. Only substantial tree/diff output is a state observation.
+        guard clean.count >= 16 else { return nil }
+        return String(clean.prefix(2000))
     }
 
     private func remember(_ action: StuckAction) {
