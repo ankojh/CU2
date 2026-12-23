@@ -148,16 +148,78 @@ final class DevSpeechFile: SpeechSource {
     }
 }
 /// Benchmark guard: only windows explicitly made by the runner may be edited.
-/// Reads and app activation remain available; missing mutation targets fail closed.
+/// Reads and app activation remain available; launch_app URLs are restricted to
+/// local test pages (localhost/127.0.0.1/::1 or owned temp/traycer files), and
+/// missing or forbidden mutation targets fail closed naming allowed window_id(s).
 private final class DevOwnedWindowGate: ActionGate {
     let allowed: Set<Int>
     private let preexisting: Set<Int>
     private let ownedPIDs: Set<Int>
+    private static let allowedLocalFilePrefixes: [String] = {
+        var prefixes = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"]
+        let temp = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.resolvingSymlinksInPath().path
+        let normalizedTemp = temp.hasSuffix("/") ? temp : temp + "/"
+        if !prefixes.contains(normalizedTemp) { prefixes.append(normalizedTemp) }
+        let traycer = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".traycer").standardizedFileURL.resolvingSymlinksInPath().path
+        prefixes.append(traycer.hasSuffix("/") ? traycer : traycer + "/")
+        return prefixes
+    }()
     init(allowed: Set<Int>) {
         self.allowed = allowed
         let windows = FrontWindowInfo.list(optionOnScreenOnly: false)
         preexisting = Set(windows.map(\.windowID))
         ownedPIDs = Set(windows.filter { allowed.contains($0.windowID) }.map { Int($0.pid) })
+    }
+    private var allowedList: String { "\(allowed.sorted())" }
+    private func deny(_ detail: String) -> GateDecision {
+        .deny("\(detail) Allowed owned fixture window_id(s): \(allowedList).")
+    }
+    private static func isAllowedLocalURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("/") {
+            let resolved = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
+            return allowedLocalFilePrefixes.contains { resolved.hasPrefix($0) }
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased() else { return false }
+        if scheme == "http" || scheme == "https" {
+            guard components.user == nil, components.password == nil,
+                  let host = components.host?.lowercased() else { return false }
+            return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        }
+        if scheme == "file" {
+            guard let url = components.url, url.isFileURL else { return false }
+            let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+            return allowedLocalFilePrefixes.contains { resolved.hasPrefix($0) }
+        }
+        return false
+    }
+    private func launchArgsDenial(_ arguments: [String: Any]) -> GateDecision? {
+        if let extra = arguments["additional_arguments"] {
+            if let list = extra as? [Any], !list.isEmpty {
+                return deny("This benchmark blocks launch_app additional_arguments so it cannot open external tabs or owner windows.")
+            }
+            if !(extra is [Any]) {
+                return deny("This benchmark blocks launch_app additional_arguments so it cannot open external tabs or owner windows.")
+            }
+        }
+        if let rawURL = arguments["url"] {
+            guard let url = rawURL as? String, Self.isAllowedLocalURL(url) else {
+                return deny("This benchmark only allows launch_app with local test page URLs (localhost, 127.0.0.1, ::1, or benchmark files).")
+            }
+        }
+        if let rawURLs = arguments["urls"] {
+            guard let list = rawURLs as? [Any] else {
+                return deny("This benchmark only allows launch_app with local test page URLs (localhost, 127.0.0.1, ::1, or benchmark files).")
+            }
+            for item in list {
+                guard let url = item as? String, Self.isAllowedLocalURL(url) else {
+                    return deny("This benchmark only allows launch_app with local test page URLs (localhost, 127.0.0.1, ::1, or benchmark files).")
+                }
+            }
+        }
+        return nil
     }
     private func owns(_ window: Int) -> Bool {
         if allowed.contains(window) { return true }
@@ -169,33 +231,54 @@ private final class DevOwnedWindowGate: ActionGate {
     func check(tool: String, arguments: [String: Any], state: ActionState,
                completion: @escaping (GateDecision) -> Void) {
         let tool = tool.components(separatedBy: "__").last ?? tool
-        if PromptAgent.readOnlyTools.contains(tool) || ["launch_app", "bring_to_front"].contains(tool) { completion(.allow); return }
+        if PromptAgent.readOnlyTools.contains(tool) || tool == "bring_to_front" { completion(.allow); return }
+        if tool == "launch_app" {
+            if let denial = launchArgsDenial(arguments) { completion(denial); return }
+            completion(.allow); return
+        }
+        if tool == "run_script" {
+            completion(deny("Scripts cannot be checked against the benchmark window."))
+            return
+        }
         if tool == "run_steps" {
             guard let steps = arguments["steps"] as? [[String: Any]], !steps.isEmpty else {
-                completion(.deny("The benchmark could not resolve this batch's owned window.")); return
+                completion(deny("The benchmark could not resolve this batch's owned window."))
+                return
             }
             for step in steps {
                 if step.keys.allSatisfy({ ["wait_for", "expect", "timeout_ms"].contains($0) }) { continue }
                 var effective = arguments; effective.removeValue(forKey: "steps")
+                var stepTool = ((step["tool"] ?? step["action"]) as? String)?.components(separatedBy: "__").last
                 if let nested = (step["args"] ?? step["arguments"]) as? [String: Any] { effective.merge(nested) { _, new in new } }
                 else if step["tool"] != nil || step["action"] != nil { effective.merge(step) { _, new in new } }
                 else {
                     let nested = step.filter { !["wait_for", "expect", "timeout_ms"].contains($0.key) }
-                    guard nested.count == 1, let args = nested.first?.value as? [String: Any] else {
-                        completion(.deny("The benchmark could not resolve this batch's owned window.")); return
+                    guard nested.count == 1, let entry = nested.first, let args = entry.value as? [String: Any] else {
+                        completion(deny("The benchmark could not resolve this batch's owned window."))
+                        return
                     }
+                    stepTool = entry.key.components(separatedBy: "__").last
                     effective.merge(args) { _, new in new }
                 }
+                if stepTool == "run_script" {
+                    completion(deny("Scripts cannot be checked against the benchmark window."))
+                    return
+                }
+                if stepTool == "launch_app" {
+                    if let denial = launchArgsDenial(effective) { completion(denial); return }
+                    continue
+                }
                 guard let target = (effective["window_id"] as? NSNumber)?.intValue, owns(target) else {
-                    completion(.deny("Batch step targets a window outside the owned fixture.")); return
+                    completion(deny("Batch step targets a window outside the owned fixture."))
+                    return
                 }
             }
             completion(.allow); return
         }
         guard let window = (arguments["window_id"] as? NSNumber)?.intValue, owns(window) else {
-            completion(.deny("This benchmark may only change owned fixture window_id(s) \(allowed.sorted()). Read that window and include its window_id; do not edit any other window.")); return
+            completion(deny("Read that window and include its window_id; do not edit any other window."))
+            return
         }
-        if tool == "run_script" { completion(.deny("Scripts cannot be checked against the benchmark window.")); return }
         completion(.allow)
     }
 }
