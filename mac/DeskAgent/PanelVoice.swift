@@ -62,6 +62,10 @@ final class PanelVoice: ObservableObject {
     private var source: SpeechSource?
     private var legacy: PanelSpeechSource?
     private var assembler = SpeechTranscriptAssembler()
+    private var nextTranscriptAfter: TimeInterval?
+    /// Listening continues, but the next utterance gets a fresh panel line.
+    func beginNextTranscript(after audioEnd: TimeInterval) { nextTranscriptAfter = audioEnd }
+
     private var activityGate = SpeechActivityGate()
     private let clock: () -> TimeInterval
     private var lastActivity: TimeInterval = 0
@@ -162,6 +166,15 @@ final class PanelVoice: ObservableObject {
             case .level(let level): if activityGate.isVoice(level, at: clock()) { lastActivity = clock() }
             default: break
             }
+        }
+        switch event {
+        case .started: nextTranscriptAfter = nil
+        case .partial(_, let start, let end), .final(_, let start, let end):
+            if let boundary = nextTranscriptAfter, start + 0.001 >= boundary, end > boundary {
+                assembler.consume(.started)
+                nextTranscriptAfter = nil
+            }
+        default: break
         }
         assembler.consume(event)
         transcript = assembler.transcript

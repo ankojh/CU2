@@ -838,6 +838,7 @@ enum Harness {
                     "instructions": PromptAgent.instructions,
                     "careInstructions": PromptAgent.careInstructions,
                     "drawingInstructions": PromptAgent.drawingInstructions,
+                    "liveRequestInstructions": liveRequestInstructions,
                     "systemPrompt": PromptAgent.systemPrompt,
                 ]
             case "stuck":

@@ -18,6 +18,16 @@ func canonicalDiagnosticJSON(_ value: [String: Any]) -> String {
 enum DeskAgentHost {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        #if DESKAGENT_DEV_HARNESS
+        if CommandLine.arguments.contains("--speech-live-ready") {
+            print(canonicalDiagnosticJSON(["ready": SpeechLiveCheck.ready()]))
+            return
+        }
+        if CommandLine.arguments.contains("--speech-live-check") {
+            SpeechLiveCheck.run()
+            return
+        }
+        #endif
         if CommandLine.arguments.contains("--check-access") {
             // Quiet: never prompts; reports DeskAgent's own Accessibility trust.
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String

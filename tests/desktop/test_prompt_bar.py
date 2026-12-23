@@ -1389,10 +1389,16 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "DESKAGENT_DEV_HARNESS",
             str(MAC / "PromptAgent.swift"),
             str(MAC / "SceneReader.swift"),
+            str(MAC / "SpeechEvents.swift"),
+            str(MAC / "SpeechActivityGate.swift"),
+            str(MAC / "LiveRequest.swift"),
+            str(MAC / "SpeakingGate.swift"),
+            str(MAC / "LiveRequestDriver.swift"),
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
+            str(MAC / "SpeechInput.swift"),
             str(MAC / "PanelClickGate.swift"),
             str(MAC / "RunLog.swift"),
             str(MAC / "ModelRouter.swift"),
@@ -1451,8 +1457,8 @@ def test_prompt_runs_to_done_and_follow_up_reuses_the_process(agent: Agent) -> N
         "ok make a note",
         "ok again\n\n[The owner is in Notes.]",
     ]
-    assert len(agent.events("start")) == 1
     assert len({p["pid"] for p in prompts}) == 1
+    _assert_spare_idle(agent, prompts[0]["pid"])
 
 
 @pytest.mark.macos
@@ -1582,8 +1588,8 @@ def test_stop_keeps_the_process_and_ignores_the_interrupt_result(agent: Agent) -
         "[The owner stopped your previous task part way: hang on the report]\n\nok next"
     )
     assert third == "ok after", "the interruption is mentioned once"
-    assert len(agent.events("start")) == 1
     assert {p["pid"] for p in agent.events("prompt")} == {pid}
+    _assert_spare_idle(agent, pid)
 
 
 @pytest.mark.macos
@@ -1635,11 +1641,11 @@ def test_stop_denies_a_late_hook_without_running_gates(agent: Agent) -> None:
     state = agent.finish("ok next")
     assert (state["phase"], state["message"]) == ("done", "Made the note.")
     prompts = agent.events("prompt")
-    assert len(agent.events("start")) == 1
     assert {p["pid"] for p in prompts} == {pid}
     assert prompts[1]["content"] == (
         "[The owner stopped your previous task part way: latehook start]\n\nok next"
     )
+    _assert_spare_idle(agent, pid)
 
 
 @pytest.mark.macos
@@ -1668,8 +1674,8 @@ def test_late_hook_after_stop_and_add_is_denied_in_the_new_run_log(agent: Agent)
     state = agent.until(lambda s: s["phase"] != "running", "the new turn after the late hook")
     assert (state["phase"], state["message"]) == ("done", "Made the note.")
     assert state["phases"] == ["running", "stopped", "running", "done"]
-    assert len(agent.events("start")) == 1
     assert {p["pid"] for p in agent.events("prompt")} == {pid}
+    _assert_spare_idle(agent, pid)
 
     all_events = agent.all_events()
     click_at = next(
@@ -1740,13 +1746,13 @@ def test_prompt_right_after_stop_is_written_before_slow_driver_stop_finishes(
     finished = next(call[1] for call in calls if call[:1] == ["stop finished"])
     assert prompt_at < float(finished), "the new prompt is written while the driver stop is slow"
     assert ["serve"] in calls
-    assert len(agent.events("start")) == 1
     prompts = agent.events("prompt")
     assert [p["content"] for p in prompts] == [
         "hang first",
         "[The owner stopped your previous task part way: hang first]\n\nok next",
     ]
     assert {p["pid"] for p in prompts} == {pid}
+    _assert_spare_idle(agent, pid)
     files = _run_files(agent)
     assert len(files) == 2
     outcomes = sorted(_read_log(path)[-1]["outcome"] for path in files)
@@ -1856,8 +1862,10 @@ def test_empty_prompts_are_ignored_and_a_prompt_while_running_is_added(agent: Ag
     assert (state["phase"], state["prompt"], state["message"]) == ("running", "hang first", "")
     assert state["steps"] == ["Opening Notes"]
     _wait(lambda: len(agent.events("prompt")) == 2, "the added message written")
-    assert [p["content"] for p in agent.events("prompt")] == ["hang first", "ok second"]
-    assert len(agent.events("start")) == 1
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == ["hang first", "ok second"]
+    assert {p["pid"] for p in prompts} == {prompts[0]["pid"]}
+    _assert_spare_idle(agent, prompts[0]["pid"])
     assert agent.send("stop")["phase"] == "stopped"
 
 
@@ -2400,11 +2408,12 @@ def test_model_change_is_logged_only_during_an_active_run(
     make_agent: Callable[..., Agent],
 ) -> None:
     agent = make_agent().ready()
-    original_pid = agent.events("start")[0]["pid"]
+    _wait_for_warm_spare(agent)
     state = agent.send("model", value="sonnet")
     assert state["model"] == "sonnet"
     _wait(lambda: agent.events("set_model_ok"), "the accepted set_model request")
-    assert len(agent.events("start")) == 1, "an accepted set_model keeps the process"
+    original_pid = agent.events("set_model_ok")[0]["pid"]
+    _assert_spare_idle(agent, original_pid, expected_starts=3)
     assert agent.send("runlogTable")["table"] == "No runs recorded."
     assert agent.finish("ok")["phase"] == "done"
     first_events = _read_log(_latest_log(agent))
@@ -2416,7 +2425,7 @@ def test_model_change_is_logged_only_during_an_active_run(
     before = set(_run_files(agent))
     assert agent.send("model", value="haiku")["model"] == "haiku"
     _wait(lambda: len(agent.events("set_model_ok")) == 2, "the second set_model request")
-    assert len(agent.events("start")) == 1, "still the same process"
+    _assert_spare_idle(agent, original_pid, expected_starts=4)
     assert agent.finish("ok")["phase"] == "done"
     new_files = set(_run_files(agent)) - before
     assert len(new_files) == 1
@@ -2447,7 +2456,7 @@ def test_model_change_is_logged_only_during_an_active_run(
     )
     time.sleep(0.05)
     assert _alive(original_pid), "accepted set_model after Stop keeps the CLI"
-    assert len(agent.events("start")) == 1
+    _assert_spare_idle(agent, original_pid, expected_starts=5)
     events = _read_log(_latest_log(agent))
     assert not [event for event in events if event["event"] == "model_change"]
     assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "stopped")
@@ -2487,7 +2496,7 @@ def test_model_change_is_logged_only_during_an_active_run(
     kinds = [e["event"] for e in done_events]
     assert kinds.index("model_change") < kinds.index("result")
     assert agent.events("prompt")[-1]["pid"] == original_pid
-    assert len(agent.events("start")) == 1
+    _assert_spare_idle(agent, original_pid, expected_starts=6)
 
 
 @pytest.mark.macos
@@ -2495,25 +2504,24 @@ def test_refused_set_model_falls_back_to_a_restart_with_the_new_model(
     make_agent: Callable[..., Agent],
 ) -> None:
     agent = make_agent().ready()
-    first_start = agent.events("start")[0]
-    old_pid = first_start["pid"]
     (agent.home / "refuse_model").touch()
     state = agent.send("model", value="sonnet")
     assert state["model"] == "sonnet"
-    _wait(lambda: len(agent.events("start")) == 2, "the restarted CLI")
+    _wait(lambda: agent.events("set_model_refused"), "the refused set_model")
+    old_pid = agent.events("set_model_refused")[0]["pid"]
     _wait(lambda: not _alive(old_pid), "the old CLI to exit")
     assert agent.events("set_model_refused")[0]["model"] == "sonnet"
-    new_start = agent.events("start")[1]
-    assert new_start["pid"] != old_pid
-    argv = new_start["argv"]
-    assert argv[argv.index("--model") + 1] == "sonnet"
-    _wait(lambda: len(agent.events("initialized")) == 2, "the restarted handshake")
-    time.sleep(0.02)
     state = agent.finish("ok after refresh")
     assert (state["phase"], state["message"]) == ("done", "Made the note.")
+    prompt = agent.events("prompt")[-1]
+    new_pid = prompt["pid"]
+    assert new_pid != old_pid
+    new_start = next(e for e in agent.events("start") if e["pid"] == new_pid)
+    argv = new_start["argv"]
+    assert argv[argv.index("--model") + 1] == "sonnet"
     events = _read_log(_latest_log(agent))
     assert next(e for e in events if e["event"] == "run_start")["model"] == "sonnet"
-    assert agent.events("prompt")[-1]["pid"] == new_start["pid"]
+    assert prompt["content"] == "ok after refresh"
 
 
 @pytest.mark.macos
@@ -2766,10 +2774,11 @@ def test_answer_timeout_does_not_fail_a_message_queued_during_a_long_action(
     assert (state["phase"], state["message"]) == ("done", "Race second turn.")
     prompts = agent.events("prompt")
     assert [p["content"] for p in prompts] == ["slowaction 0.6", "after slow"]
+    assert {p["pid"] for p in prompts} == {prompts[0]["pid"]}
     echoes = agent.events("echo")
     assert [e["content"] for e in echoes] == ["slowaction 0.6", "after slow"]
     assert [p["uuid"] for p in prompts] == [e["uuid"] for e in echoes]
-    assert len(agent.events("start")) == 1
+    _assert_spare_idle(agent, prompts[0]["pid"])
     events = _read_log(_latest_log(agent))
     assert len([e for e in events if e["event"] == "message"]) == 2
     assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "done")
@@ -2800,9 +2809,13 @@ def test_ignored_interrupt_with_new_request_recovers_on_a_fresh_engine(
     new_pid = prompts[2]["pid"]
     assert new_pid != old_pid
     assert [p["pid"] for p in prompts] == [old_pid, old_pid, new_pid]
+    _wait(lambda: len(agent.events("start")) >= 3, "the replacement spare")
     starts = agent.events("start")
-    assert len(starts) == 2
-    assert {s["pid"] for s in starts} == {old_pid, new_pid}
+    assert len(starts) == 3
+    start_pids = {s["pid"] for s in starts}
+    assert {old_pid, new_pid} < start_pids
+    replacement = next(p for p in start_pids if p not in {old_pid, new_pid})
+    assert _spare_activity(agent, replacement) == []
     assert [p["uuid"] for p in prompts[1:3]] == [prompts[1]["uuid"]] * 2
     assert _driver_lifecycle_calls(agent) == []
     files = _run_files(agent)
@@ -2850,7 +2863,8 @@ def test_stop_during_a_pending_gate_wait_denies_immediately(agent: Agent) -> Non
     assert len(waits) == 1 and waits[0]["tool"] == "click"
     agent.send("gates", specs=[])
     assert agent.finish("ok next")["phase"] == "done"
-    assert len(agent.events("start")) == 1
+    assert {p["pid"] for p in agent.events("prompt")} == {pid}
+    _assert_spare_idle(agent, pid)
 
 
 @pytest.mark.macos
@@ -3153,6 +3167,7 @@ def test_partial_stream_events_refine_a_step_in_place(agent: Agent) -> None:
 
 @pytest.mark.macos
 def test_cli_death_mid_turn_fails_once_and_next_prompt_recovers(agent: Agent) -> None:
+    start_pids = _wait_for_warm_spare(agent)
     agent.send("run", text="die now")
     state = agent.until(lambda s: s["phase"] != "running", "the mid-turn crash")
     assert state["phase"] == "failed"
@@ -3160,6 +3175,7 @@ def test_cli_death_mid_turn_fails_once_and_next_prompt_recovers(agent: Agent) ->
     assert state["steps"] == ["Opening Notes"]
     assert state["phases"] == ["running", "failed"]
     pid = agent.events("prompt")[0]["pid"]
+    spare_pid = next(p for p in start_pids if p != pid)
     _wait(lambda: not _alive(pid), "the crashed CLI")
     events = _read_log(_latest_log(agent))
     assert events[-1]["event"] == "result"
@@ -3167,11 +3183,14 @@ def test_cli_death_mid_turn_fails_once_and_next_prompt_recovers(agent: Agent) ->
     assert [e["tool"] for e in events if e["event"] == "action_start"] == ["launch_app"]
     assert len([e for e in events if e["event"] == "result"]) == 1
     assert agent.finish("ok recover")["phase"] == "done"
-    starts = agent.events("start")
-    assert len(starts) == 2 and starts[1]["pid"] != pid
     prompts = agent.events("prompt")
-    assert prompts[-1]["pid"] == starts[1]["pid"]
+    assert [p["pid"] for p in prompts] == [pid, spare_pid], "the warm spare takes over"
     assert prompts[-1]["content"] == "ok recover"
+    _wait(lambda: len(agent.events("start")) == 3, "the replacement spare after the crash")
+    replacement = next(
+        p for p in {e["pid"] for e in agent.events("start")} if p not in {pid, spare_pid}
+    )
+    assert _spare_activity(agent, replacement) == []
 
 
 @pytest.mark.macos
@@ -3199,9 +3218,11 @@ def test_stopped_turn_events_and_old_echo_do_not_leak_into_the_new_run(agent: Ag
     assert (reply["decision"], reply["reason"]) == ("deny", "Stopped.")
     prompts = agent.events("prompt")
     assert len(prompts) == 2
+    assert {p["pid"] for p in prompts} == {pid}
     assert prompts[1]["content"] == (
         "[The owner stopped your previous task part way: leak first]\n\nok next"
     )
+    assert prompts[1]["uuid"] != prompts[0]["uuid"]
     assert len(agent.events("echo")) == 1, "the old stopped uuid echo is ignored"
     events = _read_log(_latest_log(agent))
     assert not [
@@ -3220,7 +3241,8 @@ def test_stopped_turn_events_and_old_echo_do_not_leak_into_the_new_run(agent: Ag
     assert (state["phase"], state["message"]) == ("done", "Made the note.")
     assert state["steps"] == ["Opening Notes", "Clicking “New Note”"]
     assert state["phases"] == ["running", "stopped", "running", "done"]
-    assert len(agent.events("start")) == 1 and _alive(pid)
+    assert _alive(pid)
+    _assert_spare_idle(agent, pid)
     calls = agent.send("gateCalls")["calls"]
     assert [c["tool"] for c in calls] == ["launch_app", "run_steps"]
     assert [(r["tool"], r["decision"]) for r in agent.events("hook_reply")] == [
@@ -3575,6 +3597,7 @@ def test_front_gate_denies_keyboard_batch_while_panel_has_keyboard(agent: Agent)
                 "pid": 100,
                 "window_id": 101,
                 "delivery_mode": "foreground",
+                "observe": {},
                 "steps": [
                     {
                         "tool": "click",
@@ -3605,6 +3628,7 @@ def test_front_gate_denies_keyboard_batch_while_panel_has_keyboard(agent: Agent)
                 "pid": 100,
                 "window_id": 101,
                 "delivery_mode": "foreground",
+                "observe": {},
                 "steps": [
                     {
                         "tool": "click",
@@ -3623,7 +3647,7 @@ def test_front_gate_denies_keyboard_batch_while_panel_has_keyboard(agent: Agent)
         pytest.param(
             {"steps": [{"wait_for": {"window_title": "Draft"}}]},
             None,
-            {"steps": [{"wait_for": {"window_title": "Draft"}}]},
+            {"observe": {}, "steps": [{"wait_for": {"window_title": "Draft"}}]},
             id="check-only-step",
         ),
     ],
@@ -3927,6 +3951,7 @@ def test_front_gate_normalises_symbol_keys_and_keeps_modified_keys_plain(
             "expected": {
                 **at,
                 "delivery_mode": "foreground",
+                "observe": {},
                 "steps": [
                     {
                         "tool": "type_text",
@@ -3962,6 +3987,7 @@ def test_front_gate_normalises_symbol_keys_and_keeps_modified_keys_plain(
             "expected": {
                 **at,
                 "delivery_mode": "foreground",
+                "observe": {},
                 "steps": [
                     {
                         "tool": "press_key",
@@ -4008,6 +4034,7 @@ def test_front_gate_normalises_symbol_keys_and_keeps_modified_keys_plain(
             "expected": {
                 **at,
                 "delivery_mode": "foreground",
+                "observe": {},
                 "steps": [
                     {
                         "tool": "press_key",
@@ -4565,7 +4592,7 @@ def test_typed_follow_up_during_a_run_reaches_the_same_turn_and_changes_it(
     assert [e["uuid"] for e in echoes] == [p["uuid"] for p in prompts]
     typed = [e for e in agent.events("tool_run") if e["tool"] == "type_text"]
     assert [e["arguments"]["text"] for e in typed] == [follow]
-    assert len(agent.events("start")) == 1, "the same CLI process carries the follow-up"
+    _assert_spare_idle(agent, pid, expected_starts=2)
 
     files = _run_files(agent)
     assert len(files) == 1, "the follow-up stays in the running turn"
@@ -5633,6 +5660,24 @@ def test_scene_reader_bounds_controls_payload_and_deadline(
     assert oversized["ok"] is True and oversized["text"] == ""
 
 
+def _assert_spare_idle(agent: Agent, active_pid: int, *, expected_starts: int = 2) -> None:
+    _wait(
+        lambda: len(agent.events("start")) >= expected_starts,
+        f"{expected_starts} prewarmed engine starts",
+    )
+    starts = agent.events("start")
+    assert len(starts) == expected_starts, (
+        f"expected {expected_starts} engine starts (one active, rest spares), got "
+        f"{[(e['pid'], e['at']) for e in starts]}"
+    )
+    start_pids = {event["pid"] for event in starts}
+    assert active_pid in start_pids
+    for spare_pid in start_pids - {active_pid}:
+        assert _spare_activity(agent, spare_pid) == [], (
+            f"spare engine {spare_pid} received user or action traffic"
+        )
+
+
 def _wait_for_warm_spare(agent: Agent) -> set[int]:
     _wait(lambda: len(agent.events("start")) == 2, "two prewarmed engines")
     _wait(lambda: agent.send("state")["spareReady"] is True, "the warm spare to be ready")
@@ -5869,7 +5914,11 @@ def test_smarter_prompt_agent_auto_routing_and_system_prompt(
 ) -> None:
     texts = make_agent().send("promptTexts")
     assert texts["systemPrompt"] == (
-        texts["instructions"] + "\n\n" + texts["careInstructions"]
+        texts["instructions"]
+        + "\n\n"
+        + texts["careInstructions"]
+        + "\n\n"
+        + texts["liveRequestInstructions"]
     )
     assert "Check before saying done" in texts["systemPrompt"]
     assert "Ask well" in texts["systemPrompt"]

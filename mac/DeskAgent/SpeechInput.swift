@@ -3,18 +3,6 @@ import AVFoundation
 import CoreMedia
 import Speech
 
-/// A rolling quiet floor separates steady room noise from speech energy.
-/// Keep the absolute floor for quiet rooms; require a clear rise above room noise.
-struct SpeechActivityGate {
-    private var history: [(time: Double, level: Float)] = []
-    mutating func isVoice(_ level: Float, at time: Double) -> Bool {
-        history.append((time, max(0, level)))
-        history.removeAll { time - $0.time > 3 }
-        let floor = history.map(\.level).min() ?? 0
-        return level > max(0.008, floor * 1.8 + 0.002)
-    }
-}
-
 protocol SpeechStatusSource: AnyObject { var onStatus: ((String?) -> Void)? { get set } }
 
 enum SpeechInput {
@@ -95,6 +83,19 @@ final class OnDeviceSpeechInput: SpeechSource, SpeechStatusSource, @unchecked Se
     var onEvent: ((SpeechEvent) -> Void)?
     var onStatus: ((String?) -> Void)?
     private var engine: AVAudioEngine?
+    #if DESKAGENT_DEV_HARNESS
+    private var stoppedCheckEngine: AVAudioEngine?
+    func captureCheckState() -> [String: Any] {
+        let active = engine ?? stoppedCheckEngine
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let result = active?.inputNode.audioUnit.map {
+            AudioUnitGetProperty($0, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &running, &size)
+        }
+        return ["engine_running": active?.isRunning ?? false, "tap_installed": tapInstalled,
+                "audio_unit_running": result == noErr ? (running != 0) as Any : NSNull()]
+    }
+    #endif
     private var tapInstalled = false
     private var analyzer: SpeechAnalyzer?
     private var continuation: AsyncStream<AnalyzerInput>.Continuation?
@@ -143,6 +144,9 @@ final class OnDeviceSpeechInput: SpeechSource, SpeechStatusSource, @unchecked Se
         finalizeTask?.cancel(); finalizeTask = nil
         finalizeTimeout?.cancel(); finalizeTimeout = nil
         deviceChangeWork?.cancel(); deviceChangeWork = nil
+        #if DESKAGENT_DEV_HARNESS
+        if let engine { stoppedCheckEngine = engine }
+        #endif
         // Tear hardware down before emitting ended or waiting on analyzer work.
         engine?.stop()
         if tapInstalled { engine?.inputNode.removeTap(onBus: 0); tapInstalled = false }
