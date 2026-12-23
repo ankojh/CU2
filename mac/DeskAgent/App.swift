@@ -236,7 +236,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             executablePath: DrawWire.ownExecutablePath(),
             recorderPath: recorderPath,
             windowLookup: { pid, windowID in
-                let all = FrontWindowInfo.list(optionOnScreenOnly: false)
+                // On-screen windows only: much cheaper than the all-window list
+                // (checked every few samples while drawing) and a closed or
+                // minimised target still counts as lost.
+                let all = FrontWindowInfo.onScreen()
                 guard let window = all.first(where: {
                     $0.pid == pid && $0.windowID == windowID && $0.layer == 0
                 }) else { return nil }
