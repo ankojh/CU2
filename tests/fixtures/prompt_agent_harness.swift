@@ -651,6 +651,8 @@ enum Harness {
         var clickGate: PanelClickGate?
         var gateCalls: [[String: Any]] = []
         let sceneReads = SceneReadFixture()
+        var pendingOpens: [(String, (Bool) -> Void)] = []
+        var openCalls: [String] = []
 
         func installGates(_ specs: [[String: Any]]) {
             gateCalls = []
@@ -667,6 +669,10 @@ enum Harness {
                     ])
                 }
             }
+        }
+
+        func fixtureStuckDetector(_ agent: PromptAgent) -> StuckDetector? {
+            Mirror(reflecting: agent).children.first(where: { $0.label == "stuckDetector" })?.value as? StuckDetector
         }
 
         func mirrorBool(_ name: String) -> Bool {
@@ -691,6 +697,7 @@ enum Harness {
                 "spareReady": mirrorBool("spareReady"), "spareExists": mirrorNonNil("spareSession"),
                 "desiredModel": agent.desiredModel, "isSpeaking": agent.speakingGate.isSpeaking,
                 "speechGeneration": agent.speechGeneration,
+                "stuckSteppedUp": fixtureStuckDetector(agent)?.steppedUp as Any? ?? NSNull(),
             ]
         }
 
@@ -760,7 +767,42 @@ enum Harness {
             case "refreshAccess": agent.refreshAccess()
             case "run": agent.run(command["text"] as! String, context: command["context"] as? String ?? "")
             case "add": agent.add(command["text"] as! String, context: command["context"] as? String ?? "")
+            case "addLive": agent.addLiveMessage(command["text"] as! String)
+            case "typedOpenHold":
+                LiveRequestDriver.enableTypedOpen = true
+                openCalls = []
+                pendingOpens = []
+                agent.liveRequestDriver = LiveRequestDriver(
+                    agent: agent,
+                    installedApps: ["Calculator"],
+                    openAppAsync: { name, done in
+                        openCalls.append(name)
+                        pendingOpens.append((name, done))
+                    })
+                return ["ok": true]
+            case "typedOpenComplete":
+                guard !pendingOpens.isEmpty else {
+                    return ["ok": false, "pending": 0]
+                }
+                let (name, done) = pendingOpens.removeFirst()
+                done(command["ok"] as? Bool ?? true)
+                return ["ok": true, "completed": name, "pending": pendingOpens.count]
+            case "typedOpenState":
+                return ["calls": openCalls, "pending": pendingOpens.map { $0.0 }]
+            case "speakSet":
+                if let generation = fixtureInt(command["generation"]) {
+                    agent.speechGeneration = generation
+                }
+                if let speaking = command["speaking"] as? Bool {
+                    agent.speakingGate.isSpeaking = speaking
+                }
+                return ["generation": agent.speechGeneration,
+                        "speaking": agent.speakingGate.isSpeaking]
+            case "speakState":
+                return ["generation": agent.speechGeneration,
+                        "speaking": agent.speakingGate.isSpeaking]
             case "stop": agent.stop()
+            case "interruptSpeechBatch": agent.interruptSpeechBatch()
             case "new": agent.newConversation()
             case "shutdown": agent.shutdown()
             case "model": agent.model = command["value"] as! String

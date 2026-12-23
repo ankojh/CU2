@@ -16,6 +16,7 @@ final class LiveRequestDriver {
         set { request.awaitingAnswer = newValue }
     }
     var onFinishedSpeech: ((TimeInterval) -> Void)?
+    private var lastRecognizedWords = ""
     private var latestAudioEnd: TimeInterval = 0
     private var request: LiveRequest
     private var timer: Timer?
@@ -25,12 +26,14 @@ final class LiveRequestDriver {
 
     init(agent: PromptAgent, installedApps: [String]? = nil,
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         openApp: ((String) -> Void)? = nil) {
+         openApp: ((String) -> Void)? = nil,
+         openAppAsync: ((String, @escaping (Bool) -> Void) -> Void)? = nil) {
         self.agent = agent
         let apps = Self.installedApplications()
         appNames = installedApps ?? Array(apps.keys)
         request = LiveRequest(installedApps: appNames, now: now)
         self.openApp = { name, done in
+            if let openAppAsync { openAppAsync(name, done); return }
             if let openApp { openApp(name); done(true); return }
             guard let url = apps[name] else { done(false); return }
             let config = NSWorkspace.OpenConfiguration()
@@ -53,10 +56,13 @@ final class LiveRequestDriver {
         case .started:
             agent?.ownerStartedSpeaking()
             latestAudioEnd = 0
+            lastRecognizedWords = ""
             agent?.captureScene()
-        case .partial(_, _, let end), .final(_, _, let end):
+        case .partial(let text, _, let end), .final(let text, _, let end):
             agent?.ownerStartedSpeaking()
             latestAudioEnd = max(latestAudioEnd, end)
+            let words = LiveRequest.normalized(text)
+            if words != lastRecognizedWords { agent?.speakingGate.wordsChanged(); lastRecognizedWords = words }
         default: break
         }
         apply(request.receive(event))

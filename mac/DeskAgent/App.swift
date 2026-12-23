@@ -28,6 +28,15 @@ enum DeskAgentHost {
             return
         }
         #endif
+        if CommandLine.arguments.contains("--request-access") {
+            // Run only when the owner asks: macOS lists DeskAgent under
+            // Accessibility and shows its own prompt. The owner turns it on.
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let trusted = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            print(canonicalDiagnosticJSON(["accessibility_trusted": trusted, "prompted": !trusted]))
+            RunLoop.main.run(until: Date().addingTimeInterval(2))
+            Darwin.exit(0)
+        }
         if CommandLine.arguments.contains("--check-access") {
             // Quiet: never prompts; reports DeskAgent's own Accessibility trust.
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -122,7 +131,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let keyStore = KeyStore()
     private let sessionController = SessionController()
     private let promptAgent = PromptAgent()
+    #if DESKAGENT_DEV_HARNESS
+    private lazy var devSpeechFile = DevSpeechFile.requested()
+    private lazy var promptBar = PromptBar(agent: promptAgent, speech: devSpeechFile.map { $0 as SpeechSource } ?? SpeechInput.make())
+    #else
     private lazy var promptBar = PromptBar(agent: promptAgent)
+    #endif
     private var drawService: DrawService?
     private let hotKeys = GlobalHotKeys()
     private var modelMenuItems: [NSMenuItem] = []
@@ -298,7 +312,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #if DESKAGENT_DEV_HARNESS
         let autorun = (ProcessInfo.processInfo.environment["DESKAGENT_AUTORUN_PROMPT"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if autorun.isEmpty {
+        if let source = devSpeechFile {
+            source.install(agent: promptAgent, voice: promptBar.voice)
+        } else if autorun.isEmpty {
             promptAgent.prepare()
         } else {
             // Dev-harness seam: run one prompt as soon as access is verified.

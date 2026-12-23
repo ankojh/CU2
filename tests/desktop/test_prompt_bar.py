@@ -628,6 +628,14 @@ def scenario_lateresult(gen):
     threading.Thread(target=late, daemon=True).start()
 
 
+def scenario_openready(gen):
+    marker = os.path.join(HOME, "openready_go")
+    deadline = time.time() + 3.0
+    while not os.path.exists(marker) and time.time() < deadline:
+        time.sleep(0.001)
+    finish_turn(gen, "Launch noted.")
+
+
 def scenario_errduring(gen):
     finish_turn(gen, "", subtype="error_during_execution", is_error=True)
 
@@ -1107,6 +1115,18 @@ def scenario_stucktalk_step(gen):
     finish_turn(gen, "Continued safely.")
 
 
+def scenario_giveup_step(gen, wait_for_owner):
+    args = {"app": "Notes", "name": "Next"}
+    t = tool("click", **args)
+    say(t, message_id="giveup-step")
+    reply = run_hook(t)
+    if wait_for_owner:
+        wait_for_file("giveup_go", timeout=5.0)
+    finish_tool(hook_handle(t, "click", args, reply), content="failed", is_error=True)
+    while not is_interrupted(gen):
+        time.sleep(0.01)
+
+
 def scenario_retrylearn(gen):
     args = {"app": "Retry", "name": "Save", "bundle_id": "com.example.RetryApp"}
     first = tool("click", **args)
@@ -1166,6 +1186,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_delayedresult(gen, tokens)
     elif scenario == "lateresult":
         scenario_lateresult(gen)
+    elif scenario == "openready":
+        scenario_openready(gen)
     elif scenario == "errduring":
         scenario_errduring(gen)
     elif scenario == "error":
@@ -1220,10 +1242,14 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_panelfollow(gen)
     elif scenario == "drawpermit":
         scenario_drawpermit(gen)
-    elif scenario == "stucktalk":
+    elif scenario in ("stucktalk", "stuckqueued", "giveuponly"):
         scenario_stucktalk(gen)
     elif scenario == "stucktalkstep":
         scenario_stucktalk_step(gen)
+    elif scenario == "stuckqueuedstep":
+        scenario_giveup_step(gen, True)
+    elif scenario == "giveuponlystep":
+        scenario_giveup_step(gen, False)
     elif scenario == "retrylearn":
         scenario_retrylearn(gen)
     elif scenario == "Name":
@@ -1240,11 +1266,21 @@ def strip_speech_markers(content):
 
 def start_turn(msg):
     raw = msg["content"]
-    content = strip_speech_markers(strip_owner_prefix(raw))
-    tokens = content.split()
-    scenario = tokens[0] if tokens else ""
-    if content.startswith("A different approach is needed:"):
-        scenario = "stucktalkstep"
+    content = strip_owner_prefix(raw)
+    if content.startswith("[already done] Opened and brought Calculator to front."):
+        tokens = ["openready"]
+        scenario = "openready"
+    else:
+        scenario_content = strip_speech_markers(content)
+        tokens = scenario_content.split()
+        scenario = tokens[0] if tokens else ""
+        if scenario_content.startswith("A different approach is needed:"):
+            if "stuckqueued" in scenario_content:
+                scenario = "stuckqueuedstep"
+            elif "giveuponly" in scenario_content:
+                scenario = "giveuponlystep"
+            else:
+                scenario = "stucktalkstep"
     with _turn_lock:
         _turn["gen"] += 1
         gen = _turn["gen"]
@@ -1489,6 +1525,7 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "SpeechActivityGate.swift"),
             str(MAC / "LiveRequest.swift"),
             str(MAC / "SpeakingGate.swift"),
+            str(MAC / "DocumentGuard.swift"),
             str(MAC / "LiveRequestDriver.swift"),
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "ActionGate.swift"),
@@ -3389,6 +3426,46 @@ def test_stop_requests_driver_stop_only_for_acting_action_in_flight(
     assert _alive(pid)
 
 
+@pytest.mark.macos
+@pytest.mark.parametrize(
+    ("tool", "resets_driver"),
+    [
+        ("launch_app", False),
+        ("bring_to_front", False),
+        ("list_windows", False),
+        ("type_text", True),
+        ("click", True),
+    ],
+)
+def test_interrupt_speech_batch_resets_and_retries_only_for_interruptible_actions(
+    agent: Agent, tool: str, resets_driver: bool
+) -> None:
+    agent.send("run", text=f"holdtool {tool}")
+    reply = _wait(lambda: agent.events("hook_reply"), f"{tool} hook allowed")
+    assert reply[0]["decision"] == "allow"
+    before = [p["content"] for p in agent.events("prompt")]
+
+    state = agent.send("interruptSpeechBatch")
+    assert state["phase"] == "running"
+
+    retry = (
+        "[The current step was interrupted by the owner's correction. It can be retried "
+        "after reading the new words; this was not a tool failure.]"
+    )
+    if resets_driver:
+        _wait(lambda: ["stop"] in agent.driver_calls(), "cua-driver stop after correction")
+        _wait(lambda: ["serve"] in agent.driver_calls(), "cua-driver serve after correction")
+        _wait(
+            lambda: [p["content"] for p in agent.events("prompt")][len(before) :] == [retry],
+            "retry-after-correction message reaching the CLI",
+        )
+    else:
+        time.sleep(0.15)
+        assert _driver_lifecycle_calls(agent) == []
+        assert [p["content"] for p in agent.events("prompt")] == before
+    assert _alive(agent.events("prompt")[0]["pid"])
+
+
 # Ticket 03: front-window gate tests. A real FrontWindowGate runs against the
 # harness's fake windows, fake raiser and fake panel; no driver or window is touched.
 
@@ -4532,18 +4609,36 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
         ("scroll-token-unknown", "scroll-token", {"snapshot_scale": 2}, True, True),
         ("scroll-at-point-under", "scroll-at-point", {"snapshot_scale": 2}, True, True),
         ("type-text-at-point-under", "type-text-point", {"snapshot_scale": 2}, True, True),
-        ("type-text-at-point-outside", "type-text-point-outside", {"snapshot_scale": 2}, False, True),
+        (
+            "type-text-at-point-outside",
+            "type-text-point-outside",
+            {"snapshot_scale": 2},
+            False,
+            True,
+        ),
         ("drag-crosses-panel", "drag-cross", {"snapshot_scale": 2}, True, True),
         ("drag-outside", "drag-outside", {"snapshot_scale": 2}, False, True),
         ("drag-unknown-coordinates", "drag-missing", {"snapshot_scale": 2}, True, True),
         ("draw-over-panel", "draw-over", {"snapshot_scale": 2}, True, True),
         ("draw-outside", "draw-outside", {"snapshot_scale": 2}, False, True),
         ("draw-image-size-only-outside", "draw-outside", {}, False, True),
-        ("draw-without-image-size-unknown", "draw-over-no-image", {"snapshot_scale": 2}, True, True),
+        (
+            "draw-without-image-size-unknown",
+            "draw-over-no-image",
+            {"snapshot_scale": 2},
+            True,
+            True,
+        ),
         ("draw-bad-image-size-unknown", "draw-bad-image", {"snapshot_scale": 2}, True, True),
         ("draw-without-canvas-unknown", "draw-no-canvas", {"snapshot_scale": 2}, True, True),
         ("run-steps-click-point-under", "run-steps-click-under", {"snapshot_scale": 2}, True, True),
-        ("run-steps-click-point-outside", "run-steps-click-outside", {"snapshot_scale": 2}, False, True),
+        (
+            "run-steps-click-point-outside",
+            "run-steps-click-outside",
+            {"snapshot_scale": 2},
+            False,
+            True,
+        ),
         ("run-steps-keyed-click-under", "run-steps-keyed-under", {"snapshot_scale": 2}, True, True),
         (
             "run-steps-double-click-token-unknown",
@@ -4619,7 +4714,9 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
     _panel_world(agent)
     _snapshot_scale(agent, 2)
     agent.send("run", text="panelgate hold")
-    _wait(lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held during a pointer action")
+    _wait(
+        lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held during a pointer action"
+    )
     assert agent.send("panelState")["pointerActionActive"] is True
     state = agent.send("stop")
     assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
@@ -4633,7 +4730,9 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
     _panel_world(agent, click_ignore_limit=0.5)
     _snapshot_scale(agent, 2)
     agent.send("run", text="panelgate click-under")
-    _wait(lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held before the time limit")
+    _wait(
+        lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held before the time limit"
+    )
     _wait(
         lambda: agent.send("panelState")["ignoresMouseEvents"] is False,
         "panel restored by the safety time limit",
@@ -4701,7 +4800,7 @@ def test_typed_follow_up_during_a_run_reaches_the_same_turn_and_changes_it(
 
     # The panel input stays enabled during a run and submits through add.
     prompt_bar = (MAC / "PromptBar.swift").read_text(encoding="utf-8")
-    submit = prompt_bar[prompt_bar.index("private func submit(_ text: String)"):]
+    submit = prompt_bar[prompt_bar.index("private func submit(_ text: String)") :]
     submit = submit[: submit.index("private func giveBackKeyboard")]
     assert "if agent.phase == .running" in submit
     assert "agent.add(value)" in submit
@@ -4723,7 +4822,9 @@ def _draw_args(
         "pid": 100,
         "window_id": 101,
         "image_size": list(image_size),
-        "canvas": canvas if canvas is not None else {"x": 0, "y": 0, "w": image_size[0], "h": image_size[1]},
+        "canvas": canvas
+        if canvas is not None
+        else {"x": 0, "y": 0, "w": image_size[0], "h": image_size[1]},
         "strokes": strokes,
         **extra,
     }
@@ -4778,7 +4879,9 @@ def _point_segment_distance(
 def _read_draw_events(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
 
 
 def _wait_recorder(
@@ -4844,17 +4947,80 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
         ("h", "M 100 120 h 260", (100, 120), (360, 120), (100, 120, 360, 120), False),
         ("V", "M 100 120 V 380", (100, 120), (100, 380), (100, 120, 100, 380), False),
         ("v", "M 100 120 v 260", (100, 120), (100, 380), (100, 120, 100, 380), False),
-        ("C", "M 100 500 C 200 100 400 100 500 500", (100, 500), (500, 500), (100, 200, 500, 500), False),
-        ("c", "M 100 500 c 100 -400 300 -400 400 0", (100, 500), (500, 500), (100, 200, 500, 500), False),
-        ("S", "M 100 300 C 150 100 250 100 300 300 S 450 500 500 300", (100, 300), (500, 300), (100, 150, 500, 450), False),
-        ("s", "M 100 300 c 50 -200 150 -200 200 0 s 150 200 200 0", (100, 300), (500, 300), (100, 150, 500, 450), False),
+        (
+            "C",
+            "M 100 500 C 200 100 400 100 500 500",
+            (100, 500),
+            (500, 500),
+            (100, 200, 500, 500),
+            False,
+        ),
+        (
+            "c",
+            "M 100 500 c 100 -400 300 -400 400 0",
+            (100, 500),
+            (500, 500),
+            (100, 200, 500, 500),
+            False,
+        ),
+        (
+            "S",
+            "M 100 300 C 150 100 250 100 300 300 S 450 500 500 300",
+            (100, 300),
+            (500, 300),
+            (100, 150, 500, 450),
+            False,
+        ),
+        (
+            "s",
+            "M 100 300 c 50 -200 150 -200 200 0 s 150 200 200 0",
+            (100, 300),
+            (500, 300),
+            (100, 150, 500, 450),
+            False,
+        ),
         ("Q", "M 100 400 Q 300 100 500 400", (100, 400), (500, 400), (100, 250, 500, 400), False),
         ("q", "M 100 400 q 200 -300 400 0", (100, 400), (500, 400), (100, 250, 500, 400), False),
-        ("T", "M 100 400 Q 300 100 500 400 T 900 400", (100, 400), (900, 400), (100, 250, 900, 550), False),
-        ("t", "M 100 400 q 200 -300 400 0 t 400 0", (100, 400), (900, 400), (100, 250, 900, 550), False),
-        ("A", "M 100 500 A 200 200 0 0 1 500 500", (100, 500), (500, 500), (100, 300, 500, 500), False),
-        ("a", "M 100 500 a 200 200 0 0 1 400 0", (100, 500), (500, 500), (100, 300, 500, 500), False),
-        ("Z", "M 100 100 L 300 100 L 300 300 Z", (100, 100), (100, 100), (100, 100, 300, 300), True),
+        (
+            "T",
+            "M 100 400 Q 300 100 500 400 T 900 400",
+            (100, 400),
+            (900, 400),
+            (100, 250, 900, 550),
+            False,
+        ),
+        (
+            "t",
+            "M 100 400 q 200 -300 400 0 t 400 0",
+            (100, 400),
+            (900, 400),
+            (100, 250, 900, 550),
+            False,
+        ),
+        (
+            "A",
+            "M 100 500 A 200 200 0 0 1 500 500",
+            (100, 500),
+            (500, 500),
+            (100, 300, 500, 500),
+            False,
+        ),
+        (
+            "a",
+            "M 100 500 a 200 200 0 0 1 400 0",
+            (100, 500),
+            (500, 500),
+            (100, 300, 500, 500),
+            False,
+        ),
+        (
+            "Z",
+            "M 100 100 L 300 100 L 300 300 Z",
+            (100, 100),
+            (100, 100),
+            (100, 100, 300, 300),
+            True,
+        ),
         ("z", "m 100 100 l 200 0 l 0 200 z", (100, 100), (100, 100), (100, 100, 300, 300), True),
     ]
     for name, path, start, end, bbox, closed in command_cases:
@@ -4950,7 +5116,9 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 
     # A window on a second display with a negative origin.
     negative_args = _draw_args(
-        [{"path": "M 100 100 L 900 900"}], image_size=(800, 600), canvas={"x": 0, "y": 0, "w": 800, "h": 600}
+        [{"path": "M 100 100 L 900 900"}],
+        image_size=(800, 600),
+        canvas={"x": 0, "y": 0, "w": 800, "h": 600},
     )
     negative = _draw_plan(agent, negative_args, _rect(-1440, -900, 400, 300))
     negative_points = negative["subpaths"][0]
@@ -5007,9 +5175,7 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 
     # Speed changes pacing only.
     speeds = {"slow": 70, "normal": 120, "fast": 180}
-    speed_plans = {
-        speed: plan([{"path": "M 0 500 L 1000 500"}], speed=speed) for speed in speeds
-    }
+    speed_plans = {speed: plan([{"path": "M 0 500 L 1000 500"}], speed=speed) for speed in speeds}
     for speed, moves_per_second in speeds.items():
         speed_plan = speed_plans[speed]
         assert speed_plan["speed"] == speed
@@ -5134,9 +5300,7 @@ def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) ->
         canvas={"x": 0, "y": 0, "w": 800, "h": 800},
         speed="normal",
     )
-    _start_draw(
-        agent, normal_line, _rect(0, 0, 800, 800), cancel_recorder, cancelAfterDownMs=20
-    )
+    _start_draw(agent, normal_line, _rect(0, 0, 800, 800), cancel_recorder, cancelAfterDownMs=20)
     cancel_result = _draw_result(agent)
     assert cancel_result["status"] == "cancelled", cancel_result
     assert cancel_result["strokesCompleted"] == 0
@@ -5195,9 +5359,7 @@ def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) ->
         assert reply["ok"] is False and reply["status"] == "helper_failed", (name, reply)
         assert reply["strokesCompleted"] == 0, name
         events = _read_draw_events(recorder)
-        down_event = next(
-            e for e in events if e["kind"] == "down" and e["source"] == "guard"
-        )
+        down_event = next(e for e in events if e["kind"] == "down" and e["source"] == "guard")
         ups = [e for e in events if e["kind"] == "up"]
         if button_down and not owner_press_seen:
             assert len(ups) == 1, name
@@ -5307,9 +5469,7 @@ def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) ->
 
 
 @pytest.mark.macos
-def test_draw_guard_never_releases_without_a_button(
-    harness_binary: Path, tmp_path: Path
-) -> None:
+def test_draw_guard_never_releases_without_a_button(harness_binary: Path, tmp_path: Path) -> None:
     def run_guard(recorder: Path, text: str) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "DESKAGENT_DRAW_RECORD": str(recorder)}
         return subprocess.run(
@@ -5343,9 +5503,7 @@ def test_draw_guard_never_releases_without_a_button(
 
 
 @pytest.mark.macos
-def test_prompt_agent_cancel_drawing_hook_releases_the_button(
-    agent: Agent, tmp_path: Path
-) -> None:
+def test_prompt_agent_cancel_drawing_hook_releases_the_button(agent: Agent, tmp_path: Path) -> None:
     recorder = tmp_path / "prompt-cancel.jsonl"
     args = _draw_args(
         [{"path": "M 0 500 L 1000 500"}],
@@ -5877,6 +6035,116 @@ def test_scene_pending_late_result_cannot_finish_or_drop_midturn_sentences(
     assert [e["uuid"] for e in echoes] == [p["uuid"] for p in prompts]
 
 
+@pytest.mark.macos
+def test_delayed_typed_open_queues_owner_requests_until_launch_completes(
+    agent: Agent,
+) -> None:
+    assert agent.send("typedOpenHold") == {"ok": True}
+    assert agent.send("speakSet", generation=9, speaking=True) == {
+        "generation": 9, "speaking": True,
+    }
+
+    state = agent.send("run", text="open Calculator")
+    assert (state["phase"], state["prompt"], state["message"]) == (
+        "running", "open Calculator", "",
+    )
+    assert state["steps"] == ["Opening Calculator"]
+    assert agent.send("typedOpenState") == {
+        "calls": ["Calculator"], "pending": ["Calculator"],
+    }
+    # The native launch is still pending: no CLI turn started, one log is open.
+    time.sleep(0.05)
+    assert agent.events("prompt") == []
+    assert agent.events("echo") == []
+    assert agent.events("hook_request") == []
+    files = _run_files(agent)
+    assert len(files) == 1
+    log_path = files[0]
+    agent.send("runlogFlush")
+    before = _read_log(log_path)
+    assert [e["event"] for e in before] == ["run_start", "action_start"]
+    assert before[0]["input"] == "typed"
+    assert (before[1]["tool"], before[1]["app"]) == ("launch_app", "Calculator")
+    assert _state_files(agent)
+
+    # Owner requests typed and spoken while the app is opening wait in the outbox.
+    assert agent.send("add", text="after second sentence")["phase"] == "running"
+    assert agent.send("addLive", text="[finished speaking] after third sentence")["phase"] == "running"
+    time.sleep(0.05)
+    assert agent.events("prompt") == []
+    assert agent.send("speakState") == {"generation": 9, "speaking": True}
+    assert agent.send("typedOpenState") == {
+        "calls": ["Calculator"], "pending": ["Calculator"],
+    }
+
+    # Complete the native open successfully: one launch, marker then queued work.
+    assert agent.send("typedOpenComplete", ok=True) == {
+        "ok": True, "completed": "Calculator", "pending": 0,
+    }
+    assert agent.send("typedOpenState") == {"calls": ["Calculator"], "pending": []}
+    _wait(lambda: len(agent.events("prompt")) == 3, "the launch marker and queued requests")
+    launch_marker = (
+        "[already done] Opened and brought Calculator to front. Do not open it again."
+    )
+    expected_prompts = [
+        launch_marker,
+        "after second sentence",
+        "[finished speaking] after third sentence",
+    ]
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == expected_prompts
+    assert [p["pid"] for p in prompts] == [prompts[0]["pid"]] * 3
+    assert len({p["uuid"] for p in prompts}) == 3
+    assert sum(p["content"].count("[already done]") for p in prompts) == 1
+    assert [p["content"].count("[finished speaking]") for p in prompts] == [0, 0, 1]
+
+    # The held first model turn must not finish or close the log prematurely.
+    state = agent.send("state")
+    assert (state["phase"], state["message"]) == ("running", "")
+    assert agent.send("typedOpenState") == {"calls": ["Calculator"], "pending": []}
+    agent.send("runlogFlush")
+    midway = _read_log(log_path)
+    assert [e["event"] for e in midway].count("result") == 0
+    assert [e["event"] for e in midway].count("action_start") == 1
+    action_ends = [e for e in midway if e["event"] == "action_end"]
+    assert len(action_ends) == 1
+    assert (action_ends[0]["tool"], action_ends[0]["app"], action_ends[0]["ok"]) == (
+        "launch_app", "Calculator", True,
+    )
+    assert [e["event"] for e in midway].count("message") == 3
+    assert _run_files(agent) == [log_path]
+    assert _state_files(agent), "the run log stays open until the model result arrives"
+
+    # Release the model: the queued requests complete the same run and log.
+    (agent.home / "openready_go").touch()
+    state = agent.until(lambda s: s["phase"] != "running", "the model result to finish")
+    assert (state["phase"], state["message"]) == ("done", "Race second turn.")
+    assert state["phases"] == ["running", "done"]
+    assert agent.send("typedOpenState") == {"calls": ["Calculator"], "pending": []}
+    assert agent.send("speakState") == {"generation": 9, "speaking": False}
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == expected_prompts
+    echoes = agent.events("echo")
+    assert [e["content"] for e in echoes] == expected_prompts
+    assert [e["uuid"] for e in echoes] == [p["uuid"] for p in prompts]
+
+    assert _run_files(agent) == [log_path]
+    agent.send("runlogFlush")
+    final_events = _read_log(log_path)
+    kinds = [e["event"] for e in final_events]
+    assert kinds[0] == "run_start" and kinds[-1] == "result"
+    assert kinds.count("run_start") == kinds.count("result") == 1
+    assert kinds.count("action_start") == kinds.count("action_end") == 1
+    assert kinds.index("action_start") < kinds.index("action_end") < kinds.index("message")
+    assert kinds.count("message") == 3
+    result = final_events[-1]
+    assert (result["outcome"], result["ok"], result["run"]) == (
+        "done", True, final_events[0]["run"],
+    )
+    assert agent.send("runlogLatest")["file"] == log_path.name
+    _wait(lambda: _state_files(agent) == [], "the finished run state file to be removed")
+
+
 def _assert_spare_idle(agent: Agent, active_pid: int, *, expected_starts: int = 2) -> None:
     _wait(
         lambda: len(agent.events("start")) >= expected_starts,
@@ -6307,6 +6575,8 @@ def test_smarter_stuck_detector_table(make_agent: Callable[..., Agent]) -> None:
     for reason in (
         "The owner is typing.",
         "Still speaking.",
+        "That document already has the owner's text. Make a new one with cmd+n, unless they asked you to change this one.",
+        "The owner is still speaking. Prepare this step but do not do it yet.",
         "DeskAgent is paused.",
         "Look again before acting.",
     ):
@@ -6496,6 +6766,47 @@ def test_smarter_stuck_while_speaking_keeps_gate_held_and_delivers_words(
         ),
         "the held step to run after speech ends",
     )
+
+
+@pytest.mark.macos
+def test_smarter_give_up_carries_queued_owner_messages_as_new_run(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent().ready()
+    agent.send("run", text="stuckqueued")
+    _wait(
+        lambda: len([
+            e for e in agent.events("hook_reply")
+            if e["tool"] == "click" and e["decision"] == "allow"
+        ]) >= 3,
+        "the give-up action waiting for the owner message",
+    )
+    old_pid = agent.events("prompt")[0]["pid"]
+    agent.send("add", text="ok next")
+    _wait(
+        lambda: any(
+            e["event"] == "prompt" and e["content"] == "ok next"
+            for e in agent.events("prompt")
+        ),
+        "the queued owner message in the old turn",
+    )
+    (agent.home / "giveup_go").touch()
+    state = agent.until(lambda s: s["phase"] == "done", "the queued message as a new run")
+    assert state["message"] == "Made the note."
+    assert state["prompt"] == "ok next"
+    assert state["stuckSteppedUp"] is False, "the new run starts with a fresh detector"
+    assert any(step.startswith("Stuck: ") for step in state["steps"]), state["steps"]
+    latest_prompt = agent.events("prompt")[-1]
+    assert latest_prompt["content"] == "ok next"
+    assert latest_prompt["pid"] != old_pid
+
+    # With nothing newer waiting, giving up stays stopped and says what is stuck.
+    alone = make_agent().ready()
+    alone.send("run", text="giveuponly")
+    found = alone.until(lambda s: s["phase"] != "running", "giving up fully")
+    assert found["phase"] == "stopped"
+    assert "I'm stuck" in found["message"]
+    assert found["stuckSteppedUp"] is True
 
 
 @pytest.mark.macos

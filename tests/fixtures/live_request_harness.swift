@@ -168,6 +168,8 @@ private func runGate(_ request: [String: Any]) throws -> [String: Any] {
             break
         case "speaking":
             gate.isSpeaking = rawStep["value"] as? Bool ?? false
+        case "wordsChanged":
+            gate.wordsChanged()
         case "observe":
             let tool = rawStep["tool"] as? String ?? ""
             let input = rawStep["input"] as? [String: Any] ?? [:]

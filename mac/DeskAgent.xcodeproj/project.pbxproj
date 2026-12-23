@@ -44,6 +44,8 @@
 		A1000000000000000000001E /* AppNotes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* AppNotes.swift */; };
 080000000000000000000001 /* SceneReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 080000000000000000000002; };
 		A10000000000000000000034 /* SpeechActivityGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000034 /* SpeechActivityGate.swift */; };
+		A10000000000000000000035 /* DevSpeechFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000035 /* DevSpeechFile.swift */; };
+		A10000000000000000000036 /* DocumentGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000036 /* DocumentGuard.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -89,6 +91,8 @@
 		B1000000000000000000001E /* AppNotes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNotes.swift; sourceTree = "<group>"; };
 080000000000000000000002 /* SceneReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneReader.swift; sourceTree = "<group>"; };
 		B10000000000000000000034 /* SpeechActivityGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechActivityGate.swift; sourceTree = "<group>"; };
+		B10000000000000000000035 /* DevSpeechFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevSpeechFile.swift; sourceTree = "<group>"; };
+		B10000000000000000000036 /* DocumentGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentGuard.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -141,6 +145,8 @@
 				B10000000000000000000033 /* LiveRequestDriver.swift */,
 				B10000000000000000000032 /* SpeakingGate.swift */,
 				B10000000000000000000031 /* LiveRequest.swift */,
+				B10000000000000000000036 /* DocumentGuard.swift */,
+				B10000000000000000000035 /* DevSpeechFile.swift */,
 				B10000000000000000000034 /* SpeechActivityGate.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
                 B10000000000000000000020 /* SpeechEvents.swift */,
@@ -297,6 +303,8 @@
 				A10000000000000000000033 /* LiveRequestDriver.swift in Sources */,
 				A10000000000000000000032 /* SpeakingGate.swift in Sources */,
 				A10000000000000000000031 /* LiveRequest.swift in Sources */,
+				A10000000000000000000036 /* DocumentGuard.swift in Sources */,
+				A10000000000000000000035 /* DevSpeechFile.swift in Sources */,
 				A10000000000000000000034 /* SpeechActivityGate.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,
                 A10000000000000000000020 /* SpeechEvents.swift in Sources */,

@@ -206,7 +206,8 @@ final class StuckDetector {
     static func isOwnGateDenial(_ reason: String) -> Bool {
         let lower = reason.lowercased()
         for phrase in ["owner is typing", "typing in deskagent", "still speaking",
-                       "speaking", "paused", "look again", "stopped"] {
+                       "already has the owner's text", "speaking", "paused",
+                       "look again", "stopped"] {
             if lower.contains(phrase) { return true }
         }
         return false
