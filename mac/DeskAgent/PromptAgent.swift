@@ -349,7 +349,31 @@ final class PromptAgent: ObservableObject {
     /// Adds a message to the current turn while running, or starts a new run
     /// when idle. This is what `run` and the mid-turn path both use.
     func add(_ text: String, context: String = "") {
-        enqueue(LiveRequest.sanitize(text), context: LiveRequest.sanitize(context))
+        let clean = LiveRequest.sanitize(text)
+        if phase != .running, !Self.performanceDisabled("instant"),
+           let app = liveRequestDriver.typedOpenApp(clean) {
+            resetTurn()
+            turnID += 1
+            let generation = turnID
+            prompt = clean
+            steps = []
+            stepByTool = [:]
+            message = ""
+            beginLog(clean)
+            setPhase(.running)
+            _ = appendStep("Opening " + app)
+            let action = log.actionStart(id: nil, tool: "launch_app", app: app)
+            liveRequestDriver.openExactApp(app) { [weak self] ok in
+                guard let self, self.phase == .running, self.turnID == generation else { return }
+                self.log.actionEnd(id: action, ok: ok, errorChars: 0)
+                self.message = ok ? "Opened " + app + "." : "Couldn't open " + app + "."
+                self.finishLog(outcome: ok ? "done" : "failed", ok: ok)
+                self.setPhase(ok ? .done : .failed)
+                self.prewarm()
+            }
+            return
+        }
+        enqueue(clean, context: LiveRequest.sanitize(context))
     }
 
     /// Internal transport for state-machine generated markers, never raw input.
