@@ -1395,6 +1395,8 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
+            str(MAC / "SpeechEvents.swift"),
+            str(MAC / "SpeechInput.swift"),
             str(MAC / "PanelClickGate.swift"),
             str(MAC / "RunLog.swift"),
             str(MAC / "DrawGeometry.swift"),

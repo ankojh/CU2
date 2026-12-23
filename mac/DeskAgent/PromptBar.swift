@@ -31,9 +31,9 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     /// placement never follows whatever app happens to be in front.
     private var placementTarget: CGRect?
 
-    init(agent: PromptAgent, speech: PanelSpeechSource = StubSpeechSource()) {
+    init(agent: PromptAgent, speech: SpeechSource = SpeechInput.make()) {
         self.agent = agent
-        self.voice = PanelVoice(source: speech)
+        self.voice = PanelVoice(speechSource: speech)
         panel = SidePanelWindow(
             contentRect: NSRect(x: 0, y: 0, width: PanelMetrics.width,
                                 height: PanelMetrics.collapsedSize.height),
@@ -140,6 +140,11 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
     var isVisible: Bool { panel.isVisible }
 
+    func toggleSpeech() {
+        if voice.isActive { voice.stopListening() }
+        else { show(); if voice.isAvailable { voice.startListening() } }
+    }
+
     func toggle() {
         if panel.isVisible && panel.isKeyWindow && agent.phase != .running {
             hide()
@@ -208,9 +213,8 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     }
 
     private func toggleListening() {
-        voice.toggleListening()
-        // Starting or stopping speech puts the transcript on the line, not the text cursor.
-        ui.blurTick += 1
+        toggleSpeech()
+        // The field keeps its focus and typed draft while speech changes.
     }
 
     private func resume() {
