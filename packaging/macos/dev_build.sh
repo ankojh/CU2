@@ -22,14 +22,19 @@ mkdir -p "$build_root"
 rm -rf "$products"
 mkdir -p "$products"
 
+build_settings=(CONFIGURATION_BUILD_DIR="$products" CODE_SIGNING_ALLOWED=NO)
+if [ "${DESKAGENT_DEV_HARNESS:-0}" = "1" ]; then
+  # Opt-in dev-harness build: compiles test-only hooks (scripted draw,
+  # autorun prompt, event recorder). dev_install.sh refuses such a build.
+  build_settings+=(SWIFT_ACTIVE_COMPILATION_CONDITIONS="DESKAGENT_DEV_HARNESS")
+fi
 if ! xcodebuild \
   -project "$repo_root/mac/DeskAgent.xcodeproj" \
   -scheme DeskAgent \
   -configuration Release \
   -derivedDataPath "$derived" \
   -destination 'platform=macOS,arch=arm64' \
-  CONFIGURATION_BUILD_DIR="$products" \
-  CODE_SIGNING_ALLOWED=NO \
+  "${build_settings[@]}" \
   build >"$log" 2>&1; then
   grep -E "error:|\*\* BUILD" "$log" | tail -30 >&2 || tail -30 "$log" >&2
   fail "xcodebuild failed (see $log)"
@@ -37,6 +42,15 @@ fi
 
 app="$dev_build_app"
 [ -d "$app" ] || fail "xcodebuild did not produce $app"
+# A dev-harness build carries a marker so dev_install.sh can refuse it. A
+# regular build must not contain any of the harness hooks.
+if [ "${DESKAGENT_DEV_HARNESS:-0}" = "1" ]; then
+  if ! LC_ALL=C grep -aq 'DESKAGENT_DEV_HARNESS_BUILD' "$app/Contents/MacOS/DeskAgent"; then
+    fail "built app is missing the dev-harness marker (SWIFT_ACTIVE_COMPILATION_CONDITIONS not applied)"
+  fi
+elif LC_ALL=C grep -aq 'DESKAGENT_DEV_HARNESS_BUILD' "$app/Contents/MacOS/DeskAgent"; then
+  fail "regular build unexpectedly contains the dev-harness marker"
+fi
 
 if [ "${DESKAGENT_DEV_SIGN:-identity}" = "adhoc" ]; then
   codesign --force --sign - "$app"

@@ -50,6 +50,7 @@ struct PanelStateInput: Equatable {
     var holdingRiskyStep: Bool
     var shrinkDone: Bool
     var isCollapsed: Bool
+    var drawAccessMissing: Bool = false
 }
 
 extension PanelState {
@@ -61,6 +62,7 @@ extension PanelState {
 
     private static func expandedState(_ input: PanelStateInput) -> PanelState {
         if input.hasAccess == false { return .problem }
+        if input.drawAccessMissing { return .problem }
         switch input.phase {
         case .running:
             if input.paused { return .paused }
@@ -112,6 +114,7 @@ struct PanelActions {
     var submit: (String) -> Void = { _ in }
     var toggleSteps: () -> Void = {}
     var requestAccess: () -> Void = {}
+    var openDrawAccessSettings: () -> Void = {}
     var focusInput: () -> Void = {}
     var sizeChanged: (CGSize) -> Void = { _ in }
 
@@ -128,6 +131,7 @@ struct PanelPresentation: Equatable {
     var steps: [String] = []
     var showSteps = false
     var accessMissing = false
+    var drawAccessMissing = false
     var requestingAccess = false
     var placeholder = "Speak or type"
     var inputActive = false
@@ -191,6 +195,9 @@ extension PanelPresentation {
                 p.accessMissing = true
                 p.requestingAccess = agent.requestingAccess
                 p.message = "Let DeskAgent see and use your Mac. Turn on both switches for Cua Driver in Settings."
+            } else if agent.drawAccessMissing {
+                p.drawAccessMissing = true
+                p.message = "Turn on Accessibility for DeskAgent in Settings to draw."
             } else {
                 p.message = agent.message.isEmpty ? "Something went wrong. Try again." : agent.message
             }
@@ -235,7 +242,8 @@ struct PanelRootView: View {
             listening: voice.isListening,
             holdingRiskyStep: ui.holdingRiskyStep,
             shrinkDone: ui.shrinkDone,
-            isCollapsed: ui.isCollapsed))
+            isCollapsed: ui.isCollapsed,
+            drawAccessMissing: agent.drawAccessMissing))
     }
 
     private var inputActive: Bool {
@@ -373,7 +381,7 @@ struct PanelCardView: View {
             if presentation.showSteps && !presentation.steps.isEmpty {
                 stepsList
             }
-            if presentation.accessMissing {
+            if presentation.accessMissing || presentation.drawAccessMissing {
                 accessRow
             }
         }
@@ -544,10 +552,17 @@ struct PanelCardView: View {
     }
 
     private var accessRow: some View {
-        PanelButton(
-            title: presentation.requestingAccess ? "Waiting for both switches…" : "Turn On Access…",
-            action: actions.requestAccess,
-            help: "Open the one-time setup for Screen Recording and Accessibility")
+        if presentation.drawAccessMissing {
+            PanelButton(
+                title: "Open Accessibility Settings…",
+                action: actions.openDrawAccessSettings,
+                help: "Open System Settings to turn on Accessibility for DeskAgent")
+        } else {
+            PanelButton(
+                title: presentation.requestingAccess ? "Waiting for both switches…" : "Turn On Access…",
+                action: actions.requestAccess,
+                help: "Open the one-time setup for Screen Recording and Accessibility")
+        }
     }
 }
 
