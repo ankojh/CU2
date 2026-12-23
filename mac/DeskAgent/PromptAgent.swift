@@ -1684,16 +1684,19 @@ final class PromptAgent: ObservableObject {
             return
         }
         var replied = false
+        var notes: [String] = []
         let reply = { [weak self, weak current] in
             guard !replied else { return }
             replied = true
             guard let self, let current, self.session === current else { return }
-            current.replyPostHook(requestId: hook.requestId)
+            let context = notes.isEmpty ? nil : notes.joined(separator: " ")
+            current.replyPostHook(requestId: hook.requestId, additionalContext: context)
         }
         var remaining = observers.count
         for observer in observers {
             observer.postToolUse(tool: tool, toolUseID: hook.toolUseID, input: hook.input,
-                                 response: hook.toolResponse) {
+                                 response: hook.toolResponse) { note in
+                if let note, !note.isEmpty { notes.append(note) }
                 remaining -= 1
                 if remaining == 0 { reply() }
             }
