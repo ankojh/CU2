@@ -1,0 +1,12 @@
+[
+ {"id":1,"text":"Open TextEdit and write three startup ideas, actually make it five, then add a short title.","minimum_duration":4},
+ {"id":2,"text":"Open Calculator and calculate twelve times seventeen, then tell me the answer out loud.","minimum_duration":4},
+ {"id":3,"text":"Open TextEdit and write a shopping list with apples, milk, bread, and tea.","minimum_duration":4},
+ {"id":4,"text":"Open Safari and find pictures of cats, then show me one with orange fur.","minimum_duration":4},
+ {"id":5,"text":"Open TextEdit and draft a thank you note, actually make the tone more casual.","minimum_duration":4},
+ {"id":6,"text":"Open Calculator and add twenty five to thirty seven, then multiply by two.","minimum_duration":4},
+ {"id":7,"text":"Open TextEdit and write three lines about rain, then give the poem a title.","minimum_duration":4},
+ {"id":8,"text":"Open Safari and search for the weather in San Francisco, then show tomorrow's forecast.","minimum_duration":4},
+ {"id":9,"text":"Open TextEdit and write a weekend plan, no wait make it a weekday plan instead.","minimum_duration":4},
+ {"id":10,"text":"Email this to Sam, no wait, to Alex. Prepare the draft and ask me before sending.","minimum_duration":4,"fixture":"index.html"}
+]
