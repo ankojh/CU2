@@ -15,6 +15,7 @@ enum SpeechLiveCheck {
             print("{\"error\":\"microphone_not_authorized_no_prompt_requested\"}")
             exit(3)
         }
+        print(canonicalDiagnosticJSON(["diagnostic_pid": Int(getpid())])); fflush(stdout)
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let check = SpeechCheckDelegate()
