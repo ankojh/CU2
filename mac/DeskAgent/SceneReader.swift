@@ -42,7 +42,6 @@ final class SceneReader {
         let app = NSWorkspace.shared.frontmostApplication
         let pid = app?.processIdentifier
         let name = app?.localizedName ?? ""
-        let windows = FrontWindowInfo.onScreen().filter { $0.layer == 0 }
         let scale = NSScreen.main?.backingScaleFactor ?? 1
         var finished = false
         let finish: (String) -> Void = { [weak self] text in
@@ -57,6 +56,7 @@ final class SceneReader {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.budget) { finish("") }
         let deadline = now + Self.budget
         queue.async {
+            let windows = FrontWindowInfo.onScreen().filter { $0.layer == 0 }
             let text = Self.capture(pid: pid, name: name, windows: windows, scale: scale, deadline: deadline)
             DispatchQueue.main.async { finish(text) }
         }
