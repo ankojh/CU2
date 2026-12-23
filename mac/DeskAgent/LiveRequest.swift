@@ -14,6 +14,7 @@ struct LiveRequest {
     private var previous = "", sent = "", interruptedText = ""
     private var stableUpdates = 0
     private var opened: Set<String> = [], reported: Set<String> = []
+    private var activityGate = SpeechActivityGate()
     private var lastAudio: TimeInterval?
     private var lastChanged: TimeInterval?
     private var lastSend = -Double.infinity
@@ -77,14 +78,20 @@ struct LiveRequest {
             awaitingAnswer = answering
             return [.warm, .inspectFront]
         case .level(let level):
-            if level >= 0.008, active || suppressUtterance, now() - (lastChanged ?? now()) < 3 {
+            if activityGate.isVoice(level, at: now()), active || suppressUtterance, now() - (lastChanged ?? now()) < 3 {
                 lastAudio = now()
                 if let candidate = stopCandidate { stopCandidate = (candidate.text, now()) }
             }
             return []
         case .ended(let reason):
             if reason == .silence { return tick() }
-            if reason == .stopped { return finish() }
+            if reason == .stopped {
+                if stopCandidate != nil {
+                    cancelUtterance()
+                    return [.stop, .speaking(false)]
+                }
+                return finish()
+            }
             let wasActive = active
             self = LiveRequest(installedApps: installedApps, now: now)
             return wasActive ? [.stop, .speaking(false)] : []

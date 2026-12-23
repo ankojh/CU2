@@ -76,6 +76,7 @@ final class SpeakingGate: ActionGate {
                 && args["submit"] == nil && args["press_enter"] == nil
         }
         if ["click", "double_click"].contains(tool) {
+            guard args["x"] == nil, args["y"] == nil else { return false }
             let token = args["element_token"] as? String
             let label = token != nil ? labels[token!] : args["name"] as? String
             guard let label else { return false }

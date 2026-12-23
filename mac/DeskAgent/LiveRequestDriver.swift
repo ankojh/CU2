@@ -15,6 +15,8 @@ final class LiveRequestDriver {
         get { request.awaitingAnswer }
         set { request.awaitingAnswer = newValue }
     }
+    var onFinishedSpeech: ((TimeInterval) -> Void)?
+    private var latestAudioEnd: TimeInterval = 0
     private var request: LiveRequest
     private var timer: Timer?
     private let openApp: (String, @escaping (Bool) -> Void) -> Void
@@ -45,6 +47,11 @@ final class LiveRequestDriver {
     }
     deinit { timer?.invalidate() }
     func receive(_ event: SpeechEvent) {
+        switch event {
+        case .started: latestAudioEnd = 0
+        case .partial(_, _, let end), .final(_, _, let end): latestAudioEnd = max(latestAudioEnd, end)
+        default: break
+        }
         apply(request.receive(event))
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
@@ -69,7 +76,9 @@ final class LiveRequestDriver {
                 openApp(name) { [weak self] ok in
                     if let actionID { self?.agent?.recordInstantOpenResult(actionID, ok: ok) }
                 }
-            case .send(let text): agent?.addLiveMessage(text)
+            case .send(let text):
+                agent?.addLiveMessage(text)
+                if text.hasPrefix("[finished speaking]") { onFinishedSpeech?(latestAudioEnd) }
             case .interrupt: agent?.interruptSpeechBatch()
             case .stop: agent?.stop()
             case .speaking(let speaking):

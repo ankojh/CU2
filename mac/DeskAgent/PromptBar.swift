@@ -69,6 +69,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
         // Ticket 07: PanelVoice (ticket 06) owns recognition; the live driver owns submission.
         agent.liveRequestDriver.panelUI = ui
+        agent.liveRequestDriver.onFinishedSpeech = { [weak voice] end in voice?.beginNextTranscript(after: end) }
         liveSpeechListener = voice.addEventListener { [weak agent] event in
             agent?.liveRequestDriver.receive(event)
         }
