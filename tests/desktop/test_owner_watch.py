@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.swift_cache import cached_swift_harness
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "owner_watch.swift"
@@ -24,39 +25,28 @@ DRAW = 0x44524157
 pytestmark = pytest.mark.macos
 
 
-def _compile(swiftc: str, sources: list[str], binary: Path, extra: list[str] | None = None) -> None:
-    built = subprocess.run(
-        [swiftc, "-parse-as-library", "-Onone", *(extra or []), *sources, "-o", str(binary)],
-        capture_output=True,
-        text=True,
+@pytest.fixture(scope="session")
+def classifier_binary() -> Path:
+    swiftc = shutil.which("swiftc")
+    if sys.platform != "darwin" or swiftc is None:
+        pytest.skip("needs macOS with swiftc")
+    return cached_swift_harness(
+        swiftc,
+        ["-parse-as-library", "-Onone", "-D", "OWNER_WATCH_LIBRARY", str(SCRIPT), str(HARNESS)],
         timeout=120,
     )
-    assert built.returncode == 0, built.stderr
 
 
 @pytest.fixture(scope="session")
-def classifier_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def watcher_binary() -> Path:
     swiftc = shutil.which("swiftc")
     if sys.platform != "darwin" or swiftc is None:
         pytest.skip("needs macOS with swiftc")
-    binary = tmp_path_factory.mktemp("owner-watch-policy") / "harness"
-    _compile(
+    return cached_swift_harness(
         swiftc,
-        [str(SCRIPT), str(HARNESS)],
-        binary,
-        ["-D", "OWNER_WATCH_LIBRARY"],
+        ["-parse-as-library", "-Onone", str(SCRIPT)],
+        timeout=120,
     )
-    return binary
-
-
-@pytest.fixture(scope="session")
-def watcher_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    swiftc = shutil.which("swiftc")
-    if sys.platform != "darwin" or swiftc is None:
-        pytest.skip("needs macOS with swiftc")
-    binary = tmp_path_factory.mktemp("owner-watch-cli") / "owner_watch"
-    _compile(swiftc, [str(SCRIPT)], binary)
-    return binary
 
 
 def classify(binary: Path, trusted: list[int], cases: list[tuple[int, int]]) -> list[bool]:
