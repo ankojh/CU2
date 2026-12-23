@@ -82,6 +82,11 @@ private final class LiveBox {
 private func runLive(_ request: [String: Any]) throws -> [String: Any] {
     let apps = request["apps"] as? [String] ?? []
     let clock = Clock()
+    if let startTime = request["t"] {
+        clock.now = number(startTime)
+    } else if let first = (request["steps"] as? [[String: Any]])?.first, let t = first["t"] {
+        clock.now = number(t)
+    }
     let box = LiveBox(LiveRequest(installedApps: apps, now: { clock.now }))
     if let awaiting = request["awaitingAnswer"] as? Bool { box.live.awaitingAnswer = awaiting }
     if let active = request["taskActive"] as? Bool { box.live.taskActive = active }
@@ -116,13 +121,13 @@ private func runLive(_ request: [String: Any]) throws -> [String: Any] {
             throw HarnessError("unknown live op: \(op)")
         }
         extra["commands"] = commands.map(encodeCommand)
-        extra["awaitingAnswer"] = box.live.awaitingAnswer
+        extra["awaitingAnswer"] = box.live.awaitingAnswerActive
         extra["followUpPending"] = box.live.followUpPending
         extra["listening"] = source.isListening
         extra["needsTimer"] = box.live.needsTimer
         outputs.append(extra)
     }
-    return ["steps": outputs, "awaitingAnswer": box.live.awaitingAnswer, "followUpPending": box.live.followUpPending]
+    return ["steps": outputs, "awaitingAnswer": box.live.awaitingAnswerActive, "followUpPending": box.live.followUpPending]
 }
 
 private func jsonValue(_ value: Any) -> Any {

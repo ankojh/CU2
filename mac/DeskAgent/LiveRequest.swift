@@ -6,7 +6,19 @@ struct LiveRequest {
     enum Command: Equatable {
         case warm, inspectFront, openApp(String), send(String), interrupt, stop, speaking(Bool), dropped
     }
-    var awaitingAnswer = false
+    static let awaitingAnswerTimeout: TimeInterval = 60.0
+    var awaitingAnswer = false {
+        didSet {
+            awaitingAnswerExpiresAt = awaitingAnswer ? now() + Self.awaitingAnswerTimeout : nil
+        }
+    }
+    private var awaitingAnswerExpiresAt: TimeInterval?
+    /// True only while awaitingAnswer is set and has not expired.
+    var awaitingAnswerActive: Bool {
+        guard awaitingAnswer else { return false }
+        guard let expiresAt = awaitingAnswerExpiresAt else { return true }
+        return now() < expiresAt
+    }
     /// True while PromptAgent is running a task; corrections and additions
     /// during a task are always sent, never dropped as background speech.
     var taskActive = false
@@ -152,8 +164,7 @@ struct LiveRequest {
         if raw.count >= 2, raw.count <= 4 {
             let shortStarts: Set<String> = [
                 "to", "for", "with", "about", "from", "at", "in", "on", "of", "and",
-                "or", "plus", "yes", "yeah", "yep", "no", "nope", "ok", "okay",
-                "sure", "right", "correct", "exactly", "that", "this", "it", "him",
+                "or", "plus", "that", "this", "it", "him",
                 "her", "them", "those", "these", "the", "one", "both",
             ]
             if shortStarts.contains(first) { return true }
@@ -240,10 +251,56 @@ struct LiveRequest {
         return false
     }
 
+    /// True when the owner only asked to open, launch, focus, or raise an app
+    /// with no follow-up action (e.g. "open Chrome" vs "open Chrome and play a video").
+    static func isOpenAppOnly(_ text: String) -> Bool {
+        var w = words(sanitize(text))
+        guard !w.isEmpty else { return false }
+        let leading: [[String]] = [
+            ["hey", "deskagent"], ["hi", "deskagent"], ["ok", "deskagent"], ["okay", "deskagent"],
+            ["deskagent"], ["hey"], ["hi"], ["hello"], ["ok"], ["okay"], ["so"], ["um"], ["uh"],
+            ["just"], ["please"], ["can", "you"], ["could", "you"], ["would", "you"], ["will", "you"],
+            ["i", "want", "you", "to"], ["i", "need", "you", "to"], ["i", "would", "like", "you", "to"],
+            ["help", "me"],
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in leading where w.starts(with: prefix) {
+                w.removeFirst(prefix.count)
+                changed = true
+                break
+            }
+        }
+        while w.last == "please" { w.removeLast() }
+        let openVerbs: [[String]] = [
+            ["open", "up"], ["switch", "to"], ["go", "to"], ["bring", "up"],
+            ["open"], ["launch"], ["start"], ["bring"], ["raise"], ["focus"], ["show"], ["activate"],
+        ]
+        guard let verb = openVerbs.first(where: { w.starts(with: $0) }) else { return false }
+        var rest = Array(w.dropFirst(verb.count))
+        if ["bring", "raise", "focus", "show", "activate"].contains(verb[0]) {
+            for suffix in [["to", "the", "front"], ["to", "front"], ["up"]] where rest.count > suffix.count && rest.suffix(suffix.count).elementsEqual(suffix) {
+                rest.removeLast(suffix.count)
+                break
+            }
+        }
+        if let first = rest.first, ["the", "my"].contains(first) { rest.removeFirst() }
+        guard (1...4).contains(rest.count) else { return false }
+        let blocked: Set<String> = [
+            "and", "then", "also", "plus", "with", "to", "for", "in", "on", "at", "from",
+            "play", "send", "write", "type", "search", "find", "check", "read", "message",
+            "email", "draft", "create", "make", "watch", "buy", "book", "order", "delete",
+            "click", "press", "go", "visit", "browse", "scroll", "close", "quit", "after",
+            "before", "while", "so", "because", "that", "which",
+        ]
+        return rest.allSatisfy { !blocked.contains($0) }
+    }
+
     private func isRequest(_ text: String) -> Bool {
         Self.worthSending(
             text,
-            awaitingAnswer: awaitingAnswer,
+            awaitingAnswer: awaitingAnswerActive,
             taskActive: taskActive,
             followUpPending: followUpPending)
     }
@@ -263,11 +320,13 @@ struct LiveRequest {
     mutating func receive(_ event: SpeechEvent) -> [Command] {
         switch event {
         case .started:
-            let answering = awaitingAnswer
+            let answering = awaitingAnswerActive
+            let answeringExpiry = awaitingAnswerExpiresAt
             let running = taskActive
             let followingUp = followUpPending
             self = LiveRequest(installedApps: installedApps, now: now)
             awaitingAnswer = answering
+            awaitingAnswerExpiresAt = answering ? answeringExpiry : nil
             taskActive = running
             followUpPending = followingUp
             return [.warm, .inspectFront]
@@ -344,7 +403,7 @@ struct LiveRequest {
         // recognition fix (e.g. "writerite" -> "write") cannot re-trigger an old "actually".
         let correctionInNewWords = correctionCount(currentWords) > correctionCount(priorWords)
         previous = normalized
-        let shortAnswer = awaitingAnswer && Self.words(text).count == 1
+        let shortAnswer = awaitingAnswerActive && Self.words(text).count == 1
         if !sent.isEmpty && !shortAnswer && ((!existingPhrase && correction(text)) || correctionInNewWords) && interruptedText != n {
             commands.append(.interrupt); interruptedText = n
         }
