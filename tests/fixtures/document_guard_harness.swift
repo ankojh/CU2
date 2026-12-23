@@ -10,7 +10,18 @@ struct FrontWindowInfo {
     let windowID: Int
     let pid: pid_t
     let bounds: CGRect
+    var layer: Int { 0 }
     static func list(optionOnScreenOnly: Bool) -> [FrontWindowInfo] { [] }
+}
+
+private func frontMap(_ value: Any?) -> [String: [Int]] {
+    var result: [String: [Int]] = [:]
+    guard let raw = value as? [String: Any] else { return result }
+    for (key, item) in raw {
+        let pair = (item as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue }
+        if pair.count == 2 { result[key.lowercased()] = pair }
+    }
+    return result
 }
 
 private func number(_ value: Any?) -> Double? {
@@ -46,12 +57,29 @@ private func runScenario(_ request: [String: Any]) throws -> [String: Any] {
     }
     let docWindows = ints(request["docWindows"])
     let docApps = Set((request["docApps"] as? [Any] ?? []).compactMap { $0 as? String })
+    let docPids = ints(request["docPids"])
+    var frontDocuments = frontMap(request["frontDocuments"])
     let text = request["text"] as? [String: Any] ?? [:]
     let guardObject = DocumentGuard()
     guardObject.windows = { windows }
     guardObject.pidForWindow = { pids[$0] }
+    guardObject.frontDocument = { args in
+        let key: String
+        if let app = (args["app"] ?? args["bundle_id"]) as? String {
+            key = app.lowercased()
+        } else if let pid = (args["pid"] as? NSNumber)?.intValue {
+            key = "pid:\(pid)"
+        } else {
+            key = "unknown-document-app"
+        }
+        guard let pair = frontDocuments[key], pair.count == 2 else { return nil }
+        return (pid: pair[0], window: pair[1])
+    }
     guardObject.isDocument = { args in
         if let window = (args["window_id"] as? NSNumber)?.intValue, docWindows.contains(window) {
+            return true
+        }
+        if let pid = (args["pid"] as? NSNumber)?.intValue, docPids.contains(pid) {
             return true
         }
         if let app = args["app"] as? String, docApps.contains(app) { return true }
@@ -68,6 +96,8 @@ private func runScenario(_ request: [String: Any]) throws -> [String: Any] {
         switch op {
         case "setWindows":
             windows = ints(rawStep["windows"])
+        case "setFrontDocuments":
+            frontDocuments = frontMap(rawStep["frontDocuments"])
         case "beginRun":
             guardObject.beginRun()
         case "newConversation":

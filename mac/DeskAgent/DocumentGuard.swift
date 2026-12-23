@@ -10,18 +10,29 @@ final class DocumentGuard: ActionGate {
     var pidForWindow: (Int) -> Int? = { window in
         FrontWindowInfo.list(optionOnScreenOnly: false).first(where: { $0.windowID == window }).map { Int($0.pid) }
     }
+    var frontDocument: ([String: Any]) -> (pid: Int, window: Int)? = DocumentGuard.resolveFront
+    private var warnedApps: Set<String> = []
     var isDocument: ([String: Any]) -> Bool = { _ in false }
     var hasText: (Int, Int) -> Bool? = DocumentGuard.probe
     private var existing: Set<Int> = []
     private var warned: Set<Int> = []
     private var created: Set<Int> = []
     private var tokens: [String: [String: Any]] = [:]
-    func beginRun() { existing = windows().subtracting(created); warned = [] }
-    func newConversation() { created = []; warned = []; tokens = [:] }
+    func beginRun() { existing = windows().subtracting(created); warned = []; warnedApps = [] }
+    func newConversation() { created = []; warned = []; warnedApps = []; tokens = [:] }
 
     func check(tool: String, arguments: [String: Any], state: ActionState,
                completion: @escaping (GateDecision) -> Void) {
         if state.stopped { completion(.deny("Stopped.")); return }
+        var newDocuments: Set<String> = []
+        func appKey(_ args: [String: Any]) -> String {
+            let names = ["textedit": "com.apple.textedit", "notes": "com.apple.notes", "pages": "com.apple.iwork.pages", "stickies": "com.apple.stickies"]
+            if let app = (args["app"] ?? args["bundle_id"]) as? String { return names[app.lowercased()] ?? app.lowercased() }
+            if let pid = (args["pid"] as? NSNumber)?.int32Value {
+                return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() ?? "pid:\(pid)"
+            }
+            return "unknown-document-app"
+        }
         func protect(_ tool: String, _ args: [String: Any]) -> Bool {
             let tool = tool.components(separatedBy: "__").last ?? tool
             if tool == "run_steps", let steps = args["steps"] as? [[String: Any]] {
@@ -51,9 +62,24 @@ final class DocumentGuard: ActionGate {
             guard isDocument(effective) else { return false }
             let key = ((args["keys"] as? [String]) ?? ((args["modifiers"] as? [String] ?? []) + [args["key"] as? String ?? ""]))
                 .joined(separator: "+").lowercased().replacingOccurrences(of: "command", with: "cmd")
+            let identity = appKey(effective)
+            let menu = args["path"] as? [String] ?? []
+            if (["hotkey", "press_key"].contains(tool) && key == "cmd+n") || (tool == "invoke_menu" && menu.map { $0.lowercased() } == ["file", "new"]) {
+                newDocuments.insert(identity)
+                return false
+            }
             guard ["type_text", "set_value"].contains(tool) || (["hotkey", "press_key"].contains(tool) && key == "cmd+a") else { return false }
+            if effective["window_id"] == nil, effective["element_token"] == nil {
+                if newDocuments.contains(identity) { return false }
+                if let target = frontDocument(effective) {
+                    effective["pid"] = target.pid; effective["window_id"] = target.window
+                }
+            }
+            if warnedApps.contains(identity) { return false }
             guard let window = (effective["window_id"] as? NSNumber)?.intValue,
-                  let pid = (effective["pid"] as? NSNumber)?.intValue else { return true }
+                  let pid = (effective["pid"] as? NSNumber)?.intValue else {
+                return warnedApps.insert(identity).inserted
+            }
             if !existing.contains(window) { created.insert(window); return false }
             if warned.contains(window) { return false }
             // Unknown content is protected too; failed AX reads cannot authorize
@@ -86,6 +112,19 @@ final class DocumentGuard: ActionGate {
                     let decoded = try? JSONSerialization.jsonObject(with: data) { visit(decoded, target: target) }
         }
         if let response { visit(response, target: input) }
+    }
+
+    private static func resolveFront(_ args: [String: Any]) -> (pid: Int, window: Int)? {
+        let pid: Int?
+        if let value = (args["pid"] as? NSNumber)?.intValue { pid = value }
+        else if let name = (args["app"] ?? args["bundle_id"]) as? String {
+            let matches = NSWorkspace.shared.runningApplications.filter {
+                $0.bundleIdentifier?.lowercased() == name.lowercased() || $0.localizedName?.lowercased() == name.lowercased()
+            }
+            pid = matches.count == 1 ? Int(matches[0].processIdentifier) : nil
+        } else { pid = nil }
+        guard let pid, let window = FrontWindowInfo.list(optionOnScreenOnly: false).first(where: { Int($0.pid) == pid && $0.layer == 0 }) else { return nil }
+        return (pid, window.windowID)
     }
 
     /// Read only enough AX content to distinguish empty from non-empty. Match

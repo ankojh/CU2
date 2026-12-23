@@ -81,6 +81,10 @@ def set_windows(windows: list[int]) -> dict[str, Any]:
     return {"op": "setWindows", "windows": windows}
 
 
+def set_front_documents(front_documents: dict[str, list[int]]) -> dict[str, Any]:
+    return {"op": "setFrontDocuments", "frontDocuments": front_documents}
+
+
 def check(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     return {"op": "check", "tool": tool, "arguments": arguments}
 
@@ -120,6 +124,8 @@ def test_preexisting_nonempty_documents_are_protected_once_per_run(harness: Path
         check("type_text", {"app": "TextEdit", "text": "missing window"}),
         check("type_text", {"pid": 104, "window_id": 104, "text": "unknown"}),
         check("type_text", {"pid": 104, "window_id": 104, "text": "unknown repeat"}),
+        begin_run(),
+        check("type_text", {"app": "TextEdit", "text": "missing window new run"}),
     ]
     result = run(
         harness,
@@ -147,9 +153,11 @@ def test_preexisting_nonempty_documents_are_protected_once_per_run(harness: Path
         ALLOW,
         ALLOW,
         DENY,
-        DENY,
+        ALLOW,
         DENY,
         ALLOW,
+        None,
+        DENY,
     ]
 
 
@@ -264,6 +272,90 @@ def test_new_window_is_remembered_until_new_conversation(harness: Path) -> None:
         None,
         DENY,
     ]
+
+
+def test_app_only_cmd_n_then_type_in_batch_allows(harness: Path) -> None:
+    steps = [
+        begin_run(),
+        check(
+            "run_steps",
+            {
+                "steps": [
+                    {"tool": "hotkey", "args": {"app": "TextEdit", "keys": ["cmd", "n"]}},
+                    {"tool": "type_text", "args": {"app": "TextEdit", "text": "hello"}},
+                ]
+            },
+        ),
+        check(
+            "run_steps",
+            {
+                "steps": [
+                    {"invoke_menu": {"app": "TextEdit", "path": ["File", "New"]}},
+                    {"type_text": {"app": "TextEdit", "text": "world"}},
+                ]
+            },
+        ),
+    ]
+    result = run(
+        harness,
+        {
+            "windows": [101],
+            "pids": {"101": 100},
+            "docWindows": [101],
+            "docApps": ["TextEdit"],
+            "text": {"101": True},
+            "frontDocuments": {"textedit": [100, 101]},
+            "steps": steps,
+        },
+    )
+    assert decisions(result) == [None, ALLOW, ALLOW]
+
+
+def test_batch_without_cmd_n_warns_once_then_repeat_allows(harness: Path) -> None:
+    batch = check(
+        "run_steps",
+        {"steps": [{"tool": "type_text", "args": {"app": "TextEdit", "text": "x"}}]},
+    )
+    result = run(
+        harness,
+        {
+            "windows": [101],
+            "pids": {"101": 100},
+            "docWindows": [101],
+            "docApps": ["TextEdit"],
+            "text": {"101": True},
+            "frontDocuments": {"textedit": [100, 101]},
+            "steps": [begin_run(), batch, batch],
+        },
+    )
+    assert decisions(result) == [None, DENY, ALLOW]
+
+
+def test_separate_cmd_n_then_new_front_window_allows_app_and_pid_only_typing(
+    harness: Path,
+) -> None:
+    steps = [
+        begin_run(),
+        check("hotkey", {"app": "TextEdit", "keys": ["cmd", "n"]}),
+        set_windows([101, 301]),
+        set_front_documents({"textedit": [300, 301], "pid:300": [300, 301]}),
+        check("type_text", {"app": "TextEdit", "text": "hello"}),
+        check("type_text", {"pid": 300, "text": "hello"}),
+    ]
+    result = run(
+        harness,
+        {
+            "windows": [101],
+            "pids": {"101": 100, "301": 300},
+            "docWindows": [101, 301],
+            "docApps": ["TextEdit"],
+            "docPids": [300],
+            "text": {"101": True, "301": True},
+            "frontDocuments": {"textedit": [100, 101]},
+            "steps": steps,
+        },
+    )
+    assert decisions(result) == [None, ALLOW, None, None, ALLOW, ALLOW]
 
 
 def test_prompt_agent_wires_document_guard_and_instruction() -> None:
