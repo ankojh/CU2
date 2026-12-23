@@ -5341,6 +5341,33 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 
 
 @pytest.mark.macos
+def test_draw_instructions_and_geometry_errors_require_explicit_screenshot(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    text = agent.send("promptTexts")["drawingInstructions"]
+    assert "get_window_state include_screenshot: true" in text
+    assert text.count("include_screenshot: true") >= 2
+    assert "Look at the result once with get_window_state include_screenshot: true" in text
+    frame = _rect(100, 50, 400, 300)
+    missing_canvas = agent.send("drawPlan", arguments={
+        "pid": 100, "window_id": 101, "image_size": [400, 300],
+        "strokes": [{"path": "M 100 500 L 900 500"}],
+    }, windowFrame=frame)
+    assert missing_canvas["ok"] is False and missing_canvas["code"] == "bad_canvas", missing_canvas
+    assert "include_screenshot: true" in missing_canvas["message"]
+    assert len(f"bad_canvas: {missing_canvas['message']}") < 150
+    bad_image = agent.send("drawPlan", arguments=_draw_args(
+        [{"path": "M 100 500 L 900 500"}],
+        image_size=(1728, 1084),
+        canvas={"x": 10, "y": 80, "w": 300, "h": 180},
+    ), windowFrame=frame)
+    assert bad_image["ok"] is False and bad_image["code"] == "bad_image_size", bad_image
+    assert "include_screenshot: true" in bad_image["message"]
+    assert len(f"bad_image_size: {bad_image['message']}") < 150
+
+
+@pytest.mark.macos
 def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[..., Any]) -> None:
     agent = make_agent()
     frame = _rect(100, 50, 400, 300)
@@ -5407,7 +5434,7 @@ def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[...,
         canvas=inside,
     ), windowFrame=frame)
     assert bad["ok"] is False and bad["code"] == "bad_image_size", bad
-    assert len(bad["message"]) < 110
+    assert len(f"bad_image_size: {bad['message']}") < 150
 
     # A huge invalid number cannot produce a huge error message.
     huge = "9" * 400
@@ -5459,7 +5486,7 @@ def test_draw_unsafe_canvas_sends_no_press_and_web_area_bounds(
             directory=str(tmp_path / f"svc-{name}"),
         )
         assert reply["ok"] is False and reply["code"] == expected, (name, reply)
-        assert len(reply["message"]) < 110, (name, reply)
+        assert len(f"{reply['code']}: {reply['message']}") < 150, (name, reply)
         assert _read_draw_events(recorder) == [], name
 
     # A canvas inside the AXWebArea still draws, and no event touches the

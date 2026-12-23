@@ -267,7 +267,7 @@ final class DrawMCPServer {
         Draw smooth strokes in a target window with the real pointer (one press, moved samples, one release per continuous stroke). \
         Use this to draw pictures and write cursive; do not approximate curves with drag or many clicks. \
         Coordinates in path, points and ellipse are in a 0 to 1000 box; the box is fitted and centred in the canvas, keeping aspect ratio. \
-        canvas {x,y,w,h} and image_size [w,h] are in the pixels of the screenshot you measured from get_window_state. \
+        canvas {x,y,w,h} and image_size [w,h] are in the pixels of the screenshot you measured from get_window_state with include_screenshot: true. \
         path takes SVG path data (M L H V C S Q T A Z, absolute and relative). points are smoothed with a centripetal Catmull-Rom curve unless smooth is false. \
         Limits: at most 400 strokes and 60 seconds per call. Returns strokes completed and the bounding box in screenshot pixels.
         """,
