@@ -1,0 +1,17 @@
+{
+  "source_commit": "e9a1f2581f1f547007b6c04a698c443e1e7550ee",
+  "build_configuration": "Debug",
+  "model": "haiku",
+  "binary_sha256": "cfb496b6b2b94b300900d9eadf277659b4140b83aee4a62d78af1f32f20accd6",
+  "baseline_runs": 27,
+  "successes": 26,
+  "overall_run_median_seconds": 14.401675958331907,
+  "tokens": null,
+  "tokens_note": "Unchanged app chooses hardcoded absolute Claude paths; no safe path override available.",
+  "drawing": "after ticket 05; deferred per assignment",
+  "partitioned_checks": 242,
+  "focused_new_tests": 7,
+  "after": "pending merged build",
+  "live_usage_at_completion_percent": 61,
+  "live_stop_threshold_percent": 65
+}

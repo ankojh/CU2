@@ -16,19 +16,24 @@ final class LiveRequestDriver {
         set { request.awaitingAnswer = newValue }
     }
     var onFinishedSpeech: ((TimeInterval) -> Void)?
+    private var lastRecognizedWords = ""
     private var latestAudioEnd: TimeInterval = 0
     private var request: LiveRequest
     private var timer: Timer?
+    private let appNames: [String]
     private let openApp: (String, @escaping (Bool) -> Void) -> Void
     var inspectFront: () -> Void = { _ = FrontWindowInfo.onScreen() }
 
     init(agent: PromptAgent, installedApps: [String]? = nil,
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         openApp: ((String) -> Void)? = nil) {
+         openApp: ((String) -> Void)? = nil,
+         openAppAsync: ((String, @escaping (Bool) -> Void) -> Void)? = nil) {
         self.agent = agent
         let apps = Self.installedApplications()
-        request = LiveRequest(installedApps: installedApps ?? Array(apps.keys), now: now)
+        appNames = installedApps ?? Array(apps.keys)
+        request = LiveRequest(installedApps: appNames, now: now)
         self.openApp = { name, done in
+            if let openAppAsync { openAppAsync(name, done); return }
             if let openApp { openApp(name); done(true); return }
             guard let url = apps[name] else { done(false); return }
             let config = NSWorkspace.OpenConfiguration()
@@ -48,23 +53,57 @@ final class LiveRequestDriver {
     deinit { timer?.invalidate() }
     func receive(_ event: SpeechEvent) {
         switch event {
-        case .started: latestAudioEnd = 0
-        case .partial(_, _, let end), .final(_, _, let end): latestAudioEnd = max(latestAudioEnd, end)
+        case .started:
+            agent?.ownerStartedSpeaking()
+            latestAudioEnd = 0
+            lastRecognizedWords = ""
+            agent?.captureScene()
+        case .partial(let text, _, let end), .final(let text, _, let end):
+            agent?.ownerStartedSpeaking()
+            latestAudioEnd = max(latestAudioEnd, end)
+            let words = LiveRequest.normalized(text)
+            if words != lastRecognizedWords { agent?.speakingGate.wordsChanged(); lastRecognizedWords = words }
         default: break
         }
         apply(request.receive(event))
+        updateTimer()
+    }
+    private func updateTimer() {
+        guard request.needsTimer else { timer?.invalidate(); timer = nil; return }
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
         }
     }
-    func tick() { apply(request.tick()) }
+    func tick() { apply(request.tick()); updateTimer() }
     func cancelUtterance() {
         request.cancelUtterance()
         agent?.speechGeneration += 1
         agent?.speakingGate.isSpeaking = false
         panelUI?.holdingRiskyStep = false
         panelUI?.holdMessage = nil
+        updateTimer()
     }
+    /// Exact, unambiguous app-only requests share the speech launch path.
+    /// Anything containing another instruction stays with the model.
+    #if DESKAGENT_DEV_HARNESS
+    static var enableTypedOpen = false
+    #endif
+    func typedOpenApp(_ text: String) -> String? {
+        #if DESKAGENT_DEV_HARNESS
+        guard Self.enableTypedOpen else { return nil }
+        #endif
+        let words = LiveRequest.words(text)
+        let prefixes = [["open"], ["launch"], ["switch", "to"], ["go", "to"]]
+        let matches = appNames.filter { name in
+            prefixes.contains { words == $0 + LiveRequest.words(name) }
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    func openExactApp(_ name: String, completion: @escaping (Bool) -> Void) {
+        openApp(name, completion)
+    }
+
     private func apply(_ commands: [LiveRequest.Command]) {
         let finished = commands.contains { if case .send(let text) = $0 { return text.hasPrefix("[finished speaking]") }; return false }
         for command in commands {
@@ -82,8 +121,13 @@ final class LiveRequestDriver {
             case .interrupt: agent?.interruptSpeechBatch()
             case .stop: agent?.stop()
             case .speaking(let speaking):
-                if speaking { agent?.speechGeneration += 1; agent?.speakingGate.isSpeaking = true }
-                else if !finished { agent?.speakingGate.isSpeaking = false }
+                if speaking {
+                    agent?.ownerStartedSpeaking()
+                    agent?.speechGeneration += 1
+                    agent?.speakingGate.isSpeaking = true
+                } else if !finished {
+                    agent?.speakingGate.isSpeaking = false
+                }
             }
         }
     }

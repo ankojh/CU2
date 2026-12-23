@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.swift_cache import cached_swift_harness
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAC = REPO_ROOT / "mac" / "DeskAgent"
@@ -28,14 +29,13 @@ HOLD_REASON = "The owner is still speaking. Prepare this step but do not do it y
 
 
 @pytest.fixture(scope="session")
-def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def harness() -> Path:
     swiftc = shutil.which("swiftc")
     if sys.platform != "darwin" or swiftc is None:
         pytest.skip("needs macOS with swiftc")
-    binary = tmp_path_factory.mktemp("live-request-harness") / "harness"
-    built = subprocess.run(
+    return cached_swift_harness(
+        swiftc,
         [
-            swiftc,
             "-parse-as-library",
             "-Onone",
             str(MAC / "SpeechEvents.swift"),
@@ -44,15 +44,9 @@ def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "ActionGate.swift"),
             str(MAC / "SpeakingGate.swift"),
             str(HARNESS),
-            "-o",
-            str(binary),
         ],
-        capture_output=True,
-        text=True,
         timeout=120,
     )
-    assert built.returncode == 0, built.stderr
-    return binary
 
 
 def call(binary: Path, payload: dict[str, Any]) -> dict[str, Any]:
@@ -995,6 +989,220 @@ def test_switch_and_go_to_open_exact_installed_app_after_two_updates(
 
 
 @pytest.mark.parametrize(
+    ("phrase", "app"),
+    [
+        ("open Text Edited", "TextEdit"),
+        ("open Text Edits", "TextEdit"),
+        ("open Text Editing", "TextEdit"),
+        ("open Face Timeing", "FaceTime"),
+    ],
+)
+def test_app_name_accepts_last_word_suffixes(harness: Path, phrase: str, app: str) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit", "FaceTime", "Notes"],
+            "steps": [
+                started(1075.0),
+                partial(1075.1, phrase, 0.0, 0.5),
+                partial(1075.2, phrase, 0.0, 0.6),
+            ],
+        },
+    )
+    first = result["steps"][1]["commands"]
+    second = result["steps"][2]["commands"]
+    assert all(command["type"] != "openApp" for command in first)
+    assert second[0] == open_app(app)
+    assert sum(command["type"] == "openApp" for command in second) == 1
+
+
+def test_app_name_suffix_with_another_word_opens_immediately(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [
+                started(1078.0),
+                partial(1078.1, "open Text Edited and write notes", 0.0, 0.6),
+            ],
+        },
+    )
+    assert result["steps"][1]["commands"] == [
+        speaking(True),
+        WARM,
+        INSPECT,
+        open_app("TextEdit"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("apps", "phrase"),
+    [
+        (["FaceTime"], "open Face Timing"),
+        (["TextEdit", "TextEdited"], "open text edited"),
+        (["TextEdit", "TextEdits"], "open text edits"),
+        (["TextEdit"], "open text ed"),
+    ],
+)
+def test_app_name_suffix_rejects_nonmatch_and_ambiguity(
+    harness: Path, apps: list[str], phrase: str
+) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": apps,
+            "steps": [
+                started(1079.0),
+                partial(1079.1, phrase, 0.0, 0.5),
+                partial(1079.2, phrase, 0.0, 0.6),
+                final(1079.3, phrase, 0.0, 0.7),
+            ],
+        },
+    )
+    for step in result["steps"]:
+        assert all(command["type"] != "openApp" for command in step["commands"]), result
+
+
+def test_instant_open_defers_model_send_until_trailing_request_is_useful(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [
+                started(1500.0),
+                partial(1500.1, "open text edited and", 0.0, 0.5),
+                partial(1500.2, "open text edited and", 0.0, 0.6),
+                partial(1500.4, "open text edited and write three", 0.0, 0.9),
+                partial(1500.5, "open text edited and write three", 0.0, 1.0),
+                partial(
+                    1500.6,
+                    "open text edited and write three startup ideas",
+                    0.0,
+                    1.4,
+                ),
+            ],
+        },
+    )
+    expected = [
+        [WARM, INSPECT],
+        [speaking(True), WARM, INSPECT, open_app("TextEdit")],
+        [],
+        [],
+        [],
+        [
+            send(
+                "[still speaking] [already done] Opened and brought TextEdit to front.\n"
+                "open text edited and write three startup ideas"
+            )
+        ],
+    ]
+    for index, (step, want) in enumerate(zip(result["steps"], expected, strict=True)):
+        assert_commands(step["commands"], want, f"deferred open send step {index}")
+    opens = [
+        command
+        for step in result["steps"]
+        for command in step["commands"]
+        if command["type"] == "openApp"
+    ]
+    assert opens == [open_app("TextEdit")], "the app opens once, never duplicated"
+
+
+def test_corrupted_trailing_verb_after_instant_open_still_streams(harness: Path) -> None:
+    phrase = "open text edited writerite three startup ideas"
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [
+                started(1520.0),
+                partial(1520.1, phrase, 0.0, 0.8),
+                partial(1520.2, phrase, 0.0, 0.9),
+            ],
+        },
+    )
+    expected = [
+        [WARM, INSPECT],
+        [speaking(True), WARM, INSPECT, open_app("TextEdit")],
+        [send(f"[still speaking] [already done] Opened and brought TextEdit to front.\n{phrase}")],
+    ]
+    for index, (step, want) in enumerate(zip(result["steps"], expected, strict=True)):
+        assert_commands(step["commands"], want, f"corrupted trailing verb step {index}")
+
+
+@pytest.mark.parametrize(
+    ("phrase", "app"), [("Open Text Edit", "TextEdit"), ("open Face Time", "FaceTime")]
+)
+def test_spaced_app_name_matches_installed_display_name(
+    harness: Path, phrase: str, app: str
+) -> None:
+    payload: dict[str, Any] = {
+        "kind": "live",
+        "apps": ["TextEdit", "FaceTime", "Notes"],
+        "steps": [
+            started(1050.0),
+            partial(1050.1, phrase, 0.0, 0.5),
+            partial(1050.2, phrase, 0.0, 0.6),
+        ],
+    }
+    result = call(harness, payload)
+    first = result["steps"][1]["commands"]
+    second = result["steps"][2]["commands"]
+    assert all(command["type"] != "openApp" for command in first)
+    assert second[0] == open_app(app)
+    assert sum(command["type"] == "openApp" for command in second) == 1
+
+
+def test_spaced_app_name_with_another_word_opens_immediately(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [started(1060.0), partial(1060.1, "launch Text Edit now", 0.0, 0.5)],
+        },
+    )
+    assert result["steps"][1]["commands"] == [
+        speaking(True),
+        WARM,
+        INSPECT,
+        open_app("TextEdit"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("apps", "phrase"),
+    [
+        (["TextEdit"], "open text"),
+        (["TextEdit"], "open texted"),
+        (["TextEdit", "Text Edit"], "open text edit"),
+    ],
+)
+def test_spaced_app_name_requires_whole_unique_match(
+    harness: Path, apps: list[str], phrase: str
+) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": apps,
+            "steps": [
+                started(1070.0),
+                partial(1070.1, phrase, 0.0, 0.5),
+                partial(1070.2, phrase, 0.0, 0.6),
+                final(1070.3, phrase, 0.0, 0.7),
+            ],
+        },
+    )
+    for step in result["steps"]:
+        assert all(command["type"] != "openApp" for command in step["commands"]), result
+
+
+@pytest.mark.parametrize(
     ("apps", "phrase"),
     [
         (["TextEdit"], "open TextEd please"),
@@ -1087,6 +1295,201 @@ def test_owner_spoken_markers_are_stripped(harness: Path) -> None:
         for step in result["steps"]
         for command in step["commands"]
     )
+
+
+# --------------------------------------------------------------------------
+# Follow-up: request detection, timer lifecycle
+
+
+REQUEST_VERBS = [
+    "look",
+    "check",
+    "start",
+    "run",
+    "tell",
+    "explain",
+    "summarize",
+    "copy",
+    "rename",
+    "scroll",
+    "select",
+    "bring",
+    "fill",
+    "count",
+    "pause",
+]
+FILLERS = ["um", "uh", "okay", "ok", "so", "now", "then", "and"]
+REQUEST_PHRASES = (
+    [f"please {verb} the thing" for verb in REQUEST_VERBS]
+    + [f"{filler} check the weather" for filler in FILLERS]
+    + ["um uh okay so now then and check the weather"]
+)
+
+
+@pytest.mark.parametrize("phrase", REQUEST_PHRASES)
+def test_fillers_and_new_verbs_are_requests(harness: Path, phrase: str) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(1300.0),
+                partial(1300.1, phrase, 0.0, 0.5),
+                partial(1300.2, phrase, 0.0, 0.6),
+            ],
+        },
+    )
+    assert result["steps"][1]["commands"] == [speaking(True), WARM, INSPECT]
+    assert result["steps"][2]["commands"] == [send(f"[still speaking] {phrase}")]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "is_request"),
+    [
+        ("what is the weather", True),
+        ("how do i save this file", True),
+        ("who wrote this note", True),
+        ("what time", False),
+    ],
+)
+def test_questions_of_three_or_more_words_are_requests(
+    harness: Path, phrase: str, is_request: bool
+) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(1310.0),
+                partial(1310.1, phrase, 0.0, 0.5),
+                partial(1310.2, phrase, 0.0, 0.6),
+            ],
+        },
+    )
+    assert result["steps"][1]["commands"] == [speaking(True), WARM, INSPECT]
+    expected = [send(f"[still speaking] {phrase}")] if is_request else []
+    assert result["steps"][2]["commands"] == expected
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "the weather is lovely today. please open Notes",
+        "we had lunch, summarize the notes",
+        "the weather is lovely today. what is the forecast",
+    ],
+)
+def test_background_sentence_followed_by_request_phrase(harness: Path, phrase: str) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(1320.0),
+                partial(1320.1, phrase, 0.0, 0.8),
+                partial(1320.2, phrase, 0.0, 0.9),
+            ],
+        },
+    )
+    assert result["steps"][1]["commands"] == [speaking(True), WARM, INSPECT]
+    assert result["steps"][2]["commands"] == [send(f"[still speaking] {phrase}")]
+
+
+def test_needs_timer_lifecycle(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(1400.0),
+                partial(1400.1, "write three startup ideas", 0.0, 0.5),
+                partial(1400.2, "write three startup ideas", 0.0, 0.6),
+                tick(1401.8),
+                partial(1402.0, "later", 5.0, 5.3),
+                cancel(1402.1),
+                final(1402.2, "later", 5.0, 5.3),
+                tick(1403.0),
+                partial(1403.1, "stop", 7.0, 7.2),
+                tick(1403.5),
+                tick(1404.8),
+                cancel(1405.0),
+            ],
+        },
+    )
+    expected_timer = [
+        False,  # started
+        True,  # speaking
+        True,
+        False,  # silence finished
+        True,  # new speech
+        True,  # cancel suppresses late rest
+        False,  # final boundary clears suppression
+        False,  # idle tick
+        True,  # partial stop candidate
+        True,  # stop tick keeps suppression
+        False,  # suppression expires after quiet
+        False,  # cancel while idle
+    ]
+    assert [step["needsTimer"] for step in result["steps"]] == expected_timer
+    expected_commands = [
+        [WARM, INSPECT],
+        [speaking(True), WARM, INSPECT],
+        [send("[still speaking] write three startup ideas")],
+        [send("[finished speaking] write three startup ideas"), speaking(False)],
+        [speaking(True), WARM, INSPECT],
+        [],
+        [],
+        [],
+        [speaking(True), WARM, INSPECT],
+        [STOP, speaking(False)],
+        [],
+        [],
+    ]
+    for index, (step, want) in enumerate(zip(result["steps"], expected_commands, strict=True)):
+        assert_commands(step["commands"], want, f"timer lifecycle step {index}")
+
+
+def test_driver_timer_and_interruption_wiring() -> None:
+    driver = (MAC / "LiveRequestDriver.swift").read_text(encoding="utf-8")
+    assert "guard request.needsTimer else { timer?.invalidate(); timer = nil; return }" in driver
+    assert driver.count("updateTimer()") >= 4, "timer is updated after receive, tick and cancel"
+
+    agent = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    start = agent.index("func interruptSpeechBatch()")
+    body = agent[start : agent.index("private func enqueue", start)]
+    assert "gateRunner.cancelAll" in body
+    interruptible = next(line for line in body.splitlines() if "let interruptible" in line)
+    for harmless in ("launch_app", "bring_to_front"):
+        assert harmless not in interruptible
+    assert "readOnlyTools" not in interruptible
+    assert (
+        "let interrupted = inFlightActions.values.contains { interruptible.contains($0) }" in body
+    )
+    if_start = body.index("if interrupted {")
+    depth = 0
+    end = len(body)
+    for index in range(if_start, len(body)):
+        if body[index] == "{":
+            depth += 1
+        elif body[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    reset_block = body[if_start:end]
+    assert "beginDriverReset()" in reset_block
+    retry = (
+        "[The current step was interrupted by the owner's correction. It can be retried "
+        "after reading the new words; this was not a tool failure.]"
+    )
+    assert retry in reset_block, "retry message is sent only when the driver is reset"
+    assert body.count(retry) == 1
+    assert "NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle)" in agent
+    assert "bundleIdentifier == bundle" in agent
 
 
 # --------------------------------------------------------------------------
@@ -1330,6 +1733,43 @@ def test_gate_holds_up_to_five_seconds_then_denies_with_hold_reason(harness: Pat
     assert_decision(result["steps"][2]["decision"], DeniedWith(HOLD_REASON), "5.0s")
 
 
+def test_gate_recent_word_changes_shorten_wait_limit_to_one_second(harness: Path) -> None:
+    tool, arguments = "click", {"name": "Send", "role": "AXButton"}
+    recent = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "steps": [
+                {"t": 100.0, "op": "wordsChanged"},
+                check(100.0, tool, arguments, started_at=100.0),
+                check(100.9, tool, arguments, started_at=100.0),
+                check(101.0, tool, arguments, started_at=100.0),
+            ],
+        },
+    )
+    assert_decision(recent["steps"][1]["decision"], Wait(), "recent start")
+    assert_decision(recent["steps"][2]["decision"], Wait(), "recent 0.9s")
+    assert_decision(recent["steps"][3]["decision"], DeniedWith(HOLD_REASON), "recent 1.0s")
+
+    stale = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "steps": [
+                {"t": 100.0, "op": "wordsChanged"},
+                check(101.3, tool, arguments, started_at=101.3),
+                check(105.9, tool, arguments, started_at=101.3),
+                check(106.3, tool, arguments, started_at=101.3),
+            ],
+        },
+    )
+    assert_decision(stale["steps"][1]["decision"], Wait(), "stale start")
+    assert_decision(stale["steps"][2]["decision"], Wait(), "stale 4.6s")
+    assert_decision(stale["steps"][3]["decision"], DeniedWith(HOLD_REASON), "stale 5.0s")
+
+
 def test_gate_denies_run_script_immediately_while_speaking(harness: Path) -> None:
     result = call(
         harness,
@@ -1439,6 +1879,164 @@ def test_gate_parses_real_tree_markdown_snapshot(harness: Path) -> None:
     assert len(decisions) == len(expected)
     for index, (actual, want) in enumerate(zip(decisions, expected, strict=True)):
         assert_decision(actual, want, f"tree token check {index}")
+
+
+def test_gate_strips_action_capability_metadata_before_risk_matching(harness: Path) -> None:
+    response = {
+        "snapshot_id": "mt1",
+        "pid": 1,
+        "tree_markdown": (
+            "# Window\n"
+            '- [8] AXButton "Show Sidebar" actions=[delete remove] [id=sidebar]\n'
+            '- [9] AXButton "Show Sidebar" custom_actions=[Delete] [id=sidebar2]\n'
+            '- [10] AXButton "Delete" actions=[copy] [id=delete]\n'
+            '- [11] AXButton "Open" custom_actions=[delete] [id=open]\n'
+        ),
+    }
+    steps = [
+        observe("get_window_state", response, {"pid": 1, "window_id": 2}),
+        check(100.0, "click", {"element_token": "mt1:8"}, started_at=100.0),
+        check(100.1, "click", {"element_token": "mt1:9"}, started_at=100.1),
+        check(100.2, "click", {"element_token": "mt1:10"}, started_at=100.2),
+        check(100.3, "click", {"element_token": "mt1:11"}, started_at=100.3),
+        check(
+            100.4,
+            "click",
+            {"name": "Show Sidebar actions=[delete]"},
+            started_at=100.4,
+        ),
+        check(
+            100.5,
+            "click",
+            {"name": "Delete custom_actions=[copy]"},
+            started_at=100.5,
+        ),
+        check(
+            100.6,
+            "click",
+            {"name": "Show Sidebar custom_actions=[Delete, Share]"},
+            started_at=100.6,
+        ),
+        check(
+            100.7,
+            "click",
+            {"x": 10, "y": 20, "name": "Show Sidebar"},
+            started_at=100.7,
+        ),
+    ]
+    result = call(harness, {"kind": "gate", "isSpeaking": True, "steps": steps})
+    decisions = [step["decision"] for step in result["steps"] if "decision" in step]
+    expected = [ALLOW, ALLOW, Wait(), ALLOW, ALLOW, Wait(), ALLOW, Wait()]
+    assert len(decisions) == len(expected)
+    for index, (actual, want) in enumerate(zip(decisions, expected, strict=True)):
+        assert_decision(actual, want, f"capability metadata check {index}")
+
+
+def test_gate_resolves_snapshot_token_to_observed_pid_for_document_targets(harness: Path) -> None:
+    response = {
+        "snapshot_id": "doc1",
+        "pid": 222,
+        "tree_markdown": ('# Window\n- [3] AXTextField "Body" [id=Body]\n- [4] AXTextArea\n'),
+    }
+    checks = [
+        check(
+            100.0,
+            "press_key",
+            {"key": "return", "element_token": "doc1:3"},
+            started_at=100.0,
+        ),
+        check(
+            100.1,
+            "type_text",
+            {"element_token": "doc1:3", "text": "line1\nline2"},
+            started_at=100.1,
+        ),
+        check(
+            100.2,
+            "press_key",
+            {"key": "return", "element_token": "doc1:3", "pid": 111},
+            started_at=100.2,
+        ),
+        check(
+            100.3,
+            "press_key",
+            {"key": "return", "element_token": "doc1:4"},
+            started_at=100.3,
+        ),
+        check(
+            100.4,
+            "type_text",
+            {"element_token": "doc1:4", "text": "a\nb"},
+            started_at=100.4,
+        ),
+        check(
+            100.5,
+            "press_key",
+            {"key": "return", "element_token": "doc1:9"},
+            started_at=100.5,
+        ),
+        check(
+            100.6,
+            "press_key",
+            {"key": "return", "name": "Body"},
+            started_at=100.6,
+        ),
+    ]
+    observed_pid_allowed = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "documentPids": [222],
+            "steps": [observe("get_window_state", response, {"pid": 111}), *checks],
+        },
+    )
+    allowed_decisions = [
+        step["decision"] for step in observed_pid_allowed["steps"] if "decision" in step
+    ]
+    expected_allowed = [ALLOW, ALLOW, ALLOW, ALLOW, ALLOW, Wait(), Wait()]
+    for index, (actual, want) in enumerate(zip(allowed_decisions, expected_allowed, strict=True)):
+        assert_decision(actual, want, f"observed pid allowed {index}")
+
+    wrong_pid = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "documentPids": [111],
+            "steps": [observe("get_window_state", response, {"pid": 222}), *checks[:5]],
+        },
+    )
+    wrong_decisions = [step["decision"] for step in wrong_pid["steps"] if "decision" in step]
+    assert len(wrong_decisions) == 5
+    for index, actual in enumerate(wrong_decisions):
+        assert_decision(actual, Wait(), f"observed pid overrides args {index}")
+
+    input_fallback = call(
+        harness,
+        {
+            "kind": "gate",
+            "isSpeaking": True,
+            "documentPids": [333],
+            "steps": [
+                observe(
+                    "get_window_state",
+                    {"snapshot_id": "doc2", "tree_markdown": "- [5] AXTextArea\n"},
+                    {"pid": 333},
+                ),
+                check(
+                    200.0,
+                    "press_key",
+                    {"key": "return", "element_token": "doc2:5"},
+                    started_at=200.0,
+                ),
+            ],
+        },
+    )
+    fallback_decisions = [
+        step["decision"] for step in input_fallback["steps"] if "decision" in step
+    ]
+    assert_decision(fallback_decisions[0], ALLOW, "input context pid fallback")
 
 
 RELEASE_CASES: list[tuple[str, list[dict[str, Any]], int]] = [

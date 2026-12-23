@@ -165,6 +165,9 @@ final class OnDeviceSpeechInput: SpeechSource, SpeechStatusSource, @unchecked Se
         onEvent?(.ended(reason: reason))
     }
     /// CLI uses precisely the same preparation, conversion, pause finalization and results path.
+    #if DESKAGENT_DEV_HARNESS
+    var onFileClock: ((TimeInterval) -> Void)?
+    #endif
     func transcribe(file: URL, locale: String, context: [String]) async throws {
         generation = UUID()
         try await run(id: generation, file: file, locale: locale, context: context)
@@ -215,6 +218,9 @@ final class OnDeviceSpeechInput: SpeechSource, SpeechStatusSource, @unchecked Se
             isListening = true; onEvent?(.started)
             let audio = try AVAudioFile(forReading: file)
             let start = ProcessInfo.processInfo.systemUptime
+            #if DESKAGENT_DEV_HARNESS
+            onFileClock?(start)
+            #endif
             let count = AVAudioFrameCount(audio.processingFormat.sampleRate * 0.05)
             while audio.framePosition < audio.length {
                 try Task.checkCancellation()

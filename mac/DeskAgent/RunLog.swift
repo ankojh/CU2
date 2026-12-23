@@ -158,6 +158,17 @@ final class RunLog {
         }
     }
 
+    /// Records the concrete model name the CLI alias resolved to (for example
+    /// sonnet -> claude-sonnet-5-5), without changing the alias tracked in the run.
+    func modelResolved(alias: String, resolved: String?) {
+        let at = clock()
+        let currentSink = sink
+        guard currentSink != nil else { return }
+        var entry: [String: Any] = ["event": "model_resolved", "at": at, "alias": alias]
+        if let resolved, !resolved.isEmpty { entry["model"] = resolved }
+        queue.async { currentSink?.write(Self.encode(entry)) }
+    }
+
     func modelChanged(_ model: String) {
         let at = clock()
         lock.lock()
@@ -172,6 +183,18 @@ final class RunLog {
             "event": "model_change", "at": at, "model": model, "from": previous,
         ]
         queue.async { currentSink?.write(Self.encode(entry)) }
+    }
+
+    /// Numeric provider accounting only; never persist the request or scene.
+    func usage(_ raw: [String: Any]) {
+        let keys = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+        var entry: [String: Any] = ["event": "usage", "at": clock()]
+        for key in keys {
+            if let number = raw[key] as? NSNumber { entry[key] = max(0, number.intValue) }
+        }
+        guard entry.count > 2 else { return }
+        let value = entry
+        emit { _ in value }
     }
 
     func messageSent(chars: Int, text: String? = nil) {

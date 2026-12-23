@@ -39,7 +39,13 @@
 		A10000000000000000000019 /* DrawWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* DrawWire.swift */; };
 		A1000000000000000000001A /* DrawService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001A /* DrawService.swift */; };
 		A1000000000000000000001B /* DrawMCP.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001B /* DrawMCP.swift */; };
+		A1000000000000000000001C /* ModelRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001C /* ModelRouter.swift */; };
+		A1000000000000000000001D /* StuckDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001D /* StuckDetector.swift */; };
+		A1000000000000000000001E /* AppNotes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* AppNotes.swift */; };
+080000000000000000000001 /* SceneReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 080000000000000000000002; };
 		A10000000000000000000034 /* SpeechActivityGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000034 /* SpeechActivityGate.swift */; };
+		A10000000000000000000035 /* DevSpeechFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000035 /* DevSpeechFile.swift */; };
+		A10000000000000000000036 /* DocumentGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000036 /* DocumentGuard.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -80,7 +86,13 @@
 		B10000000000000000000019 /* DrawWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawWire.swift; sourceTree = "<group>"; };
 		B1000000000000000000001A /* DrawService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawService.swift; sourceTree = "<group>"; };
 		B1000000000000000000001B /* DrawMCP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawMCP.swift; sourceTree = "<group>"; };
+		B1000000000000000000001C /* ModelRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelRouter.swift; sourceTree = "<group>"; };
+		B1000000000000000000001D /* StuckDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StuckDetector.swift; sourceTree = "<group>"; };
+		B1000000000000000000001E /* AppNotes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNotes.swift; sourceTree = "<group>"; };
+080000000000000000000002 /* SceneReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneReader.swift; sourceTree = "<group>"; };
 		B10000000000000000000034 /* SpeechActivityGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechActivityGate.swift; sourceTree = "<group>"; };
+		B10000000000000000000035 /* DevSpeechFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevSpeechFile.swift; sourceTree = "<group>"; };
+		B10000000000000000000036 /* DocumentGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentGuard.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -122,6 +134,7 @@
 				B10000000000000000000007 /* KeyStore.swift */,
 				B1000000000000000000000C /* PromptBar.swift */,
 				B1000000000000000000000B /* PromptAgent.swift */,
+080000000000000000000002 /* SceneReader.swift */,
 				B1000000000000000000000D /* RunLog.swift */,
 				B1000000000000000000000E /* ClaudeSession.swift */,
 				B1000000000000000000000F /* ActionGate.swift */,
@@ -132,6 +145,8 @@
 				B10000000000000000000033 /* LiveRequestDriver.swift */,
 				B10000000000000000000032 /* SpeakingGate.swift */,
 				B10000000000000000000031 /* LiveRequest.swift */,
+				B10000000000000000000036 /* DocumentGuard.swift */,
+				B10000000000000000000035 /* DevSpeechFile.swift */,
 				B10000000000000000000034 /* SpeechActivityGate.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
                 B10000000000000000000020 /* SpeechEvents.swift */,
@@ -144,6 +159,9 @@
 				B10000000000000000000019 /* DrawWire.swift */,
 				B1000000000000000000001A /* DrawService.swift */,
 				B1000000000000000000001B /* DrawMCP.swift */,
+				B1000000000000000000001E /* AppNotes.swift */,
+				B1000000000000000000001D /* StuckDetector.swift */,
+				B1000000000000000000001C /* ModelRouter.swift */,
 				B1000000000000000000000A /* SessionController.swift */,
 				B10000000000000000000008 /* Info.plist */,
 				B10000000000000000000009 /* DeskAgent.entitlements */,
@@ -274,6 +292,7 @@
 				A10000000000000000000007 /* KeyStore.swift in Sources */,
 				A1000000000000000000000C /* PromptBar.swift in Sources */,
 				A1000000000000000000000B /* PromptAgent.swift in Sources */,
+080000000000000000000001 /* SceneReader.swift in Sources */,
 				A1000000000000000000000D /* RunLog.swift in Sources */,
 				A1000000000000000000000E /* ClaudeSession.swift in Sources */,
 				A1000000000000000000000F /* ActionGate.swift in Sources */,
@@ -284,6 +303,8 @@
 				A10000000000000000000033 /* LiveRequestDriver.swift in Sources */,
 				A10000000000000000000032 /* SpeakingGate.swift in Sources */,
 				A10000000000000000000031 /* LiveRequest.swift in Sources */,
+				A10000000000000000000036 /* DocumentGuard.swift in Sources */,
+				A10000000000000000000035 /* DevSpeechFile.swift in Sources */,
 				A10000000000000000000034 /* SpeechActivityGate.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,
                 A10000000000000000000020 /* SpeechEvents.swift in Sources */,
@@ -296,6 +317,9 @@
 				A10000000000000000000019 /* DrawWire.swift in Sources */,
 				A1000000000000000000001A /* DrawService.swift in Sources */,
 				A1000000000000000000001B /* DrawMCP.swift in Sources */,
+				A1000000000000000000001E /* AppNotes.swift in Sources */,
+				A1000000000000000000001D /* StuckDetector.swift in Sources */,
+				A1000000000000000000001C /* ModelRouter.swift in Sources */,
 				A10000000000000000000008 /* SessionController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -28,6 +28,15 @@ enum DeskAgentHost {
             return
         }
         #endif
+        if CommandLine.arguments.contains("--request-access") {
+            // Run only when the owner asks: macOS lists DeskAgent under
+            // Accessibility and shows its own prompt. The owner turns it on.
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let trusted = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            print(canonicalDiagnosticJSON(["accessibility_trusted": trusted, "prompted": !trusted]))
+            RunLoop.main.run(until: Date().addingTimeInterval(2))
+            Darwin.exit(0)
+        }
         if CommandLine.arguments.contains("--check-access") {
             // Quiet: never prompts; reports DeskAgent's own Accessibility trust.
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -122,7 +131,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let keyStore = KeyStore()
     private let sessionController = SessionController()
     private let promptAgent = PromptAgent()
+    #if DESKAGENT_DEV_HARNESS
+    private lazy var devSpeechFile = DevSpeechFile.requested()
+    private lazy var promptBar = PromptBar(agent: promptAgent, speech: devSpeechFile.map { $0 as SpeechSource } ?? SpeechInput.make())
+    #else
     private lazy var promptBar = PromptBar(agent: promptAgent)
+    #endif
     private var drawService: DrawService?
     private let hotKeys = GlobalHotKeys()
     private var modelMenuItems: [NSMenuItem] = []
@@ -222,7 +236,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             executablePath: DrawWire.ownExecutablePath(),
             recorderPath: recorderPath,
             windowLookup: { pid, windowID in
-                let all = FrontWindowInfo.list(optionOnScreenOnly: false)
+                // On-screen windows only: much cheaper than the all-window list
+                // (checked every few samples while drawing) and a closed or
+                // minimised target still counts as lost.
+                let all = FrontWindowInfo.onScreen()
                 guard let window = all.first(where: {
                     $0.pid == pid && $0.windowID == windowID && $0.layer == 0
                 }) else { return nil }
@@ -287,6 +304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startPromptBar() {
+        AppNotes.ensureStarterNotes()
         promptAgent.onPhaseChanged = { [weak self] _ in self?.updateMenuPresentation() }
         hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
             self?.promptBar.toggleSpeech()
@@ -297,7 +315,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #if DESKAGENT_DEV_HARNESS
         let autorun = (ProcessInfo.processInfo.environment["DESKAGENT_AUTORUN_PROMPT"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if autorun.isEmpty {
+        if let source = devSpeechFile {
+            source.install(agent: promptAgent, voice: promptBar.voice)
+        } else if autorun.isEmpty {
             promptAgent.prepare()
         } else {
             // Dev-harness seam: run one prompt as soon as access is verified.
@@ -359,13 +379,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(stop)
         menu.addItem(.separator())
         for (model, name) in PromptAgent.models {
-            let choice = NSMenuItem(title: name == "Fast" ? "Fast Model" : "Smart Model (Slower)",
+            let title: String
+            switch model {
+            case ModelRouter.auto: title = "Auto Model"
+            case ModelRouter.fast: title = "Fast Model"
+            default: title = "Smart Model (Slower)"
+            }
+            let choice = NSMenuItem(title: title,
                                     action: #selector(modelMenuClicked(_:)), keyEquivalent: "")
             choice.representedObject = model
             choice.target = self
             modelMenuItems.append(choice)
             menu.addItem(choice)
         }
+        let notes = NSMenuItem(title: "Open Notes Folder", action: #selector(openNotesMenuClicked(_:)),
+                               keyEquivalent: "")
+        notes.target = self
+        menu.addItem(notes)
         menu.addItem(.separator())
 
         if SpeechInput.isSupported {
@@ -815,6 +845,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let model = sender.representedObject as? String else { return }
         promptAgent.model = model
         updateMenuPresentation()
+    }
+
+    @objc private func openNotesMenuClicked(_ sender: NSMenuItem) {
+        AppNotes.openFolder()
     }
 
     @objc private func stopMenuClicked() {

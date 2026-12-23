@@ -1,0 +1,40 @@
+[
+  {
+    "task": "note",
+    "repeat": 0,
+    "seconds": 6.314630958338967,
+    "round_trips": 4,
+    "first_action": 1.3613430833356688,
+    "tokens": null,
+    "tools": [
+      "launch_app",
+      "run_steps"
+    ],
+    "outcome": "done",
+    "log": "2026-12-23-e63ab917-6921-406a-ad08-79b0c1e972b3.jsonl",
+    "success": false,
+    "exit_code": 0,
+    "textedit_count_before": 4,
+    "textedit_count_after": 5,
+    "reset_error": "TextEdit document count changed"
+  },
+  {
+    "task": "two_apps",
+    "repeat": 2,
+    "seconds": 28.277762833342422,
+    "round_trips": 11,
+    "first_action": 1.3811453333473764,
+    "tokens": null,
+    "tools": [
+      "bring_to_front",
+      "get_window_state",
+      "list_windows",
+      "run_steps"
+    ],
+    "outcome": "done",
+    "log": "2026-12-23-cac694aa-2ad0-4c9f-b0ce-fa22dd93c6d7.jsonl",
+    "success": false,
+    "exit_code": 0,
+    "reset_error": "Command '['/Applications/CuaDriver.app/Contents/MacOS/cua-driver', 'call', 'press_key', '{\"pid\": 84565, \"window_id\": 10500, \"key\": \"c\"}']' returned non-zero exit status 1."
+  }
+]
