@@ -190,226 +190,220 @@ def main():
             return json.loads(command([str(helper)]))
 
         runs = 0
-        for task in tasks:
+        # Cover every task once before spending quota on additional repetitions.
+        for task, repeat in ((task, repeat) for repeat in range(args.repeats) for task in tasks):
             if task.get("status") or (args.tasks and task["id"] not in args.tasks):
                 continue
-            for repeat in range(args.repeats):
-                if any(r["task"] == task["id"] and r["repeat"] == repeat for r in rows):
-                    continue
-                if runs >= args.max_runs:
-                    return
-                if screen()["locked"]:
-                    raise SystemExit("BLOCKED: Mac locked; output preserved. Rerun to resume.")
-                # The lease must not be spent waiting for the owner to become idle.
-                deadline = time.monotonic() + 60
-                while screen()["idle"] < 20:
-                    if time.monotonic() > deadline or screen()["locked"]:
-                        raise SystemExit("BLOCKED: owner active or screen locked; rerun later.")
-                    time.sleep(1)
-                command([str(LEASE), "acquire", "08", "55"], timeout=60)
-                current_screen = screen()
-                if current_screen["locked"] or current_screen["idle"] < 20:
-                    command([str(LEASE), "release", "08"])
-                    raise SystemExit("BLOCKED: owner resumed or Mac locked while waiting for lease")
-                original = screen()["front"]
-                owned = base / f"{task['id']}-{repeat}"
-                owned.mkdir()
-                note = owned / "Benchmark.txt"
-                note.write_text("Benchmark seed\n")
-                (owned / "rename-me.txt").write_text("Owned benchmark fixture\n")
-                chrome = None
-                server = None
-                note_open = False
-                calculator_pid = None
-                calculator_window = None
-                finder_ids = []
-                before_docs = None
-                record = dict(task=task["id"], repeat=repeat)
-                leased_at = time.monotonic()
-                try:
-                    before_docs = int(apple('tell application "TextEdit" to count documents'))
-                    kind = task["id"]
-                    if kind in ("calculator", "two_apps"):
-                        existing_windows = windows()
-                        if kind == "calculator" and any(
-                            w.get("app_name", "").lower() == "calculator" for w in existing_windows
-                        ):
-                            raise RuntimeError(
-                                "Owner Calculator window is open; leave it alone and retry later"
-                            )
-                        old_pids = {w["pid"] for w in existing_windows}
-                        subprocess.run(["open", "-n", "-a", "Calculator"], check=True)
-                        until = time.monotonic() + 5
-                        while time.monotonic() < until:
-                            candidates = [w for w in windows() if w["pid"] not in old_pids]
-                            candidates = [
-                                w for w in candidates if "calculator" in json.dumps(w).lower()
-                            ]
-                            if candidates:
-                                calculator_window = candidates[0]
-                                calculator_pid = calculator_window["pid"]
-                                break
-                            time.sleep(0.05)
-                        if calculator_pid is None:
-                            raise RuntimeError(
-                                "Could not create a separate owned Calculator instance"
-                            )
-                    if kind in ("note", "web", "two_apps", "menu", "scroll"):
-                        subprocess.run(["open", "-a", "TextEdit", str(note)], check=True)
-                        note_open = True
-                    if kind in ("folder", "rename"):
-                        wid = apple(
-                            f'tell application "Finder"\nset w to make new Finder window to POSIX file {quote(owned)}\nreturn id of w\nend tell'
+            if any(r["task"] == task["id"] and r["repeat"] == repeat for r in rows):
+                continue
+            if runs >= args.max_runs:
+                return
+            if screen()["locked"]:
+                raise SystemExit("BLOCKED: Mac locked; output preserved. Rerun to resume.")
+            # The lease must not be spent waiting for the owner to become idle.
+            deadline = time.monotonic() + 60
+            while screen()["idle"] < 20:
+                if time.monotonic() > deadline or screen()["locked"]:
+                    raise SystemExit("BLOCKED: owner active or screen locked; rerun later.")
+                time.sleep(1)
+            command([str(LEASE), "acquire", "08", "55"], timeout=60)
+            current_screen = screen()
+            if current_screen["locked"] or current_screen["idle"] < 20:
+                command([str(LEASE), "release", "08"])
+                raise SystemExit("BLOCKED: owner resumed or Mac locked while waiting for lease")
+            original = screen()["front"]
+            owned = base / f"{task['id']}-{repeat}"
+            owned.mkdir()
+            note = owned / "Benchmark.txt"
+            note.write_text("Benchmark seed\n")
+            (owned / "rename-me.txt").write_text("Owned benchmark fixture\n")
+            chrome = None
+            server = None
+            note_open = False
+            calculator_pid = None
+            calculator_window = None
+            finder_ids = []
+            before_docs = None
+            record = dict(task=task["id"], repeat=repeat)
+            leased_at = time.monotonic()
+            try:
+                before_docs = int(apple('tell application "TextEdit" to count documents'))
+                kind = task["id"]
+                if kind in ("calculator", "two_apps"):
+                    existing_windows = windows()
+                    if kind == "calculator" and any(
+                        w.get("app_name", "").lower() == "calculator" for w in existing_windows
+                    ):
+                        raise RuntimeError(
+                            "Owner Calculator window is open; leave it alone and retry later"
                         )
-                        finder_ids.append(int(wid))
-                    url = ""
-                    if kind in ("form", "scroll", "web"):
-                        received = []
-
-                        class Handler(http.server.BaseHTTPRequestHandler):
-                            def do_GET(self, received=received, kind=kind):
-                                parsed = urllib.parse.urlparse(self.path)
-                                if parsed.path == "/save":
-                                    received.append(urllib.parse.parse_qs(parsed.query))
-                                body = (
-                                    "<title>DeskAgent benchmark</title><h1>Benchmark form</h1>"
-                                    '<form action="/save"><label>Name<input name="name"></label>'
-                                    '<label>Colour<select name="colour"><option>Red</option><option value="green">Green</option></select></label>'
-                                    "<button>Save</button></form><p>Saved</p>"
-                                    if kind == "form"
-                                    else "<title>Benchmark scroll</title>"
-                                    + "<p>Benchmark filler row</p>" * 160
-                                    + "<h2>Finish code: MEADOW-482</h2>"
-                                )
-                                self.send_response(200)
-                                self.send_header("Content-Type", "text/html; charset=utf-8")
-                                self.end_headers()
-                                self.wfile.write(body.encode())
-
-                            def log_message(self, *_):
-                                pass
-
-                        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-                        threading.Thread(target=server.serve_forever, daemon=True).start()
-                        url = f"http://127.0.0.1:{server.server_port}/"
-                        chrome = subprocess.Popen(
-                            [
-                                CHROME,
-                                "--user-data-dir=" + str(owned / "chrome"),
-                                "--no-first-run",
-                                "--no-default-browser-check",
-                                "--remote-debugging-port=0",
-                                "--new-window",
-                                "https://example.com" if kind == "web" else url,
-                            ],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
-                    prompt = task["prompt"].format(root=owned, note=note, url=url)
-                    if chrome:
-                        until = time.monotonic() + 5
-                        browser_windows = []
-                        while time.monotonic() < until:
-                            browser_windows = [w for w in windows() if w["pid"] == chrome.pid]
-                            if browser_windows:
-                                break
-                            time.sleep(0.05)
-                        if not browser_windows:
-                            raise RuntimeError("Owned clean Chrome window did not appear")
-                        prompt += f" Use only browser pid {chrome.pid}, window_id {browser_windows[0]['window_id']}. Never attach to or act on another browser process."
-                    if calculator_pid and kind != "calculator":
-                        prompt += f" The benchmark Calculator is pid {calculator_pid}, window_id {calculator_window['window_id']}; use only this Calculator instance."
-                    before_logs = set(RUNS.glob("*.jsonl"))
-                    timeout = max(1, 75 - (time.monotonic() - leased_at))
-                    run = run_prompt(args.binary, prompt, timeout, args.disable)
-                    new_logs = set(RUNS.glob("*.jsonl")) - before_logs
-                    if len(new_logs) != 1:
-                        raise RuntimeError("Expected one new run log; got " + str(len(new_logs)))
-                    log = new_logs.pop()
-                    record.update(metrics(log))
-                    # Preserve each log before the application's 50-log retention removes it.
-                    archive = args.output.parent / (args.output.stem + "-logs")
-                    archive.mkdir(exist_ok=True)
-                    shutil.copy2(log, archive / log.name)
-                    check, expected = task["check"].split(":", 1)
-                    if check == "note":
-                        record["observed_note"] = note.read_text().strip()
-                        ok = record["observed_note"] == expected
-                    elif check == "calculator":
-                        ok = calc_result(expected, calculator_pid)
-                    elif check == "directory":
-                        ok = (owned / expected).is_dir()
-                    elif check == "renamed":
-                        ok = (owned / expected).is_file() and not (owned / "rename-me.txt").exists()
-                    elif check == "form":
-                        ok = any(
-                            x.get("name") == ["Benchmark Ada"] and x.get("colour") == ["green"]
-                            for x in received
-                        )
-                    else:
-                        text, value = expected.split("|")
-                        ok = note.read_text().strip() == text and calc_result(value, calculator_pid)
-                    record.update(success=ok and run.returncode == 0, exit_code=run.returncode)
-                    if not record["success"]:
-                        record["diagnostic"] = run.stdout[-2000:]
-                except Exception as error:
-                    record.update(success=False, error=str(error))
-                finally:
-                    try:
-                        # Close only the exact document/window created above. Never quit an owner's app.
-                        if note_open:
-                            apple(
-                                f'tell application "TextEdit"\nrepeat with i from (count documents) to 1 by -1\nset d to document i\nif (path of d as text) is {quote(note)} then close d saving no\nend repeat\nend tell'
-                            )
-                        for wid in finder_ids:
-                            apple(f'tell application "Finder" to close window id {wid}')
-                        if chrome:
-                            chrome.terminate()
-                            with contextlib.suppress(subprocess.TimeoutExpired):
-                                chrome.wait(timeout=3)
-                        if server:
-                            server.shutdown()
-                        if calculator_pid is not None:
-                            try:
-                                current_windows = [
-                                    w for w in windows() if w["pid"] == calculator_pid
-                                ]
-                                if current_windows:
-                                    call(
-                                        "press_key",
-                                        pid=calculator_pid,
-                                        window_id=current_windows[0]["window_id"],
-                                        key="c",
-                                        delivery_mode="foreground",
-                                    )
-                            finally:
-                                with contextlib.suppress(ProcessLookupError):
-                                    os.kill(calculator_pid, 15)
-                        after_docs = (
-                            int(apple('tell application "TextEdit" to count documents'))
-                            if before_docs is not None
-                            else None
-                        )
-                        record["textedit_count_before"] = before_docs
-                        record["textedit_count_after"] = after_docs
-                        if before_docs != after_docs:
-                            record.update(
-                                success=False, reset_error="TextEdit document count changed"
-                            )
-                        if original:
-                            subprocess.run(["open", "-b", original], capture_output=True)
-                    except Exception as error:
-                        record.update(success=False, reset_error=str(error))
-                    finally:
-                        command([str(LEASE), "release", "08"])
-                rows.append(record)
-                args.output.write_text(json.dumps(rows, indent=2) + "\n")
-                print(json.dumps(record), flush=True)
-                runs += 1
-                if record.get("error") or record.get("reset_error"):
-                    raise SystemExit(
-                        "BLOCKED: fixture or reset failed; inspect output before resuming."
+                    old_pids = {w["pid"] for w in existing_windows}
+                    subprocess.run(["open", "-n", "-a", "Calculator"], check=True)
+                    until = time.monotonic() + 5
+                    while time.monotonic() < until:
+                        candidates = [w for w in windows() if w["pid"] not in old_pids]
+                        candidates = [
+                            w for w in candidates if "calculator" in json.dumps(w).lower()
+                        ]
+                        if candidates:
+                            calculator_window = candidates[0]
+                            calculator_pid = calculator_window["pid"]
+                            break
+                        time.sleep(0.05)
+                    if calculator_pid is None:
+                        raise RuntimeError("Could not create a separate owned Calculator instance")
+                if kind in ("note", "web", "two_apps", "menu", "scroll"):
+                    subprocess.run(["open", "-a", "TextEdit", str(note)], check=True)
+                    note_open = True
+                if kind in ("folder", "rename"):
+                    wid = apple(
+                        f'tell application "Finder"\nset w to make new Finder window to POSIX file {quote(owned)}\nreturn id of w\nend tell'
                     )
+                    finder_ids.append(int(wid))
+                url = ""
+                if kind in ("form", "scroll", "web"):
+                    received = []
+
+                    class Handler(http.server.BaseHTTPRequestHandler):
+                        def do_GET(self, received=received, kind=kind):
+                            parsed = urllib.parse.urlparse(self.path)
+                            if parsed.path == "/save":
+                                received.append(urllib.parse.parse_qs(parsed.query))
+                            body = (
+                                "<title>DeskAgent benchmark</title><h1>Benchmark form</h1>"
+                                '<form action="/save"><label>Name<input name="name"></label>'
+                                '<label>Colour<select name="colour"><option>Red</option><option value="green">Green</option></select></label>'
+                                "<button>Save</button></form><p>Saved</p>"
+                                if kind == "form"
+                                else "<title>Benchmark scroll</title>"
+                                + "<p>Benchmark filler row</p>" * 160
+                                + "<h2>Finish code: MEADOW-482</h2>"
+                            )
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            self.end_headers()
+                            self.wfile.write(body.encode())
+
+                        def log_message(self, *_):
+                            pass
+
+                    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                    threading.Thread(target=server.serve_forever, daemon=True).start()
+                    url = f"http://127.0.0.1:{server.server_port}/"
+                    chrome = subprocess.Popen(
+                        [
+                            CHROME,
+                            "--user-data-dir=" + str(owned / "chrome"),
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                            "--remote-debugging-port=0",
+                            "--new-window",
+                            "https://example.com" if kind == "web" else url,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                prompt = task["prompt"].format(root=owned, note=note, url=url)
+                if chrome:
+                    until = time.monotonic() + 5
+                    browser_windows = []
+                    while time.monotonic() < until:
+                        browser_windows = [w for w in windows() if w["pid"] == chrome.pid]
+                        if browser_windows:
+                            break
+                        time.sleep(0.05)
+                    if not browser_windows:
+                        raise RuntimeError("Owned clean Chrome window did not appear")
+                    prompt += f" Use only browser pid {chrome.pid}, window_id {browser_windows[0]['window_id']}. Never attach to or act on another browser process."
+                if calculator_pid and kind != "calculator":
+                    prompt += f" The benchmark Calculator is pid {calculator_pid}, window_id {calculator_window['window_id']}; use only this Calculator instance."
+                before_logs = set(RUNS.glob("*.jsonl"))
+                timeout = max(1, 75 - (time.monotonic() - leased_at))
+                run = run_prompt(args.binary, prompt, timeout, args.disable)
+                new_logs = set(RUNS.glob("*.jsonl")) - before_logs
+                if len(new_logs) != 1:
+                    raise RuntimeError("Expected one new run log; got " + str(len(new_logs)))
+                log = new_logs.pop()
+                record.update(metrics(log))
+                # Preserve each log before the application's 50-log retention removes it.
+                archive = args.output.parent / (args.output.stem + "-logs")
+                archive.mkdir(exist_ok=True)
+                shutil.copy2(log, archive / log.name)
+                check, expected = task["check"].split(":", 1)
+                if check == "note":
+                    record["observed_note"] = note.read_text().strip()
+                    ok = record["observed_note"] == expected
+                elif check == "calculator":
+                    ok = calc_result(expected, calculator_pid)
+                elif check == "directory":
+                    ok = (owned / expected).is_dir()
+                elif check == "renamed":
+                    ok = (owned / expected).is_file() and not (owned / "rename-me.txt").exists()
+                elif check == "form":
+                    ok = any(
+                        x.get("name") == ["Benchmark Ada"] and x.get("colour") == ["green"]
+                        for x in received
+                    )
+                else:
+                    text, value = expected.split("|")
+                    ok = note.read_text().strip() == text and calc_result(value, calculator_pid)
+                record.update(success=ok and run.returncode == 0, exit_code=run.returncode)
+                if not record["success"]:
+                    record["diagnostic"] = run.stdout[-2000:]
+            except Exception as error:
+                record.update(success=False, error=str(error))
+            finally:
+                try:
+                    # Close only the exact document/window created above. Never quit an owner's app.
+                    if note_open:
+                        apple(
+                            f'tell application "TextEdit"\nrepeat with i from (count documents) to 1 by -1\nset d to document i\nif (path of d as text) is {quote(note)} then close d saving no\nend repeat\nend tell'
+                        )
+                    for wid in finder_ids:
+                        apple(f'tell application "Finder" to close window id {wid}')
+                    if chrome:
+                        chrome.terminate()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            chrome.wait(timeout=3)
+                    if server:
+                        server.shutdown()
+                    if calculator_pid is not None:
+                        try:
+                            current_windows = [w for w in windows() if w["pid"] == calculator_pid]
+                            if current_windows:
+                                call(
+                                    "press_key",
+                                    pid=calculator_pid,
+                                    window_id=current_windows[0]["window_id"],
+                                    key="c",
+                                    delivery_mode="foreground",
+                                )
+                        finally:
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(calculator_pid, 15)
+                    after_docs = (
+                        int(apple('tell application "TextEdit" to count documents'))
+                        if before_docs is not None
+                        else None
+                    )
+                    record["textedit_count_before"] = before_docs
+                    record["textedit_count_after"] = after_docs
+                    if before_docs != after_docs:
+                        record.update(success=False, reset_error="TextEdit document count changed")
+                    if original:
+                        subprocess.run(["open", "-b", original], capture_output=True)
+                except Exception as error:
+                    record.update(success=False, reset_error=str(error))
+                finally:
+                    command([str(LEASE), "release", "08"])
+            rows.append(record)
+            args.output.write_text(json.dumps(rows, indent=2) + "\n")
+            print(json.dumps(record), flush=True)
+            runs += 1
+            if record.get("error") or record.get("reset_error"):
+                raise SystemExit(
+                    "BLOCKED: fixture or reset failed; inspect output before resuming."
+                )
     for task in tasks:
         selected = [r for r in rows if r["task"] == task["id"]]
         times = [r["seconds"] for r in selected if "seconds" in r]
