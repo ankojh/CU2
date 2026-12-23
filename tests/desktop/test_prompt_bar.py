@@ -1158,6 +1158,30 @@ def scenario_retrylearn(gen):
     finish_turn(gen, "Saved.")
 
 
+def scenario_askquestion(gen):
+    finish_turn(gen, 'Which contact should I message?"')
+
+
+def scenario_askcue(gen):
+    finish_turn(gen, "Let me know which video to play.")
+
+
+def scenario_onlyread(gen):
+    use_tool("list_windows", content="[]")
+    finish_turn(gen, "No usable window appeared yet.")
+
+
+def scenario_actclick(gen):
+    use_tool("click", content="clicked", app="Chrome", name="Play")
+    finish_turn(gen, "Playing now.")
+
+
+def scenario_speakdenied(gen):
+    use_tool("click", content="clicked", app="Chrome", name="Play")
+    h = use_tool("click", content="denied", app="Chrome", name="Send")
+    finish_turn(gen, "Waiting." if not h["allowed"] else "Clicked.")
+
+
 def scenario_learning(gen):
     hold = os.path.join(HOME, "hold_learning")
     if os.path.exists(hold):
@@ -1272,6 +1296,16 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_triesend(gen)
     elif scenario == "retrylearn":
         scenario_retrylearn(gen)
+    elif scenario == "askquestion":
+        scenario_askquestion(gen)
+    elif scenario == "askcue":
+        scenario_askcue(gen)
+    elif scenario == "onlyread":
+        scenario_onlyread(gen)
+    elif scenario == "actclick":
+        scenario_actclick(gen)
+    elif scenario == "speakdenied":
+        scenario_speakdenied(gen)
     elif scenario == "Name":
         scenario_learning(gen)
     else:
@@ -1280,7 +1314,7 @@ def run_scenario(scenario, tokens, msg, gen):
 
 def strip_speech_markers(content):
     return re.sub(
-        r"(?i)\[\s*(?:still speaking|finished speaking|correction|already done|no action)[^\]]*\]",
+        r"(?i)\[\s*(?:still speaking|finished speaking|correction|already done|no action|continuing)[^\]]*\]",
         "", content).strip()
 
 
@@ -6097,7 +6131,7 @@ def test_delayed_typed_open_queues_owner_requests_until_launch_completes(
     assert agent.send("typedOpenState") == {"calls": ["Calculator"], "pending": []}
     _wait(lambda: len(agent.events("prompt")) == 3, "the launch marker and queued requests")
     launch_marker = (
-        "[already done] Opened and brought Calculator to front. Do not open it again."
+        "[already done] Opened and brought Calculator to front. If no usable window appears, wait briefly or open a new window and continue."
     )
     expected_prompts = [
         launch_marker,
@@ -7212,3 +7246,84 @@ def test_hard_prompt_tasks_have_bench_shape_and_fixtures() -> None:
     # Easy tasks keep their original file untouched by the hard task set.
     easy = json.loads((REPO_ROOT / "bench" / "prompt_tasks.json").read_text(encoding="utf-8"))
     assert len(easy) == 10 and all(not task["id"].startswith("hard_") for task in easy)
+@pytest.mark.macos
+def test_question_reply_marks_waiting_for_answer_and_carries_context(agent: Agent) -> None:
+    agent.send("addLive", text="[finished speaking] askquestion open chat")
+    _wait(lambda: agent.send("state")["phase"] == "done", "question turn done")
+    st = agent.send("state")
+    assert st["awaitingAnswer"] is True
+    assert st["followUpPending"] is True
+    files = _run_files(agent)
+    assert len(files) == 1
+    agent.send("runlogFlush")
+    events = _read_log(files[0])
+    assert (events[-1]["event"], events[-1]["outcome"], events[-1]["ok"]) == (
+        "result", "waiting_for_answer", True,
+    )
+
+    agent.send("addLive", text="[finished speaking] to Sam")
+    _wait(lambda: len(agent.events("prompt")) == 2, "follow-up prompt sent")
+    second = agent.events("prompt")[1]["content"]
+    assert '[Continuing previous unfinished request: "askquestion open chat".' in second
+    assert 'Previous reply: "Which contact should I message?\""]' in second
+    assert second.endswith("[finished speaking] to Sam")
+    assert agent.send("state")["awaitingAnswer"] is False
+
+
+@pytest.mark.macos
+def test_cue_question_sets_waiting_for_answer(agent: Agent) -> None:
+    agent.send("addLive", text="[finished speaking] askcue open Chrome")
+    _wait(lambda: agent.send("state")["phase"] == "done", "cue turn done")
+    st = agent.send("state")
+    assert st["awaitingAnswer"] is True
+    assert st["followUpPending"] is True
+    agent.send("runlogFlush")
+    events = _read_log(_run_files(agent)[0])
+    assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "waiting_for_answer")
+
+
+@pytest.mark.macos
+def test_unfinished_readonly_turn_carries_context_into_next_speech(agent: Agent) -> None:
+    agent.send("addLive", text="[finished speaking] onlyread open Chrome")
+    _wait(lambda: agent.send("state")["phase"] == "done", "readonly turn done")
+    st = agent.send("state")
+    assert st["awaitingAnswer"] is False
+    assert st["followUpPending"] is True
+    agent.send("runlogFlush")
+    events = _read_log(_run_files(agent)[0])
+    assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "done")
+
+    agent.send("addLive", text="[finished speaking] actclick and play a video")
+    _wait(lambda: agent.send("state")["phase"] == "done", "acting turn done")
+    prompts = [p["content"] for p in agent.events("prompt")]
+    assert len(prompts) == 2
+    assert '[Continuing previous unfinished request: "onlyread open Chrome".' in prompts[1]
+    assert 'Previous reply: "No usable window appeared yet."]' in prompts[1]
+    st2 = agent.send("state")
+    assert st2["awaitingAnswer"] is False
+    assert st2["followUpPending"] is False
+
+
+@pytest.mark.macos
+def test_speaking_denied_turn_keeps_follow_up_pending_until_stop_or_new(agent: Agent) -> None:
+    agent.send("useSpeakingGate")
+    agent.send("speaking", on=True)
+    agent.send("addLive", text="[still speaking] speakdenied open Chrome and play")
+    _wait(lambda: agent.send("state")["phase"] == "done", "speaking-denied turn done")
+    st = agent.send("state")
+    assert st["followUpPending"] is True
+    assert st["awaitingAnswer"] is False
+
+    agent.send("stop")
+    st_after_stop = agent.send("state")
+    assert st_after_stop["followUpPending"] is False
+    assert st_after_stop["awaitingAnswer"] is False
+
+    agent.send("speaking", on=True)
+    agent.send("addLive", text="[still speaking] speakdenied retry")
+    _wait(lambda: agent.send("state")["phase"] == "done", "second speaking-denied turn done")
+    assert agent.send("state")["followUpPending"] is True
+    agent.send("new")
+    st_after_new = agent.send("state")
+    assert st_after_new["followUpPending"] is False
+    assert st_after_new["awaitingAnswer"] is False

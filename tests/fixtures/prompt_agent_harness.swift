@@ -697,6 +697,8 @@ enum Harness {
                 "spareReady": mirrorBool("spareReady"), "spareExists": mirrorNonNil("spareSession"),
                 "desiredModel": agent.desiredModel, "isSpeaking": agent.speakingGate.isSpeaking,
                 "speechGeneration": agent.speechGeneration,
+                "awaitingAnswer": agent.liveRequestDriver.awaitingAnswer,
+                "followUpPending": agent.followUpPending,
                 "stuckSteppedUp": fixtureStuckDetector(agent)?.steppedUp as Any? ?? NSNull(),
             ]
         }

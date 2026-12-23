@@ -2267,3 +2267,92 @@ def test_request_classifier_table(harness: Path) -> None:
     through = [text for text in not_requests if classify(text)]
     assert len(through) <= 6, f"too many non-requests sent: {through}"
     print(f"not for DeskAgent still sent: {len(through)}/{len(not_requests)}: {through}")
+def test_question_detection_and_followup_classifier(harness: Path) -> None:
+    def classify(
+        text: str,
+        awaiting: bool = False,
+        task_active: bool = False,
+        follow_up: bool = False,
+    ) -> dict[str, object]:
+        return call(
+            harness,
+            {
+                "kind": "classify",
+                "text": text,
+                "awaitingAnswer": awaiting,
+                "taskActive": task_active,
+                "followUpPending": follow_up,
+            },
+        )
+
+    for q in (
+        "Which contact should I message?",
+        "Should I open the video in Chrome? ",
+        'Do you mean "Sam"?',
+        "Play this one?)",
+        "Let me know which video to play.",
+        "Tell me who to message.",
+        "Please confirm before sending.",
+        "Waiting for your choice.",
+    ):
+        assert classify(q)["isQuestion"] is True, q
+
+    for non_q in ("Opened Chrome.", "[no action]", "Done.", "Playing the video now."):
+        assert classify(non_q)["isQuestion"] is False, non_q
+
+    for reply in (
+        "to Sam",
+        "yes, that one",
+        "the first one",
+        "actually Alex",
+        "for Alex Kim",
+        "in Chrome",
+        "okay",
+    ):
+        assert classify(reply, follow_up=True)["worthSending"] is True, reply
+
+    for chatter in (
+        "The weather is lovely today.",
+        "The cat sat on the mat.",
+        "This is a great idea for the report.",
+        "That sounds good to me.",
+    ):
+        assert classify(chatter, follow_up=True)["worthSending"] is False, chatter
+
+
+def test_follow_up_pending_preserved_across_started(harness: Path) -> None:
+    out = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["Chrome"],
+            "taskActive": False,
+            "awaitingAnswer": False,
+            "followUpPending": True,
+            "steps": [
+                {"t": 0.0, "op": "receive", "event": {"kind": "started"}},
+                {
+                    "t": 0.2,
+                    "op": "receive",
+                    "event": {"kind": "final", "text": "to Sam", "start": 0.0, "end": 0.2},
+                },
+                {"t": 1.5, "op": "tick"},
+            ],
+        },
+    )
+    assert out["followUpPending"] is True
+    assert out["steps"][0]["followUpPending"] is True
+    sent = [cmd for step in out["steps"] for cmd in step["commands"] if cmd["type"] == "send"]
+    assert any("to Sam" in cmd["text"] for cmd in sent), sent
+
+
+def test_instructions_cover_no_window_and_speaking_retry() -> None:
+    source = (REPO_ROOT / "mac/DeskAgent/LiveRequest.swift").read_text(encoding="utf-8")
+    assert "no usable on-screen window yet" in source
+    assert "retry it after [finished speaking] arrives" in source
+    assert "Never send, post, publish, submit, buy, pay, delete" in source
+    assert "repeat those details" in source
+    agent_source = (REPO_ROOT / "mac/DeskAgent/PromptAgent.swift").read_text(encoding="utf-8")
+    assert "keep working until the request is carried out" in agent_source
+    assert "hard to undo or that other people will see" in agent_source
+    assert "ask one short question and" in agent_source

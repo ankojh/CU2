@@ -208,7 +208,7 @@ final class PromptAgent: ObservableObject {
     - If something fails, try a different way instead of repeating it. Give up after three different attempts.
 
     Judgement:
-    - Make sensible assumptions. If you truly cannot continue without a detail, ask one short question and stop.
+    - Make sensible assumptions and keep working until the request is carried out. If an app has no usable window yet, wait briefly and check again or open a new window. Only stop to ask when a missing detail truly blocks the task.
     - Before an action that is hard to undo or that other people will see, such as sending a message, posting, \
     buying, deleting, submitting a form or changing account or security settings, ask one short question and \
     stop, unless the request itself clearly asked for exactly that action with those details.
@@ -354,6 +354,19 @@ final class PromptAgent: ObservableObject {
     private var inFlightActions: [String: String] = [:]
     /// Whether an action of the current run has been allowed yet.
     private var allowedInRun = false
+    /// Whether a non-read-only tool call has been allowed in the current run.
+    private var actedInRun = false
+    /// Whether SpeakingGate denied a step in this run without a later action retry.
+    private var speakingDeniedInRun = false
+    /// Briefly keeps context from an unfinished turn or question so a paused
+    /// continuation or short answer carries into the next run.
+    private var unfinishedContext: (prompt: String, reply: String, expiresAt: TimeInterval)?
+    /// True while a recent unfinished turn or question expects a follow-up.
+    var followUpPending: Bool {
+        if liveRequestDriver.awaitingAnswer { return true }
+        guard let ctx = unfinishedContext else { return false }
+        return log.now() < ctx.expiresAt
+    }
     private var turnID = 0
     private var heldHooks: [String: HeldHook] = [:]
     /// False from the moment Stop asks the driver to stop until it is back up.
@@ -434,7 +447,7 @@ final class PromptAgent: ObservableObject {
                 self.instantOpening = false
                 if !self.outbox.isEmpty || !self.sceneOutbox.isEmpty || !self.pendingAcks.isEmpty || self.awaitingResult {
                     let status = ok
-                        ? "[already done] Opened and brought " + app + " to front. Do not open it again."
+                        ? "[already done] Opened and brought " + app + " to front. If no usable window appears, wait briefly or open a new window and continue."
                         : "The attempt to open " + app + " failed."
                     // The preparation note precedes every queued sentence; keep
                     // each original UUID and speech-generation marker intact.
@@ -559,11 +572,28 @@ final class PromptAgent: ObservableObject {
         stepByTool = [:]
         message = ""
         let speechMessage = text.hasPrefix("[still speaking]") || text.hasPrefix("[finished speaking]") || text.hasPrefix("[correction]")
+        let wasAwaitingAnswer = liveRequestDriver.awaitingAnswer
+        liveRequestDriver.awaitingAnswer = false
         beginLog(text, input: speechMessage ? "speech" : "typed")
         guard driverVerified != false else {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
         var content = text
+        if !continuing, let pending = unfinishedContext, log.now() < pending.expiresAt {
+            unfinishedContext = nil
+            if (speechMessage || wasAwaitingAnswer), !text.lowercased().hasPrefix("[continuing") {
+                let prev = pending.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rep = pending.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !prev.isEmpty {
+                    let note = rep.isEmpty
+                        ? "[Continuing previous unfinished request: \"\(prev)\"]"
+                        : "[Continuing previous unfinished request: \"\(prev)\". Previous reply: \"\(rep)\"]"
+                    content = note + "\n\n" + content
+                }
+            }
+        } else if !continuing {
+            unfinishedContext = nil
+        }
         if !carriedSummary.isEmpty {
             content = carriedSummary + "\n\n" + content
             carriedSummary = ""
@@ -583,6 +613,8 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         turnID += 1
         allowedInRun = false
+        actedInRun = false
+        speakingDeniedInRun = false
         let carried = carriedOwnerMessages
         carriedOwnerMessages = []
         var initialOutbox = carried
@@ -645,6 +677,8 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         turnID += 1
         allowedInRun = false
+        actedInRun = false
+        speakingDeniedInRun = false
         outbox = carried
         setPhase(.running)
         _ = appendStep("Stuck: \(stuckNote). Continuing with your message.")
@@ -683,6 +717,8 @@ final class PromptAgent: ObservableObject {
     func stop(reason: String = "Stopped.") {
         cancelNoteLearning()
         liveRequestDriver.cancelUtterance()
+        unfinishedContext = nil
+        liveRequestDriver.awaitingAnswer = false
         guard phase == .running else {
             finishLog(outcome: "stopped", ok: false)
             return
@@ -707,7 +743,11 @@ final class PromptAgent: ObservableObject {
             if ownerStop { gate.resetOwnerTracking() }
         }
         let interruptedAt = log.now()
-        if ownerStop { interrupted = prompt }
+        if ownerStop {
+            interrupted = prompt
+            unfinishedContext = nil
+            liveRequestDriver.awaitingAnswer = false
+        }
         instantOpening = false
         turnLive = false
         awaitingResult = false
@@ -815,6 +855,8 @@ final class PromptAgent: ObservableObject {
         turnID += 1
         resetTurn()
         interrupted = ""
+        unfinishedContext = nil
+        liveRequestDriver.awaitingAnswer = false
         carriedSummary = ""
         contextTokens = 0
         upgradedModel = nil
@@ -1544,9 +1586,19 @@ final class PromptAgent: ObservableObject {
         let finish = { [weak self] in
             guard let self, self.turnID == id, self.phase == .running else { return }
             guard self.pendingAcks.isEmpty, self.sceneOutbox.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
-            self.liveRequestDriver.awaitingAnswer = text.hasSuffix("?")
+            let asking = text != "[no action]" && LiveRequest.isQuestion(text)
+            self.liveRequestDriver.awaitingAnswer = asking
+            let unfinished = text != "[no action]" && (asking || !self.actedInRun || self.speakingDeniedInRun)
+            if unfinished {
+                let prevPrompt = String(LiveRequest.sanitize(self.prompt).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+                let prevReply = String(LiveRequest.sanitize(text).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+                self.unfinishedContext = (prompt: prevPrompt, reply: prevReply, expiresAt: self.log.now() + 20.0)
+            } else {
+                self.unfinishedContext = nil
+            }
             self.message = text == "[no action]" ? "" : (text.isEmpty ? "Finished." : text)
-            self.finishLog(outcome: "done", ok: true)
+            let outcome = text == "[no action]" ? "done" : (asking ? "waiting_for_answer" : "done")
+            self.finishLog(outcome: outcome, ok: true)
             self.setPhase(text == "[no action]" ? .idle : .done)
             self.prewarm()
             if !Self.performanceDisabled("context"), self.contextTokens > 80_000 {
@@ -1768,6 +1820,10 @@ final class PromptAgent: ObservableObject {
                                                      isActing: !Self.readOnlyTools.contains(tool)))
                     }
                     self.allowedInRun = true
+                    if !Self.readOnlyTools.contains(tool) {
+                        self.actedInRun = true
+                        self.speakingDeniedInRun = false
+                    }
                     self.log.actionStart(id: toolUseID, tool: tool,
                                          app: RunLog.appName(tool: tool, input: result.arguments))
                     var arguments = result.arguments
@@ -1782,6 +1838,9 @@ final class PromptAgent: ObservableObject {
                     let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
                     current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
                     self.panelActionEnded(toolUseID: toolUseID)
+                    if !result.allowed, reason == SpeakingGate.holdReason {
+                        self.speakingDeniedInRun = true
+                    }
                     self.log.hookDenied(tool: tool, duration: duration,
                                         reason: result.allowed ? "stopped" : result.code)
                 }
