@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>DeskAgent uses the microphone when you turn on speech input. Speech is transcribed on this Mac.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>DeskAgent transcribes your speech on this Mac so you can speak your requests.</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
