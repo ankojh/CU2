@@ -43,6 +43,7 @@ enum DeskAgentHost {
             let trusted = AXIsProcessTrustedWithOptions([key: false] as CFDictionary)
             var report: [String: Any] = [
                 "accessibility_trusted": trusted,
+                "microphone_authorization": SpeechInput.microphoneAuthorizationStatus(),
                 "prompted": false,
                 "bundle_id": Bundle.main.bundleIdentifier ?? "",
                 "executable": Bundle.main.executablePath ?? "",
