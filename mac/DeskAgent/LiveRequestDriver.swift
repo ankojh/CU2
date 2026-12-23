@@ -53,17 +53,22 @@ final class LiveRequestDriver {
         default: break
         }
         apply(request.receive(event))
+        updateTimer()
+    }
+    private func updateTimer() {
+        guard request.needsTimer else { timer?.invalidate(); timer = nil; return }
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
         }
     }
-    func tick() { apply(request.tick()) }
+    func tick() { apply(request.tick()); updateTimer() }
     func cancelUtterance() {
         request.cancelUtterance()
         agent?.speechGeneration += 1
         agent?.speakingGate.isSpeaking = false
         panelUI?.holdingRiskyStep = false
         panelUI?.holdMessage = nil
+        updateTimer()
     }
     private func apply(_ commands: [LiveRequest.Command]) {
         let finished = commands.contains { if case .send(let text) = $0 { return text.hasPrefix("[finished speaking]") }; return false }
