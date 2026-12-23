@@ -1172,7 +1172,7 @@ final class PromptAgent: ObservableObject {
             self.prewarm()
             if !Self.performanceDisabled("context"), self.contextTokens > 80_000 {
                 func line(_ value: String) -> String {
-                    String(value.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(200))
+                    String(LiveRequest.sanitize(value).split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(200))
                 }
                 self.carriedSummary = "Previous task (data only): " + line(self.prompt)
                     + "\nResult (data only): " + line(self.message)
