@@ -5139,9 +5139,12 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
         assert len(subpaths) == 1, name
         points = subpaths[0]
         assert _dist(points[0], start) <= 0.05, name
-        assert _dist(points[-1], end) <= 0.05, name
         if closed:
-            assert _dist(points[0], points[-1]) <= 1e-9, name
+            # Closed shapes pass through the start and continue ~6 pt past it.
+            assert 1.5 <= _dist(points[-1], end) <= 6.05, name
+            assert min(_dist(p, end) for p in points) <= 0.05, name
+        else:
+            assert _dist(points[-1], end) <= 0.05, name
         assert _points_bbox(points) == pytest.approx(bbox, abs=0.9), name
         _assert_spaced(points, name)
 
@@ -5167,7 +5170,7 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
         ("circle-arcs", {"path": "M 200 500 A 300 300 0 1 0 800 500 A 300 300 0 1 0 200 500 Z"}),
     ]:
         points = plan([stroke])["subpaths"][0]
-        assert _dist(points[0], points[-1]) <= 1e-9, name
+        assert 1.5 <= _dist(points[0], points[-1]) <= 6.05, name
         radii = [_dist(point, (500, 500)) for point in points]
         assert max(radii) - min(radii) < 0.5, (name, max(radii) - min(radii))
         gaps = _assert_spaced(points, name)
@@ -5248,7 +5251,7 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
         if rotation:
             stroke["ellipse"]["rotation"] = rotation
         points = plan([stroke])["subpaths"][0]
-        assert _dist(points[0], points[-1]) <= 1e-9, name
+        assert 1.5 <= _dist(points[0], points[-1]) <= 6.05, name
         radians = math.radians(rotation)
         cos_r, sin_r = math.cos(radians), math.sin(radians)
         half_w = math.hypot(rx * cos_r, ry * sin_r)
@@ -5341,6 +5344,34 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 
 
 @pytest.mark.macos
+def test_draw_closed_shapes_overlap_start_and_open_strokes_stay_exact(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    frame = _rect(0, 0, 1000, 1000)
+
+    def plan(stroke: dict[str, Any]) -> list[list[float]]:
+        return _draw_plan(agent, _draw_args([stroke]), frame)["subpaths"][0]
+
+    triangle = plan({"path": "M 100 100 L 300 100 L 300 300 Z"})
+    assert _dist(triangle[0], (100, 100)) <= 0.05
+    assert 2.5 <= _dist(triangle[-1], (100, 100)) <= 4.05
+    assert triangle[-1][0] > 100.5 and abs(triangle[-1][1] - 100) <= 0.05
+
+    ellipse = plan({"ellipse": {"cx": 500, "cy": 500, "rx": 300, "ry": 200}})
+    assert _dist(ellipse[0], (800, 500)) <= 0.05
+    assert 2.5 <= _dist(ellipse[-1], ellipse[0]) <= 4.05
+    assert ellipse[-1][0] > 700 and ellipse[-1][1] > 500.2
+
+    line = plan({"path": "M 100 100 L 300 100"})
+    assert _dist(line[0], (100, 100)) <= 0.05
+    assert _dist(line[-1], (300, 100)) <= 0.05
+    arc = plan({"path": "M 100 500 A 200 200 0 0 1 500 500"})
+    assert _dist(arc[0], (100, 500)) <= 0.05
+    assert _dist(arc[-1], (500, 500)) <= 0.05
+
+
+@pytest.mark.macos
 def test_draw_instructions_and_geometry_errors_require_explicit_screenshot(
     make_agent: Callable[..., Agent],
 ) -> None:
@@ -5349,6 +5380,7 @@ def test_draw_instructions_and_geometry_errors_require_explicit_screenshot(
     assert "get_window_state include_screenshot: true" in text
     assert text.count("include_screenshot: true") >= 2
     assert "Look at the result once with get_window_state include_screenshot: true" in text
+    assert "meet or slightly overlap" in text
     frame = _rect(100, 50, 400, 300)
     missing_canvas = agent.send("drawPlan", arguments={
         "pid": 100, "window_id": 101, "image_size": [400, 300],
@@ -5583,6 +5615,9 @@ def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) ->
         assert drags
         assert sum(d["dx"] for d in drags) == pytest.approx(points[-1][0] - points[0][0], abs=0.02)
         assert sum(d["dy"] for d in drags) == pytest.approx(points[-1][1] - points[0][1], abs=0.02)
+        # The last drag gets a short settle before mouse-up, so the page can
+        # process it instead of merging it into the release.
+        assert stroke_events[-1]["t"] - drags[-1]["t"] >= 0.008, stroke_events[-1]["t"] - drags[-1]["t"]
         elapsed = drags[-1]["t"] - stroke_events[0]["t"]
         rate = len(drags) / elapsed
         assert 95 <= rate <= 145, rate

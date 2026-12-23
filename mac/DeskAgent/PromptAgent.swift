@@ -230,6 +230,7 @@ final class PromptAgent: ObservableObject {
     Do not fake curves with many drag, click or type calls.
     - Plan the whole picture in the 0 to 1000 box first: large shapes, then features, then small details. \
     Use curves (path, points or ellipse) for anything organic, and straight lines only for things that are straight.
+    - Plan joins so parts that should touch (ears on the head, stems on flowers) meet or slightly overlap.
     - Use the drawing app that is already open: if a browser window showing Excalidraw is open, work in that window and do not open another. Otherwise open https://excalidraw.com/ in a browser window. Excalidraw is the chosen page: its canvas fills the window and strokes stay smooth and clearly visible, unlike jspaint's small canvas and hairline strokes. macOS has no built-in paint app.
     - In Excalidraw press 7 (or click the pen tool) to choose the free draw pen, then take one screenshot with get_window_state include_screenshot: true to find the white drawing area. Pass the screenshot's pixel size (screenshot_width and screenshot_height from get_window_state) as image_size, and the drawing area as canvas {x,y,w,h} in the same pixel grid.
     - Send the drawing in a few draw calls so the owner sees progress stroke by stroke.

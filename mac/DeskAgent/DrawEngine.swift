@@ -1025,6 +1025,23 @@ final class DrawExecutor {
                     monitor.updateExpected(point)
                 }
             }
+            // Let the page process the last drag before mouse-up; otherwise
+            // the final point can be coalesced away, leaving a visible gap on
+            // closed shapes at the start point. Keep cancellation and owner
+            // checks live during this short settle.
+            if interrupted == nil, points.count > 1 {
+                let settleUntil = runtime.now() + interval * 1.5
+                while runtime.now() < settleUntil {
+                    if call.isCancelled {
+                        finished = .cancelled; finishedMessage = DrawEngineText.cancelledMessage
+                        interrupted = .cancelled; break
+                    }
+                    if let status = ownerFailure() { finished = status; interrupted = status; break }
+                    let remaining = settleUntil - runtime.now()
+                    if remaining <= 0 { break }
+                    usleep(useconds_t(min(0.004, remaining) * 1_000_000))
+                }
+            }
             if interrupted != nil {
                 _ = sendUp()
                 break outer
