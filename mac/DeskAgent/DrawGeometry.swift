@@ -54,12 +54,12 @@ struct DrawMapping: Equatable {
         }
         guard finite(imageSize.width), finite(imageSize.height),
               imageSize.width > 0, imageSize.height > 0 else {
-            throw DrawError("bad_image_size", "image_size must be [width, height] in screenshot pixels, both above zero.")
+            throw DrawError("bad_image_size", "Use image_size [screenshot_width, screenshot_height] from get_window_state with include_screenshot: true.")
         }
         guard finite(canvas.origin.x), finite(canvas.origin.y),
               finite(canvas.width), finite(canvas.height),
               canvas.width > 0, canvas.height > 0 else {
-            throw DrawError("bad_canvas", "canvas must be {x, y, w, h} in screenshot pixels, with w and h above zero.")
+            throw DrawError("bad_canvas", "Use canvas {x,y,w,h} of the white drawing area from get_window_state with include_screenshot: true.")
         }
         let tolerance: CGFloat = 0.51
         guard canvas.minX >= -tolerance, canvas.minY >= -tolerance,
@@ -71,7 +71,7 @@ struct DrawMapping: Equatable {
         let sx = imageSize.width / windowFrame.width
         let sy = imageSize.height / windowFrame.height
         guard sx > 0, sy > 0, sx.isFinite, sy.isFinite else {
-            throw DrawError("bad_image_size", "Could not match image_size to the window's frame.")
+            throw DrawError("bad_image_size", "image_size doesn't match window shape. Use screenshot size from get_window_state with include_screenshot: true.")
         }
         let mismatch = abs(sx - sy) / max(sx, sy)
         guard mismatch <= 0.03 else {
@@ -94,7 +94,7 @@ struct DrawMapping: Equatable {
             boxOriginY = canvas.minY
         }
         guard boxScaleX > 0, boxScaleY > 0 else {
-            throw DrawError("bad_canvas", "The canvas is too small to draw in.")
+            throw DrawError("bad_canvas", "Canvas is too small. Use the white drawing area from get_window_state with include_screenshot: true.")
         }
     }
 

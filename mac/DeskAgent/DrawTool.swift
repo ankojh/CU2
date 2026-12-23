@@ -98,8 +98,7 @@ enum DrawTool {
             guard array.count == 2,
                   let w = numberOf(array[0]), let h = numberOf(array[1]),
                   w > 0, h > 0 else {
-                throw DrawError("bad_image_size",
-                                "Use image_size [screenshot_width, screenshot_height] from get_window_state.")
+                throw DrawError("bad_image_size", Self.imageSizeCorrection)
             }
             return CGSize(width: w, height: h)
         }
@@ -109,8 +108,7 @@ enum DrawTool {
            w > 0, h > 0 {
             return CGSize(width: w, height: h)
         }
-        throw DrawError("bad_image_size",
-                        "Use image_size [screenshot_width, screenshot_height] from get_window_state.")
+        throw DrawError("bad_image_size", Self.imageSizeCorrection)
     }
 
     static func rawCanvas(_ arguments: [String: Any]) throws -> CGRect? {
@@ -129,11 +127,12 @@ enum DrawTool {
            w > 0, h > 0 {
             return CGRect(x: x, y: y, width: w, height: h)
         }
-        throw DrawError("bad_canvas", "Use canvas {x,y,w,h} of the drawing area in screenshot pixels.")
+        throw DrawError("bad_canvas", Self.canvasCorrection)
     }
 
-    static let canvasCorrection = "Use canvas {x,y,w,h} of the white drawing area from get_window_state."
-    static let imageShapeCorrection = "image_size doesn't match the window shape. Use the screenshot size from get_window_state."
+    static let canvasCorrection = "Use canvas {x,y,w,h} of the white drawing area from get_window_state with include_screenshot: true."
+    static let imageShapeCorrection = "image_size doesn't match window shape. Use screenshot size from get_window_state with include_screenshot: true."
+    static let imageSizeCorrection = "Use image_size [screenshot_width, screenshot_height] from get_window_state with include_screenshot: true."
 
     /// Fills a missing image_size only when the canvas gives a safe, uniform
     /// scale; clamps only small overshoots; and intersects with the page's web
@@ -222,11 +221,10 @@ enum DrawTool {
                                                       windowFrame: frame, webContentFrame: webContentFrame)
         } else {
             guard let size = rawSize else {
-                throw DrawError("bad_image_size",
-                                "Use image_size [screenshot_width, screenshot_height] from get_window_state.")
+                throw DrawError("bad_image_size", Self.imageSizeCorrection)
             }
             guard let rect = rawCanvas else {
-                throw DrawError("bad_canvas", "Use canvas {x,y,w,h} of the drawing area in screenshot pixels.")
+                throw DrawError("bad_canvas", Self.canvasCorrection)
             }
             imageSize = size
             canvas = rect

@@ -231,9 +231,9 @@ final class PromptAgent: ObservableObject {
     - Plan the whole picture in the 0 to 1000 box first: large shapes, then features, then small details. \
     Use curves (path, points or ellipse) for anything organic, and straight lines only for things that are straight.
     - Use the drawing app that is already open: if a browser window showing Excalidraw is open, work in that window and do not open another. Otherwise open https://excalidraw.com/ in a browser window. Excalidraw is the chosen page: its canvas fills the window and strokes stay smooth and clearly visible, unlike jspaint's small canvas and hairline strokes. macOS has no built-in paint app.
-    - In Excalidraw press 7 (or click the pen tool) to choose the free draw pen, then take one screenshot with get_window_state to find the white drawing area. Pass the screenshot's pixel size (screenshot_width and screenshot_height from get_window_state) as image_size, and the drawing area as canvas {x,y,w,h} in the same pixel grid.
+    - In Excalidraw press 7 (or click the pen tool) to choose the free draw pen, then take one screenshot with get_window_state include_screenshot: true to find the white drawing area. Pass the screenshot's pixel size (screenshot_width and screenshot_height from get_window_state) as image_size, and the drawing area as canvas {x,y,w,h} in the same pixel grid.
     - Send the drawing in a few draw calls so the owner sees progress stroke by stroke.
-    - Look at the result once. Fix at most two clear problems, then stop.
+    - Look at the result once with get_window_state include_screenshot: true. Fix at most two clear problems, then stop.
     - If draw says Accessibility is missing, tell the owner to turn on Accessibility for DeskAgent in System Settings, then stop. Never fall back to drag calls.
     - If draw returns interrupted_by_owner, stop at once and wait until the owner says to carry on. Do not draw again in the same turn.
     """

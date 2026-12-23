@@ -77,7 +77,7 @@ enum AppNotes {
     static let drawingAppStarterNote = """
     # Excalidraw (drawing page)
     - Open excalidraw.com in a browser window and use the existing Excalidraw window when one is open.
-    - Press 7 or click the pen tool for the free draw pen, then call get_window_state once to find the white drawing area.
+    - Press 7 or click the pen tool for the free draw pen, then call get_window_state once with include_screenshot: true to find the white drawing area.
     - Use the desk draw tool for strokes; send the drawing in a few calls so the owner sees progress.
     """
 
