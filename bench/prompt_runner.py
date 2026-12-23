@@ -52,9 +52,9 @@ def windows():
     return raw.get('windows', [])
 
 
-def calc_result(expected):
+def calc_result(expected, calculator_pid):
     for w in windows():
-        if w.get('owner_name', w.get('app_name', '')).lower() == 'calculator':
+        if w.get('pid') == calculator_pid:
             state = call('get_window_state', pid=w['pid'], window_id=w['window_id'],
                          include_screenshot=False, tree_format='elements')
             def values(x):
@@ -127,6 +127,8 @@ def main():
                 chrome = None
                 server = None
                 note_open = False
+                calculator_pid = None
+                calculator_window = None
                 finder_ids = []
                 before_docs = None
                 record = dict(task=task['id'], repeat=repeat)
@@ -135,8 +137,19 @@ def main():
                     before_docs = int(apple('tell application "TextEdit" to count documents'))
                     kind = task['id']
                     if kind in ('calculator', 'two_apps'):
-                        subprocess.run(['open', '-a', 'Calculator'], check=True)
-                        apple('tell application "System Events" to tell process "Calculator" to keystroke "c"')
+                        old_pids = {w['pid'] for w in windows()}
+                        subprocess.run(['open', '-n', '-a', 'Calculator'], check=True)
+                        until = time.monotonic() + 5
+                        while time.monotonic() < until:
+                            candidates = [w for w in windows() if w['pid'] not in old_pids]
+                            candidates = [w for w in candidates if 'calculator' in json.dumps(w).lower()]
+                            if candidates:
+                                calculator_window = candidates[0]
+                                calculator_pid = calculator_window['pid']
+                                break
+                            time.sleep(0.05)
+                        if calculator_pid is None:
+                            raise RuntimeError('Could not create a separate owned Calculator instance')
                     if kind in ('note', 'web', 'two_apps', 'menu', 'scroll'):
                         subprocess.run(['open', '-a', 'TextEdit', str(note)], check=True)
                         note_open = True
@@ -171,7 +184,7 @@ def main():
                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     prompt = task['prompt'].format(root=owned, note=note, url=url)
                     before_logs = set(RUNS.glob('*.jsonl'))
-                    timeout = max(1, 100 - (time.monotonic() - leased_at))
+                    timeout = max(1, 75 - (time.monotonic() - leased_at))
                     run = subprocess.run([str(args.binary.resolve()), '--ask', prompt], text=True,
                                          capture_output=True, timeout=timeout)
                     new_logs = set(RUNS.glob('*.jsonl')) - before_logs
@@ -187,7 +200,7 @@ def main():
                     if check == 'note':
                         ok = note.read_text().strip() == expected
                     elif check == 'calculator':
-                        ok = calc_result(expected)
+                        ok = calc_result(expected, calculator_pid)
                     elif check == 'directory':
                         ok = (owned / expected).is_dir()
                     elif check == 'renamed':
@@ -196,32 +209,37 @@ def main():
                         ok = any(x.get('name') == ['Benchmark Ada'] and x.get('colour') == ['green'] for x in received)
                     else:
                         text, value = expected.split('|')
-                        ok = note.read_text().strip() == text and calc_result(value)
+                        ok = note.read_text().strip() == text and calc_result(value, calculator_pid)
                     record.update(success=ok and run.returncode == 0, exit_code=run.returncode)
                 except Exception as error:
                     record.update(success=False, error=str(error))
                 finally:
-                    # Close only the exact document/window created above. Never quit an owner's app.
-                    if note_open:
-                        apple(f'tell application "TextEdit" to close (every document whose path is {quote(note)}) saving no')
-                    for wid in finder_ids:
-                        apple(f'tell application "Finder" to close window id {wid}')
-                    if chrome:
-                        chrome.terminate()
-                        with contextlib.suppress(subprocess.TimeoutExpired):
-                            chrome.wait(timeout=3)
-                    if server:
-                        server.shutdown()
-                    if task['id'] in ('calculator', 'two_apps'):
-                        apple('tell application "System Events" to tell process "Calculator" to keystroke "c"')
-                    after_docs = int(apple('tell application "TextEdit" to count documents')) if before_docs is not None else None
-                    record['textedit_count_before'] = before_docs
-                    record['textedit_count_after'] = after_docs
-                    if before_docs != after_docs:
-                        record.update(success=False, reset_error='TextEdit document count changed')
-                    if original:
-                        subprocess.run(['open', '-b', original], capture_output=True)
-                    command([str(LEASE), 'release', '08'])
+                    try:
+                        # Close only the exact document/window created above. Never quit an owner's app.
+                        if note_open:
+                            apple(f'tell application "TextEdit" to close (every document whose path is {quote(note)}) saving no')
+                        for wid in finder_ids:
+                            apple(f'tell application "Finder" to close window id {wid}')
+                        if chrome:
+                            chrome.terminate()
+                            with contextlib.suppress(subprocess.TimeoutExpired):
+                                chrome.wait(timeout=3)
+                        if server:
+                            server.shutdown()
+                        if calculator_pid is not None:
+                            call('press_key', pid=calculator_pid, window_id=calculator_window['window_id'], key='c')
+                            os.kill(calculator_pid, 15)
+                        after_docs = int(apple('tell application "TextEdit" to count documents')) if before_docs is not None else None
+                        record['textedit_count_before'] = before_docs
+                        record['textedit_count_after'] = after_docs
+                        if before_docs != after_docs:
+                            record.update(success=False, reset_error='TextEdit document count changed')
+                        if original:
+                            subprocess.run(['open', '-b', original], capture_output=True)
+                    except Exception as error:
+                        record.update(success=False, reset_error=str(error))
+                    finally:
+                        command([str(LEASE), 'release', '08'])
                 rows.append(record)
                 args.output.write_text(json.dumps(rows, indent=2) + '\n')
                 print(json.dumps(record), flush=True)
