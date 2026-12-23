@@ -250,8 +250,9 @@ enum DrawGeometry {
     }
 
     /// Resample a polyline evenly along its arc length, with consecutive points
-    /// no more than `maxSpacing` screen points apart. Closed subpaths keep an
-    /// exact duplicate of the first point as the last point.
+    /// no more than `maxSpacing` screen points apart. Closed subpaths continue
+    /// a little past the start along the same contour; open subpaths keep their
+    /// exact endpoints.
     static func resample(_ polyline: [CGPoint], closed: Bool,
                          maxSpacing: CGFloat = DrawGeometry.maxSpacing) -> [CGPoint] {
         guard let first = polyline.first else { return [] }
@@ -274,7 +275,7 @@ enum DrawGeometry {
         guard total > 1e-9, maxSpacing > 0 else { return [path[0]] }
         let segments = max(1, Int(ceil(total / maxSpacing)))
         var out: [CGPoint] = []
-        out.reserveCapacity(segments + 1)
+        out.reserveCapacity(segments + 2)
         var index = 0
         for k in 0...segments {
             if k == segments {
@@ -287,6 +288,28 @@ enum DrawGeometry {
             let t = span > 0 ? min(max((target - cumulative[index]) / span, 0), 1) : 0
             let a = path[index], b = path[index + 1]
             out.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+        }
+        // Closed strokes continue one sample spacing past the start along the
+        // same contour so a brush endpoint at mouse-up still visibly joins the
+        // start. Open strokes keep their exact endpoints, and the original
+        // loop samples (and bounding box) stay unchanged.
+        if closed, segments > 1, clean.count > 1 {
+            let step = total / CGFloat(segments)
+            var remaining = step
+            var last = clean[0]
+            for next in clean.dropFirst() + [clean[0]] {
+                let segment = distance(last, next)
+                if segment <= 1e-9 { last = next; continue }
+                if segment >= remaining {
+                    let t = remaining / segment
+                    out.append(CGPoint(x: last.x + (next.x - last.x) * t,
+                                       y: last.y + (next.y - last.y) * t))
+                    remaining = 0
+                    break
+                }
+                remaining -= segment
+                last = next
+            }
         }
         return out
     }
