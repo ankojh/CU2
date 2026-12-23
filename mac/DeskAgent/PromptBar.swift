@@ -1,23 +1,45 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import SwiftUI
 
-/// The floating "What do you want me to do?" bar.
-final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState {
+/// The small side panel: 264 points wide at the screen edge. It floats over
+/// normal and full-screen windows, never activates DeskAgent, never keeps the
+/// keyboard while the agent works, and gets out of the mouse's way while an
+/// action could land on it.
+final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMouseShield {
     let agent: PromptAgent
-    private let panel: PromptPanel
-    private let focus = PromptFocus()
-    private var top: CGPoint?
+    let voice: PanelVoice
+    let ui = PanelUI()
+    private let panel: SidePanelWindow
     private var keyMonitor: Any?
     private var lastPanelKeyAt: TimeInterval?
     private let clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var cancellables = Set<AnyCancellable>()
+    private var timer: Timer?
+    private var doneTimer: DispatchWorkItem?
+    private var hasPositioned = false
+    private var dragOverride = false
+    private var lastAutoMoveAt: TimeInterval?
+    private var expandedHeight: CGFloat = PanelMetrics.collapsedSize.height
+    private var hoverExpanded = false
+    private var isApplyingPlacement = false
+    private var ignoresMouse = false
+    private var pointerActionActive = false
+    /// The work window captured when the panel was opened or during a run; idle
+    /// placement never follows whatever app happens to be in front.
+    private var placementTarget: CGRect?
 
-    init(agent: PromptAgent) {
+    init(agent: PromptAgent, speech: PanelSpeechSource = StubSpeechSource()) {
         self.agent = agent
-        panel = PromptPanel(contentRect: NSRect(x: 0, y: 0, width: PromptBarView.width, height: 76),
-                            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
-                            backing: .buffered, defer: false)
+        self.voice = PanelVoice(source: speech)
+        panel = SidePanelWindow(
+            contentRect: NSRect(x: 0, y: 0, width: PanelMetrics.width,
+                                height: PanelMetrics.collapsedSize.height),
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            backing: .buffered, defer: false)
         super.init()
+
         panel.title = "DeskAgent"
         panel.isFloatingPanel = true
         panel.level = .floating
@@ -30,22 +52,44 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState {
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         panel.onEscape = { [weak self] in self?.escape() }
-        let view = PromptBarView(
-            agent: agent, focus: focus,
+
+        let actions = PanelActions(
+            toggleListening: { [weak self] in self?.toggleListening() },
+            stop: { [weak self] in self?.agent.stop() },
+            resume: { [weak self] in self?.resume() },
             submit: { [weak self] in self?.submit($0) },
-            close: { [weak self] in self?.hide() },
-            resized: { [weak self] in self?.resize(to: $0) })
-        panel.contentView = NSHostingView(rootView: view)
+            toggleSteps: { [weak self] in self?.ui.showSteps.toggle() },
+            requestAccess: { [weak self] in self?.agent.requestAccess() },
+            focusInput: { [weak self] in self?.requestInput() },
+            sizeChanged: { [weak self] in self?.contentSizeChanged($0) })
+        let root = PanelRootView(agent: agent, voice: voice, ui: ui, actions: actions)
+        panel.contentView = NSHostingView(rootView: root)
+
         agent.panelKeyboard = self
+        agent.panelShield = self
+        ui.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             if let self, event.window === self.panel {
                 self.lastPanelKeyAt = self.clock()
             }
             return event
         }
+
+        agent.$phase
+            .receive(on: RunLoop.main)
+            .sink { [weak self] phase in self?.phaseChanged(phase) }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.screensChanged() }
+            .store(in: &cancellables)
     }
 
     deinit {
+        timer?.invalidate()
+        doneTimer?.cancel()
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
 
@@ -64,199 +108,424 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState {
             panel.orderOut(nil)
             panel.orderFrontRegardless()
         }
+        ui.panelIsKey = panel.isKeyWindow
+        ui.ownerExpanded = false
     }
+
+    // MARK: - PanelMouseShield
+
+    var panelFrameInScreenPoints: CGRect {
+        ScreenSpace.topLeft(fromAppKit: panel.frame, primaryHeight: primaryHeight())
+    }
+
+    var isPanelVisible: Bool { panel.isVisible }
+
+    func setIgnoresMouseEvents(_ ignores: Bool) {
+        ignoresMouse = ignores
+        panel.ignoresMouseEvents = ignores
+    }
+
+    func setPointerActionActive(_ active: Bool) {
+        pointerActionActive = active
+    }
+
+    // MARK: - Show, hide, focus
 
     var isVisible: Bool { panel.isVisible }
 
     func toggle() {
-        if panel.isVisible && panel.isKeyWindow && agent.phase != .running { hide() } else { show() }
+        if panel.isVisible && panel.isKeyWindow && agent.phase != .running {
+            hide()
+        } else {
+            show()
+        }
     }
 
+    /// Opening the panel always expands it with a focused field (unless access is
+    /// missing) and places it once on the display holding the work. It stays expanded
+    /// while it has the keyboard, whatever window is underneath.
     func show() {
         if !panel.isVisible {
-            let mouse = NSEvent.mouseLocation
-            let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
-            if let area = screen?.visibleFrame {
-                top = CGPoint(x: area.midX - panel.frame.width / 2, y: area.maxY - area.height * 0.18)
-                panel.setFrameTopLeftPoint(top!)
-            }
             if agent.hasAccess != true { agent.refreshAccess() }
         }
+        placementTarget = currentWorkWindowBounds()
+        ui.ownerExpanded = true
+        let accessMissing = agent.hasAccess == false
+        if !accessMissing { ui.inputOpen = true }
         panel.makeKeyAndOrderFront(nil)
-        focus.request += 1
+        ui.panelIsKey = panel.isKeyWindow
+        if !hasPositioned {
+            positionInitialIfNeeded()
+        } else {
+            tick()
+        }
+        if accessMissing {
+            focusExistingInput()
+        } else {
+            requestInput()
+        }
+        updateTimer()
     }
 
-    func hide() { panel.orderOut(nil) }
+    func hide() {
+        panel.orderOut(nil)
+        ui.panelIsKey = false
+        ui.ownerExpanded = false
+        updateTimer()
+    }
+
+    /// Focuses the field if one is already on screen (ready state or an open input line).
+    private func focusExistingInput() {
+        ui.focusTick += 1
+    }
+
+    /// Opens/focuses the input line (ready field, step click, message tap, or show).
+    private func requestInput() {
+        ui.inputOpen = true
+        ui.focusTick += 1
+    }
+
+    /// "Typing" means keys in the panel during the last 1.5 s. An open field with
+    /// unsent text that the owner has walked away from no longer counts as typing.
+    private var ownerIsTyping: Bool {
+        if let since = secondsSinceLastKey(), since >= 0, since < 1.5 { return true }
+        return false
+    }
 
     private func escape() {
-        if agent.phase == .running { agent.stop() } else { hide() }
+        if agent.phase == .running {
+            agent.stop()
+        } else {
+            hide()
+        }
+    }
+
+    private func toggleListening() {
+        voice.toggleListening()
+        // Starting or stopping speech puts the transcript on the line, not the text cursor.
+        ui.blurTick += 1
+    }
+
+    private func resume() {
+        agent.resume()
+        ui.blurTick += 1
+        giveBackKeyboard()
     }
 
     private func submit(_ text: String) {
-        // The panel never activates DeskAgent, so this is the app the user was in.
-        let front = NSWorkspace.shared.frontmostApplication
-        var context = ""
-        if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            context = "The owner is currently in \(front.localizedName ?? "an app"), pid \(front.processIdentifier)."
-        }
-        agent.run(text, context: context)
-        // Give the keyboard back to the user's app while the task runs.
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
         if agent.phase == .running {
+            // Follow-up text joins the running turn.
+            agent.add(value)
+        } else {
+            // The panel never activates DeskAgent, so this is the app the user was in.
+            var context = ""
+            let front = NSWorkspace.shared.frontmostApplication
+            if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                context = "The owner is currently in \(front.localizedName ?? "an app"), pid \(front.processIdentifier)."
+            }
+            agent.run(value, context: context)
+        }
+        ui.blurTick += 1
+        giveBackKeyboard()
+    }
+
+    /// Gives the keyboard back to the user's app; the panel stays visible and may
+    /// collapse again now that it no longer has the keyboard.
+    private func giveBackKeyboard() {
+        panel.resignKey()
+        if panel.isKeyWindow {
             panel.orderOut(nil)
             panel.orderFrontRegardless()
         }
+        ui.panelIsKey = panel.isKeyWindow
+        ui.ownerExpanded = false
     }
 
-    private func resize(to height: CGFloat) {
-        guard abs(panel.frame.height - height) > 0.5 else { return }
-        let origin = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
-        panel.setContentSize(NSSize(width: PromptBarView.width, height: height))
-        panel.setFrameTopLeftPoint(origin)
+    // MARK: - Fast timer
+
+    /// Fast placement ticks only run during a run or while hover needs them (a
+    /// collapsed panel or one expanded by hover). An idle, expanded panel has no timer.
+    private func updateTimer() {
+        let running = agent.phase == .running
+        let hover = ui.isCollapsed || hoverExpanded
+        let needed = panel.isVisible && (running || hover)
+        if needed {
+            if timer == nil {
+                let created = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in self?.tick() }
+                RunLoop.main.add(created, forMode: .common)
+                timer = created
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private func scheduleTick() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.tick()
+            self.updateTimer()
+            if self.ownerIsTyping {
+                // Re-check once after the key-quiet window so an idle panel that
+                // was held open by recent keys still collapses/moves.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                    guard let self else { return }
+                    self.tick()
+                    self.updateTimer()
+                }
+            }
+        }
+    }
+
+    // MARK: - Done shrinks to ready after 8 s
+
+    private func phaseChanged(_ phase: PromptAgent.Phase) {
+        doneTimer?.cancel()
+        doneTimer = nil
+        if phase != .done && phase != .stopped {
+            ui.shrinkDone = false
+        }
+        if phase != .running {
+            ui.showSteps = false
+        }
+        if phase == .running {
+            if panel.isKeyWindow {
+                // While the agent acts the panel does not hold the keyboard.
+                giveBackKeyboard()
+                ui.blurTick += 1
+            }
+            placementTarget = currentWorkWindowBounds()
+            tick()
+            updateTimer()
+        } else {
+            updateTimer()
+        }
+        if phase == .done || phase == .stopped {
+            if phase == .done && PanelState.isQuestion(agent.message) {
+                ui.shrinkDone = false
+                return
+            }
+            ui.shrinkDone = false
+            scheduleDoneShrink(after: 8.0)
+        }
+    }
+
+    private func scheduleDoneShrink(after delay: TimeInterval) {
+        doneTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.shrinkIfIdle() }
+        doneTimer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay), execute: item)
+    }
+
+    private func shrinkIfIdle() {
+        doneTimer = nil
+        guard agent.phase == .done || agent.phase == .stopped else { return }
+        if agent.phase == .done && PanelState.isQuestion(agent.message) { return }
+        if ownerIsTyping {
+            scheduleDoneShrink(after: 1.5)
+            return
+        }
+        ui.shrinkDone = true
+    }
+
+    // MARK: - Placement
+
+    private func primaryScreen() -> NSScreen? {
+        let screens = NSScreen.screens
+        return screens.first(where: { $0.frame.origin == .zero }) ?? screens.first
+    }
+
+    private func primaryHeight() -> CGFloat {
+        primaryScreen()?.frame.height ?? 0
+    }
+
+    private func currentDisplays(primaryHeight: CGFloat) -> [PanelDisplay] {
+        NSScreen.screens.map { screen in
+            PanelDisplay(
+                frame: ScreenSpace.topLeft(fromAppKit: screen.frame, primaryHeight: primaryHeight),
+                visibleFrame: ScreenSpace.topLeft(fromAppKit: screen.visibleFrame, primaryHeight: primaryHeight),
+                scale: screen.backingScaleFactor)
+        }
+    }
+
+    /// The window holding the work: the front-window gate's active target while
+    /// it has one, otherwise the frontmost app's front window. Used only when
+    /// opened, at run start and during a run.
+    private func currentWorkWindowBounds() -> CGRect? {
+        if let bounds = agent.currentTargetWindowBounds() { return bounds }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+        return FrontWindowInfo.onScreen().first {
+            $0.pid == front.processIdentifier && $0.layer == 0 && $0.isOnScreen
+                && $0.bounds.width >= 100 && $0.bounds.height >= 80
+        }?.bounds
+    }
+
+    private func positionInitialIfNeeded() {
+        tick()
+        guard !hasPositioned, let primary = primaryScreen() else { return }
+        let height = primary.frame.height
+        let displays = currentDisplays(primaryHeight: height)
+        guard let first = displays.first else { return }
+        let frame = PanelPlacement.frame(
+            side: .right, size: CGSize(width: PanelMetrics.width, height: expandedHeight), display: first)
+        apply(topLeftFrame: frame, collapsed: false)
+    }
+
+    private func tick() {
+        if !panel.isVisible && hasPositioned { return }
+        // A pointer action is in flight: never reposition the panel until it ends.
+        if pointerActionActive { return }
+        let screens = NSScreen.screens
+        guard let primary = primaryScreen() else { return }
+        let height = primary.frame.height
+        let displays = screens.map { screen in
+            PanelDisplay(
+                frame: ScreenSpace.topLeft(fromAppKit: screen.frame, primaryHeight: height),
+                visibleFrame: ScreenSpace.topLeft(fromAppKit: screen.visibleFrame, primaryHeight: height),
+                scale: screen.backingScaleFactor)
+        }
+        guard !displays.isEmpty else { return }
+
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if ui.reduceMotion != reduce { ui.reduceMotion = reduce }
+
+        let pointer = ScreenSpace.topLeftPoint(fromAppKit: NSEvent.mouseLocation, primaryHeight: height)
+        let currentFrame = ScreenSpace.topLeft(fromAppKit: panel.frame, primaryHeight: height)
+        let running = agent.phase == .running
+        let target: CGRect?
+        if running {
+            let live = currentWorkWindowBounds()
+            if let live { placementTarget = live }
+            target = live ?? placementTarget
+        } else {
+            target = placementTarget
+        }
+        let collapsed = ui.isCollapsed
+        var hovered = false
+        if collapsed {
+            hovered = currentFrame.contains(pointer)
+        } else if hoverExpanded {
+            hovered = currentFrame.contains(pointer)
+        }
+        let input = PanelPlacementInput(
+            displays: displays,
+            targetWindow: target,
+            panelSize: CGSize(width: PanelMetrics.width, height: expandedHeight),
+            collapsedSize: PanelMetrics.collapsedSize,
+            currentFrame: hasPositioned ? currentFrame : nil,
+            isCollapsed: collapsed,
+            isHovered: hovered,
+            isHoverExpanded: hoverExpanded,
+            pointer: pointer,
+            ownerTyping: ownerIsTyping,
+            lastMoveAt: lastAutoMoveAt,
+            now: clock(),
+            dragOverride: dragOverride,
+            holdExpanded: ui.ownerExpanded)
+        let plan = PanelPlacement.plan(input)
+        let collapsedBefore = ui.isCollapsed
+        let hoverBefore = hoverExpanded
+        if let frame = plan.frame {
+            let hoverToggle = (collapsed && hovered && !plan.collapsed)
+                || (hoverExpanded && !hovered && plan.collapsed)
+            apply(topLeftFrame: frame, collapsed: plan.collapsed)
+            hasPositioned = true
+            if collapsed && hovered && !plan.collapsed { hoverExpanded = true }
+            if plan.collapsed || (hoverExpanded && !hovered && !plan.collapsed) {
+                hoverExpanded = false
+            }
+            if !hoverToggle { lastAutoMoveAt = clock() }
+        } else if hoverExpanded && !hovered {
+            hoverExpanded = false
+        }
+        if ui.isCollapsed != collapsedBefore || hoverExpanded != hoverBefore {
+            updateTimer()
+        }
+    }
+
+    private func apply(topLeftFrame frame: CGRect, collapsed: Bool) {
+        let appKitFrame = ScreenSpace.appKit(fromTopLeft: frame, primaryHeight: primaryHeight())
+        isApplyingPlacement = true
+        if ui.isCollapsed != collapsed { ui.isCollapsed = collapsed }
+        panel.setFrame(appKitFrame, display: true)
+        isApplyingPlacement = false
         panel.invalidateShadow()
     }
+
+    private func contentSizeChanged(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        if ui.isCollapsed { return }
+        let height = ceil(size.height)
+        guard abs(height - expandedHeight) > 0.5 else { return }
+        expandedHeight = height
+        guard hasPositioned, panel.frame.width > 100 else { return }
+        let current = panel.frame
+        let newFrame = NSRect(x: current.minX, y: current.maxY - height,
+                              width: PanelMetrics.width, height: height)
+        isApplyingPlacement = true
+        panel.setFrame(newFrame, display: true)
+        isApplyingPlacement = false
+        panel.invalidateShadow()
+    }
+
+    private func screensChanged() {
+        // A display went away (or changed): rescue the panel if it is off-screen,
+        // even when idle or dragged. Otherwise idle placement stays put.
+        tick()
+        updateTimer()
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowDidMove(_ notification: Notification) {
+        guard !isApplyingPlacement else { return }
+        // A move with the mouse button down is the owner dragging the panel:
+        // position placement stays out of the way until the app is relaunched.
+        if NSEvent.pressedMouseButtons != 0 {
+            dragOverride = true
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        ui.panelIsKey = true
+        if ui.isCollapsed {
+            // Clicking the collapsed panel opens it expanded with the field focused.
+            ui.ownerExpanded = true
+            if agent.hasAccess != false { ui.inputOpen = true }
+            tick()
+            updateTimer()
+            focusExistingInput()
+        } else {
+            // Clicking the panel while the owner is in another app starts typing a follow-up.
+            ui.ownerExpanded = true
+            focusExistingInput()
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        ui.panelIsKey = false
+        ui.ownerExpanded = false
+        scheduleTick()
+    }
 }
 
-final class PromptFocus: ObservableObject {
-    @Published var request = 0
-}
-
-private final class PromptPanel: NSPanel {
+private final class SidePanelWindow: NSPanel {
     var onEscape: (() -> Void)?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func cancelOperation(_ sender: Any?) { onEscape?() }
-}
 
-private struct HeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-
-struct PromptBarView: View {
-    static let width: CGFloat = 620
-    @ObservedObject var agent: PromptAgent
-    @ObservedObject var focus: PromptFocus
-    let submit: (String) -> Void
-    let close: () -> Void
-    let resized: (CGFloat) -> Void
-    @State private var text = ""
-    @FocusState private var typing: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            inputRow
-            if agent.paused && agent.hasAccess != false {
-                Divider()
-                pausedRow
-            } else if agent.hasAccess == false {
-                Divider()
-                accessRow
-            } else if agent.phase != .idle {
-                Divider()
-                progress
-            }
+    override func sendEvent(_ event: NSEvent) {
+        // A click on the inactive panel makes it key (without activating DeskAgent),
+        // so the owner can click the panel and type a follow-up straight away.
+        if event.type == .leftMouseDown && !isKeyWindow {
+            makeKey()
         }
-        .frame(width: Self.width)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.separator))
-        .fixedSize(horizontal: false, vertical: true)
-        .background(GeometryReader { Color.clear.preference(key: HeightKey.self, value: $0.size.height) })
-        .onPreferenceChange(HeightKey.self) { height in DispatchQueue.main.async { resized(height) } }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .onChange(of: focus.request) { _, _ in typing = true }
-        .onAppear { typing = true }
-    }
-
-    private var running: Bool { agent.phase == .running }
-
-    private var placeholder: String {
-        if agent.paused { return "Say or press continue" }
-        if running { return "Working…" }
-        return agent.phase == .idle ? "What do you want me to do?" : "Reply, or ask for something else"
-    }
-
-    private var inputRow: some View {
-        HStack(spacing: 12) {
-            TextField(placeholder, text: $text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 20))
-                .focused($typing)
-                .disabled((running && !agent.paused) || agent.hasAccess == false)
-                .onSubmit(send)
-                .accessibilityLabel("What do you want me to do?")
-            if agent.paused && agent.hasAccess != false {
-                Button("Continue") { agent.resume() }
-                    .buttonStyle(.borderedProminent)
-            }
-            if running {
-                ProgressView().controlSize(.small)
-                Button("Stop") { agent.stop() }
-                    .help("Stop now (⌥⇧Esc)")
-            } else {
-                if agent.phase != .idle {
-                    Button("New") { agent.newConversation(); typing = true }
-                        .help("Forget this conversation and start fresh")
-                }
-                Button(action: close) { Image(systemName: "xmark") }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Hide")
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 18)
-    }
-
-    private var pausedRow: some View {
-        Text("Paused. Say or press continue.")
-            .font(.system(size: 15))
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-    }
-
-    private var accessRow: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("One-time setup: let DeskAgent see and use your Mac").font(.headline)
-            Text("macOS asks you to turn on Accessibility and Screen Recording for Cua Driver, the helper that clicks and types. This bar unlocks as soon as both are on.")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Button(agent.requestingAccess ? "Waiting for both switches…" : "Turn On Access…") { agent.requestAccess() }
-                .buttonStyle(.borderedProminent)
-                .disabled(agent.requestingAccess)
-        }
-        .padding(20)
-    }
-
-    private var progress: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(agent.prompt).foregroundStyle(.secondary).lineLimit(2)
-            ForEach(agent.steps.suffix(4)) { step in
-                Label(step.text, systemImage: running && step == agent.steps.last ? "circle.dotted" : "checkmark")
-                    .foregroundStyle(running && step == agent.steps.last ? .primary : .secondary)
-                    .lineLimit(1)
-            }
-            if !agent.message.isEmpty {
-                ScrollView {
-                    Text(agent.message)
-                        .font(.system(size: 15))
-                        .foregroundStyle(agent.phase == .failed ? Color.red : Color.primary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 220)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(20)
-    }
-
-    private func send() {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, !running || agent.paused else { return }
-        text = ""
-        submit(value)
+        super.sendEvent(event)
     }
 }
 

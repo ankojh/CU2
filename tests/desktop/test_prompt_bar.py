@@ -125,6 +125,13 @@ def take_pending():
         return out
 
 
+def wait_for_file(name, timeout=3.0):
+    path = os.path.join(HOME, name)
+    deadline = time.time() + timeout
+    while not os.path.exists(path) and time.time() < deadline:
+        time.sleep(0.002)
+
+
 def push_front(items):
     if not items:
         return
@@ -909,6 +916,118 @@ def scenario_frontgate(gen, tokens):
     finish_turn(gen, "Allowed." if h["allowed"] else "Denied.")
 
 
+def scenario_panelgate(gen, tokens):
+    case = tokens[1] if len(tokens) > 1 else "click-under"
+    if case in ("click-under", "hold", "die"):
+        t = tool("click", pid=100, window_id=101, x=600, y=100)
+    elif case == "click-outside":
+        t = tool("click", pid=100, window_id=101, x=100, y=100)
+    elif case == "type-text":
+        t = tool("type_text", pid=100, window_id=101, text="hello")
+    elif case == "click-name":
+        t = tool("click", pid=100, window_id=101, role="button", name="Save")
+    elif case == "click-token":
+        t = tool("click", pid=100, window_id=101, element_token="snap1:e1")
+    elif case == "right-click-name":
+        t = tool("right_click", pid=100, window_id=101, role="button", name="Save")
+    elif case == "click-from-zoom":
+        t = tool("click", pid=100, window_id=101, x=600, y=100, from_zoom=True)
+    elif case == "double-click-point":
+        t = tool("double_click", pid=100, window_id=101, x=600, y=100)
+    elif case == "right-click-point-outside":
+        t = tool("right_click", pid=100, window_id=101, x=100, y=100)
+    elif case == "double-click-token":
+        t = tool("double_click", pid=100, window_id=101, element_token="snap1:e1")
+    elif case == "scroll-token":
+        t = tool("scroll", pid=100, window_id=101, element_token="snap1:e1")
+    elif case == "scroll-plain":
+        t = tool("scroll", pid=100, window_id=101, direction="down", amount=3)
+    elif case == "scroll-at-point":
+        t = tool("scroll", pid=100, window_id=101, x=600, y=100, direction="down", amount=3)
+    elif case == "type-text-point":
+        t = tool("type_text", pid=100, window_id=101, x=600, y=100, text="hello")
+    elif case == "type-text-point-outside":
+        t = tool("type_text", pid=100, window_id=101, x=100, y=100, text="hello")
+    elif case == "set-value":
+        t = tool("set_value", pid=100, window_id=101, element_token="snap1:e1", value="x")
+    elif case == "move-cursor":
+        t = tool("move_cursor", x=600, y=100)
+    elif case == "get-window-state":
+        t = tool("get_window_state", pid=100, window_id=101)
+    elif case == "run-steps":
+        t = tool("run_steps", pid=100, window_id=101,
+                 steps=[{"tool": "click", "args": {"name": "Save"}}])
+    elif case == "run-steps-click-under":
+        t = tool("run_steps", pid=100, window_id=101,
+                 steps=[{"tool": "click", "args": {"x": 600, "y": 100}}])
+    elif case == "run-steps-click-outside":
+        t = tool("run_steps", pid=100, window_id=101,
+                 steps=[{"tool": "click", "args": {"x": 100, "y": 100}}])
+    elif case == "run-steps-keyed-under":
+        t = tool("run_steps", pid=100, window_id=101,
+                 steps=[{"click": {"x": 600, "y": 100}}])
+    elif case == "run-steps-double-click-token":
+        t = tool("run_steps", pid=100, window_id=101,
+                 steps=[{"tool": "double_click", "args": {"element_token": "snap1:e1"}}])
+    elif case == "run-steps-scroll-token":
+        t = tool("run_steps", pid=100, window_id=101,
+                 steps=[{"scroll": {"element_token": "snap1:e1"}}])
+    elif case == "run-steps-no-pointer":
+        t = tool("run_steps", pid=100, window_id=101, steps=[
+            {"tool": "set_value", "args": {"element_token": "snap1:e1", "value": "x"}},
+            {"tool": "type_text", "args": {"text": "hello"}},
+            {"tool": "press_key", "args": {"key": "return"}},
+            {"tool": "click", "args": {"element_token": "snap1:e1"}},
+        ])
+    elif case == "drag-cross":
+        t = tool("drag", pid=100, window_id=101, from_x=600, from_y=100, to_x=100, to_y=100)
+    elif case == "drag-outside":
+        t = tool("drag", pid=100, window_id=101, from_x=100, from_y=100, to_x=200, to_y=100)
+    elif case == "drag-missing":
+        t = tool("drag", pid=100, window_id=101, from_x=600, from_y=100)
+    elif case == "draw-over":
+        t = tool("draw", pid=100, window_id=101, canvas={"x": 500, "y": 50, "w": 100, "h": 100})
+    elif case == "draw-outside":
+        t = tool("draw", pid=100, window_id=101, canvas={"x": 100, "y": 100, "w": 100, "h": 100})
+    elif case == "draw-no-canvas":
+        t = tool("draw", pid=100, window_id=101)
+    else:
+        finish_turn(gen, "Unknown panel case.")
+        return
+    say(t, message_id="panel-1")
+    reply = run_hook(t)
+    handle = hook_handle(t, t["name"].replace("mcp__cua__", ""), t["input"], reply)
+    if not handle["allowed"]:
+        finish_tool(handle)
+        finish_turn(gen, "Denied.")
+        return
+    if case == "die":
+        log("dying", at=time.time())
+        os._exit(1)
+    if case == "hold":
+        while not is_interrupted(gen):
+            time.sleep(0.02)
+        return
+    wait_for_file("panel_go")
+    finish_tool(handle, "ok")
+    finish_turn(gen, "Done.")
+
+
+def scenario_panelfollow(gen):
+    h = use_tool("launch_app", content="opened", name="Notes")
+    if not h["allowed"]:
+        finish_turn(gen, "Denied.")
+        return
+    msg = take_message(timeout=2.0)
+    if msg is None:
+        finish_turn(gen, "No follow-up.")
+        return
+    echo_message(msg, why="follow-up")
+    text = strip_owner_prefix(msg["content"])
+    use_tool("type_text", content="typed", app="Notes", text=text)
+    finish_turn(gen, f"Changed: {text}")
+
+
 def run_scenario(scenario, tokens, msg, gen):
     if scenario == "ok":
         scenario_ok(gen)
@@ -984,6 +1103,10 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_mystery(gen)
     elif scenario == "frontgate":
         scenario_frontgate(gen, tokens)
+    elif scenario == "panelgate":
+        scenario_panelgate(gen, tokens)
+    elif scenario == "panelfollow":
+        scenario_panelfollow(gen)
     else:
         finish_turn(gen, "Unknown scenario.")
 
@@ -1233,6 +1356,8 @@ def harness_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
+            str(MAC / "PanelPlacement.swift"),
+            str(MAC / "PanelClickGate.swift"),
             str(MAC / "RunLog.swift"),
             str(HARNESS),
             "-o",
@@ -3123,6 +3248,9 @@ def _front_world(
     panel: dict[str, Any] | None = None,
     bring_limit: float | None = None,
     raise_mode: str | None = None,
+    panel_shield: dict[str, Any] | None = None,
+    click_ignore_limit: float | None = None,
+    after_gate: dict[str, Any] | None = None,
 ) -> None:
     fields: dict[str, Any] = {
         "frontPid": front_pid,
@@ -3136,6 +3264,12 @@ def _front_world(
         fields["bringLimit"] = bring_limit
     if raise_mode is not None:
         fields["raise"] = raise_mode
+    if panel_shield is not None:
+        fields["panelShield"] = panel_shield
+    if click_ignore_limit is not None:
+        fields["clickIgnoreTimeLimit"] = click_ignore_limit
+    if after_gate is not None:
+        fields["afterGate"] = [after_gate]
     assert agent.send("frontGate", **fields) == {"ok": True}
 
 
@@ -3872,6 +4006,529 @@ def test_front_gate_normalises_symbol_keys_and_keeps_modified_keys_plain(
         run = agent.events("tool_run")[0]
         assert run["tool"] == case["tool"], label
         assert run["arguments"] == case["expected"], label
+
+
+# Ticket 04: side panel placement, click gate and follow-up input. Placement
+# is a pure function; the click gate runs against a fake panel shield; the
+# follow-up test uses the fake CLI and does not open a window.
+
+_MAIN_DISPLAY = {
+    "frame": {"x": 0, "y": 0, "width": 1440, "height": 900},
+    "visibleFrame": {"x": 0, "y": 25, "width": 1440, "height": 805},
+    "scale": 2,
+}
+_SECOND_DISPLAY = {
+    "frame": {"x": -1440, "y": -900, "width": 1440, "height": 900},
+    "visibleFrame": {"x": -1440, "y": -875, "width": 1440, "height": 805},
+    "scale": 2,
+}
+_PANEL_SIZE = {"width": 264, "height": 300}
+_PANEL_SHIELD = {"x": 1160, "y": 8, "width": 264, "height": 300}
+_PANEL_CLEAR = {"x": 0, "y": 0, "width": 264, "height": 300}
+_PANEL_WINDOW = {
+    "window_id": 101,
+    "pid": 100,
+    "layer": 0,
+    "x": 900,
+    "y": 100,
+    "width": 800,
+    "height": 600,
+    "is_on_screen": True,
+    "owner": "Notes",
+    "title": "Notes",
+}
+_PANEL_APPS = [{"pid": 100, "name": "Notes", "bundle": "com.apple.Notes"}]
+
+
+def _rect(x: float, y: float, width: float, height: float) -> dict[str, float]:
+    return {"x": x, "y": y, "width": width, "height": height}
+
+
+def _placement_plan(agent: Agent, **overrides: Any) -> tuple[Any, ...]:
+    payload = {"displays": [_MAIN_DISPLAY], "panelSize": _PANEL_SIZE, **overrides}
+    reply = agent.send("placement", input=payload)
+    assert reply["ok"] is True, reply
+    plan = reply["plan"]
+    frame = plan["frame"]
+    as_tuple = None if frame is None else (frame["x"], frame["y"], frame["width"], frame["height"])
+    return (as_tuple, plan["collapsed"], plan["side"], plan["displayIndex"])
+
+
+@pytest.mark.macos
+def test_panel_placement_table(make_agent: Callable[..., Agent]) -> None:
+    agent = make_agent()
+    right = (1160, 33, 264, 300)
+    left = (16, 33, 264, 300)
+    right_collapsed = (1374, 33, 50, 46)
+    second_right = (-280, -867, 264, 300)
+    second_left = (-1424, -867, 264, 300)
+    second_collapsed = (-66, -867, 50, 46)
+    cases = [
+        # name, overrides, expected (frame, collapsed, side, displayIndex)
+        ("right-edge-default", {}, (right, False, "right", 0)),
+        (
+            "target-left-panel-stays-right",
+            {"targetWindow": _rect(40, 150, 500, 400)},
+            (right, False, "right", 0),
+        ),
+        (
+            "target-right-panel-moves-left",
+            {"targetWindow": _rect(1000, 150, 400, 400)},
+            (left, False, "left", 0),
+        ),
+        (
+            "full-screen-collapses-to-mic",
+            {"targetWindow": _rect(0, 0, 1440, 900)},
+            (right_collapsed, True, "right", 0),
+        ),
+        (
+            "hover-expands-collapsed",
+            {"targetWindow": _rect(0, 0, 1440, 900), "isCollapsed": True, "isHovered": True},
+            (right, False, "right", 0),
+        ),
+        (
+            "hover-leaves-collapses-again",
+            {
+                "targetWindow": _rect(0, 0, 1440, 900),
+                "currentFrame": _rect(*right),
+                "isHoverExpanded": True,
+            },
+            (right_collapsed, True, "right", 0),
+        ),
+        (
+            "two-displays-target-on-second-left-side",
+            {
+                "displays": [_MAIN_DISPLAY, _SECOND_DISPLAY],
+                "targetWindow": _rect(-1300, -800, 500, 400),
+            },
+            (second_right, False, "right", 1),
+        ),
+        (
+            "two-displays-target-on-second-right-side",
+            {
+                "displays": [_MAIN_DISPLAY, _SECOND_DISPLAY],
+                "targetWindow": _rect(-500, -700, 400, 300),
+            },
+            (second_left, False, "left", 1),
+        ),
+        (
+            "two-displays-full-screen-second-collapses",
+            {
+                "displays": [_MAIN_DISPLAY, _SECOND_DISPLAY],
+                "targetWindow": _rect(-1440, -900, 1440, 900),
+            },
+            (second_collapsed, True, "right", 1),
+        ),
+        (
+            "small-display",
+            {
+                "displays": [
+                    {
+                        "frame": _rect(0, 0, 360, 240),
+                        "visibleFrame": _rect(0, 24, 360, 216),
+                        "scale": 1,
+                    }
+                ],
+                "panelSize": {"width": 264, "height": 160},
+            },
+            ((80, 32, 264, 160), False, "right", 0),
+        ),
+        (
+            "tiny-display-clamps-to-origin",
+            {
+                "displays": [
+                    {
+                        "frame": _rect(0, 0, 200, 150),
+                        "visibleFrame": _rect(0, 0, 200, 150),
+                        "scale": 1,
+                    }
+                ],
+                "panelSize": {"width": 264, "height": 180},
+            },
+            ((0, 0, 264, 180), False, "right", 0),
+        ),
+        (
+            "pointer-on-panel-stays",
+            {
+                "targetWindow": _rect(1000, 150, 400, 400),
+                "currentFrame": _rect(*right),
+                "pointer": {"x": 1200, "y": 100},
+            },
+            (None, False, "right", 0),
+        ),
+        (
+            "typing-stays",
+            {
+                "targetWindow": _rect(1000, 150, 400, 400),
+                "currentFrame": _rect(*right),
+                "ownerTyping": True,
+            },
+            (None, False, "right", 0),
+        ),
+        (
+            "within-two-seconds-stays",
+            {
+                "targetWindow": _rect(1000, 150, 400, 400),
+                "currentFrame": _rect(*right),
+                "lastMoveAt": 100,
+                "now": 101.99,
+            },
+            (None, False, "right", 0),
+        ),
+        (
+            "after-two-seconds-moves",
+            {
+                "targetWindow": _rect(1000, 150, 400, 400),
+                "currentFrame": _rect(*right),
+                "lastMoveAt": 100,
+                "now": 102,
+            },
+            (left, False, "left", 0),
+        ),
+        (
+            "drag-override-stays",
+            {
+                "targetWindow": _rect(0, 0, 1440, 900),
+                "currentFrame": _rect(100, 200, 264, 300),
+                "dragOverride": True,
+            },
+            (None, False, "left", 0),
+        ),
+        (
+            "hold-expanded-full-screen-expands-collapsed-even-while-typing",
+            {
+                "targetWindow": _rect(0, 0, 1440, 900),
+                "currentFrame": _rect(*right_collapsed),
+                "isCollapsed": True,
+                "ownerTyping": True,
+                "holdExpanded": True,
+            },
+            (right, False, "right", 0),
+        ),
+        (
+            "hold-expanded-already-expanded-at-frame-stays",
+            {
+                "targetWindow": _rect(0, 0, 1440, 900),
+                "currentFrame": _rect(*right),
+                "ownerTyping": True,
+                "holdExpanded": True,
+            },
+            (None, False, "right", 0),
+        ),
+        (
+            "hold-expanded-blocked-by-typing-stays",
+            {
+                "targetWindow": _rect(0, 0, 1440, 900),
+                "currentFrame": _rect(900, 200, 264, 300),
+                "ownerTyping": True,
+                "holdExpanded": True,
+            },
+            (None, False, "right", 0),
+        ),
+        (
+            "hold-expanded-blocked-by-pointer-on-panel-stays",
+            {
+                "targetWindow": _rect(0, 0, 1440, 900),
+                "currentFrame": _rect(100, 200, 264, 300),
+                "pointer": {"x": 150, "y": 250},
+                "holdExpanded": True,
+            },
+            (None, False, "left", 0),
+        ),
+        (
+            "drag-collapsed-hover-expands-in-place",
+            {
+                "currentFrame": _rect(900, 300, 50, 46),
+                "isCollapsed": True,
+                "isHovered": True,
+                "dragOverride": True,
+            },
+            ((900, 300, 264, 300), False, "right", 0),
+        ),
+        (
+            "drag-collapsed-owner-open-expands-in-place",
+            {
+                "currentFrame": _rect(900, 300, 50, 46),
+                "isCollapsed": True,
+                "holdExpanded": True,
+                "dragOverride": True,
+            },
+            ((900, 300, 264, 300), False, "right", 0),
+        ),
+        (
+            "drag-expanded-hover-leaves-collapses-in-place",
+            {
+                "currentFrame": _rect(900, 300, 264, 300),
+                "isHoverExpanded": True,
+                "isHovered": False,
+                "dragOverride": True,
+            },
+            ((900, 300, 50, 46), True, "right", 0),
+        ),
+        (
+            "drag-offscreen-rescued-expanded",
+            {
+                "currentFrame": _rect(-500, 100, 264, 300),
+                "dragOverride": True,
+            },
+            (right, False, "right", 0),
+        ),
+        (
+            "drag-offscreen-rescued-collapsed",
+            {
+                "currentFrame": _rect(-500, 100, 264, 300),
+                "isCollapsed": True,
+                "dragOverride": True,
+            },
+            (right_collapsed, True, "right", 0),
+        ),
+        (
+            "offscreen-display-rescued-despite-typing-and-throttle",
+            {
+                "currentFrame": _rect(-500, 100, 264, 300),
+                "ownerTyping": True,
+                "lastMoveAt": 100,
+                "now": 100.5,
+            },
+            (right, False, "right", 0),
+        ),
+    ]
+    for name, overrides, expected in cases:
+        assert _placement_plan(agent, **overrides) == expected, name
+
+
+def _panel_world(agent: Agent, **fields: Any) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[_PANEL_WINDOW],
+        running_apps=_PANEL_APPS,
+        panel_shield={**_PANEL_SHIELD, **(fields.pop("panel_shield", None) or {})},
+        **fields,
+    )
+
+
+def _snapshot_scale(agent: Agent, scale: float) -> None:
+    reply = agent.send(
+        "frontSnapshot",
+        input={"pid": 100, "window_id": 101},
+        response={
+            "snapshot_id": "snap1",
+            "pid": 100,
+            "window_id": 101,
+            "frame_scale": scale,
+        },
+    )
+    assert reply == {"ok": True}
+
+
+@pytest.mark.macos
+def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
+    make_agent: Callable[..., Agent],
+) -> None:
+    # While the action waits before its tool_result, the panel is shielded
+    # only for real-pointer actions that can touch it; unknown positions ignore
+    # for the whole action, and no-pointer tools are not tracked at all.
+    clear = {"panel_shield": _PANEL_CLEAR, "snapshot_scale": 2}
+    held = [
+        # name, scenario arg, setup, ignores during, holds placement
+        ("click-under-no-learned-scale", "click-under", {}, True, True),
+        ("click-under-snapshot-scale-2", "click-under", {"snapshot_scale": 2}, True, True),
+        ("click-outside-no-learned-scale", "click-outside", {}, True, True),
+        ("click-outside-snapshot-scale-2", "click-outside", {"snapshot_scale": 2}, False, True),
+        ("click-element-token-no-pointer", "click-token", {"snapshot_scale": 2}, False, False),
+        ("click-role-name-no-pointer", "click-name", {}, False, False),
+        ("right-click-role-name-no-pointer", "right-click-name", {}, False, False),
+        ("type-text-no-point-no-pointer", "type-text", {}, False, False),
+        ("scroll-without-point-no-pointer", "scroll-plain", {}, False, False),
+        ("set-value-no-pointer", "set-value", {"snapshot_scale": 2}, False, False),
+        ("move-cursor-no-pointer", "move-cursor", {}, False, False),
+        ("read-get-window-state-no-pointer", "get-window-state", {}, False, False),
+        ("click-from-zoom-unknown", "click-from-zoom", {"snapshot_scale": 2}, True, True),
+        ("double-click-at-point-under", "double-click-point", {"snapshot_scale": 2}, True, True),
+        (
+            "right-click-at-point-outside",
+            "right-click-point-outside",
+            {"snapshot_scale": 2},
+            False,
+            True,
+        ),
+        ("double-click-token-unknown", "double-click-token", {"snapshot_scale": 2}, True, True),
+        ("scroll-token-unknown", "scroll-token", {"snapshot_scale": 2}, True, True),
+        ("scroll-at-point-under", "scroll-at-point", {"snapshot_scale": 2}, True, True),
+        ("type-text-at-point-under", "type-text-point", {"snapshot_scale": 2}, True, True),
+        ("type-text-at-point-outside", "type-text-point-outside", {"snapshot_scale": 2}, False, True),
+        ("drag-crosses-panel", "drag-cross", {"snapshot_scale": 2}, True, True),
+        ("drag-outside", "drag-outside", {"snapshot_scale": 2}, False, True),
+        ("drag-unknown-coordinates", "drag-missing", {"snapshot_scale": 2}, True, True),
+        ("draw-over-panel", "draw-over", {"snapshot_scale": 2}, True, True),
+        ("draw-outside", "draw-outside", {"snapshot_scale": 2}, False, True),
+        ("draw-without-canvas-unknown", "draw-no-canvas", {"snapshot_scale": 2}, True, True),
+        ("run-steps-click-point-under", "run-steps-click-under", {"snapshot_scale": 2}, True, True),
+        ("run-steps-click-point-outside", "run-steps-click-outside", {"snapshot_scale": 2}, False, True),
+        ("run-steps-keyed-click-under", "run-steps-keyed-under", {"snapshot_scale": 2}, True, True),
+        (
+            "run-steps-double-click-token-unknown",
+            "run-steps-double-click-token",
+            {"snapshot_scale": 2},
+            True,
+            True,
+        ),
+        (
+            "run-steps-scroll-token-unknown",
+            "run-steps-scroll-token",
+            {"snapshot_scale": 2},
+            True,
+            True,
+        ),
+        ("run-steps-no-pointer", "run-steps-no-pointer", {"snapshot_scale": 2}, False, False),
+        (
+            "run-steps-click-no-learned-scale-unknown",
+            "run-steps-click-outside",
+            {},
+            True,
+            True,
+        ),
+        ("window-clear-click-under", "click-under", clear, False, True),
+        ("window-clear-run-steps-unknown", "run-steps-double-click-token", clear, False, True),
+        ("window-clear-drag-unknown", "drag-missing", clear, False, True),
+        ("window-clear-draw-unknown", "draw-no-canvas", clear, False, True),
+    ]
+    for name, case, setup, ignores, holds in held:
+        agent = make_agent().ready()
+        _panel_world(agent, panel_shield=setup.get("panel_shield"))
+        if "snapshot_scale" in setup:
+            _snapshot_scale(agent, setup["snapshot_scale"])
+        agent.send("run", text=f"panelgate {case}")
+        _wait(lambda a=agent: a.events("hook_reply"), f"{name} hook reply")
+        try:
+            during = agent.send("panelState")
+            assert during["ignoresMouseEvents"] is ignores, name
+            assert during["clickIgnoringMouse"] is ignores, name
+            assert during["pointerActionActive"] is holds, name
+            assert during["clickActiveCount"] == (1 if holds else 0), name
+            (agent.home / "panel_go").touch()
+            state = agent.until(lambda s, label=name: s["phase"] != "running", f"{name} result")
+        finally:
+            (agent.home / "panel_go").touch()
+        assert state["phase"] == "done", name
+        after = agent.send("panelState")
+        assert after["ignoresMouseEvents"] is False, name
+        assert after["clickIgnoringMouse"] is False, name
+        assert after["pointerActionActive"] is False, name
+        assert after["clickActiveCount"] == 0, name
+        assert after["ignoresHistory"] == ([True, False] if ignores else []), name
+        assert after["pointerHistory"] == ([True, False] if holds else []), name
+
+    # Restoration on a later gate's denial, Stop, CLI death and the safety limit.
+    agent = make_agent().ready()
+    _panel_world(
+        agent,
+        after_gate={"kind": "deny", "reason": "Not allowed by the next gate."},
+    )
+    _snapshot_scale(agent, 2)
+    state = agent.finish("panelgate click-under")
+    assert (state["phase"], state["message"]) == ("done", "Denied.")
+    reply = agent.events("hook_reply")[0]
+    assert (reply["decision"], reply["reason"]) == ("deny", "Not allowed by the next gate.")
+    denied = agent.send("panelState")
+    assert (denied["ignoresMouseEvents"], denied["pointerActionActive"]) == (False, False)
+    assert denied["clickActiveCount"] == 0
+    assert denied["ignoresHistory"] == [True, False]
+    assert denied["pointerHistory"] == [True, False]
+
+    agent = make_agent().ready()
+    _panel_world(agent)
+    _snapshot_scale(agent, 2)
+    agent.send("run", text="panelgate hold")
+    _wait(lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held during a pointer action")
+    assert agent.send("panelState")["pointerActionActive"] is True
+    state = agent.send("stop")
+    assert (state["phase"], state["message"]) == ("stopped", "Stopped.")
+    stopped = agent.send("panelState")
+    assert (stopped["ignoresMouseEvents"], stopped["pointerActionActive"]) == (False, False)
+    assert stopped["clickActiveCount"] == 0
+    assert stopped["ignoresHistory"] == [True, False]
+    assert stopped["pointerHistory"] == [True, False]
+
+    agent = make_agent().ready()
+    _panel_world(agent, click_ignore_limit=0.5)
+    _snapshot_scale(agent, 2)
+    agent.send("run", text="panelgate click-under")
+    _wait(lambda: agent.send("panelState")["ignoresMouseEvents"], "panel held before the time limit")
+    _wait(
+        lambda: agent.send("panelState")["ignoresMouseEvents"] is False,
+        "panel restored by the safety time limit",
+        timeout=3,
+    )
+    timed_out = agent.send("panelState")
+    assert (timed_out["ignoresMouseEvents"], timed_out["pointerActionActive"]) == (False, False)
+    assert timed_out["clickActiveCount"] == 0
+    assert timed_out["ignoresHistory"] == [True, False]
+    (agent.home / "panel_go").touch()
+    state = agent.until(lambda s: s["phase"] != "running", "the action after the time limit")
+    assert state["phase"] == "done"
+    assert agent.send("panelState")["ignoresHistory"] == [True, False]
+
+    agent = make_agent().ready()
+    _panel_world(agent)
+    _snapshot_scale(agent, 2)
+    agent.send("run", text="panelgate die")
+    state = agent.until(lambda s: s["phase"] == "failed", "the CLI to die during the action")
+    assert state["message"] == "Claude Code stopped unexpectedly. Try again."
+    dead = agent.send("panelState")
+    assert (dead["ignoresMouseEvents"], dead["pointerActionActive"]) == (False, False)
+    assert dead["clickActiveCount"] == 0
+    assert dead["ignoresHistory"] == [True, False]
+    assert dead["pointerHistory"] == [True, False]
+
+
+@pytest.mark.macos
+def test_typed_follow_up_during_a_run_reaches_the_same_turn_and_changes_it(
+    agent: Agent,
+) -> None:
+    agent.send("run", text="panelfollow start")
+    _wait(lambda: agent.events("tool_run"), "the first action")
+    pid = agent.events("prompt")[0]["pid"]
+    follow = "put the blue cup on the left"
+
+    state = agent.send("add", text=follow)
+    assert (state["phase"], state["prompt"]) == ("running", "panelfollow start")
+    state = agent.until(lambda s: s["phase"] != "running", "the follow-up to reach the run")
+    assert (state["phase"], state["message"]) == ("done", f"Changed: {follow}")
+    assert state["prompt"] == "panelfollow start", "the first prompt is unchanged"
+    assert "Typing “put the blue cup on the left”" in state["steps"]
+
+    prompts = agent.events("prompt")
+    assert [p["content"] for p in prompts] == ["panelfollow start", follow]
+    assert {p["pid"] for p in prompts} == {pid}
+    echoes = agent.events("echo")
+    assert [(e["content"], e["why"]) for e in echoes] == [
+        ("panelfollow start", "start"),
+        (follow, "follow-up"),
+    ]
+    assert [e["uuid"] for e in echoes] == [p["uuid"] for p in prompts]
+    typed = [e for e in agent.events("tool_run") if e["tool"] == "type_text"]
+    assert [e["arguments"]["text"] for e in typed] == [follow]
+    assert len(agent.events("start")) == 1, "the same CLI process carries the follow-up"
+
+    files = _run_files(agent)
+    assert len(files) == 1, "the follow-up stays in the running turn"
+    events = _read_log(files[0])
+    assert [e["event"] for e in events if e["event"] in ("run_start", "result")] == [
+        "run_start",
+        "result",
+    ]
+    assert len([e for e in events if e["event"] == "message"]) == 2
+
+    # The panel input stays enabled during a run and submits through add.
+    prompt_bar = (MAC / "PromptBar.swift").read_text(encoding="utf-8")
+    submit = prompt_bar[prompt_bar.index("private func submit(_ text: String)"):]
+    submit = submit[: submit.index("private func giveBackKeyboard")]
+    assert "if agent.phase == .running" in submit
+    assert "agent.add(value)" in submit
+    panel_view = (MAC / "PanelView.swift").read_text(encoding="utf-8")
+    assert ".disabled(" not in panel_view
 
 
 # Source checks for RunLog, --last-run and the dev packaging scripts.

@@ -34,6 +34,9 @@ final class PromptAgent: ObservableObject {
     /// The prompt bar, so the gate can see when DeskAgent's panel has the keyboard
     /// and hand it back before typing.
     weak var panelKeyboard: PanelKeyboardState?
+    /// The side panel, so the click gate can make it ignore the mouse while a
+    /// pointer action runs under it.
+    weak var panelShield: PanelMouseShield?
     private let log: RunLog
     private var runLogged = false
 
@@ -41,7 +44,8 @@ final class PromptAgent: ObservableObject {
         let log = runLog ?? RunLog()
         self.log = log
         let gate = FrontWindowGate(log: log)
-        self.gates = gates ?? [gate]
+        let clickGate = PanelClickGate()
+        self.gates = gates ?? [gate, clickGate]
         gate.onPause = { [weak self] in self?.pause() }
         gate.isPaused = { [weak self] in self?.paused ?? false }
         gate.onInterruptBatch = { [weak self] in self?.batchWasInterrupted() }
@@ -50,6 +54,7 @@ final class PromptAgent: ObservableObject {
         gate.appNameForPid = { pid in
             RunLog.appName(tool: "click", input: ["pid": Int(pid)])
         }
+        clickGate.panel = { [weak self] in self?.panelShield }
     }
 
     /// Default gate list is wired in `init(runLog:gates:)`.
@@ -57,6 +62,27 @@ final class PromptAgent: ObservableObject {
 
     private var windowGates: [FrontWindowGate] {
         gates.compactMap { $0 as? FrontWindowGate }
+    }
+
+    private var actionEndGates: [ActionEndObserving] {
+        gates.compactMap { $0 as? ActionEndObserving }
+    }
+
+    private func panelActionEnded(toolUseID: String?) {
+        for gate in actionEndGates { gate.actionEnded(toolUseID: toolUseID) }
+    }
+
+    private func cancelPanelActions() {
+        for gate in actionEndGates { gate.cancelAllActions() }
+    }
+
+    /// Bounds of the window the agent is working in right now, for panel placement.
+    /// Global screen points, origin top-left of the main display; nil when no target is known.
+    func currentTargetWindowBounds() -> CGRect? {
+        for gate in windowGates {
+            if let bounds = gate.activeTargetBounds() { return bounds }
+        }
+        return nil
     }
 
     static let models = [("haiku", "Fast"), ("sonnet", "Smart")]
@@ -304,6 +330,7 @@ final class PromptAgent: ObservableObject {
         runSent = []
         cancelWatchdog()
         turnID += 1
+        cancelPanelActions()
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
         inFlightActions = [:]
         // 1. End every pending gate check and held hook now; the denies go to
@@ -371,6 +398,7 @@ final class PromptAgent: ObservableObject {
     func newConversation() {
         guard phase != .running else { return }
         paused = false
+        cancelPanelActions()
         denyHeldHooks(reason: "Stopped.")
         if let current = session { endSession(current) }
         interruptKill?.cancel()
@@ -398,6 +426,7 @@ final class PromptAgent: ObservableObject {
         let interruptedAt = runLogged ? log.now() : nil
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
         inFlightActions = [:]
+        cancelPanelActions()
         gateRunner.cancelAll(reason: "Stopped.")
         denyHeldHooks(reason: "Stopped.")
         if let current = session { endSession(current) }
@@ -530,6 +559,7 @@ final class PromptAgent: ObservableObject {
         interruptGeneration += 1
         interruptAwaitingAck = false
         gateRunner.cancelAll(reason: "Stopped.")
+        cancelPanelActions()
         for gate in windowGates { gate.cancelWatchers() }
         dropHeldHooks(for: current)
     }
@@ -546,6 +576,7 @@ final class PromptAgent: ObservableObject {
         awaitingInterruptResult = false
         stoppedUnanswered = []
         gateRunner.cancelAll(reason: "Claude Code stopped unexpectedly.")
+        cancelPanelActions()
         for gate in windowGates { gate.cancelWatchers() }
         dropHeldHooks(for: current)
         if phase == .running {
@@ -733,6 +764,7 @@ final class PromptAgent: ObservableObject {
         lastTurnEndedAt = nil
         turnLive = false
         inFlightActions = [:]
+        cancelPanelActions()
         for gate in windowGates {
             gate.cancelWatchers()
             gate.resetOwnerTracking()
@@ -785,6 +817,7 @@ final class PromptAgent: ObservableObject {
                     guard let id = block["tool_use_id"] as? String else { continue }
                     inFlightActions.removeValue(forKey: id)
                     for gate in windowGates { gate.actionResult(toolUseID: id) }
+                    panelActionEnded(toolUseID: id)
                     let isError = block["is_error"] as? Bool == true
                     let length = isError ? Self.contentLength(block["content"]) : 0
                     log.actionEnd(id: id, ok: !isError, errorChars: length)
@@ -975,7 +1008,8 @@ final class PromptAgent: ObservableObject {
             session?.replyPostHook(requestId: hook.requestId)
             return
         }
-        guard let observer = gates.compactMap({ $0 as? FrontWindowObserving }).first else {
+        let observers = gates.compactMap { $0 as? FrontWindowObserving }
+        guard !observers.isEmpty else {
             current.replyPostHook(requestId: hook.requestId)
             return
         }
@@ -986,8 +1020,14 @@ final class PromptAgent: ObservableObject {
             guard let self, let current, self.session === current else { return }
             current.replyPostHook(requestId: hook.requestId)
         }
-        observer.postToolUse(tool: tool, toolUseID: hook.toolUseID, input: hook.input,
-                             response: hook.toolResponse, completion: reply)
+        var remaining = observers.count
+        for observer in observers {
+            observer.postToolUse(tool: tool, toolUseID: hook.toolUseID, input: hook.input,
+                                 response: hook.toolResponse) {
+                remaining -= 1
+                if remaining == 0 { reply() }
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { reply() }
     }
 
@@ -1044,6 +1084,7 @@ final class PromptAgent: ObservableObject {
                 } else {
                     let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
                     current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
+                    self.panelActionEnded(toolUseID: toolUseID)
                     self.log.hookDenied(tool: tool, duration: duration,
                                         reason: result.allowed ? "stopped" : result.code)
                 }

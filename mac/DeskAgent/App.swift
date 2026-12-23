@@ -63,6 +63,15 @@ enum DeskAgentHost {
             RunLog.printLastRun()
             return
         }
+        if let index = CommandLine.arguments.firstIndex(of: "--panel-snapshots") {
+            let directory = CommandLine.arguments.dropFirst(index + 1).first ?? ""
+            guard !directory.isEmpty else {
+                print("usage: DeskAgent --panel-snapshots <folder>")
+                Darwin.exit(2)
+            }
+            let code = MainActor.assumeIsolated { PanelSnapshots.run(directory: directory) }
+            Darwin.exit(code)
+        }
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate
@@ -71,7 +80,7 @@ enum DeskAgentHost {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let permissions = PermissionsController()
     private let windowProbe = WindowProbe()
     private let inputWatch = InputWatch()
@@ -177,6 +186,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         promptAgent.prepare()
         promptBar.show()
+        if ProcessInfo.processInfo.environment["DESKAGENT_HARNESS_PANEL_OPEN"] == "1" {
+            // Hidden live harness: close, then open through the shortcut's toggle path.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.promptBar.hide() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in self?.promptBar.toggle() }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -200,6 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.toolTip = "DeskAgent"
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = self
         item.menu = menu
         statusItem = item
 
@@ -227,6 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The approval-based worker session, kept apart from everyday use.
         let advanced = NSMenu()
         advanced.autoenablesItems = false
+        advanced.delegate = self
         let advancedItem = NSMenuItem(title: "Advanced", action: nil, keyEquivalent: "")
         advancedItem.submenu = advanced
         menu.addItem(advancedItem)
@@ -393,7 +409,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Heartbeat, permission loss and session lifecycle
 
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshIdlePermissionStatus()
+        refreshFrontmostApp()
+    }
+
+    /// Idle equivalent of the permission part of heartbeatTick: keeps the menu's
+    /// "Status: Permission lost: …" current when opened, without polling.
+    private func refreshIdlePermissionStatus() {
+        guard !sessionStarted, bridge == nil else { return }
+        let snapshot = permissions.permissionReportSnapshot()
+        let now = [
+            "accessibility": snapshot["accessibility_trusted"] as? Bool ?? false,
+            "screen_recording": snapshot["screen_recording"] as? Bool ?? false,
+            "listen_access": snapshot["listen_access"] as? Bool ?? false,
+        ]
+        var lost: [String] = []
+        for (key, wasGranted) in lastPermissions where wasGranted && now[key] == false {
+            lost.append(key)
+        }
+        lastPermissions = now
+        if !lost.isEmpty {
+            statusText = "Permission lost: \(lost.joined(separator: ","))"
+            updateMenuPresentation()
+        }
+    }
+
     private func heartbeatTick() {
+        heartbeatCounter += 1
+        if !sessionStarted && bridge == nil {
+            // Idle with no secure session: nothing needs signature verification
+            // or permission polling. The menu refreshes the front app when opened.
+            return
+        }
         let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
         let unlocked = session["unlocked"] as? Bool ?? false
         let tap: [String: Any] = sessionStarted ? sessionTapSnapshot(unlocked) : [:]
@@ -414,7 +462,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             lastPermissions = now
         }
-        heartbeatCounter += 1
         if heartbeatCounter % 4 == 0 {
             inputWatch.setVerifiedAgentPIDs(permissions.verifiedCuaProcessIdentities())
         }
@@ -523,6 +570,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         desktopLaneBlockedReason = nil
         cuaWindowStateStatus = "not_run"
         sessionStarted = true
+        refreshPermissionBaseline()
+        inputWatch.setVerifiedAgentPIDs(permissions.verifiedCuaProcessIdentities())
+        refreshFrontmostApp()
         sessionController.beginSession()
         operationText = "Starting secure session"
         statusText = "Launching bundled worker"
@@ -769,6 +819,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showReviewWindow() {
+        refreshIdlePermissionStatus()
+        refreshFrontmostApp()
         if let existing = reviewWindow {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -1049,8 +1101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case "watch_start":
             do {
-                try inputWatch.start()
                 inputWatch.setVerifiedAgentPIDs(permissions.verifiedCuaProcessIdentities())
+                try inputWatch.start()
                 let session = windowProbe.sessionPayload()["session"] as? [String: Any] ?? [:]
                 reply(["ok": true, "input_tap": inputWatch.heartbeatSnapshot(sessionUnlocked: session["unlocked"] as? Bool ?? false)])
             } catch {

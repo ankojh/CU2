@@ -22,6 +22,11 @@
 		A1000000000000000000000E /* ClaudeSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000E /* ClaudeSession.swift */; };
 		A1000000000000000000000F /* ActionGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000F /* ActionGate.swift */; };
 		A10000000000000000000010 /* FrontWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000010 /* FrontWindow.swift */; };
+		A10000000000000000000011 /* PanelPlacement.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* PanelPlacement.swift */; };
+		A10000000000000000000012 /* PanelClickGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* PanelClickGate.swift */; };
+		A10000000000000000000013 /* PanelVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000013 /* PanelVoice.swift */; };
+		A10000000000000000000014 /* PanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000014 /* PanelView.swift */; };
+		A10000000000000000000015 /* PanelSnapshots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* PanelSnapshots.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -45,6 +50,11 @@
 		B1000000000000000000000E /* ClaudeSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeSession.swift; sourceTree = "<group>"; };
 		B1000000000000000000000F /* ActionGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionGate.swift; sourceTree = "<group>"; };
 		B10000000000000000000010 /* FrontWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrontWindow.swift; sourceTree = "<group>"; };
+		B10000000000000000000011 /* PanelPlacement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelPlacement.swift; sourceTree = "<group>"; };
+		B10000000000000000000012 /* PanelClickGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelClickGate.swift; sourceTree = "<group>"; };
+		B10000000000000000000013 /* PanelVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelVoice.swift; sourceTree = "<group>"; };
+		B10000000000000000000014 /* PanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelView.swift; sourceTree = "<group>"; };
+		B10000000000000000000015 /* PanelSnapshots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSnapshots.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -90,6 +100,11 @@
 				B1000000000000000000000E /* ClaudeSession.swift */,
 				B1000000000000000000000F /* ActionGate.swift */,
 				B10000000000000000000010 /* FrontWindow.swift */,
+				B10000000000000000000011 /* PanelPlacement.swift */,
+				B10000000000000000000012 /* PanelClickGate.swift */,
+				B10000000000000000000013 /* PanelVoice.swift */,
+				B10000000000000000000014 /* PanelView.swift */,
+				B10000000000000000000015 /* PanelSnapshots.swift */,
 				B1000000000000000000000A /* SessionController.swift */,
 				B10000000000000000000008 /* Info.plist */,
 				B10000000000000000000009 /* DeskAgent.entitlements */,
@@ -224,6 +239,11 @@
 				A1000000000000000000000E /* ClaudeSession.swift in Sources */,
 				A1000000000000000000000F /* ActionGate.swift in Sources */,
 				A10000000000000000000010 /* FrontWindow.swift in Sources */,
+				A10000000000000000000011 /* PanelPlacement.swift in Sources */,
+				A10000000000000000000012 /* PanelClickGate.swift in Sources */,
+				A10000000000000000000013 /* PanelVoice.swift in Sources */,
+				A10000000000000000000014 /* PanelView.swift in Sources */,
+				A10000000000000000000015 /* PanelSnapshots.swift in Sources */,
 				A10000000000000000000008 /* SessionController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

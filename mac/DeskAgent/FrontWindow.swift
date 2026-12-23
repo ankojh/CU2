@@ -498,6 +498,7 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
     private var snapshots: [String: ResolvedTarget] = [:]
     private var browserBindings: [String: BrowserBinding] = [:]
     private var recentTargets: [String: ResolvedTarget] = [:]
+    private var activeTarget: ResolvedTarget?
     private var watchers: [String: BatchWatch] = [:]
     private var watchCounter = 0
     private var needsLookAgain = false
@@ -589,10 +590,20 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
     /// switches before one task cannot count towards pausing the next.
     func resetOwnerTracking() {
         targetPid = nil
+        activeTarget = nil
         ownerSwitches.removeAll()
         lastOwnerApp = nil
         lastOwnerSwitchAt = 0
         lastTargetActivationAt = 0
+    }
+
+    /// Bounds of the window the gate last allowed work in, in global screen
+    /// points (top-left origin), while that window still exists.
+    func activeTargetBounds() -> CGRect? {
+        guard let activeTarget else { return nil }
+        return windows().first {
+            $0.windowID == activeTarget.windowID && $0.pid == activeTarget.pid && $0.layer == 0
+        }?.bounds
     }
 
     // MARK: ActionGate
@@ -792,6 +803,7 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
             return
         }
         setTarget(target.pid)
+        activeTarget = target
         if let id = state.toolUseID {
             if recentTargets.count > 200 { recentTargets.removeAll() }
             recentTargets[id] = target

@@ -114,6 +114,45 @@ final class FakePanelKeyboard: PanelKeyboardState {
     }
 }
 
+final class FakePanelMouseShield: PanelMouseShield {
+    var panelFrameInScreenPoints: CGRect
+    var isPanelVisible: Bool
+    private(set) var ignoresMouseEvents = false
+    private(set) var pointerActionActive = false
+    private(set) var ignoresHistory: [Bool] = []
+    private(set) var pointerHistory: [Bool] = []
+
+    init(frame: CGRect, isPanelVisible: Bool = true) {
+        self.panelFrameInScreenPoints = frame
+        self.isPanelVisible = isPanelVisible
+    }
+
+    func setIgnoresMouseEvents(_ ignores: Bool) {
+        ignoresMouseEvents = ignores
+        ignoresHistory.append(ignores)
+    }
+
+    func setPointerActionActive(_ active: Bool) {
+        pointerActionActive = active
+        pointerHistory.append(active)
+    }
+
+    func snapshot() -> [String: Any] {
+        [
+            "frame": [
+                "x": panelFrameInScreenPoints.origin.x, "y": panelFrameInScreenPoints.origin.y,
+                "width": panelFrameInScreenPoints.size.width,
+                "height": panelFrameInScreenPoints.size.height,
+            ],
+            "visible": isPanelVisible,
+            "ignoresMouseEvents": ignoresMouseEvents,
+            "pointerActionActive": pointerActionActive,
+            "ignoresHistory": ignoresHistory,
+            "pointerHistory": pointerHistory,
+        ]
+    }
+}
+
 private func fixtureInt(_ value: Any?) -> Int? {
     if let number = value as? NSNumber { return number.intValue }
     if let value = value as? Int { return value }
@@ -148,6 +187,63 @@ private func fixtureRect(_ raw: [String: Any]) -> CGRect? {
     }
     return CGRect(x: fixtureDouble(raw["x"]) ?? 0, y: fixtureDouble(raw["y"]) ?? 0,
                   width: width, height: height)
+}
+
+private func fixtureSize(_ raw: [String: Any]) -> CGSize? {
+    guard let width = fixtureDouble(raw["width"] ?? raw["w"]),
+          let height = fixtureDouble(raw["height"] ?? raw["h"]) else { return nil }
+    return CGSize(width: width, height: height)
+}
+
+private func fixturePoint(_ raw: [String: Any]) -> CGPoint? {
+    guard let x = fixtureDouble(raw["x"]), let y = fixtureDouble(raw["y"]) else { return nil }
+    return CGPoint(x: x, y: y)
+}
+
+private func fixturePlacementInput(_ raw: [String: Any]) -> PanelPlacementInput? {
+    guard let rawDisplays = raw["displays"] as? [[String: Any]] else { return nil }
+    var displays: [PanelDisplay] = []
+    for item in rawDisplays {
+        guard let frame = (item["frame"] as? [String: Any]).flatMap(fixtureRect),
+              let visible = (item["visibleFrame"] as? [String: Any]).flatMap(fixtureRect) else {
+            return nil
+        }
+        displays.append(PanelDisplay(frame: frame, visibleFrame: visible,
+                                     scale: fixtureDouble(item["scale"]) ?? 1))
+    }
+    guard let panelSize = (raw["panelSize"] as? [String: Any]).flatMap(fixtureSize) else { return nil }
+    let collapsedSize = (raw["collapsedSize"] as? [String: Any]).flatMap(fixtureSize)
+        ?? CGSize(width: 50, height: 46)
+    return PanelPlacementInput(
+        displays: displays,
+        targetWindow: (raw["targetWindow"] as? [String: Any]).flatMap(fixtureRect),
+        panelSize: panelSize,
+        collapsedSize: collapsedSize,
+        currentFrame: (raw["currentFrame"] as? [String: Any]).flatMap(fixtureRect),
+        isCollapsed: (raw["isCollapsed"] as? Bool) ?? false,
+        isHovered: (raw["isHovered"] as? Bool) ?? false,
+        isHoverExpanded: (raw["isHoverExpanded"] as? Bool) ?? false,
+        pointer: (raw["pointer"] as? [String: Any]).flatMap(fixturePoint),
+        ownerTyping: (raw["ownerTyping"] as? Bool) ?? false,
+        lastMoveAt: fixtureDouble(raw["lastMoveAt"]),
+        now: fixtureDouble(raw["now"]) ?? 0,
+        dragOverride: (raw["dragOverride"] as? Bool) ?? false,
+        holdExpanded: (raw["holdExpanded"] as? Bool) ?? false)
+}
+
+private func fixturePlanJSON(_ plan: PanelPlacementPlan) -> [String: Any] {
+    let frame: Any = plan.frame.map { rect in
+        [
+            "x": rect.origin.x, "y": rect.origin.y,
+            "width": rect.size.width, "height": rect.size.height,
+        ] as [String: Any]
+    } ?? NSNull()
+    return [
+        "frame": frame,
+        "collapsed": plan.collapsed,
+        "side": plan.side.map { $0.rawValue as Any } ?? NSNull(),
+        "displayIndex": plan.displayIndex.map { $0 as Any } ?? NSNull(),
+    ]
 }
 
 private func fixtureApp(_ raw: [String: Any]) -> FrontRunningApp? {
@@ -255,6 +351,8 @@ enum Harness {
         var fakeNow = 1000.0
         var testLog: RunLog?
         var frontWorld: FakeFrontWorld?
+        var panelShield: FakePanelMouseShield?
+        var clickGate: PanelClickGate?
         var gateCalls: [[String: Any]] = []
 
         func installGates(_ specs: [[String: Any]]) {
@@ -331,7 +429,26 @@ enum Harness {
                 world.gate.onInterruptBatch = { [weak agent] in agent?.batchWasInterrupted() }
                 world.gate.log = Mirror(reflecting: agent).children
                     .first(where: { $0.label == "log" })?.value as? RunLog
-                agent.gates = [world.gate]
+                let shieldField = command["panelShield"] as? [String: Any]
+                let shieldFrame = shieldField.flatMap(fixtureRect)
+                panelShield = shieldFrame.map {
+                    FakePanelMouseShield(
+                        frame: $0,
+                        isPanelVisible: (shieldField?["visible"] as? Bool) ?? true)
+                }
+                let click = PanelClickGate()
+                click.panel = { panelShield }
+                click.windows = { [weak world] in world?.windows ?? [] }
+                click.allWindows = { [weak world] in world?.windows ?? [] }
+                if let limit = fixtureDouble(command["clickIgnoreTimeLimit"]) {
+                    click.ignoreTimeLimit = limit
+                }
+                let afterSpecs = command["afterGate"] as? [[String: Any]] ?? []
+                let afterGates: [ActionGate] = afterSpecs.map { spec in
+                    ConfiguredGate(spec: spec) { _, _, _ in }
+                }
+                agent.gates = [world.gate, click] + afterGates
+                clickGate = click
                 return ["ok": true]
             case "frontSwap":
                 guard let world = frontWorld else { return ["ok": false] }
@@ -344,14 +461,33 @@ enum Harness {
                 return ["ok": true]
             case "frontSnapshot":
                 guard let world = frontWorld else { return ["ok": false] }
+                let input = command["input"] as? [String: Any] ?? [:]
+                let response = command["response"] as? [String: Any]
                 world.gate.postToolUse(
                     tool: "get_window_state", toolUseID: nil,
-                    input: command["input"] as? [String: Any] ?? [:],
-                    response: command["response"] as? [String: Any],
+                    input: input,
+                    response: response,
+                    completion: {})
+                clickGate?.postToolUse(
+                    tool: "get_window_state", toolUseID: nil,
+                    input: input,
+                    response: response,
                     completion: {})
                 return ["ok": true]
             case "frontState":
                 return frontWorld?.snapshot() ?? [:]
+            case "panelState":
+                var out = panelShield?.snapshot() ?? [:]
+                out["installed"] = clickGate != nil
+                out["clickActiveCount"] = clickGate?.activeCount ?? 0
+                out["clickIgnoringMouse"] = clickGate?.isIgnoringMouse ?? false
+                return out
+            case "placement":
+                guard let rawInput = command["input"] as? [String: Any],
+                      let input = fixturePlacementInput(rawInput) else {
+                    return ["ok": false, "error": "bad placement input"]
+                }
+                return ["ok": true, "plan": fixturePlanJSON(PanelPlacement.plan(input))]
             case "gateCalls":
                 return ["calls": gateCalls]
             case "state": break
