@@ -46,6 +46,45 @@ def audio_files(roots):
     return snapshot
 
 
+def launch(app, arguments, timeout=40):
+    # LaunchServices preserves the app's TCC attribution; direct exec may use the terminal's.
+    with tempfile.TemporaryDirectory(prefix="desk-speech-live-") as folder:
+        output, error = Path(folder) / "out", Path(folder) / "err"
+        try:
+            result = subprocess.run(
+                [
+                    "/usr/bin/open",
+                    "-W",
+                    "-n",
+                    "--stdout",
+                    str(output),
+                    "--stderr",
+                    str(error),
+                    str(app),
+                    "--args",
+                    *arguments,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            for line in output.read_text().splitlines() if output.exists() else []:
+                try:
+                    pid = json.loads(line).get("diagnostic_pid")
+                    if pid:
+                        command = subprocess.check_output(
+                            ["/bin/ps", "-p", str(pid), "-o", "comm="], text=True
+                        ).strip()
+                        if command == str(app / "Contents/MacOS/DeskAgent"):
+                            os.kill(pid, 15)
+                except (ValueError, ProcessLookupError, subprocess.CalledProcessError):
+                    pass
+            raise RuntimeError("Live check timed out; stopped the diagnostic copy") from None
+        lines = output.read_text().splitlines() if output.exists() else []
+        return result.returncode, [json.loads(line) for line in lines if line.startswith("{")]
+
+
 def main():
     if os.environ.get("DESKAGENT_OWNER_ALLOWED_MIC") != "1":
         raise RuntimeError("Requires explicit owner-allowed confirmation; no microphone started")
@@ -56,7 +95,8 @@ def main():
     check = json.loads(subprocess.check_output([str(binary), "--check-access"], text=True))
     if check.get("dev_harness") != "DESKAGENT_DEV_HARNESS_BUILD":
         raise RuntimeError("Refusing a build without the dev-harness check")
-    ready = json.loads(subprocess.check_output([str(binary), "--speech-live-ready"], text=True))
+    _, ready_rows = launch(app, ["--speech-live-ready"], timeout=10)
+    ready = ready_rows[-1] if ready_rows else {}
     if not ready.get("ready"):
         raise RuntimeError(
             "Mic is not already authorized in this signed copy, or Mac is locked; no prompt requested"
@@ -78,20 +118,14 @@ def main():
             Path(tempfile.gettempdir()),
         ]
         before = audio_files(roots)
-        result = subprocess.run(
-            [str(binary), "--speech-live-check"], capture_output=True, text=True, timeout=40
-        )
+        returncode, rows = launch(app, ["--speech-live-check"])
         after = audio_files(roots)
         changed = sorted(path for path, stat in after.items() if before.get(path) != stat)
-        report = (
-            json.loads(result.stdout.strip().splitlines()[-1])
-            if result.stdout.strip()
-            else {"error": "no_report"}
-        )
+        report = rows[-1] if rows else {"error": "no_report"}
         report["audio_files_created_or_changed"] = changed
         report["audio_check_scope"] = [str(root) for root in roots]
         report["no_audio_files_created_or_changed"] = not changed
-        report["passed"] = report.get("passed", False) and not changed and result.returncode == 0
+        report["passed"] = report.get("passed", False) and not changed and returncode == 0
         print(json.dumps(report, indent=2))
         return 0 if report["passed"] else 1
     finally:
