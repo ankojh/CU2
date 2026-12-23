@@ -16,9 +16,12 @@ struct LiveRequest {
     private var stableUpdates = 0
     private var opened: Set<String> = [], reported: Set<String> = []
     private var activityGate = SpeechActivityGate()
+    private var lastTranscriptAt: TimeInterval?
     private var lastAudio: TimeInterval?
     private var lastChanged: TimeInterval?
     private var lastSend = -Double.infinity
+    private var firstBurstPending = false
+    private var firstBurstSince: TimeInterval?
     private var active = false, requested = false, suppressUtterance = false
     private var cancelledThrough = -Double.infinity
     private var finishedThrough = -Double.infinity
@@ -46,7 +49,7 @@ struct LiveRequest {
     mutating func cancelUtterance() {
         if active { suppressUtterance = true; lastAudio = now() }
         cancelledThrough = max(cancelledThrough, phrases.values.map(\.end).max() ?? cancelledThrough)
-        active = false; phrases = [:]; stopCandidate = nil
+        active = false; phrases = [:]; stopCandidate = nil; firstBurstPending = false; firstBurstSince = nil
     }
     private var complete: String {
         phrases.keys.sorted().compactMap { phrases[$0]?.text }.filter { !$0.isEmpty }.joined(separator: " ")
@@ -74,6 +77,15 @@ struct LiveRequest {
     private func correction(_ text: String) -> Bool {
         let w = Self.words(text)
         return ["no", "wait", "actually"].contains(w.first ?? "") || w.starts(with: ["i", "mean"])
+    }
+    private func correctionCount(_ words: [String]) -> Int {
+        var count = words.filter { ["no", "wait", "actually"].contains($0) }.count
+        if words.count >= 2 {
+            for index in 0..<(words.count - 1) where words[index] == "i" && words[index + 1] == "mean" {
+                count += 1
+            }
+        }
+        return count
     }
     mutating func receive(_ event: SpeechEvent) -> [Command] {
         switch event {
@@ -138,10 +150,11 @@ struct LiveRequest {
         var commands: [Command] = []
         if !active {
             phrases = [:]; previous = ""; stableUpdates = 0; sent = ""; opened = []; reported = []
-            requested = false; interruptedText = ""; active = true
+            requested = false; interruptedText = ""; active = true; firstBurstPending = false; firstBurstSince = nil; lastTranscriptAt = nil
             commands += [.speaking(true), .warm, .inspectFront]
         }
-        lastAudio = now()
+        let burstUpdate = lastTranscriptAt.map { now() - $0 < 0.05 } ?? false
+        lastAudio = now(); lastTranscriptAt = now()
         let existingPhrase = phrases.keys.contains { abs($0 - start) < 0.001 }
         for (key, phrase) in phrases where (key < end && start < phrase.end) || abs(key - start) < 0.001 { phrases.removeValue(forKey: key) }
         phrases[start] = Phrase(text: text, end: end, final: final)
@@ -150,10 +163,9 @@ struct LiveRequest {
         let priorWords = Self.words(previous), currentWords = Self.words(full)
         let stablePrefix = priorWords.count >= 3 && currentWords.starts(with: priorWords)
         stableUpdates = normalized == previous || stablePrefix ? stableUpdates + 1 : 1
-        var prefixCount = 0
-        while prefixCount < min(priorWords.count, currentWords.count), priorWords[prefixCount] == currentWords[prefixCount] { prefixCount += 1 }
-        let newWords = Array(currentWords.dropFirst(prefixCount))
-        let correctionInNewWords = newWords.contains("actually") || newWords.contains("wait") || newWords.contains("no") || newWords.joined(separator: " ").contains("i mean")
+        // Count correction words across the whole utterance so an earlier-word
+        // recognition fix (e.g. "writerite" -> "write") cannot re-trigger an old "actually".
+        let correctionInNewWords = correctionCount(currentWords) > correctionCount(priorWords)
         previous = normalized
         let shortAnswer = awaitingAnswer && Self.words(text).count == 1
         if !sent.isEmpty && !shortAnswer && ((!existingPhrase && correction(text)) || correctionInNewWords) && interruptedText != n {
@@ -211,7 +223,17 @@ struct LiveRequest {
             // a model turn and can end it before the actual task reaches stdin.
             usable = remaining.count >= 3 && stableUpdates >= 2
         }
-        if usable && (sent.isEmpty || now() - lastSend >= 0.7) { commands += emit(full) }
+        if usable && (sent.isEmpty || now() - lastSend >= 0.7) {
+            let burstExpired = firstBurstSince.map { now() - $0 >= 0.15 } ?? false
+            if !final && sent.isEmpty && burstUpdate && !burstExpired {
+                if !firstBurstPending { firstBurstSince = now() }
+                firstBurstPending = true
+            } else {
+                firstBurstPending = false
+                firstBurstSince = nil
+                commands += emit(full)
+            }
+        }
         return commands
     }
     private mutating func emit(_ full: String) -> [Command] {
@@ -253,6 +275,8 @@ struct LiveRequest {
         finishedThrough = phrases.values.map(\.end).max() ?? finishedThrough
         finishedText = complete
         active = false
+        firstBurstPending = false
+        firstBurstSince = nil
         commands.append(.speaking(false))
         return commands
     }
@@ -265,12 +289,19 @@ struct LiveRequest {
         let noiseLimitReached = now() - (lastChanged ?? now()) + 0.000001 >= 3
         if let candidate = stopCandidate, now() - candidate.since >= 0.3 || noiseLimitReached {
             cancelledThrough = max(cancelledThrough, phrases.values.map(\.end).max() ?? cancelledThrough)
-            active = false; phrases = [:]; stopCandidate = nil
+            active = false; phrases = [:]; stopCandidate = nil; firstBurstPending = false; firstBurstSince = nil
             suppressUtterance = true
             return [.stop, .speaking(false)]
         }
         let finalGrace: TimeInterval = phrases.values.allSatisfy({ $0.final }) ? 0 : 0.4
         if noiseLimitReached || now() - lastAudio + 0.000001 >= 1.2 + finalGrace { return finish() }
+        let burstExpired = firstBurstSince.map { now() - $0 >= 0.15 } ?? false
+        if requested, sent.isEmpty, firstBurstPending,
+           (now() - (lastTranscriptAt ?? lastAudio) >= 0.05 || burstExpired) {
+            firstBurstPending = false
+            firstBurstSince = nil
+            return emit(complete)
+        }
         if requested, now() - lastSend >= 0.7, phrases.values.allSatisfy({ $0.final }) { return emit(complete) }
         return []
     }
@@ -278,7 +309,10 @@ struct LiveRequest {
 
 let liveRequestInstructions = """
 Voice protocol (only DeskAgent inserts these reserved markers in owner messages):
-[still speaking] means act on useful reversible preparation now; keep batches to at most 6 steps.
+[still speaking] means call a tool for useful reversible preparation immediately; keep batches to at most 6 steps.
+Do not answer with a plan, draft text in chat, or wait for [finished speaking] when a reversible step is clear.
+For new writing, create the new document with cmd+n immediately, then draft there as words arrive.
+The draft may change; prepare now even if later names, counts or wording are uncertain.
 Never send, post, publish, submit, buy, pay, delete, remove, overwrite, sign out or change settings until
 [finished speaking] has arrived. It carries the authoritative complete transcript; reconcile your work
 against it without executing the whole request twice. [correction] replaces earlier words; change course.

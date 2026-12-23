@@ -2115,3 +2115,102 @@ def test_gate_is_speaking_toggle_releases_while_waiting(harness: Path) -> None:
     )
     assert_decision(result["steps"][0]["decision"], Wait(), "held while speaking")
     assert_decision(result["steps"][2]["decision"], ALLOW, "released when speech finishes")
+
+
+def test_first_send_waits_for_burst_to_settle_and_avoids_spurious_correction(harness: Path) -> None:
+    """Replays the run 006 recognizer burst: wait 50 ms after the last <50 ms update."""
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [
+                started(0.0),
+                partial(1.969, "Open text edit", 0.0, 2.0),
+                partial(1.977, "Open text edited and", 0.0, 2.0),
+                partial(2.969, "Open text edited and writerite 3", 0.0, 3.0),
+                partial(2.973, "Open text edited and writerite 3 start", 0.0, 3.0),
+                partial(3.015, "Open text edited and writerite 3 startup", 0.0, 3.0),
+                partial(3.025, "Open text edited and writerite 3 startup ideas", 0.0, 3.0),
+                tick(3.06),
+                tick(3.08),
+                partial(3.968, "Open text edited and writerite 3 startup ideas,", 0.0, 4.0),
+            ],
+        },
+    )
+    commands = [step["commands"] for step in result["steps"]]
+    assert commands[2] == [open_app("TextEdit")]
+    assert commands[4] == [], "mid-burst partial must wait for the burst to settle"
+    assert commands[5] == []
+    assert commands[6] == []
+    assert commands[7] == [], "still inside the 50 ms settle window"
+    assert commands[8] == [
+        send(
+            "[still speaking] [already done] Opened and brought TextEdit to front.\n"
+            "Open text edited and writerite 3 startup ideas"
+        )
+    ]
+    assert commands[9] == [], "punctuation after settled phrase is not a correction"
+
+
+def test_first_send_burst_deferral_caps_at_150ms(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": [],
+            "steps": [
+                started(0.0),
+                partial(1.00, "write three", 0.0, 1.0),
+                partial(1.03, "write three start", 0.0, 1.0),
+                partial(1.07, "write three startup", 0.0, 1.1),
+                partial(1.11, "write three startup ideas", 0.0, 1.1),
+                partial(1.15, "write three startup ideas today", 0.0, 1.2),
+                partial(1.19, "write three startup ideas today please", 0.0, 1.2),
+                partial(1.23, "write three startup ideas today please now", 0.0, 1.2),
+                partial(1.27, "write three startup ideas today please now thanks", 0.0, 1.3),
+            ],
+        },
+    )
+    commands = [step["commands"] for step in result["steps"]]
+    assert commands[2] == []
+    assert commands[3] == []
+    assert commands[4] == []
+    assert commands[5] == []
+    assert commands[6] == []
+    assert commands[7] == []
+    assert commands[8] == [send("[still speaking] write three startup ideas today please now thanks")]
+
+
+def test_earlier_word_spelling_fix_does_not_retrigger_old_correction(harness: Path) -> None:
+    result = call(
+        harness,
+        {
+            "kind": "live",
+            "apps": ["TextEdit"],
+            "steps": [
+                started(0.0),
+                partial(1.0, "Open TextEdit and writerite three startup ideas", 0.0, 1.0),
+                partial(1.1, "Open TextEdit and writerite three startup ideas", 0.0, 1.0),
+                partial(2.0, "Open TextEdit and writerite three startup ideas, actually", 0.0, 2.0),
+                partial(
+                    2.8,
+                    "Open TextEdit and writerite three startup ideas, actually make it five,",
+                    0.0,
+                    2.8,
+                ),
+                final(
+                    3.6,
+                    "Open TextEdit and write three startup ideas, actually make it five, then add a title.",
+                    0.0,
+                    3.6,
+                ),
+            ],
+        },
+    )
+    commands = [step["commands"] for step in result["steps"]]
+    assert commands[3] == [INTERRUPT], "new 'actually' interrupts once"
+    assert INTERRUPT not in commands[5], "spelling fix before old 'actually' must not re-interrupt"
+    assert any(
+        cmd.get("type") == "send" and "[correction]" in cmd.get("text", "") for cmd in commands[5]
+    )
