@@ -28,6 +28,15 @@ enum DeskAgentHost {
             return
         }
         #endif
+        if CommandLine.arguments.contains("--request-access") {
+            // Run only when the owner asks: macOS lists DeskAgent under
+            // Accessibility and shows its own prompt. The owner turns it on.
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let trusted = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            print(canonicalDiagnosticJSON(["accessibility_trusted": trusted, "prompted": !trusted]))
+            RunLoop.main.run(until: Date().addingTimeInterval(2))
+            Darwin.exit(0)
+        }
         if CommandLine.arguments.contains("--check-access") {
             // Quiet: never prompts; reports DeskAgent's own Accessibility trust.
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
