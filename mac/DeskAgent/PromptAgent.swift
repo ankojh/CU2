@@ -60,6 +60,11 @@ final class PromptAgent: ObservableObject {
         let clickGate = PanelClickGate()
         self.gates = gates ?? [speakingGate, gate, clickGate]
         speakingGate.budget = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
+        speakingGate.isDocumentTarget = { args in
+            guard let pid = (args["pid"] as? NSNumber)?.int32Value,
+                  let app = NSRunningApplication(processIdentifier: pid) else { return false }
+            return ["com.apple.TextEdit", "com.apple.Notes", "com.apple.iWork.Pages", "com.apple.Stickies"].contains(app.bundleIdentifier ?? "")
+        }
         gate.onPause = { [weak self] in self?.pause() }
         gate.isPaused = { [weak self] in self?.paused ?? false }
         gate.onInterruptBatch = { [weak self] in self?.batchWasInterrupted() }
@@ -341,7 +346,8 @@ final class PromptAgent: ObservableObject {
         steps = []
         stepByTool = [:]
         message = ""
-        beginLog(text)
+        let speechMessage = text.hasPrefix("[still speaking]") || text.hasPrefix("[finished speaking]") || text.hasPrefix("[correction]")
+        beginLog(text, input: speechMessage ? "speech" : "typed")
         guard driverVerified != false else {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
@@ -368,7 +374,11 @@ final class PromptAgent: ObservableObject {
     /// conversation. Pending gate checks and later actions from this turn are
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
-        guard phase == .running else { return }
+        liveRequestDriver.cancelUtterance()
+        guard phase == .running else {
+            finishLog(outcome: "stopped", ok: false)
+            return
+        }
         paused = false
         for gate in windowGates {
             gate.cancelWatchers()
@@ -626,6 +636,7 @@ final class PromptAgent: ObservableObject {
 
     private func sessionEnded(_ current: ClaudeSession) {
         guard session === current else { return }
+        liveRequestDriver.cancelUtterance()
         session = nil
         sessionReady = false
         sessionModel = nil
@@ -666,7 +677,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         let carried = (runSent.isEmpty ? (pendingAcks + outbox) : runSent)
-            .map { Outgoing(uuid: $0.uuid, text: $0.text) }
+            .map { Outgoing(uuid: $0.uuid, text: $0.text, finishSpeechGeneration: $0.finishSpeechGeneration) }
         cancelWatchdog()
         pendingAcks = []
         runSent = []
@@ -804,10 +815,18 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Events
 
-    private func beginLog(_ text: String) {
+    private func beginLog(_ text: String, input: String = "typed") {
         guard !runLogged else { return }
-        log.startRun(input: "typed", chars: text.count, model: model, text: text)
+        log.startRun(input: input, chars: text.count, model: model, text: text)
         runLogged = true
+    }
+
+    func recordInstantOpen(_ name: String) -> String {
+        beginLog("", input: "speech")
+        return log.actionStart(id: nil, tool: "launch_app", app: name)
+    }
+    func recordInstantOpenResult(_ id: String, ok: Bool) {
+        log.actionEnd(id: id, ok: ok, errorChars: 0)
     }
 
     private func finishLog(outcome: String, ok: Bool) {
@@ -958,9 +977,10 @@ final class PromptAgent: ObservableObject {
         let finish = { [weak self] in
             guard let self, self.turnID == id, self.phase == .running else { return }
             guard self.pendingAcks.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
+            self.liveRequestDriver.awaitingAnswer = text.hasSuffix("?")
             self.message = text == "[no action]" ? "" : (text.isEmpty ? "Finished." : text)
             self.finishLog(outcome: "done", ok: true)
-            self.setPhase(.done)
+            self.setPhase(text == "[no action]" ? .idle : .done)
         }
         if model != sessionModel {
             // Apply a model picked during the run now that the turn has ended.
@@ -1126,6 +1146,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         let toolUseID = hook.toolUseID
+        let checkedSpeechGeneration = speechGeneration
         gateRunner.run(
             gates: gates, tool: tool, arguments: hook.input,
             state: { [weak self] in
@@ -1138,6 +1159,13 @@ final class PromptAgent: ObservableObject {
             completion: { [weak self, weak current] result in
                 guard let self, let current, self.session === current else { return }
                 let duration = self.log.now() - startedAt
+                // Speech may begin while front-window raising is asynchronous.
+                // Re-enter from the speaking gate with the original deadline.
+                if result.allowed, self.speechGeneration != checkedSpeechGeneration {
+                    self.runGates(for: hook, tool: tool, session: current,
+                                  startedAt: startedAt, budget: self.gateLimit - duration)
+                    return
+                }
                 if result.allowed, self.turnLive, self.phase == .running {
                     if tool == "draw", let store = self.drawPermits,
                        let permit = DrawPermit.from(arguments: result.arguments) {
@@ -1238,6 +1266,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func fail(_ text: String) {
+        liveRequestDriver.cancelUtterance()
         resetTurn()
         message = text
         finishLog(outcome: "failed", ok: false)

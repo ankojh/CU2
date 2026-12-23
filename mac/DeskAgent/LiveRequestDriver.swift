@@ -17,7 +17,7 @@ final class LiveRequestDriver {
     }
     private var request: LiveRequest
     private var timer: Timer?
-    private let openApp: (String) -> Void
+    private let openApp: (String, @escaping (Bool) -> Void) -> Void
     var inspectFront: () -> Void = { _ = FrontWindowInfo.onScreen() }
 
     init(agent: PromptAgent, installedApps: [String]? = nil,
@@ -26,12 +26,16 @@ final class LiveRequestDriver {
         self.agent = agent
         let apps = Self.installedApplications()
         request = LiveRequest(installedApps: installedApps ?? Array(apps.keys), now: now)
-        self.openApp = openApp ?? { name in
-            guard let url = apps[name] else { return }
+        self.openApp = { name, done in
+            if let openApp { openApp(name); done(true); return }
+            guard let url = apps[name] else { done(false); return }
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: config) { app, _ in
-                DispatchQueue.main.async { app?.activate(options: [.activateAllWindows]) }
+                DispatchQueue.main.async {
+                    guard let app else { done(false); return }
+                    done(app.activate(options: [.activateAllWindows]))
+                }
             }
         }
         agent.speakingGate.onHold = { [weak self] holding in
@@ -47,13 +51,24 @@ final class LiveRequestDriver {
         }
     }
     func tick() { apply(request.tick()) }
+    func cancelUtterance() {
+        request.cancelUtterance()
+        agent?.speechGeneration += 1
+        agent?.speakingGate.isSpeaking = false
+        panelUI?.holdingRiskyStep = false
+        panelUI?.holdMessage = nil
+    }
     private func apply(_ commands: [LiveRequest.Command]) {
         let finished = commands.contains { if case .send(let text) = $0 { return text.hasPrefix("[finished speaking]") }; return false }
         for command in commands {
             switch command {
             case .warm: agent?.prewarm()
             case .inspectFront: inspectFront()
-            case .openApp(let name): openApp(name)
+            case .openApp(let name):
+                let actionID = agent?.recordInstantOpen(name)
+                openApp(name) { [weak self] ok in
+                    if let actionID { self?.agent?.recordInstantOpenResult(actionID, ok: ok) }
+                }
             case .send(let text): agent?.addLiveMessage(text)
             case .interrupt: agent?.interruptSpeechBatch()
             case .stop: agent?.stop()
@@ -65,6 +80,7 @@ final class LiveRequestDriver {
     }
     private static func installedApplications() -> [String: URL] {
         var result: [String: URL] = [:]
+        var ambiguous: Set<String> = []
         let roots = ["/System/Applications", "/Applications", NSHomeDirectory() + "/Applications"]
         for root in roots {
             guard let walker = FileManager.default.enumerator(at: URL(fileURLWithPath: root),
@@ -73,10 +89,11 @@ final class LiveRequestDriver {
                 walker.skipDescendants()
                 let name = url.deletingPathExtension().lastPathComponent
                 // Ambiguous duplicate display names cannot qualify as exact matches.
-                if let old = result[name], old != url { continue }
+                if let old = result[name], old != url { ambiguous.insert(name) }
                 result[name] = url
             }
         }
+        for name in ambiguous { result.removeValue(forKey: name) }
         return result
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
-/// Recognition segments are identified by their audio start time. Partial text
-/// replaces a segment; it is never appended to itself. No I/O or timers here.
+/// Recognition ranges replace overlapping ranges; partials never append to
+/// themselves. All time is injected and all effects are returned as commands.
 struct LiveRequest {
     enum Command: Equatable {
         case warm, inspectFront, openApp(String), send(String), interrupt, stop, speaking(Bool)
@@ -9,46 +9,61 @@ struct LiveRequest {
     var awaitingAnswer = false
     private let installedApps: [String]
     private let now: () -> TimeInterval
-    private struct Phrase {
-        var text: String
-        var final: Bool
-    }
+    private struct Phrase { var text: String; var end: TimeInterval; var final: Bool }
     private var phrases: [TimeInterval: Phrase] = [:]
-    private var previous = ""
+    private var previous = "", sent = "", interruptedText = ""
     private var stableUpdates = 0
-    private var sent = ""
-    private var opened: Set<String> = []
+    private var opened: Set<String> = [], reported: Set<String> = []
     private var lastAudio: TimeInterval?
+    private var lastChanged: TimeInterval?
     private var lastSend = -Double.infinity
-    private var active = false
-    private var requested = false
-    private var interruptedText = ""
+    private var active = false, requested = false, suppressUtterance = false
+    private var cancelledThrough = -Double.infinity
+    private var finishedThrough = -Double.infinity
+    private var finishedText = ""
+    private var stopCandidate: (text: String, since: TimeInterval)?
 
     init(installedApps: [String], now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.installedApps = installedApps.sorted { $0.count > $1.count }
         self.now = now
     }
-
     static func words(_ text: String) -> [String] {
         text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
     }
     static func normalized(_ text: String) -> String { words(text).joined(separator: " ") }
-    /// Reserved delimiters cannot be introduced by dictation, typing, or context.
     static func sanitize(_ text: String) -> String {
-        text.replacingOccurrences(of: #"(?i)\[\s*(still speaking|finished speaking|correction|already done|no action)[^\]]*\]"#,
-                                  with: "", options: .regularExpression)
+        var result = text
+        while true {
+            let clean = result.replacingOccurrences(of: #"(?i)\[\s*(still speaking|finished speaking|correction|already done|no action)[^\]]*\]"#,
+                with: "", options: .regularExpression)
+            if clean == result { return clean }
+            result = clean
+        }
+    }
+    /// Called by every UI/keyboard Stop, before PromptAgent checks its phase.
+    mutating func cancelUtterance() {
+        if active { suppressUtterance = true; lastAudio = now() }
+        cancelledThrough = max(cancelledThrough, phrases.values.map(\.end).max() ?? cancelledThrough)
+        active = false; phrases = [:]; stopCandidate = nil
     }
     private var complete: String {
         phrases.keys.sorted().compactMap { phrases[$0]?.text }.filter { !$0.isEmpty }.joined(separator: " ")
     }
+    private func requestWords(_ text: String) -> [String] {
+        var w = Self.words(text)
+        let prefixes = [["hey"], ["hi"], ["deskagent"], ["please"], ["can", "you"], ["could", "you"], ["would", "you"], ["i", "want", "you", "to"], ["i", "would", "like", "you", "to"], ["let", "s"]]
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in prefixes where w.starts(with: prefix) { w.removeFirst(prefix.count); changed = true; break }
+        }
+        return w
+    }
     private func isRequest(_ text: String) -> Bool {
-        let w = Self.words(text)
-        if awaitingAnswer, w == ["yes"] || w == ["no"] { return true }
+        let w = requestWords(text)
+        if awaitingAnswer { return !w.isEmpty }
         let verbs: Set<String> = ["open", "launch", "switch", "go", "write", "type", "draft", "draw", "make", "create", "find", "search", "show", "read", "email", "send", "click", "calculate", "play", "stop", "close", "delete", "buy", "set", "add", "put", "move", "turn", "change", "save"]
-        var offset = 0
-        if w.starts(with: ["please"]) { offset = 1 }
-        if w.starts(with: ["can", "you"]) || w.starts(with: ["could", "you"]) || w.starts(with: ["would", "you"]) { offset = 2 }
-        return w.count > offset + 1 && verbs.contains(w[offset])
+        return w.count >= 2 && verbs.contains(w[0])
     }
     private func correction(_ text: String) -> Bool {
         let w = Self.words(text)
@@ -57,103 +72,170 @@ struct LiveRequest {
     mutating func receive(_ event: SpeechEvent) -> [Command] {
         switch event {
         case .started:
+            let answering = awaitingAnswer
+            self = LiveRequest(installedApps: installedApps, now: now)
+            awaitingAnswer = answering
             return [.warm, .inspectFront]
-        case .level: return []
+        case .level(let level):
+            if level >= 0.008, active || suppressUtterance, now() - (lastChanged ?? now()) < 3 {
+                lastAudio = now()
+                if let candidate = stopCandidate { stopCandidate = (candidate.text, now()) }
+            }
+            return []
         case .ended(let reason):
             if reason == .silence { return tick() }
-            // Permission/device/lock changes cancel pending speech, never finalize it.
+            if reason == .stopped { return finish() }
             let wasActive = active
             self = LiveRequest(installedApps: installedApps, now: now)
             return wasActive ? [.stop, .speaking(false)] : []
-        case .partial(let text, let start, _): return update(text, start: start, final: false)
-        case .final(let text, let start, _): return update(text, start: start, final: true)
+        case .partial(let text, let start, let end): return update(text, start: start, end: end, final: false)
+        case .final(let text, let start, let end): return update(text, start: start, end: end, final: true)
         }
     }
-    private mutating func update(_ raw: String, start: TimeInterval, final: Bool) -> [Command] {
+    private mutating func update(_ raw: String, start: TimeInterval, end: TimeInterval, final: Bool) -> [Command] {
+        guard start.isFinite, end.isFinite, end >= start else { return [] }
+        if suppressUtterance {
+            lastAudio = now()
+            finishedThrough = max(finishedThrough, end)
+            cancelledThrough = max(cancelledThrough, end)
+            if final { suppressUtterance = false; finishedThrough = max(finishedThrough, end) }
+            return []
+        }
+        if end <= cancelledThrough || (!active && start < cancelledThrough) { return [] }
         let text = Self.sanitize(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         let n = Self.normalized(text)
-        if ["stop", "cancel", "wait stop"].contains(n) {
-            self = LiveRequest(installedApps: installedApps, now: now)
-            return [.stop, .speaking(false)]
-        }
         guard !text.isEmpty else { return [] }
+        if end <= finishedThrough || (!active && start < finishedThrough) {
+            guard final else { return [] }
+            finishedThrough = max(finishedThrough, end)
+            for (key, phrase) in phrases where (key < end && start < phrase.end) || abs(key - start) < 0.001 { phrases.removeValue(forKey: key) }
+            phrases[start] = Phrase(text: text, end: end, final: true)
+            let revised = complete
+            guard Self.normalized(revised) != Self.normalized(finishedText) else { return [] }
+            let old = finishedText; finishedText = revised
+            return [.speaking(true), .send("[correction] earlier: \"\(old)\" is now: \"\(revised)\""),
+                    .send("[finished speaking] \(revised)"), .speaking(false)]
+        }
+        if ["stop", "cancel", "wait stop"].contains(n) {
+            if final {
+                active = false; phrases = [:]; finishedThrough = max(finishedThrough, end); cancelledThrough = max(cancelledThrough, end); stopCandidate = nil
+                return [.stop, .speaking(false)]
+            }
+            if stopCandidate?.text != n { stopCandidate = (n, now()) }
+        } else { stopCandidate = nil }
         var commands: [Command] = []
         if !active {
-            phrases = [:]; previous = ""; stableUpdates = 0; sent = ""; opened = []
-            requested = false; interruptedText = ""
-            active = true
+            phrases = [:]; previous = ""; stableUpdates = 0; sent = ""; opened = []; reported = []
+            requested = false; interruptedText = ""; active = true
             commands += [.speaking(true), .warm, .inspectFront]
         }
         lastAudio = now()
-        phrases[start] = Phrase(text: text, final: final)
-        let full = complete
-        let normalized = Self.normalized(full)
-        stableUpdates = normalized == previous ? stableUpdates + 1 : 1
+        let existingPhrase = phrases.keys.contains { abs($0 - start) < 0.001 }
+        for (key, phrase) in phrases where (key < end && start < phrase.end) || abs(key - start) < 0.001 { phrases.removeValue(forKey: key) }
+        phrases[start] = Phrase(text: text, end: end, final: final)
+        let full = complete, normalized = Self.normalized(complete)
+        if normalized != previous { lastChanged = now() }
+        let priorWords = Self.words(previous), currentWords = Self.words(full)
+        let stablePrefix = priorWords.count >= 3 && currentWords.starts(with: priorWords)
+        stableUpdates = normalized == previous || stablePrefix ? stableUpdates + 1 : 1
+        var prefixCount = 0
+        while prefixCount < min(priorWords.count, currentWords.count), priorWords[prefixCount] == currentWords[prefixCount] { prefixCount += 1 }
+        let newWords = Array(currentWords.dropFirst(prefixCount))
+        let correctionInNewWords = newWords.contains("actually") || newWords.contains("wait") || newWords.contains("no") || newWords.joined(separator: " ").contains("i mean")
         previous = normalized
-        if requested && correction(text) && interruptedText != n {
+        let shortAnswer = awaitingAnswer && Self.words(text).count == 1
+        if !sent.isEmpty && !shortAnswer && ((!existingPhrase && correction(text)) || correctionInNewWords) && interruptedText != n {
             commands.append(.interrupt); interruptedText = n
         }
         requested = requested || isRequest(full)
         guard requested else { return commands }
-        let w = Self.words(full)
-        for app in installedApps where !opened.contains(app) {
-            let appWords = Self.words(app)
-            for prefix in [["open"], ["launch"], ["switch", "to"], ["go", "to"]] {
-                let target = prefix + appWords
-                // Exact token boundary; reject half words and app prefixes.
-                if w.starts(with: target) && (stableUpdates >= 2 || w.count > target.count) {
-                    opened.insert(app)
-                    commands.append(.openApp(app))
-                    break
+        let w = requestWords(full)
+        // A negated open is never an instant action. App aliases must resolve uniquely.
+        if !w.contains("don") && !w.contains("not") && !w.contains("never") {
+            for offset in w.indices where offset == 0 || ["and", "then"].contains(w[offset - 1]) {
+                let tail = Array(w.dropFirst(offset))
+                for prefix in [["open"], ["launch"], ["switch", "to"], ["go", "to"]] where tail.starts(with: prefix) {
+                    let names = Array(tail.dropFirst(prefix.count))
+                    for app in installedApps where !opened.contains(app) {
+                        let appWords = Self.words(app)
+                        var aliases = [appWords]
+                        if appWords.starts(with: ["google"]), appWords.count > 1 { aliases.append(Array(appWords.dropFirst())) }
+                        if let alias = aliases.first(where: { names.starts(with: $0) }),
+                           stableUpdates >= 2 || names.count > alias.count {
+                            let collisions = installedApps.filter { candidate in
+                                let c = Self.words(candidate)
+                                return c == alias || (c.starts(with: ["google"]) && Array(c.dropFirst()) == alias)
+                            }
+                            guard collisions.count == 1 else { continue }
+                            opened.insert(app); commands.append(.openApp(app)); break
+                        }
+                    }
                 }
             }
-            if !commands.filter({ if case .openApp = $0 { return true }; return false }).isEmpty { break }
         }
         let clause = full.hasSuffix(",") || ["and", "then"].contains(w.last ?? "")
-        let usable = final || clause || (w.count >= 3 && stableUpdates >= 2)
-        if usable && (sent.isEmpty || now() - lastSend >= 0.7) {
-            commands += emit(full)
-        }
+        let usable = final || clause || (sent.isEmpty && w.count >= 3 && stableUpdates >= 2)
+        if usable && (sent.isEmpty || now() - lastSend >= 0.7) { commands += emit(full) }
         return commands
     }
     private mutating func emit(_ full: String) -> [Command] {
         let old = Self.words(sent), new = Self.words(full)
-        guard old != new else { return [] }
+        let done = opened.subtracting(reported).sorted().map { "Opened and brought \($0) to front." }.joined(separator: " ")
+        if old == new {
+            guard !done.isEmpty else { return [] }
+            reported.formUnion(opened)
+            return [.send("[still speaking] [already done] \(done)")]
+        }
         let content: String
         if !old.isEmpty && !new.starts(with: old) {
             content = "[correction] earlier: \"\(sent)\" is now: \"\(full)\""
         } else {
-            // Preserve the recognizer's words/case/punctuation rather than rebuilding normalized text.
-            // Prefix matching is word based; find the original boundary even around punctuation.
             var count = 0, index = full.startIndex
             while index < full.endIndex && count < old.count {
                 while index < full.endIndex && !full[index].isLetter && !full[index].isNumber { index = full.index(after: index) }
                 while index < full.endIndex && (full[index].isLetter || full[index].isNumber) { index = full.index(after: index) }
                 count += 1
             }
-            content = String(full[index...]).trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            content = String(full[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard !content.isEmpty else { return [] }
-        let done = opened.sorted().map { "Opened and brought \($0) to front." }.joined(separator: " ")
-        let prefix = sent.isEmpty && !done.isEmpty ? "[already done] \(done)\n" : ""
+        let prefix = done.isEmpty ? "" : "[already done] \(done)\n"
+        reported.formUnion(opened)
         sent = full; lastSend = now()
         return [.send("[still speaking] \(prefix)\(content)")]
     }
-    mutating func tick() -> [Command] {
-        guard active, let lastAudio else { return [] }
-        if now() - lastAudio >= 1.2 {
-            var commands: [Command] = []
-            if requested {
-                commands += emit(complete)
-                commands.append(.send("[finished speaking] \(complete)"))
-            }
-            commands.append(.speaking(false))
-            active = false
-            return commands
+    private mutating func finish() -> [Command] {
+        guard active else { return [] }
+        var commands: [Command] = []
+        // Ambiguous/background speech goes to the model only after speaking ends;
+        // its instructions require no action when there is no request.
+        if requested || Self.words(complete).count >= 2 {
+            let done = opened.subtracting(reported).sorted().map { "Opened and brought \($0) to front." }.joined(separator: " ")
+            if !done.isEmpty { commands.append(.send("[still speaking] [already done] \(done)")); reported.formUnion(opened) }
+            commands.append(.send("[finished speaking] \(complete)"))
         }
-        // A phrase that arrived inside the throttle window still gets delivered.
-        if requested, now() - lastSend >= 0.7,
-           phrases.values.allSatisfy({ $0.final }) { return emit(complete) }
+        finishedThrough = phrases.values.map(\.end).max() ?? finishedThrough
+        finishedText = complete
+        active = false
+        commands.append(.speaking(false))
+        return commands
+    }
+    mutating func tick() -> [Command] {
+        if suppressUtterance {
+            if let lastAudio, now() - lastAudio >= 1.6 { suppressUtterance = false }
+            return []
+        }
+        guard active, let lastAudio else { return [] }
+        let noiseLimitReached = now() - (lastChanged ?? now()) + 0.000001 >= 3
+        if let candidate = stopCandidate, now() - candidate.since >= 0.3 || noiseLimitReached {
+            cancelledThrough = max(cancelledThrough, phrases.values.map(\.end).max() ?? cancelledThrough)
+            active = false; phrases = [:]; stopCandidate = nil
+            suppressUtterance = true
+            return [.stop, .speaking(false)]
+        }
+        let finalGrace: TimeInterval = phrases.values.allSatisfy({ $0.final }) ? 0 : 0.4
+        if noiseLimitReached || now() - lastAudio + 0.000001 >= 1.2 + finalGrace { return finish() }
+        if requested, now() - lastSend >= 0.7, phrases.values.allSatisfy({ $0.final }) { return emit(complete) }
         return []
     }
 }

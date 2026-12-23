@@ -11,6 +11,7 @@ final class SpeakingGate: ActionGate {
     var budget: () -> TimeInterval = { ActionGateRunner.limit }
     private let now: () -> TimeInterval
     private var labels: [String: String] = [:]
+    var isDocumentTarget: ([String: Any]) -> Bool = { _ in false }
     init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) { self.now = now }
 
     func check(tool: String, arguments: [String: Any], state: ActionState,
@@ -47,12 +48,21 @@ final class SpeakingGate: ActionGate {
                 let keyed = step.filter { !["wait_for", "expect", "timeout_ms"].contains($0.key) }
                 if keyed.isEmpty { return step["wait_for"] != nil || step["expect"] != nil }
                 guard keyed.count == 1, let entry = keyed.first, let nested = entry.value as? [String: Any] else { return false }
-                return safe(tool: entry.key, args: nested)
+                var effective = args; effective.removeValue(forKey: "steps"); effective.merge(nested) { _, new in new }; return safe(tool: entry.key, args: effective)
             }
         }
         // Return, shortcuts and menus are always uncertain: even a benign label
         // can submit a form or remove data in the current keyboard context.
-        if ["press_key", "hotkey", "invoke_menu", "run_script"].contains(tool) { return false }
+        if ["invoke_menu", "run_script"].contains(tool) { return false }
+        if ["press_key", "hotkey"].contains(tool) {
+            var keys = (args["keys"] as? [String]) ?? ((args["modifiers"] as? [String] ?? []) + [args["key"] as? String ?? ""])
+            keys = keys.flatMap { $0.lowercased().replacingOccurrences(of: "command", with: "cmd").components(separatedBy: "+") }
+            if keys.count == 1 {
+                if ["left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown", "tab", "escape"].contains(keys[0]) { return true }
+                if ["return", "enter"].contains(keys[0]) { return isDocumentTarget(args) }
+            }
+            return keys.count == 2 && keys[0] == "cmd" && ["n", "t", "l", "f"].contains(keys[1])
+        }
         if tool == "launch_app" {
             // URLs can trigger writes, logout or arbitrary application handlers.
             return args["urls"] == nil && args["url"] == nil && args["arguments"] == nil
@@ -60,22 +70,37 @@ final class SpeakingGate: ActionGate {
         if ["bring_to_front", "move_cursor", "scroll", "draw"].contains(tool) { return true }
         if tool == "type_text" {
             guard let text = args["text"] as? String else { return false }
-            return !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+            let controls = text.unicodeScalars.filter { CharacterSet.controlCharacters.contains($0) }
+            let plainDocument = isDocumentTarget(args)
+            return controls.allSatisfy { plainDocument && [10, 13, 9].contains($0.value) }
                 && args["submit"] == nil && args["press_enter"] == nil
         }
         if ["click", "double_click"].contains(tool) {
             let token = args["element_token"] as? String
-            let label = token.flatMap { labels[$0] } ?? args["name"] as? String
+            let label = token != nil ? labels[token!] : args["name"] as? String
             guard let label else { return false }
-            let words = Set(LiveRequest.words(label))
-            let risky: Set<String> = ["send", "post", "publish", "submit", "buy", "pay", "delete", "remove", "overwrite", "replace", "sign", "logout", "settings", "preferences", "confirm", "ok", "save", "continue", "apply", "order", "checkout"]
+            let expanded = label.replacingOccurrences(of: #"([a-z])([A-Z])"#, with: "$1 $2", options: .regularExpression)
+            let words = Set(LiveRequest.words(expanded))
+            let risky: Set<String> = ["send", "post", "publish", "submit", "buy", "pay", "delete", "remove", "overwrite", "replace", "sign", "log", "out", "logout", "settings", "preferences", "confirm", "ok", "save", "continue", "apply", "order", "checkout", "unsubscribe", "discard", "erase", "trash", "clear", "empty", "reset", "accept", "agree", "allow", "yes", "done", "share", "upload", "transfer", "book", "reserve", "call", "reply", "archive"]
             guard words.isDisjoint(with: risky) else { return false }
-            // A label alone does not establish what a button does. Only focusing
-            // an explicitly identified editable text control is known preparation.
-            let role = (args["role"] as? String ?? "").lowercased()
-            return ["axtextfield", "axtextarea", "textfield", "textbox", "textarea"].contains(role)
+            // Known labels without risky words permit reversible navigation.
+            // Missing labels and unresolved/pixel targets remain uncertain.
+            return !words.isEmpty
         }
         return false
+    }
+    private func parseTree(snapshot: String, markdown: String) {
+        let pattern = #"(?m)^\s*[-*]?\s*\[(\d+)\]\s+(AX\w+)\s*(.*)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
+        let ns = markdown as NSString
+        for match in regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length)) {
+            let row = ns.substring(with: match.range(at: 1))
+            let rest = ns.substring(with: match.range(at: 3))
+            // Keep every label/id/value word: dropping metadata could hide Send.
+            let hasLabel = rest.range(of: #""[^"]+"|\([^)]+\)|\[id=[^\] ]+"#, options: .regularExpression) != nil
+            let label = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+            if hasLabel { labels["\(snapshot):\(row)"] = label }
+        }
     }
     /// Replace the token cache on every read; stale tokens cannot borrow a label
     /// from a different snapshot. Unresolved tokens remain uncertain.
@@ -84,6 +109,10 @@ final class SpeakingGate: ActionGate {
         labels.removeAll()
         func visit(_ value: Any) {
             if let dict = value as? [String: Any] {
+                if let snapshot = dict["snapshot_id"] as? String,
+                   let markdown = dict["tree_markdown"] as? String {
+                    parseTree(snapshot: snapshot, markdown: markdown)
+                }
                 if let token = dict["element_token"] as? String,
                    let label = (dict["name"] ?? dict["label"] ?? dict["title"]) as? String { labels[token] = label }
                 for child in dict.values { visit(child) }
