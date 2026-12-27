@@ -52,10 +52,13 @@ final class SpeechPCMConverter {
     private var sourceFormat: AVAudioFormat?
     init(format: AVAudioFormat) { self.format = format }
     func convert(_ buffer: AVAudioPCMBuffer) throws -> [AnalyzerInput] {
+        // The version check keeps this building with the macOS 26 SDK, which lacks the type.
+        #if canImport(Speech, _version: 3600)
         if #available(macOS 27, *) {
             if native == nil { native = AnalyzerInputConverter(analyzerFormat: format) }
             return try (native as! AnalyzerInputConverter).convert(buffer, at: nil)
         }
+        #endif
         if buffer.format == format { return [AnalyzerInput(buffer: buffer)] }
         if sourceFormat != buffer.format {
             converter = AVAudioConverter(from: buffer.format, to: format)
@@ -75,7 +78,9 @@ final class SpeechPCMConverter {
     }
     private var native: AnyObject?
     func flush() throws -> [AnalyzerInput] {
+        #if canImport(Speech, _version: 3600)
         if #available(macOS 27, *), let native = native as? AnalyzerInputConverter { return try native.flush() }
+        #endif
         guard let converter, let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else { return [] }
         var error: NSError?
         converter.convert(to: output, error: &error) { _, status in status.pointee = .endOfStream; return nil }

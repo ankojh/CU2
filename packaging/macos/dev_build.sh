@@ -22,26 +22,59 @@ mkdir -p "$build_root"
 rm -rf "$products"
 mkdir -p "$products"
 
-build_settings=(CONFIGURATION_BUILD_DIR="$products" CODE_SIGNING_ALLOWED=NO)
-if [ "${DESKAGENT_DEV_HARNESS:-0}" = "1" ]; then
-  # Opt-in dev-harness build: compiles test-only hooks (scripted draw,
-  # autorun prompt, event recorder). dev_install.sh refuses such a build.
-  build_settings+=(SWIFT_ACTIVE_COMPILATION_CONDITIONS="DESKAGENT_DEV_HARNESS")
-fi
-if ! xcodebuild \
-  -project "$repo_root/mac/DeskAgent.xcodeproj" \
-  -scheme DeskAgent \
-  -configuration Release \
-  -derivedDataPath "$derived" \
-  -destination 'platform=macOS,arch=arm64' \
-  "${build_settings[@]}" \
-  build >"$log" 2>&1; then
-  grep -E "error:|\*\* BUILD" "$log" | tail -30 >&2 || tail -30 "$log" >&2
-  fail "xcodebuild failed (see $log)"
+# Without Xcode, compile the same sources with the Command Line Tools.
+build_with_command_line_tools() {
+  local developer sdk="" candidate
+  developer="$(xcode-select -p 2>/dev/null)" || fail "install Xcode or the Command Line Tools (xcode-select --install)"
+  # From the macOS 27 SDK on, SwiftUI's @State is a macro whose plugin ships
+  # only with Xcode, so use the newest macOS 26 SDK.
+  for candidate in "$developer"/SDKs/MacOSX26*.sdk; do
+    [ -d "$candidate" ] && sdk="$candidate"
+  done
+  [ -n "$sdk" ] || fail "building without Xcode needs a macOS 26 SDK in $developer/SDKs"
+  local flags=(-sdk "$sdk" -target arm64-apple-macos14.0 -swift-version 5
+    -O -whole-module-optimization -module-name DeskAgent)
+  if [ "${DESKAGENT_DEV_HARNESS:-0}" = "1" ]; then
+    flags+=(-D DESKAGENT_DEV_HARNESS)
+  fi
+  local contents="$dev_build_app/Contents"
+  mkdir -p "$contents/MacOS"
+  cp "$repo_root/mac/DeskAgent/Info.plist" "$contents/Info.plist"
+  if ! xcrun swiftc "${flags[@]}" "$repo_root"/mac/DeskAgent/*.swift \
+    -o "$contents/MacOS/DeskAgent" >"$log" 2>&1; then
+    grep -E "error:" "$log" | tail -30 >&2 || tail -30 "$log" >&2
+    fail "swiftc failed (see $log)"
+  fi
+}
+
+build_with_xcode() {
+  local build_settings=(CONFIGURATION_BUILD_DIR="$products" CODE_SIGNING_ALLOWED=NO)
+  if [ "${DESKAGENT_DEV_HARNESS:-0}" = "1" ]; then
+    # Opt-in dev-harness build: compiles test-only hooks (scripted draw,
+    # autorun prompt, event recorder). dev_install.sh refuses such a build.
+    build_settings+=(SWIFT_ACTIVE_COMPILATION_CONDITIONS="DESKAGENT_DEV_HARNESS")
+  fi
+  if ! xcodebuild \
+    -project "$repo_root/mac/DeskAgent.xcodeproj" \
+    -scheme DeskAgent \
+    -configuration Release \
+    -derivedDataPath "$derived" \
+    -destination 'platform=macOS,arch=arm64' \
+    "${build_settings[@]}" \
+    build >"$log" 2>&1; then
+    grep -E "error:|\*\* BUILD" "$log" | tail -30 >&2 || tail -30 "$log" >&2
+    fail "xcodebuild failed (see $log)"
+  fi
+}
+
+if xcodebuild -version >/dev/null 2>&1; then
+  build_with_xcode
+else
+  build_with_command_line_tools
 fi
 
 app="$dev_build_app"
-[ -d "$app" ] || fail "xcodebuild did not produce $app"
+[ -d "$app" ] || fail "the build did not produce $app"
 # A dev-harness build carries a marker so dev_install.sh can refuse it. A
 # regular build must not contain any of the harness hooks.
 if [ "${DESKAGENT_DEV_HARNESS:-0}" = "1" ]; then

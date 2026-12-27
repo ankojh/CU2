@@ -192,13 +192,15 @@ appear as you speak; Stop always works).
   local `DeskAgent Local Signing` identity once in its own keychain under
   `~/Library/Application Support/DeskAgent/signing` (never the login keychain
   or system trust). `bash packaging/macos/dev_build.sh` builds and signs a
-  regular copy in `build/macos/products/DeskAgent.app`;
+  regular copy in `build/macos/products/DeskAgent.app`. It uses Xcode when
+  installed, otherwise the Command Line Tools with their macOS 26 SDK;
   `DESKAGENT_DEV_HARNESS=1 bash packaging/macos/dev_build.sh` additionally
   compiles test-only hooks (scripted
   draw, autorun prompt, event recorder, speech live check) and embeds a marker
   that `dev_install.sh` refuses. `bash packaging/macos/dev_install.sh` installs
   the regular build to `~/Applications/DeskAgent.app`, keeping timestamped
-  backups. The older `packaging/macos/{build_app,sign_app,notarize,build_dmg,
+  backups. A first install has no bundled Python, so the prompt panel works
+  but the older **Advanced** session does not. The older `packaging/macos/{build_app,sign_app,notarize,build_dmg,
   verify_release,install,uninstall}.sh` scripts are the release path for
   `/Applications/DeskAgent.app` and still apply to the bundles.
 

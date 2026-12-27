@@ -4,6 +4,8 @@
 #   - keep a timestamped backup of the replaced app (newest 3)
 #   - sign the staged app with the local identity and verify it deeply
 #   - swap it in, start it, and restore the backup automatically if it fails to start
+# With no app installed yet, the built app itself is installed (without the
+# bundled Python that the older Advanced session needs; see build_app.sh).
 # For testing against a throwaway app, override DESKAGENT_APP_DEST,
 # DESKAGENT_BUILD_APP, DESKAGENT_SUPPORT_DIR, DESKAGENT_STAGE_DIR and
 # DESKAGENT_BACKUP_DIR. Never run tests against ~/Applications/DeskAgent.app.
@@ -33,7 +35,11 @@ app_exec="$dest/Contents/MacOS/DeskAgent"
 if LC_ALL=C grep -aq 'DESKAGENT_DEV_HARNESS_BUILD' "$build_app/Contents/MacOS/DeskAgent"; then
   fail "refusing to install a dev-harness build (built by dev_build.sh for local testing only): $build_app"
 fi
-[ -d "$dest" ] || fail "no existing app to replace at $dest"
+first_install=0
+if [ ! -d "$dest" ]; then
+  [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "$dest exists but is not an app"
+  first_install=1
+fi
 
 app_pid_of() {
   pgrep -f "^$app_exec$" 2>/dev/null | head -1 || true
@@ -97,7 +103,9 @@ fi
 rm -rf "$stage_root"
 mkdir -p "$stage_root"
 stage_app="$stage_root/DeskAgent.app"
-cp -cR "$dest" "$stage_app" 2>/dev/null || cp -R "$dest" "$stage_app"
+stage_source="$dest"
+if [ "$first_install" -eq 1 ]; then stage_source="$build_app"; fi
+cp -cR "$stage_source" "$stage_app" 2>/dev/null || cp -R "$stage_source" "$stage_app"
 cp "$build_app/Contents/MacOS/DeskAgent" "$stage_app/Contents/MacOS/DeskAgent"
 if [ -f "$build_app/Contents/Info.plist" ]; then
   cp "$build_app/Contents/Info.plist" "$stage_app/Contents/Info.plist"
@@ -136,28 +144,37 @@ if [ -n "$service_pid" ]; then
   fi
 fi
 
-# Timestamped backup (newest 3 kept after a successful install).
-mkdir -p "$backup_root"
-stamp="$(date +%Y%m%d-%H%M%S)"
-backup_name="DeskAgent-$stamp"
-if [ -e "$backup_root/$backup_name" ]; then
-  suffix=1
-  while [ -e "$backup_root/$backup_name-$suffix" ]; do suffix=$((suffix + 1)); done
-  backup_name="$backup_name-$suffix"
-fi
-backup_dir="$backup_root/$backup_name"
-mkdir -p "$backup_dir"
 mkdir -p "$(dirname "$dest")"
-mv "$dest" "$backup_dir/DeskAgent.app" || fail "could not move the old app into the backup"
+backup_dir=""
+if [ "$first_install" -eq 0 ]; then
+  # Timestamped backup (newest 3 kept after a successful install).
+  mkdir -p "$backup_root"
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  backup_name="DeskAgent-$stamp"
+  if [ -e "$backup_root/$backup_name" ]; then
+    suffix=1
+    while [ -e "$backup_root/$backup_name-$suffix" ]; do suffix=$((suffix + 1)); done
+    backup_name="$backup_name-$suffix"
+  fi
+  backup_dir="$backup_root/$backup_name"
+  mkdir -p "$backup_dir"
+  mv "$dest" "$backup_dir/DeskAgent.app" || fail "could not move the old app into the backup"
+fi
 if ! mv "$stage_app" "$dest"; then
-  mv "$backup_dir/DeskAgent.app" "$dest"
-  rmdir "$backup_dir" 2>/dev/null || true
+  if [ -n "$backup_dir" ]; then
+    mv "$backup_dir/DeskAgent.app" "$dest"
+    rmdir "$backup_dir" 2>/dev/null || true
+  fi
   fail "could not move the new app into place"
 fi
 rm -rf "$stage_root"
 
 restore_backup() {
   local reason="$1"
+  if [ -z "$backup_dir" ]; then
+    rm -rf "$dest"
+    fail "the app did not start ($reason); removed it again"
+  fi
   printf 'dev_install.sh: new app did not start (%s); restoring backup\n' "$reason" >&2
   rm -rf "$dest"
   mv "$backup_dir/DeskAgent.app" "$dest"
