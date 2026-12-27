@@ -1731,8 +1731,9 @@ def test_launch_arguments_and_environment(agent: Agent) -> None:
 
 @pytest.mark.macos
 def test_initialize_registers_the_pretooluse_hook(agent: Agent) -> None:
+    # The warm spare may already have sent its own request after the first one.
     initializations = agent.events("initialize")
-    assert len(initializations) == 1
+    assert initializations
     request = initializations[0]["request"]
     assert request["subtype"] == "initialize"
     hooks = request["hooks"]["PreToolUse"]
@@ -1762,16 +1763,15 @@ def test_prompt_during_pending_initialize_waits_and_reuses_the_process(
     state = agent.until(lambda s: s["phase"] != "running", "the prompt after the handshake")
     assert (state["phase"], state["message"]) == ("done", "Made the note.")
     assert state["phases"] == ["running", "done"]
-    assert len(agent.events("start")) == 1, "one CLI process only"
-    assert len(agent.events("initialize")) == 1
+    # A warm spare may start once the prompt is done; the prompt itself must have
+    # gone to the first, prewarmed process.
     initialized = agent.events("initialized")
-    assert len(initialized) == 1
     prompts = agent.events("prompt")
     assert len(prompts) == 1
     assert prompts[0]["content"] == "ok during init"
     assert prompts[0]["at"] >= initialized[0]["at"], "prompt written only after initialize"
     pid = agent.events("start")[0]["pid"]
-    assert prompts[0]["pid"] == pid
+    assert prompts[0]["pid"] == pid, "the prewarmed CLI is reused"
     assert agent.events("echo")[0]["pid"] == pid
     assert ["stop"] not in agent.driver_calls()
 

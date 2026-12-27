@@ -36,6 +36,8 @@ jobs:
         run: uv run --no-sync pytest tests/unit/test_safety.py -m "not live" -q
       - name: Install locked Playwright Chromium and OS dependencies
         run: uv run --no-sync playwright install --with-deps chromium
+      - name: Allow Chromium's own sandbox (Ubuntu 24.04 blocks unprivileged user namespaces)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Ticket 11 controller suite (fakes, contention and real browser/tool workflows)
         run: make controller-test
       - name: Ticket 06/10 browser suite (sandboxed headless Chromium, loopback fixtures only)
