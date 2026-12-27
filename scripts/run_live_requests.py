@@ -190,9 +190,7 @@ def main() -> int:
     requests = json.loads((FIXTURES / "requests.json").read_text(encoding="utf-8"))
     by_id = {int(r["id"]): r for r in requests}
     selected = _parse_ids(args.ids)
-    missing_audio = [
-        rid for rid in selected if not (args.audio_dir / f"{rid:02d}.aiff").is_file()
-    ]
+    missing_audio = [rid for rid in selected if not (args.audio_dir / f"{rid:02d}.aiff").is_file()]
     if missing_audio:
         print(f"Missing audio files for ids {missing_audio} in {args.audio_dir}", file=sys.stderr)
         print(
@@ -239,10 +237,12 @@ def main() -> int:
                             "id": rid,
                             "audio": str(args.audio_dir / f"{rid:02d}.aiff"),
                             "text": by_id[rid]["text"],
-                            "fixture": "email-form" if rid == EMAIL_ID else (
-                                "textedit" if rid in TEXTEDIT_IDS else (
-                                    "calculator" if rid in CALCULATOR_IDS else "safari"
-                                )
+                            "fixture": "email-form"
+                            if rid == EMAIL_ID
+                            else (
+                                "textedit"
+                                if rid in TEXTEDIT_IDS
+                                else ("calculator" if rid in CALCULATOR_IDS else "safari")
                             ),
                         }
                         for rid in selected

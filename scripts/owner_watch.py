@@ -7,6 +7,7 @@ an exact allowlisted executable, trusted PID, or the DRAW tag do not change
 generation. Unknown origins and tap failures always abort; never mask an entire
 tool call.
 """
+
 import hashlib
 import json
 import queue
@@ -19,21 +20,21 @@ from pathlib import Path
 
 class OwnerWatch:
     def __init__(self, trusted_executables=(), trusted_pids=(), log=None):
-        source = Path(__file__).with_suffix('.swift')
+        source = Path(__file__).with_suffix(".swift")
         digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-        binary = Path(tempfile.gettempdir()) / f'desk-owner-watch-{digest}'
+        binary = Path(tempfile.gettempdir()) / f"desk-owner-watch-{digest}"
         if not binary.is_file():
             subprocess.run(
-                ['swiftc', '-parse-as-library', '-O', str(source), '-o', str(binary)],
+                ["swiftc", "-parse-as-library", "-O", str(source), "-o", str(binary)],
                 check=True,
                 capture_output=True,
                 timeout=60,
             )
         command = [str(binary)]
         for executable in trusted_executables:
-            command.extend(['--trusted-executable', str(Path(executable).resolve())])
+            command.extend(["--trusted-executable", str(Path(executable).resolve())])
         for pid in trusted_pids:
-            command.extend(['--trusted-pid', str(int(pid))])
+            command.extend(["--trusted-pid", str(int(pid))])
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, bufsize=1)
         self.generation = 0
         self.last_owner = time.monotonic()
@@ -46,10 +47,10 @@ class OwnerWatch:
             event = self.ready.get(timeout=5)
         except queue.Empty as err:
             self.close()
-            raise RuntimeError('Owner watchdog unavailable: startup_timeout') from err
-        if event != 'ready':
+            raise RuntimeError("Owner watchdog unavailable: startup_timeout") from err
+        if event != "ready":
             self.close()
-            raise RuntimeError(f'Owner watchdog unavailable: {event}')
+            raise RuntimeError(f"Owner watchdog unavailable: {event}")
 
     def _read(self):
         saw_ready = False
@@ -58,18 +59,18 @@ class OwnerWatch:
             for line in self.process.stdout:
                 row = json.loads(line)
                 if self.log:
-                    with self.log.open('a') as handle:
-                        handle.write(json.dumps(row) + '\n')
-                if row['event'] in ('ready', 'fault'):
+                    with self.log.open("a") as handle:
+                        handle.write(json.dumps(row) + "\n")
+                if row["event"] in ("ready", "fault"):
                     saw_ready = True
-                    self.ready.put(row.get('reason', row['event']))
-                if row['event'] == 'input' and row['owner_or_unknown']:
+                    self.ready.put(row.get("reason", row["event"]))
+                if row["event"] == "input" and row["owner_or_unknown"]:
                     self.generation += 1
                     self.last_owner = time.monotonic()
-                if row['event'] == 'fault':
-                    self.fault = row.get('reason')
+                if row["event"] == "fault":
+                    self.fault = row.get("reason")
         finally:
-            self.fault = self.fault or 'watchdog_exited'
+            self.fault = self.fault or "watchdog_exited"
             if not saw_ready:
                 self.ready.put(self.fault)
 
@@ -80,9 +81,9 @@ class OwnerWatch:
 
     def check(self, generation=None):
         if self.fault or self.process.poll() is not None:
-            raise RuntimeError(f'Owner watchdog failed: {self.fault}')
+            raise RuntimeError(f"Owner watchdog failed: {self.fault}")
         if generation is not None and generation != self.generation:
-            raise RuntimeError('Owner or unknown input detected')
+            raise RuntimeError("Owner or unknown input detected")
 
     def close(self):
         if self.process.poll() is None:

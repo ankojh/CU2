@@ -2580,9 +2580,7 @@ def test_supervisor_fault_and_resume_overlap_no_deadlock_fresh_fault_wins(
         resume_started = threading.Event()
         real_trip = controller.trip
 
-        def _hooked_trip(
-            reason: StopReason | str, *, input_ns: int | None = None
-        ) -> int:
+        def _hooked_trip(reason: StopReason | str, *, input_ns: int | None = None) -> int:
             if threading.current_thread().name == "deskagent-watchdog":
                 fault_in_trip.set()
                 assert resume_started.wait(timeout=2.0)
@@ -2611,9 +2609,7 @@ def test_supervisor_fault_and_resume_overlap_no_deadlock_fresh_fault_wins(
         resume_thread.start()
         resume_thread.join(timeout=2.0)
         assert not resume_thread.is_alive(), "fault/resume deadlock detected"
-        assert _wait_until(
-            lambda: controller.reason == StopReason.DEVICE_HOTPLUG, timeout_s=2.0
-        )
+        assert _wait_until(lambda: controller.reason == StopReason.DEVICE_HOTPLUG, timeout_s=2.0)
         assert controller.stopped is True
         assert len(resume_results) == 1
         assert isinstance(resume_results[0], ResumeRejected)

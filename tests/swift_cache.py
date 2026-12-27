@@ -20,9 +20,7 @@ from pathlib import Path
 def cached_swift_harness(swiftc: str, arguments: list[str], timeout: float = 120) -> Path:
     cache_dir = Path(tempfile.gettempdir()) / "deskagent-swift-harness-cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    version = subprocess.run(
-        [swiftc, "--version"], capture_output=True, text=True, timeout=30
-    )
+    version = subprocess.run([swiftc, "--version"], capture_output=True, text=True, timeout=30)
     digest = hashlib.sha256()
     digest.update(b"deskagent-swift-harness-v1\0")
     digest.update(((version.stdout or "") + (version.stderr or "")).encode())

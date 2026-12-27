@@ -2174,7 +2174,9 @@ def test_first_send_burst_deferral_caps_at_150ms(harness: Path) -> None:
     assert commands[5] == []
     assert commands[6] == []
     assert commands[7] == []
-    assert commands[8] == [send("[still speaking] write three startup ideas today please now thanks")]
+    assert commands[8] == [
+        send("[still speaking] write three startup ideas today please now thanks")
+    ]
 
 
 def test_earlier_word_spelling_fix_does_not_retrigger_old_correction(harness: Path) -> None:
@@ -2216,9 +2218,7 @@ def test_request_classifier_table(harness: Path) -> None:
     audio = json.loads(
         (REPO_ROOT / "tests/fixtures/live_request/requests.json").read_text(encoding="utf-8")
     )
-    requests: list[tuple[str, bool, bool]] = [
-        (row["text"], False, False) for row in audio
-    ] + [
+    requests: list[tuple[str, bool, bool]] = [(row["text"], False, False) for row in audio] + [
         ("open Chrome and play a video", False, False),
         ("send a message to someone on WhatsApp", False, False),
         ("to Sam", False, True),
@@ -2265,10 +2265,14 @@ def test_request_classifier_table(harness: Path) -> None:
     assert classify("Yes", awaiting=True)
     assert classify("No", awaiting=True)
     assert classify("cancel") and classify("Stop.")
-    assert classify("The weather is lovely today.", task_active=True), "follow-ups during a task send"
+    assert classify("The weather is lovely today.", task_active=True), (
+        "follow-ups during a task send"
+    )
     through = [text for text in not_requests if classify(text)]
     assert len(through) <= 6, f"too many non-requests sent: {through}"
     print(f"not for DeskAgent still sent: {len(through)}/{len(not_requests)}: {through}")
+
+
 def test_question_detection_and_followup_classifier(harness: Path) -> None:
     def classify(
         text: str,
@@ -2358,6 +2362,8 @@ def test_instructions_cover_no_window_and_speaking_retry() -> None:
     assert "keep working until the request is carried out" in agent_source
     assert "hard to undo or that other people will see" in agent_source
     assert "ask one short question and" in agent_source
+
+
 def test_awaiting_answer_expires_after_60_seconds_for_speech(harness: Path) -> None:
     out = call(
         harness,
@@ -2387,7 +2393,11 @@ def test_awaiting_answer_expires_after_60_seconds_for_speech(harness: Path) -> N
         },
     )
     assert out["steps"][0]["awaitingAnswer"] is True
-    early_sends = [c["text"] for c in out["steps"][1]["commands"] + out["steps"][2]["commands"] if c["type"] == "send"]
+    early_sends = [
+        c["text"]
+        for c in out["steps"][1]["commands"] + out["steps"][2]["commands"]
+        if c["type"] == "send"
+    ]
     assert any("yes, okay" in text for text in early_sends), early_sends
 
     assert out["steps"][3]["awaitingAnswer"] is False
@@ -2398,7 +2408,11 @@ def test_awaiting_answer_expires_after_60_seconds_for_speech(harness: Path) -> N
     late_no = out["steps"][7]["commands"] + out["steps"][8]["commands"]
     assert all(c["type"] != "send" for c in late_no), late_no
 
-    named = [c["text"] for c in out["steps"][10]["commands"] + out["steps"][11]["commands"] if c["type"] == "send"]
+    named = [
+        c["text"]
+        for c in out["steps"][10]["commands"] + out["steps"][11]["commands"]
+        if c["type"] == "send"
+    ]
     assert any("send it to Alex" in text for text in named), named
 
 
@@ -2421,16 +2435,10 @@ def test_open_chrome_pause_play_continues_without_followup_pending(harness: Path
         },
     )
     first_sends = [
-        c["text"]
-        for step in out["steps"][:3]
-        for c in step["commands"]
-        if c["type"] == "send"
+        c["text"] for step in out["steps"][:3] for c in step["commands"] if c["type"] == "send"
     ]
     assert any("Open Chrome" in text for text in first_sends), first_sends
     second_sends = [
-        c["text"]
-        for step in out["steps"][3:]
-        for c in step["commands"]
-        if c["type"] == "send"
+        c["text"] for step in out["steps"][3:] for c in step["commands"] if c["type"] == "send"
     ]
     assert any("and play the video about sourdough" in text for text in second_sends), second_sends

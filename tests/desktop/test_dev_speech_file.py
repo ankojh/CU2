@@ -828,7 +828,11 @@ def test_owned_windows_gate_restricts_launch_urls_and_names_allowed_windows(
             "deny",
         ),
         ("browser_prepare", {"pid": 9937, "window_id": 8210}, "deny"),
-        ("browser_navigate", {"pid": 9937, "window_id": 8210, "url": "https://youtube.com"}, "deny"),
+        (
+            "browser_navigate",
+            {"pid": 9937, "window_id": 8210, "url": "https://youtube.com"},
+            "deny",
+        ),
         ("hotkey", {"pid": 9937, "window_id": 8210, "keys": ["cmd", "t"]}, "deny"),
         ("hotkey", {"pid": 9937, "window_id": 8210, "keys": ["cmd", "l"]}, "deny"),
         ("hotkey", {"pid": 100, "window_id": 101, "keys": ["cmd", "t"]}, "allow"),

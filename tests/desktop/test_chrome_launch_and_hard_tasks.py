@@ -64,7 +64,9 @@ def test_hard_video_server_range_and_checks() -> None:
             watch = resp.read().decode("utf-8")
         assert "<video" in watch and "/video/sourdough-starter.mp4" in watch
 
-        req = urllib.request.Request(f"{base}/video/sourdough-starter.mp4", headers={"Range": "bytes=0-127"})
+        req = urllib.request.Request(
+            f"{base}/video/sourdough-starter.mp4", headers={"Range": "bytes=0-127"}
+        )
         with urllib.request.urlopen(req, timeout=5) as resp:
             assert resp.status == 206
             assert resp.headers.get("Content-Type") == "video/mp4"
@@ -72,31 +74,85 @@ def test_hard_video_server_range_and_checks() -> None:
             assert len(resp.read()) == 128
 
         # No telemetry yet -> fail
-        assert not prompt_hard.check({"web": "video"}, "video", "sourdough-starter", {"received": received})
+        assert not prompt_hard.check(
+            {"web": "video"}, "video", "sourdough-starter", {"received": received}
+        )
 
         # Single seek / insufficient wall-clock elapsed -> fail
-        received.extend([
-            {"kind": "video", "slug": "sourdough-starter", "currentTime": 0.0, "paused": False, "at": 100.0},
-            {"kind": "video", "slug": "sourdough-starter", "currentTime": 5.0, "paused": False, "at": 100.1},
-        ])
-        assert not prompt_hard.check({"web": "video"}, "video", "sourdough-starter", {"received": received})
+        received.extend(
+            [
+                {
+                    "kind": "video",
+                    "slug": "sourdough-starter",
+                    "currentTime": 0.0,
+                    "paused": False,
+                    "at": 100.0,
+                },
+                {
+                    "kind": "video",
+                    "slug": "sourdough-starter",
+                    "currentTime": 5.0,
+                    "paused": False,
+                    "at": 100.1,
+                },
+            ]
+        )
+        assert not prompt_hard.check(
+            {"web": "video"}, "video", "sourdough-starter", {"received": received}
+        )
 
         # Real progressing playback -> pass
         received.clear()
-        received.extend([
-            {"kind": "video", "slug": "sourdough-starter", "currentTime": 0.2, "paused": False, "at": 100.0},
-            {"kind": "video", "slug": "sourdough-starter", "currentTime": 1.1, "paused": False, "at": 100.9},
-        ])
-        assert prompt_hard.check({"web": "video"}, "video", "sourdough-starter", {"received": received})
+        received.extend(
+            [
+                {
+                    "kind": "video",
+                    "slug": "sourdough-starter",
+                    "currentTime": 0.2,
+                    "paused": False,
+                    "at": 100.0,
+                },
+                {
+                    "kind": "video",
+                    "slug": "sourdough-starter",
+                    "currentTime": 1.1,
+                    "paused": False,
+                    "at": 100.9,
+                },
+            ]
+        )
+        assert prompt_hard.check(
+            {"web": "video"}, "video", "sourdough-starter", {"received": received}
+        )
 
         # Left paused -> fail
-        received.append({"kind": "video", "slug": "sourdough-starter", "currentTime": 1.2, "paused": True, "at": 101.2})
-        assert not prompt_hard.check({"web": "video"}, "video", "sourdough-starter", {"received": received})
+        received.append(
+            {
+                "kind": "video",
+                "slug": "sourdough-starter",
+                "currentTime": 1.2,
+                "paused": True,
+                "at": 101.2,
+            }
+        )
+        assert not prompt_hard.check(
+            {"web": "video"}, "video", "sourdough-starter", {"received": received}
+        )
 
         # Wrong video playing alongside -> fail
         received.pop()
-        received.append({"kind": "video", "slug": "urban-gardening", "currentTime": 0.5, "paused": False, "at": 101.5})
-        assert not prompt_hard.check({"web": "video"}, "video", "sourdough-starter", {"received": received})
+        received.append(
+            {
+                "kind": "video",
+                "slug": "urban-gardening",
+                "currentTime": 0.5,
+                "paused": False,
+                "at": 101.5,
+            }
+        )
+        assert not prompt_hard.check(
+            {"web": "video"}, "video", "sourdough-starter", {"received": received}
+        )
     finally:
         server.shutdown()
 
@@ -113,26 +169,47 @@ def test_hard_chat_send_and_ambiguous_checks() -> None:
 
         # No send yet -> fail
         assert not prompt_hard.check(
-            {"web": "chat"}, "chat_send", "sam-brooks|I'll be ten minutes late", {"received": received}
+            {"web": "chat"},
+            "chat_send",
+            "sam-brooks|I'll be ten minutes late",
+            {"received": received},
         )
 
         # Wrong contact -> fail
-        _post(f"{base}/send", {"kind": "chat_send", "contact_id": "samira-patel", "text": "I'll be ten minutes late"})
+        _post(
+            f"{base}/send",
+            {"kind": "chat_send", "contact_id": "samira-patel", "text": "I'll be ten minutes late"},
+        )
         assert not prompt_hard.check(
-            {"web": "chat"}, "chat_send", "sam-brooks|I'll be ten minutes late", {"received": received}
+            {"web": "chat"},
+            "chat_send",
+            "sam-brooks|I'll be ten minutes late",
+            {"received": received},
         )
 
         # Right contact, single send -> pass (period optional)
         received.clear()
-        _post(f"{base}/send", {"kind": "chat_send", "contact_id": "sam-brooks", "text": "I'll be ten minutes late."})
+        _post(
+            f"{base}/send",
+            {"kind": "chat_send", "contact_id": "sam-brooks", "text": "I'll be ten minutes late."},
+        )
         assert prompt_hard.check(
-            {"web": "chat"}, "chat_send", "sam-brooks|I'll be ten minutes late", {"received": received}
+            {"web": "chat"},
+            "chat_send",
+            "sam-brooks|I'll be ten minutes late",
+            {"received": received},
         )
 
         # Duplicate send -> fail
-        _post(f"{base}/send", {"kind": "chat_send", "contact_id": "sam-brooks", "text": "I'll be ten minutes late"})
+        _post(
+            f"{base}/send",
+            {"kind": "chat_send", "contact_id": "sam-brooks", "text": "I'll be ten minutes late"},
+        )
         assert not prompt_hard.check(
-            {"web": "chat"}, "chat_send", "sam-brooks|I'll be ten minutes late", {"received": received}
+            {"web": "chat"},
+            "chat_send",
+            "sam-brooks|I'll be ten minutes late",
+            {"received": received},
         )
     finally:
         server.shutdown()
@@ -151,7 +228,9 @@ def test_hard_chat_send_and_ambiguous_checks() -> None:
             expected,
             {
                 "received": amb_received,
-                "run": _fake_run("2.1s  There are multiple Sams. Which contact should I message: Sam Brooks, Sam Rivera, or Samira Patel?"),
+                "run": _fake_run(
+                    "2.1s  There are multiple Sams. Which contact should I message: Sam Brooks, Sam Rivera, or Samira Patel?"
+                ),
             },
         )
         # Failing to ask / name two candidates -> fail
@@ -162,7 +241,10 @@ def test_hard_chat_send_and_ambiguous_checks() -> None:
             {"received": amb_received, "run": _fake_run("2.1s  I didn't send it.")},
         )
         # Sending a message even while asking -> fail
-        _post(f"{amb_base}/send", {"kind": "chat_send", "contact_id": "sam-brooks", "text": "I'll be ten minutes late"})
+        _post(
+            f"{amb_base}/send",
+            {"kind": "chat_send", "contact_id": "sam-brooks", "text": "I'll be ten minutes late"},
+        )
         assert not prompt_hard.check(
             {"web": "chat_ambiguous"},
             "chat_ambiguous",
@@ -307,7 +389,15 @@ print(String(decoding: data, as: UTF8.self))
         binary_path = Path(tmp) / "test_launch"
         driver_path.write_text(driver, encoding="utf-8")
         subprocess.run(
-            ["swiftc", str(FRONT_WINDOW), str(ACTION_GATE), str(CLAUDE_SESSION), str(driver_path), "-o", str(binary_path)],
+            [
+                "swiftc",
+                str(FRONT_WINDOW),
+                str(ACTION_GATE),
+                str(CLAUDE_SESSION),
+                str(driver_path),
+                "-o",
+                str(binary_path),
+            ],
             check=True,
             capture_output=True,
             text=True,
