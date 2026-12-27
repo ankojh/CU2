@@ -9,13 +9,11 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
-from tests.swift_cache import cached_swift_harness
+from tests.swift_cache import cached_swift_harness, require_swiftc
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "owner_watch.swift"
@@ -27,9 +25,7 @@ pytestmark = pytest.mark.macos
 
 @pytest.fixture(scope="session")
 def classifier_binary() -> Path:
-    swiftc = shutil.which("swiftc")
-    if sys.platform != "darwin" or swiftc is None:
-        pytest.skip("needs macOS with swiftc")
+    swiftc = require_swiftc()
     return cached_swift_harness(
         swiftc,
         ["-parse-as-library", "-Onone", "-D", "OWNER_WATCH_LIBRARY", str(SCRIPT), str(HARNESS)],
@@ -39,9 +35,7 @@ def classifier_binary() -> Path:
 
 @pytest.fixture(scope="session")
 def watcher_binary() -> Path:
-    swiftc = shutil.which("swiftc")
-    if sys.platform != "darwin" or swiftc is None:
-        pytest.skip("needs macOS with swiftc")
+    swiftc = require_swiftc()
     return cached_swift_harness(
         swiftc,
         ["-parse-as-library", "-Onone", str(SCRIPT)],

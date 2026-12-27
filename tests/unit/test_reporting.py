@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sys
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
@@ -1489,4 +1490,5 @@ def test_report_cli_writes_explicitly_labeled_test_report_and_live_guard(
     assert blocked["status"] == "BLOCKED"
     assert blocked["reason"] == "explicit_live_flag_required"
     assert blocked["provider_calls"] == 0
-    assert evaluate.main(["--mode", "live", "--os", "linux", "--out", str(tmp_path)]) == 3
+    host = "macos" if sys.platform == "darwin" else "linux"
+    assert evaluate.main(["--mode", "live", "--os", host, "--out", str(tmp_path)]) == 3

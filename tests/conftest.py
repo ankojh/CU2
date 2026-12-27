@@ -13,7 +13,9 @@ other outbound connection remain blocked.
 from __future__ import annotations
 
 import socket
+import tempfile
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -31,6 +33,13 @@ def _is_loopback_address(address: object) -> bool:
         host = address[0]
         return isinstance(host, str) and host in _LOOPBACK_HOSTS
     return False
+
+
+@pytest.fixture
+def short_tmp_path() -> Iterator[Path]:
+    """A temporary directory whose Unix socket paths fit macOS's 104-byte limit."""
+    with tempfile.TemporaryDirectory(prefix="da-", dir="/tmp") as tmp:
+        yield Path(tmp).resolve()
 
 
 @pytest.fixture(autouse=True)

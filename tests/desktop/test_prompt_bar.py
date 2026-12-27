@@ -7,6 +7,7 @@ driver and open no window. The source checks at the end run on every platform.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.swift_cache import cached_swift_harness
+from tests.swift_cache import cached_swift_harness, require_swiftc
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAC = REPO_ROOT / "mac" / "DeskAgent"
@@ -1601,9 +1602,7 @@ class Agent:
 
 @pytest.fixture(scope="session")
 def harness_binary() -> Path:
-    swiftc = shutil.which("swiftc")
-    if sys.platform != "darwin" or swiftc is None:
-        pytest.skip("needs macOS with swiftc")
+    swiftc = require_swiftc()
     return cached_swift_harness(
         swiftc,
         [
@@ -1997,13 +1996,12 @@ def test_stop_kills_a_cli_that_ignores_the_interrupt_and_the_next_prompt_recover
     assert not [call for call in calls if call[:1] in (["stop"], ["serve"], ["status"])]
     state = agent.finish("ok next")
     assert (state["phase"], state["message"]) == ("done", "Made the note.")
-    starts = agent.events("start")
-    assert len(starts) == 2 and starts[1]["pid"] != pid
     prompts = agent.events("prompt")
     assert prompts[1]["content"] == (
         "[The owner stopped your previous task part way: ignoreinterrupt now]\n\nok next"
     )
-    assert prompts[1]["pid"] == starts[1]["pid"]
+    # A replacement spare may already be starting too, but it never gets a prompt.
+    assert len(prompts) == 2 and prompts[1]["pid"] != pid
 
 
 @pytest.mark.macos
@@ -4427,7 +4425,7 @@ def test_panel_placement_table(make_agent: Callable[..., Agent]) -> None:
     second_right = (-280, -867, 264, 300)
     second_left = (-1424, -867, 264, 300)
     second_collapsed = (-66, -867, 50, 46)
-    cases = [
+    cases: list[tuple[str, dict[str, Any], tuple[Any, ...]]] = [
         # name, overrides, expected (frame, collapsed, side, displayIndex)
         ("right-edge-default", {}, (right, False, "right", 0)),
         (
@@ -4694,7 +4692,7 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
     # only for real-pointer actions that can touch it; unknown positions ignore
     # for the whole action, and no-pointer tools are not tracked at all.
     clear = {"panel_shield": _PANEL_CLEAR, "snapshot_scale": 2}
-    held = [
+    held: list[tuple[str, str, dict[str, Any], bool, bool]] = [
         # name, scenario arg, setup, ignores during, holds placement
         ("click-under-no-learned-scale", "click-under", {}, True, True),
         ("click-under-snapshot-scale-2", "click-under", {"snapshot_scale": 2}, True, True),
@@ -4785,7 +4783,7 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
         if "snapshot_scale" in setup:
             _snapshot_scale(agent, setup["snapshot_scale"])
         agent.send("run", text=f"panelgate {case}")
-        _wait(lambda a=agent: a.events("hook_reply"), f"{name} hook reply")
+        _wait(functools.partial(agent.events, "hook_reply"), f"{name} hook reply")
         try:
             during = agent.send("panelState")
             assert during["ignoresMouseEvents"] is ignores, name
@@ -4793,7 +4791,7 @@ def test_panel_click_gate_shields_only_pointer_actions_and_always_restores(
             assert during["pointerActionActive"] is holds, name
             assert during["clickActiveCount"] == (1 if holds else 0), name
             (agent.home / "panel_go").touch()
-            state = agent.until(lambda s, label=name: s["phase"] != "running", f"{name} result")
+            state = agent.until(lambda s: s["phase"] != "running", f"{name} result")
         finally:
             (agent.home / "panel_go").touch()
         assert state["phase"] == "done", name
@@ -4954,6 +4952,12 @@ def _draw_plan(
     )
     assert reply["ok"] is True, reply
     return dict(reply)
+
+
+def _has_learning_prompt(agent: Agent) -> bool:
+    return any(
+        p["content"].startswith("Name at most two short facts") for p in agent.events("prompt")
+    )
 
 
 def _dist(a: tuple[float, float] | list[float], b: tuple[float, float] | list[float]) -> float:
@@ -5167,10 +5171,11 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
         _assert_spaced(points, name)
 
     # Circles: sampled radius varies by under 0.5 points, and gaps are even.
-    for name, stroke in [
+    circle_cases: list[tuple[str, dict[str, Any]]] = [
         ("circle-ellipse", {"ellipse": {"cx": 500, "cy": 500, "rx": 300, "ry": 300}}),
         ("circle-arcs", {"path": "M 200 500 A 300 300 0 1 0 800 500 A 300 300 0 1 0 200 500 Z"}),
-    ]:
+    ]
+    for name, stroke in circle_cases:
         points = plan([stroke])["subpaths"][0]
         assert 1.5 <= _dist(points[0], points[-1]) <= 6.05, name
         radii = [_dist(point, (500, 500)) for point in points]
@@ -5249,7 +5254,7 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
         ("ellipse-rotated-30", 500, 500, 300, 120, 30),
     ]
     for name, cx, cy, rx, ry, rotation in ellipse_cases:
-        stroke: dict[str, Any] = {"ellipse": {"cx": cx, "cy": cy, "rx": rx, "ry": ry}}
+        stroke = {"ellipse": {"cx": cx, "cy": cy, "rx": rx, "ry": ry}}
         if rotation:
             stroke["ellipse"]["rotation"] = rotation
         points = plan([stroke])["subpaths"][0]
@@ -5268,7 +5273,7 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
         _assert_spaced(points, name)
 
     # Points: smoothed with centripetal Catmull-Rom, and smooth=false stays on segments.
-    knots = [[100, 500], [300, 200], [500, 500], [700, 200], [900, 500]]
+    knots: list[list[float]] = [[100, 500], [300, 200], [500, 500], [700, 200], [900, 500]]
     smooth_points = plan([{"points": knots}])["subpaths"][0]
     assert _dist(smooth_points[0], knots[0]) <= 0.05
     assert _dist(smooth_points[-1], knots[-1]) <= 0.05
@@ -5305,10 +5310,11 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
 
     # Strokes outside the canvas are rejected before any press.
     outside_frame = _rect(0, 0, 400, 400)
-    for name, stroke in [
+    outside_cases: list[tuple[str, dict[str, Any]]] = [
         ("outside-line", {"path": "M 0 0 L 500 1200"}),
         ("outside-ellipse", {"ellipse": {"cx": 900, "cy": 500, "rx": 200, "ry": 200}}),
-    ]:
+    ]
+    for name, stroke in outside_cases:
         recorder = tmp_path / f"reject-{name}.jsonl"
         args = _draw_args(
             [stroke], image_size=(800, 800), canvas={"x": 100, "y": 100, "w": 400, "h": 400}
@@ -5353,7 +5359,8 @@ def test_draw_closed_shapes_overlap_start_and_open_strokes_stay_exact(
     frame = _rect(0, 0, 1000, 1000)
 
     def plan(stroke: dict[str, Any]) -> list[list[float]]:
-        return _draw_plan(agent, _draw_args([stroke]), frame)["subpaths"][0]
+        points: list[list[float]] = _draw_plan(agent, _draw_args([stroke]), frame)["subpaths"][0]
+        return points
 
     triangle = plan({"path": "M 100 100 L 300 100 L 300 300 Z"})
     assert _dist(triangle[0], (100, 100)) <= 0.05
@@ -5415,7 +5422,7 @@ def test_draw_instructions_and_geometry_errors_require_explicit_screenshot(
 def test_draw_geometry_near_misses_are_inferred_safely(make_agent: Callable[..., Any]) -> None:
     agent = make_agent()
     frame = _rect(100, 50, 400, 300)
-    inside = {"x": 20, "y": 80, "w": 360, "h": 200}
+    inside: dict[str, float] = {"x": 20, "y": 80, "w": 360, "h": 200}
 
     def assert_inside(plan: dict[str, Any]) -> None:
         for stroke in plan["subpaths"]:
@@ -7549,10 +7556,7 @@ def test_smarter_retry_note_uses_retry_app_and_owner_activity_cancels_learning(
         state = held.finish("retrylearn")
         assert state["phase"] == "done"
         _wait(
-            lambda held=held: any(
-                p["content"].startswith("Name at most two short facts")
-                for p in held.events("prompt")
-            ),
+            functools.partial(_has_learning_prompt, held),
             "the hidden learning prompt",
         )
         if cancel_by == "ownerSpeaks":

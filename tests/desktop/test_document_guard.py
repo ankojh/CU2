@@ -7,14 +7,12 @@ tests/fixtures/document_guard_harness.swift. No screen, AX call or app is used.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.swift_cache import cached_swift_harness
+from tests.swift_cache import cached_swift_harness, require_swiftc
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAC = REPO_ROOT / "mac" / "DeskAgent"
@@ -32,9 +30,7 @@ DENY = {"kind": "deny", "reason": REASON}
 
 @pytest.fixture(scope="session")
 def harness() -> Path:
-    swiftc = shutil.which("swiftc")
-    if sys.platform != "darwin" or swiftc is None:
-        pytest.skip("needs macOS with swiftc")
+    swiftc = require_swiftc()
     return cached_swift_harness(
         swiftc,
         [
@@ -57,7 +53,7 @@ def run(binary: Path, payload: dict[str, Any]) -> dict[str, Any]:
         timeout=30,
     )
     assert done.returncode == 0, done.stderr
-    result = json.loads(done.stdout.strip())
+    result: dict[str, Any] = json.loads(done.stdout.strip())
     assert "error" not in result, result
     assert result["reason"] == REASON
     return result

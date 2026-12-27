@@ -8,16 +8,14 @@ They use only FakeSpeechSource: no microphone, no speech recognition, no window.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
-import sys
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.swift_cache import cached_swift_harness
+from tests.swift_cache import cached_swift_harness, require_swiftc
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAC = REPO_ROOT / "mac" / "DeskAgent"
@@ -95,9 +93,7 @@ class Harness:
 
 @pytest.fixture(scope="session")
 def harness_binary() -> Path:
-    swiftc = shutil.which("swiftc")
-    if sys.platform != "darwin" or swiftc is None:
-        pytest.skip("needs macOS with swiftc")
+    swiftc = require_swiftc()
     return cached_swift_harness(
         swiftc,
         [

@@ -9,7 +9,9 @@ import tempfile
 import threading
 import types
 import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 from bench import prompt_hard
@@ -20,8 +22,8 @@ CLAUDE_SESSION = REPO_ROOT / "mac" / "DeskAgent" / "ClaudeSession.swift"
 ACTION_GATE = REPO_ROOT / "mac" / "DeskAgent" / "ActionGate.swift"
 
 
-def _serve(mode: str):
-    received: list[dict] = []
+def _serve(mode: str) -> tuple[ThreadingHTTPServer, str, list[dict[str, Any]]]:
+    received: list[dict[str, Any]] = []
     server = prompt_hard.make_server({"web": mode}, received)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -29,7 +31,7 @@ def _serve(mode: str):
     return server, base, received
 
 
-def _post(url: str, payload: dict) -> dict:
+def _post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -37,15 +39,18 @@ def _post(url: str, payload: dict) -> dict:
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=5) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        reply: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
+        return reply
 
 
-def _fake_run(stdout: str):
+def _fake_run(stdout: str) -> types.SimpleNamespace:
     return types.SimpleNamespace(stdout=stdout)
 
 
 @pytest.mark.allow_loopback
-def test_hard_video_server_range_and_checks() -> None:
+def test_hard_video_server_range_and_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The clip's contents do not matter here, so the test does not need ffmpeg.
+    monkeypatch.setattr(prompt_hard, "_video_bytes", lambda _slug, _color: bytes(4096))
     server, base, received = _serve("video")
     try:
         with urllib.request.urlopen(f"{base}/", timeout=5) as resp:

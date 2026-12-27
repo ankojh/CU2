@@ -9,15 +9,13 @@ harness, a model, a driver, a window or real time.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.swift_cache import cached_swift_harness
+from tests.swift_cache import cached_swift_harness, require_swiftc
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAC = REPO_ROOT / "mac" / "DeskAgent"
@@ -30,9 +28,7 @@ HOLD_REASON = "The owner is still speaking. Prepare this step but do not do it y
 
 @pytest.fixture(scope="session")
 def harness() -> Path:
-    swiftc = shutil.which("swiftc")
-    if sys.platform != "darwin" or swiftc is None:
-        pytest.skip("needs macOS with swiftc")
+    swiftc = require_swiftc()
     return cached_swift_harness(
         swiftc,
         [
@@ -60,7 +56,7 @@ def call(binary: Path, payload: dict[str, Any]) -> dict[str, Any]:
     assert done.returncode == 0, done.stderr
     lines = [line for line in done.stdout.splitlines() if line.strip()]
     assert len(lines) == 1, (done.stdout, done.stderr)
-    result = json.loads(lines[0])
+    result: dict[str, Any] = json.loads(lines[0])
     assert "error" not in result, result
     return result
 
@@ -1248,7 +1244,7 @@ def test_natural_filler_and_overlapping_audio_replace_partial(harness: Path) -> 
             ],
         },
     )
-    expected = [
+    expected: list[list[Any]] = [
         [WARM, INSPECT],
         [speaking(True), WARM, INSPECT],
         [send("[still speaking] hey DeskAgent, write three startup ideas")],

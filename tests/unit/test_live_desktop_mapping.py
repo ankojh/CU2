@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from bench import evaluate
+from bench import evaluate, live_desktop
 from bench.live_desktop import (
     DesktopMappingError,
     FixtureProcessIdentity,
@@ -89,7 +89,7 @@ def test_ambiguous_duplicate_windows_refuse_before_input() -> None:
     assert raised.value.code == "desktop_window_mapping_ambiguous"
 
 
-def test_stale_process_or_window_identity_is_rejected() -> None:
+def test_stale_process_or_window_identity_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     dead = FixtureProcessIdentity(
         backend="gtk-x11", pid=4242, start_ticks=888, alive=False, display=":99"
     )
@@ -112,6 +112,7 @@ def test_stale_process_or_window_identity_is_rejected() -> None:
     ticks = proc_start_ticks(pid)
     if ticks is None:
         ticks = 1234
+        monkeypatch.setattr(live_desktop, "proc_start_ticks", lambda _pid: 1234)  # no /proc
     window = _window(pid=pid, window_id=20, start_ticks=ticks)
     process = FixtureProcessIdentity(
         backend="gtk-x11", pid=pid, start_ticks=ticks, alive=True, display=":99"

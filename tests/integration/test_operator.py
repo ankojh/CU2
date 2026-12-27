@@ -860,11 +860,27 @@ def _runtime_commit_ports(
     return ports, task, driver, journal, controller, authority
 
 
+def _terminal_settings(fd: int) -> list[Any]:
+    """Terminal attributes without PENDIN, a status bit the macOS kernel sets itself."""
+    settings = termios.tcgetattr(fd)
+    if sys.platform == "darwin":
+        settings[3] &= ~0x20000000
+    return settings
+
+
+# The macOS CLI refuses everything except status and stop; the refusal itself is
+# covered by the macos_cli_restricted test below.
+linux_cli = pytest.mark.skipif(
+    sys.platform == "darwin", reason="the macOS CLI only allows status and stop"
+)
+
+
 # ---------------------------------------------------------------------------
 # 1. Command surface, invalid invocation and shared exit-code fixture
 # ---------------------------------------------------------------------------
 
 
+@linux_cli
 def test_doctor_json_offline_reports_lanes_and_remediation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -956,7 +972,7 @@ def test_orders_origin_is_strictly_reviewed_127_0_0_1_port(tmp_path: Path) -> No
             )
 
 
-def test_status_idle_stop_without_run_and_invalid_invocations(tmp_path: Path) -> None:
+def test_status_idle_and_stop_without_run(tmp_path: Path) -> None:
     state = tmp_path / "state"
     env = _cli_env(state, home=tmp_path / "home", path="/usr/bin:/bin")
 
@@ -981,6 +997,10 @@ def test_status_idle_stop_without_run_and_invalid_invocations(tmp_path: Path) ->
     assert "operator task" in str(stop_payload["remediation"])
     assert "retry status/stop" in str(stop_payload["remediation"])
 
+
+@linux_cli
+def test_invalid_invocations_are_rejected(tmp_path: Path) -> None:
+    env = _cli_env(tmp_path / "state", home=tmp_path / "home", path="/usr/bin:/bin")
     for argv in (
         ["run", "--profile", "/etc/passwd", "--json"],
         ["run", "--profile", "unknown", "--json"],
@@ -1143,6 +1163,7 @@ def test_exit_code_mapping_matches_shared_fixture() -> None:
 # ---------------------------------------------------------------------------
 
 
+@linux_cli
 def test_workspace_skill_cli_pty_verifies_draft_modes_and_scope_persistence(
     tmp_path: Path,
 ) -> None:
@@ -1261,6 +1282,7 @@ def test_workspace_skill_cli_pty_verifies_draft_modes_and_scope_persistence(
     assert list(scopes["scopes"].values()) == [scope_id]
 
 
+@linux_cli
 def test_cli_final_confirmation_flushes_queued_typeahead(tmp_path: Path) -> None:
     state = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -1293,6 +1315,7 @@ def test_cli_final_confirmation_flushes_queued_typeahead(tmp_path: Path) -> None
     assert "stale-cancel" not in result.stderr.decode("utf-8", "replace")
 
 
+@linux_cli
 def test_cli_pre_dispatch_egress_preview_uses_trusted_tty_and_escapes_fields(
     tmp_path: Path,
 ) -> None:
@@ -1417,6 +1440,7 @@ def test_cli_pre_dispatch_egress_preview_uses_trusted_tty_and_escapes_fields(
         assert secret not in natural_redirected, secret
 
 
+@linux_cli
 def test_cli_refuses_piped_invocation_and_workspace_inside_state_root(tmp_path: Path) -> None:
     state = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -1603,7 +1627,7 @@ def test_natural_language_mock_planner_verifies_without_provider_or_network(
     assert (workspace / "drafts" / "mock-natural.txt").read_bytes() == b"mock natural body"
 
 
-def test_natural_run_without_provider_key_blocks_before_driver_while_skill_succeeds(
+def test_natural_run_without_provider_key_blocks_before_driver(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state = tmp_path / "state"
@@ -1644,6 +1668,11 @@ def test_natural_run_without_provider_key_blocks_before_driver_while_skill_succe
     assert outcome.payload.get("dispatches", 0) == 0
     assert not (workspace / "drafts" / "blocked.txt").exists()
 
+
+@linux_cli
+def test_cli_natural_run_without_provider_key_blocks_while_skill_succeeds(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    workspace = tmp_path / "workspace"
     # The CLI maps the same block to exit 3; a reviewed local skill still works.
     env = _cli_env(state, home=tmp_path / "home", path="/nonexistent")
     natural = _run_cli_pty(
@@ -1716,7 +1745,7 @@ async def test_approval_tty_display_escaping_challenge_and_termios(
             output=terminal.slave,
             require_foreground_tty=False,
         )
-        before = termios.tcgetattr(terminal.slave)
+        before = _terminal_settings(terminal.slave)
         task_handle = asyncio.create_task(surface.request_approval(intent, decision))
         prompt_output, code = await _wait_approval_prompt(terminal)
         decoded = prompt_output.decode("utf-8")
@@ -1761,7 +1790,7 @@ async def test_approval_tty_display_escaping_challenge_and_termios(
             authority.confirm_approval(capture.prompts[0], approved=True)
         final_output = await terminal.drain()
         assert b"[approval recorded: approved locally]" in final_output
-        assert termios.tcgetattr(terminal.slave) == before
+        assert _terminal_settings(terminal.slave) == before
         p95 = surface.ack_p95_ns()
         assert p95 is not None and p95 <= 100_000_000
     finally:
@@ -1790,7 +1819,7 @@ async def test_approval_tty_denial_ctrl_c_escape_and_cancel_invalidate(
                 output=terminal.slave,
                 require_foreground_tty=False,
             )
-            before = termios.tcgetattr(terminal.slave)
+            before = _terminal_settings(terminal.slave)
             handle = asyncio.create_task(surface.request_approval(intent, decision))
             _output, code = await _wait_approval_prompt(terminal)
             if kind == "deny":
@@ -1826,7 +1855,7 @@ async def test_approval_tty_denial_ctrl_c_escape_and_cancel_invalidate(
                 terminal.write(f"approve {code}\n".encode("ascii"))
                 await asyncio.sleep(0.05)
                 assert handle.cancelled()
-            assert termios.tcgetattr(terminal.slave) == before
+            assert _terminal_settings(terminal.slave) == before
             assert len(capture.prompts) == 1
             with pytest.raises(ApprovalError):
                 authority.confirm_approval(capture.prompts[0], approved=True)
@@ -1864,7 +1893,7 @@ async def test_approval_tty_100_acknowledgements_p95_under_100ms() -> None:
             output=terminal.slave,
             require_foreground_tty=False,
         )
-        before = termios.tcgetattr(terminal.slave)
+        before = _terminal_settings(terminal.slave)
         for index in range(100):
             intent, decision = _fresh_commit_decision(scope, task, controller, authority)
             handle = asyncio.create_task(surface.request_approval(intent, decision))
@@ -1878,7 +1907,7 @@ async def test_approval_tty_100_acknowledgements_p95_under_100ms() -> None:
         assert p95 is not None and p95 <= 100_000_000, p95
         present_p95 = surface.present_p95_ns()
         assert present_p95 is not None and present_p95 <= 100_000_000, present_p95
-        assert termios.tcgetattr(terminal.slave) == before
+        assert _terminal_settings(terminal.slave) == before
     finally:
         terminal.close()
 
@@ -1920,6 +1949,7 @@ async def test_linux_approval_redirected_output_fails_closed_and_never_leaks(
         terminal.close()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
 def test_linux_approval_redirected_stderr_displays_on_controlling_tty(
     tmp_path: Path,
 ) -> None:
@@ -2475,7 +2505,7 @@ async def test_blocked_and_stopped_approval_have_zero_runtime_side_effects(
             require_foreground_tty=False,
         )
         ports.approval_provider = surface.request_approval
-        before = termios.tcgetattr(terminal.slave)
+        before = _terminal_settings(terminal.slave)
         run_task = asyncio.create_task(runtime_run(task, ports, controller))
         prompt_output, code = await _wait_approval_prompt(terminal)
         assert b"Type exactly: approve " in prompt_output
@@ -2485,7 +2515,7 @@ async def test_blocked_and_stopped_approval_have_zero_runtime_side_effects(
         assert report.reason == "stop_latched"
         assert driver.dispatch_count == 0
         assert journal.list_receipts() == []
-        assert termios.tcgetattr(terminal.slave) == before
+        assert _terminal_settings(terminal.slave) == before
         assert len(capture.prompts) == 1
         with pytest.raises(ApprovalError):
             authority.confirm_approval(capture.prompts[0], approved=True)
@@ -2507,10 +2537,10 @@ async def test_blocked_and_stopped_approval_have_zero_runtime_side_effects(
 
 
 def test_control_socket_permissions_peer_uid_bounded_commands_and_fence_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    short_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _allow_local_unix_sockets(monkeypatch)
-    paths = resolve_operator_paths(tmp_path / "state")
+    paths = resolve_operator_paths(short_tmp_path / "state")
     paths.root.mkdir(mode=0o700)
     os.chmod(paths.root, 0o700)
     paths.runtime_dir.mkdir(mode=0o700)
@@ -2622,12 +2652,12 @@ def test_control_socket_permissions_peer_uid_bounded_commands_and_fence_order(
 
 
 def test_control_socket_slow_planner_stop_from_another_process_cancels_no_draft(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    short_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _allow_local_unix_sockets(monkeypatch)
-    state = tmp_path / "state"
-    workspace = tmp_path / "workspace"
-    home = tmp_path / "home"
+    state = short_tmp_path / "state"
+    workspace = short_tmp_path / "workspace"
+    home = short_tmp_path / "home"
     home.mkdir(mode=0o700)
     paths = resolve_operator_paths(state)
     planner = _SlowPlanner()
@@ -2869,18 +2899,19 @@ def test_unresolved_receipt_blocks_run_review_purge_and_status_safe(tmp_path: Pa
 
     # CLI review/purge and status/doctor agree on the same safe state.
     env = _cli_env(state, home=tmp_path / "home", path="/usr/bin:/bin")
-    cli_review = _run_cli(["review", run_id, "--json"], env=env)
-    cli_review_payload = _parse_json_stdout(cli_review)
-    assert cli_review.returncode == EXIT_NEEDS_REVIEW
-    assert cli_review_payload["outstanding_actions"] == [action_id]
-    cli_purge = _run_cli(["purge", "--scope", scope.id, "--json"], env=env)
-    assert cli_purge.returncode == EXIT_NEEDS_REVIEW
-    assert _parse_json_stdout(cli_purge)["receipt_ids"] == [action_id]
-    cli_purge_reviewed = _run_cli(
-        ["purge", "--scope", scope.id, "--review-unresolved", "--json"], env=env
-    )
-    assert cli_purge_reviewed.returncode == EXIT_VERIFIED
-    assert _parse_json_stdout(cli_purge_reviewed)["unresolved_preserved"] == 1
+    if sys.platform != "darwin":  # the macOS CLI refuses review and purge
+        cli_review = _run_cli(["review", run_id, "--json"], env=env)
+        cli_review_payload = _parse_json_stdout(cli_review)
+        assert cli_review.returncode == EXIT_NEEDS_REVIEW
+        assert cli_review_payload["outstanding_actions"] == [action_id]
+        cli_purge = _run_cli(["purge", "--scope", scope.id, "--json"], env=env)
+        assert cli_purge.returncode == EXIT_NEEDS_REVIEW
+        assert _parse_json_stdout(cli_purge)["receipt_ids"] == [action_id]
+        cli_purge_reviewed = _run_cli(
+            ["purge", "--scope", scope.id, "--review-unresolved", "--json"], env=env
+        )
+        assert cli_purge_reviewed.returncode == EXIT_VERIFIED
+        assert _parse_json_stdout(cli_purge_reviewed)["unresolved_preserved"] == 1
 
     last = read_last_status(paths)
     assert last is not None
@@ -3407,12 +3438,12 @@ def _stop_worker(
 
 
 def test_worker_entry_private_pipe_runs_trusted_intent_and_priority_stop(
-    tmp_path: Path,
+    short_tmp_path: Path,
 ) -> None:
-    home = tmp_path / "worker-home"
+    home = short_tmp_path / "worker-home"
     home.mkdir(mode=0o700)
-    state = tmp_path / "state"
-    workspace = tmp_path / "workspace"
+    state = short_tmp_path / "state"
+    workspace = short_tmp_path / "workspace"
     proc, stdin_w, stdout_r, control_w = _spawn_worker_entry(home, state, workspace)
     try:
         nonce = b"W" * 32
@@ -3923,6 +3954,7 @@ def test_linux_packaging_scripts_and_artifacts_manifest(tmp_path: Path) -> None:
             assert needle not in text, (path, needle)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
 def test_linux_build_package_preserves_unrelated_files_and_refuses_unsafe_targets(
     tmp_path: Path,
 ) -> None:
@@ -4115,7 +4147,7 @@ def test_installed_wheel_smoke_offline_with_operator_resources(tmp_path: Path) -
     assert Path(smoke_payload["operator_cli"]).is_relative_to(site_dir.resolve())
 
 
-def test_mac_packaging_blocked_on_linux_and_docs_cover_required_topics() -> None:
+def test_mac_packaging_blocked_without_prerequisites_and_docs_cover_required_topics() -> None:
     env = _base_env(home=REPO_ROOT, path=os.environ.get("PATH", "/usr/bin:/bin"))
     result = subprocess.run(
         ["bash", str(REPO_ROOT / "packaging" / "macos" / "build_app.sh")],
@@ -4129,7 +4161,8 @@ def test_mac_packaging_blocked_on_linux_and_docs_cover_required_topics() -> None
     assert result.returncode == 2
     assert "BLOCKED:" in result.stderr
     assert "Traceback" not in result.stderr
-    assert "macOS" in result.stderr
+    if sys.platform != "darwin":
+        assert "macOS" in result.stderr
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     assert "mac-package:" in makefile and "packaging/macos/build_app.sh" in makefile
     assert "linux-package:" in makefile and "packaging/linux/build_package.sh" in makefile

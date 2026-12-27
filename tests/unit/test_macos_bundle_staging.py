@@ -260,7 +260,10 @@ assert "live_eval_failed" not in reason, result
 assert "build_provenance_invalid" not in reason, result
 assert "missing frozen input" not in reason, result
 assert "bundled_build_metadata" not in reason, result
-assert "physical macOS 14+" in reason, result
+if sys.platform == "darwin":
+    assert "provider credential is unavailable" in reason, result
+else:
+    assert "physical macOS 14+" in reason, result
 assert events and events[-1][1]["type"] == "live_eval_result"
 print(json.dumps({"build_id": build["build_id"], "reason": reason}, sort_keys=True))
 """

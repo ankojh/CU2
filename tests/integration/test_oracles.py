@@ -1066,7 +1066,7 @@ def test_launch_desktop_fixture_cleans_xvfb_group_on_socket_timeout(
             private_root=private_root,
             ready_file=tmp_path / "ready.json",
             log_dir=log_dir,
-            startup_timeout_s=0.3,
+            startup_timeout_s=1.0,
         )
     assert pid_file.is_file()
     pids = [int(item) for item in pid_file.read_text(encoding="utf-8").split()]

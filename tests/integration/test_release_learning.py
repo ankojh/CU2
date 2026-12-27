@@ -856,6 +856,7 @@ def subprocess_run_python(
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
 def test_linux_piped_stdin_no_foreground_tty_fails_closed(tmp_path: Path) -> None:
     state = tmp_path / "state"
     home = tmp_path / "home"
@@ -1002,6 +1003,7 @@ def test_disposable_replay_origin_validation_and_no_test_imports() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
 def test_linux_learning_rollback_and_startup_enforcement_through_real_cli(
     tmp_path: Path,
 ) -> None:
@@ -1169,6 +1171,7 @@ def test_linux_learning_rollback_and_startup_enforcement_through_real_cli(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
 @pytest.mark.browser
 @pytest.mark.allow_loopback
 def test_linux_learning_orders_capture_real_replay_approve_disable_and_skill_run(

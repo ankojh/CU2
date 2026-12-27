@@ -122,6 +122,14 @@ MCP_FIXED_ENV_KEYS = frozenset(
 PROCESS_FIXED_ENV_KEYS = frozenset({"HOME", "LANG", "LC_ALL", "PATH", "TMP", "TMPDIR"})
 
 
+def _env_keys(record: Mapping[str, Any]) -> set[str]:
+    """The child's environment names, minus the one macOS adds to every process."""
+    keys = set(record["env_keys"])
+    if sys.platform == "darwin":
+        keys.discard("__CF_USER_TEXT_ENCODING")
+    return keys
+
+
 # ---------------------------------------------------------------------------
 # Filesystem / contract fixture helpers
 # ---------------------------------------------------------------------------
@@ -2414,7 +2422,7 @@ async def test_process_echo_argv_separation_and_secret_free_env(
         assert outcome.output["stderr"] == ""
         assert payload["argv"] == [injected]
         assert payload["argc"] == 1
-        assert payload["env_keys"] == sorted(PROCESS_FIXED_ENV_KEYS)
+        assert _env_keys(payload) == PROCESS_FIXED_ENV_KEYS
         assert payload["secret_env_present"] is False
         assert payload["cwd"].startswith(str(kit.base / "sandbox" / "deskagent-process-"))
         assert payload["home"] == payload["cwd"]
@@ -2636,7 +2644,7 @@ async def test_mcp_normal_returns_only_structured_fields_and_secret_free_env(
         calls = [record for record in records if record.get("kind") == "call"]
         assert len(starts) == 1
         assert len(calls) == 1
-        assert set(starts[0]["env_keys"]) == MCP_FIXED_ENV_KEYS
+        assert _env_keys(starts[0]) == MCP_FIXED_ENV_KEYS
         assert starts[0]["secret_like_env"] == []
         assert calls[0]["n"] == 1
         state_text = env.state_file.read_text(encoding="utf-8")
@@ -2669,7 +2677,7 @@ async def test_mcp_schema_drift_and_extra_tool_refused(tmp_path: Path, mode: str
         assert [record for record in records if record.get("kind") == "call"] == []
         starts = [record for record in records if record.get("kind") == "start"]
         assert len(starts) == 1
-        assert set(starts[0]["env_keys"]) == MCP_FIXED_ENV_KEYS
+        assert _env_keys(starts[0]) == MCP_FIXED_ENV_KEYS
         assert starts[0]["secret_like_env"] == []
     finally:
         await env.close()
@@ -2712,7 +2720,7 @@ async def test_mcp_hostile_outputs_refused_and_prose_never_surfaces(
         records = env.records()
         starts = [record for record in records if record.get("kind") == "start"]
         assert len(starts) == 1
-        assert set(starts[0]["env_keys"]) == MCP_FIXED_ENV_KEYS
+        assert _env_keys(starts[0]) == MCP_FIXED_ENV_KEYS
     finally:
         await env.close()
         env.force_cleanup()
@@ -2780,7 +2788,7 @@ async def test_mcp_hang_retries_once_and_kills_process_group_including_grandchil
         groups = env.recorded_pgids()
         assert len(groups) == 2
         for record in starts:
-            assert set(record["env_keys"]) == MCP_FIXED_ENV_KEYS
+            assert _env_keys(record) == MCP_FIXED_ENV_KEYS
             assert record["secret_like_env"] == []
         alive_groups = [pgid for pgid in sorted(groups) if not _wait_group_dead(pgid)]
         alive_pids = [pid for pid in grandchild_pids if not _wait_pids_dead([pid], timeout=0.2)]
@@ -2813,7 +2821,7 @@ async def test_mcp_hang_once_succeeds_after_one_retry_and_cleans_children(
         assert [record["n"] for record in calls] == [1, 2]
         assert {record["pid"] for record in starts} != {starts[0]["pid"]}
         for record in starts:
-            assert set(record["env_keys"]) == MCP_FIXED_ENV_KEYS
+            assert _env_keys(record) == MCP_FIXED_ENV_KEYS
             assert record["secret_like_env"] == []
         first_pgid = int(starts[0]["pgid"])
         assert _wait_group_dead(first_pgid, timeout=1.0)

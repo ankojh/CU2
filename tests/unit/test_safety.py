@@ -2952,9 +2952,9 @@ def test_managed_terminal_watchdog_socket_ctrl_c_and_owner_cleanup(
 
 
 def test_managed_terminal_watchdog_explicit_socket_and_existing_path_fail_closed(
-    tmp_path: Path,
+    short_tmp_path: Path,
 ) -> None:
-    socket_path = tmp_path / "local-stop.sock"
+    socket_path = short_tmp_path / "local-stop.sock"
     controller = StopController()
     supervisor = WatchdogSupervisor(controller, check_suspend=False)
     watchdog = ManagedTerminalWatchdog(
@@ -2971,9 +2971,9 @@ def test_managed_terminal_watchdog_explicit_socket_and_existing_path_fail_closed
         watchdog.close()
         supervisor.close(trip_on_close=False)
     assert not socket_path.exists()
-    assert tmp_path.exists()
+    assert short_tmp_path.exists()
 
-    existing = tmp_path / "existing.sock"
+    existing = short_tmp_path / "existing.sock"
     existing.write_text("keep", encoding="utf-8")
     controller2 = StopController()
     supervisor2 = WatchdogSupervisor(controller2, check_suspend=False)
