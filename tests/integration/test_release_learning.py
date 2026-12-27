@@ -1964,6 +1964,9 @@ def _read_line(fd: int, timeout: float = 2.0) -> dict[str, Any] | None:
             return None
         if not chunk:
             return None
+        if not data:
+            # The timeout covers waiting for a line; never drop one half read.
+            deadline = time.monotonic() + 5.0
         data.extend(chunk)
         if chunk == b"\n":
             break

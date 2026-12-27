@@ -82,7 +82,7 @@ enum PanelPlacement {
         }
         let index = chooseDisplay(input)
         let display = input.displays[index]
-        let currentSide = input.currentFrame.flatMap { side(of: $0, on: display) }
+        let currentSide = input.currentFrame.flatMap { Self.side(of: $0, on: display) }
         let expanded = CGSize(width: max(1, input.panelSize.width), height: max(1, input.panelSize.height))
         let collapsed = CGSize(width: max(1, input.collapsedSize.width), height: max(1, input.collapsedSize.height))
 
