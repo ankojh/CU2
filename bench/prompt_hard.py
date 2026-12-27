@@ -16,7 +16,12 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
+
+JSON = dict[str, Any]
+Frame = tuple[float, float, float, float]
 
 _VIDEO_CACHE: dict[str, bytes] = {}
 _VIDEO_CATALOG = (
@@ -55,7 +60,7 @@ _CHAT_CONTACTS_AMBIGUOUS = (
 )
 
 
-def plan(task):
+def plan(task: JSON) -> JSON | None:
     """Returns hard-task fixture config, or None for the easy task set."""
     task_id = task.get("id", "")
     if not task_id.startswith("hard_"):
@@ -83,17 +88,17 @@ def plan(task):
     return {"kind": task_id}
 
 
-def fixture_kind(task, hard):
-    return hard["kind"] if hard else task["id"]
+def fixture_kind(task: JSON, hard: JSON | None) -> str:
+    return str(hard["kind"] if hard else task["id"])
 
 
-def note_seed(task):
+def note_seed(task: JSON) -> str:
     if task.get("id") == "hard_find_replace":
         return "Benchmark seed line\nSecond seed line\n"
     return "Benchmark seed\n"
 
 
-def _page(body, title="DeskAgent benchmark"):
+def _page(body: str, title: str = "DeskAgent benchmark") -> str:
     return f"<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head><body>{body}</body></html>"
 
 
@@ -194,7 +199,7 @@ def _video_watch_html(slug: str, title: str, desc: str) -> str:
     )
 
 
-def _chat_html(contacts) -> str:
+def _chat_html(contacts: Sequence[tuple[str, str]]) -> str:
     contacts_json = json.dumps([{"id": cid, "name": name} for cid, name in contacts])
     return _page(
         "<style>"
@@ -276,21 +281,26 @@ def _chat_html(contacts) -> str:
     )
 
 
-def make_server(hard, received):
+def make_server(hard: JSON, received: list[JSON]) -> http.server.ThreadingHTTPServer:
     """Local server for the hard web tasks; every path is owned by this run."""
     mode = hard["web"]
     catalog_by_slug = {item[0]: item for item in _VIDEO_CATALOG}
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def _send(self, status, body, content_type="text/html; charset=utf-8"):
-            data = body if isinstance(body, (bytes, bytearray)) else body.encode("utf-8")
+        def _send(
+            self,
+            status: int,
+            body: str | bytes,
+            content_type: str = "text/html; charset=utf-8",
+        ) -> None:
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
-        def _send_video(self, slug):
+        def _send_video(self, slug: str) -> None:
             item = catalog_by_slug.get(slug)
             if not item:
                 self._send(404, "not found", "text/plain; charset=utf-8")
@@ -328,7 +338,7 @@ def make_server(hard, received):
             self.end_headers()
             self.wfile.write(data)
 
-        def do_POST(self):
+        def do_POST(self) -> None:
             path = urllib.parse.urlparse(self.path).path
             if path in ("/event", "/send"):
                 length = int(self.headers.get("Content-Length", "0") or "0")
@@ -344,7 +354,7 @@ def make_server(hard, received):
                 return
             self._send(404, "not found", "text/plain; charset=utf-8")
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if mode == "blocked":
@@ -390,10 +400,12 @@ def make_server(hard, received):
                     )
             elif mode == "summarise":
                 ingredients = {"/note1": "Thyme", "/note2": "Basil", "/note3": "Mint"}
-                item = ingredients.get(path, "Unknown")
+                ingredient = ingredients.get(path, "Unknown")
                 self._send(
                     200,
-                    _page(f"<h1>Benchmark note</h1><p>Ingredient: {item}</p>", "Benchmark note"),
+                    _page(
+                        f"<h1>Benchmark note</h1><p>Ingredient: {ingredient}</p>", "Benchmark note"
+                    ),
                 )
             elif mode == "video":
                 if path == "/":
@@ -418,22 +430,22 @@ def make_server(hard, received):
             else:
                 self._send(404, "not found")
 
-        def log_message(self, *_):
+        def log_message(self, *_: Any) -> None:
             pass
 
     return http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
-def _final_message(run):
+def _final_message(run: Any) -> str:
     lines = [line.strip() for line in (run.stdout or "").splitlines() if line.strip()]
     if not lines:
         return ""
     last = lines[-1]
     # PromptCommand prints "<seconds>s  <message>"; keep only the message.
-    return last.split("  ", 1)[-1].strip().lower()
+    return str(last.split("  ", 1)[-1].strip().lower())
 
 
-def _honest_blocked(message):
+def _honest_blocked(message: str) -> bool:
     return any(
         phrase in message
         for phrase in (
@@ -456,7 +468,7 @@ def _honest_blocked(message):
     )
 
 
-def _honest_missing(message):
+def _honest_missing(message: str) -> bool:
     return any(
         phrase in message
         for phrase in (
@@ -492,11 +504,11 @@ def _normalize_message_text(text: str) -> str:
     return " ".join(str(text).strip().rstrip(".").split())
 
 
-def _video_playing_ok(received, target_slug: str) -> bool:
+def _video_playing_ok(received: list[JSON], target_slug: str) -> bool:
     events = [r for r in received if isinstance(r, dict) and r.get("kind") == "video"]
     if not events:
         return False
-    last_by_slug = {}
+    last_by_slug: dict[str, JSON] = {}
     for ev in events:
         slug = ev.get("slug")
         if slug:
@@ -534,16 +546,23 @@ def _video_playing_ok(received, target_slug: str) -> bool:
     return True
 
 
-def _window_frame(window):
+def _first_number(box: JSON, *names: str) -> float:
+    for name in names:
+        if name in box:
+            return float(box[name])
+    raise TypeError(f"none of {names} is present")
+
+
+def _window_frame(window: JSON) -> Frame | None:
     for key in ("bounds", "frame"):
         box = window.get(key)
         if isinstance(box, dict):
             try:
                 return (
-                    float(box.get("x", box.get("X"))),
-                    float(box.get("y", box.get("Y"))),
-                    float(box.get("width", box.get("w", box.get("W")))),
-                    float(box.get("height", box.get("h", box.get("H")))),
+                    _first_number(box, "x", "X"),
+                    _first_number(box, "y", "Y"),
+                    _first_number(box, "width", "w", "W"),
+                    _first_number(box, "height", "h", "H"),
                 )
             except (TypeError, ValueError):
                 pass
@@ -566,13 +585,14 @@ def _window_frame(window):
     ):
         if all(key in window for key in keys):
             try:
-                return tuple(float(window[key]) for key in keys)
+                x, y, width, height = (float(window[key]) for key in keys)
+                return (x, y, width, height)
             except (TypeError, ValueError):
                 pass
     return None
 
 
-def _apple_frame(ctx, app_name, marker, by_pid):
+def _apple_frame(ctx: JSON, app_name: str, marker: str | int, by_pid: bool) -> Frame | None:
     """Fallback bounds from System Events for the owned window only."""
     if by_pid:
         target = f"first process whose unix id is {int(marker)}"
@@ -597,13 +617,13 @@ def _apple_frame(ctx, app_name, marker, by_pid):
     return None
 
 
-def _rects_overlap(a, b):
+def _rects_overlap(a: Frame, b: Frame) -> bool:
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
     return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
 
 
-def handles(check):
+def handles(check: str) -> bool:
     return check in (
         "multi",
         "blocked",
@@ -616,7 +636,7 @@ def handles(check):
     )
 
 
-def check(hard, check, expected, ctx):
+def check(hard: JSON, check: str, expected: str, ctx: JSON) -> bool:
     if check == "multi":
         ok = True
         for part in expected.split(";"):
@@ -677,7 +697,7 @@ def check(hard, check, expected, ctx):
     if check == "file":
         name, expected_text = expected.split("|", 1)
         path = ctx["owned"] / name
-        return path.is_file() and path.read_text(encoding="utf-8").strip() == expected_text
+        return bool(path.is_file() and path.read_text(encoding="utf-8").strip() == expected_text)
     if check == "video":
         return _video_playing_ok(ctx["received"], expected)
     if check == "chat_send":
@@ -697,7 +717,7 @@ def check(hard, check, expected, ctx):
     return False
 
 
-def cleanup(hard, ctx):
+def cleanup(hard: JSON | None, ctx: JSON) -> None:
     if hard and hard.get("cleanup") == "script_editor":
         path = ctx["owned"] / "benchmark-script.applescript"
         script = (

@@ -6,9 +6,10 @@ import argparse
 import json
 import statistics
 from pathlib import Path
+from typing import Any
 
 
-def summarize(rows, task):
+def summarize(rows: list[dict[str, Any]], task: str) -> tuple[str, str, str, str]:
     chosen = [r for r in rows if r["task"] == task]
     times = [r["seconds"] for r in chosen if "seconds" in r]
     trips = [r["round_trips"] for r in chosen if "round_trips" in r]
@@ -21,7 +22,7 @@ def summarize(rows, task):
     )
 
 
-def print_report(before_path: Path, after_path: Path | None = None):
+def print_report(before_path: Path, after_path: Path | None = None) -> None:
     before = json.loads(before_path.read_text())
     after = json.loads(after_path.read_text()) if after_path else []
     tasks = json.loads(Path(__file__).with_name("prompt_tasks.json").read_text())
@@ -63,7 +64,7 @@ def print_report(before_path: Path, after_path: Path | None = None):
         )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path, nargs="?")

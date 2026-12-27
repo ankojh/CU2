@@ -554,7 +554,8 @@ def knowledge_model_schema(model: type[KnowledgeModel]) -> dict[str, object]:
 
 def _rule_union_schema() -> dict[str, object]:
     """Rule schema accepts one Rule object or a canonical version-1 rule file."""
-    adapter: TypeAdapter[Any] = TypeAdapter(Rule | RuleFile)  # type: ignore[arg-type]
+    rule_or_file: Any = Rule | RuleFile
+    adapter: TypeAdapter[Any] = TypeAdapter(rule_or_file)
     schema = cast(dict[str, object], adapter.json_schema(mode="validation"))
     schema["$schema"] = JSON_SCHEMA_DIALECT
     schema["title"] = "Rule"

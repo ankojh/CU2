@@ -348,19 +348,19 @@ class OperatorControlServer:
         if self._peer_uid_override is not None:
             return self._peer_uid_override(conn)
         try:
-            system = os.uname().sysname.lower()
-            if system == "linux":
+            if sys.platform == "linux":
                 raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
                 _pid, uid, _gid = struct.unpack("3i", raw)
                 return int(uid)
-            if system == "darwin":
+            elif sys.platform == "darwin":
                 # LOCAL_PEERCRED returns struct xucred: version, uid, ngroups, ...
                 raw = conn.getsockopt(0, 1, 16)
                 _version, uid = struct.unpack_from("II", raw, 0)
                 return int(uid)
+            else:
+                return None
         except OSError:
             return None
-        return None
 
     def _prepare_socket(self) -> None:
         _control_dir_ok(self.paths)

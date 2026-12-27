@@ -19,12 +19,14 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 try:
     from bench import prompt_hard
 except ImportError:  # running as a script
-    import prompt_hard
+    import prompt_hard  # type: ignore[import-not-found,no-redef]
 
 DRIVER = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
 LEASE = Path(
@@ -34,34 +36,35 @@ RUNS = Path.home() / "Library/Application Support/DeskAgent/runs"
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 
-def command(args, timeout=10):
+def command(args: list[str], timeout: float = 10) -> str:
     return subprocess.check_output(args, text=True, timeout=timeout).strip()
 
 
-def apple(script):
+def apple(script: str) -> str:
     # Commands refer exclusively to paths/window IDs captured in this run.
     return command(["osascript", "-e", script])
 
 
-def quote(s):
+def quote(s: object) -> str:
     return json.dumps(str(s))
 
 
-def call(tool, **args):
+def call(tool: str, **args: Any) -> Any:
     raw = json.loads(command([DRIVER, "call", tool, json.dumps(args)]))
     if raw.get("isError"):
         raise RuntimeError(str(raw))
     return raw.get("structuredContent", raw)
 
 
-def windows():
+def windows() -> list[dict[str, Any]]:
     raw = call("list_windows")
     if isinstance(raw, list):
         return raw
-    return raw.get("windows", [])
+    found: list[dict[str, Any]] = raw.get("windows", [])
+    return found
 
 
-def calc_result(expected, calculator_pid):
+def calc_result(expected: str, calculator_pid: int | None) -> bool:
     for w in windows():
         if w.get("pid") == calculator_pid:
             state = call(
@@ -72,7 +75,7 @@ def calc_result(expected, calculator_pid):
                 tree_format="elements",
             )
 
-            def values(x):
+            def values(x: Any) -> Iterator[Any]:
                 if isinstance(x, dict):
                     for k, v in x.items():
                         if k in ("value", "label") and str(v).replace(",", "") == expected:
@@ -87,7 +90,7 @@ def calc_result(expected, calculator_pid):
     return False
 
 
-def metrics(path):
+def metrics(path: Path) -> dict[str, Any]:
     events = [json.loads(line) for line in path.read_text().splitlines()]
     start = next(e["at"] for e in events if e["event"] == "run_start")
     end = next(e for e in events if e["event"] == "result")
@@ -112,7 +115,9 @@ def metrics(path):
     )
 
 
-def run_prompt(binary, prompt, timeout, disabled):
+def run_prompt(
+    binary: Path, prompt: str, timeout: float, disabled: list[str]
+) -> subprocess.CompletedProcess[str]:
     """On timeout revoke this run's processes AND cancel the daemon action."""
     environment = dict(os.environ)
     environment["DESKAGENT_DISABLE_PERFORMANCE"] = ",".join(disabled)
@@ -163,7 +168,7 @@ def run_prompt(binary, prompt, timeout, disabled):
         ) from None
 
 
-def main():
+def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
@@ -193,8 +198,9 @@ def main():
             check=True,
         )
 
-        def screen():
-            return json.loads(command([str(helper)]))
+        def screen() -> dict[str, Any]:
+            state: dict[str, Any] = json.loads(command([str(helper)]))
+            return state
 
         runs = 0
         # Cover every task once before spending quota on additional repetitions.
@@ -227,13 +233,13 @@ def main():
             hard = prompt_hard.plan(task)
             chrome = None
             server = None
-            received = []
+            received: list[dict[str, Any]] = []
             note_open = False
-            calculator_pid = None
-            calculator_window = None
-            finder_ids = []
+            calculator_pid: int | None = None
+            calculator_window: dict[str, Any] | None = None
+            finder_ids: list[int] = []
             before_docs = None
-            record = dict(task=task["id"], repeat=repeat)
+            record: dict[str, Any] = dict(task=task["id"], repeat=repeat)
             leased_at = time.monotonic()
             try:
                 before_docs = int(apple('tell application "TextEdit" to count documents'))
@@ -274,7 +280,11 @@ def main():
                     received = []
 
                     class Handler(http.server.BaseHTTPRequestHandler):
-                        def do_GET(self, received=received, kind=kind):
+                        def do_GET(
+                            self,
+                            received: list[dict[str, Any]] = received,
+                            kind: str = kind,
+                        ) -> None:
                             parsed = urllib.parse.urlparse(self.path)
                             if parsed.path == "/save":
                                 received.append(urllib.parse.parse_qs(parsed.query))
@@ -293,7 +303,7 @@ def main():
                             self.end_headers()
                             self.wfile.write(body.encode())
 
-                        def log_message(self, *_):
+                        def log_message(self, *_: Any) -> None:
                             pass
 
                     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -343,7 +353,7 @@ def main():
                     if not browser_windows:
                         raise RuntimeError("Owned clean Chrome window did not appear")
                     prompt += f" Use only browser pid {chrome.pid}, window_id {browser_windows[0]['window_id']}. Never attach to or act on another browser process."
-                if calculator_pid and kind != "calculator":
+                if calculator_window and kind != "calculator":
                     prompt += f" The benchmark Calculator is pid {calculator_pid}, window_id {calculator_window['window_id']}; use only this Calculator instance."
                 before_logs = set(RUNS.glob("*.jsonl"))
                 timeout = max(1, 75 - (time.monotonic() - leased_at))
@@ -405,8 +415,8 @@ def main():
                         apple(
                             f'tell application "TextEdit"\nrepeat with i from (count documents) to 1 by -1\nset d to document i\nif (path of d as text) is {quote(note)} then close d saving no\nend repeat\nend tell'
                         )
-                    for wid in finder_ids:
-                        apple(f'tell application "Finder" to close window id {wid}')
+                    for finder_id in finder_ids:
+                        apple(f'tell application "Finder" to close window id {finder_id}')
                     if chrome:
                         chrome.terminate()
                         with contextlib.suppress(subprocess.TimeoutExpired):

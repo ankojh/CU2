@@ -417,7 +417,8 @@ def _playwright_browser_root() -> Path | None:
         return Path(env_root)
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Caches" / "ms-playwright"
-    return Path.home() / ".cache" / "ms-playwright"
+    else:
+        return Path.home() / ".cache" / "ms-playwright"
 
 
 def _browsers_json_path() -> Path | None:
@@ -442,6 +443,11 @@ def _sandbox_config_check() -> tuple[bool, str]:
             True,
             "sandbox configured (chromium_sandbox=True, no --no-sandbox); launch not verified offline",
         )
+    else:
+        return _linux_sandbox_config_check()
+
+
+def _linux_sandbox_config_check() -> tuple[bool, str]:
     max_user_ns = Path("/proc/sys/user/max_user_namespaces")
     if max_user_ns.is_file():
         try:

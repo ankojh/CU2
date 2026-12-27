@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["prepare", "play"])
     parser.add_argument("audio", type=Path)
@@ -72,7 +72,7 @@ def main():
     row["speech_start"] = time.monotonic()
     process = subprocess.Popen(["afplay", str(path)])
 
-    def ended():
+    def ended() -> None:
         process.wait()
         row["speech_end"] = time.monotonic()
 

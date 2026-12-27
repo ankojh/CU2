@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 
-def report(path):
+def report(path: str) -> int:
     observations = {x["id"]: x for x in json.loads(Path(path).read_text())}
     requests = json.loads(Path(__file__).with_name("requests.json").read_text())
     latencies, longer, early = [], 0, 0
@@ -41,7 +41,9 @@ def report(path):
         )
     median = statistics.median(latencies) if latencies else None
     print(f"measured={len(latencies)}/10 median_s={median} early_long={early}/{longer}")
-    passed = len(latencies) == 10 and median < 2.5 and longer >= 8 and early >= 8
+    passed = (
+        len(latencies) == 10 and median is not None and median < 2.5 and longer >= 8 and early >= 8
+    )
     print("PASS" if passed else "NOT YET ACCEPTED")
     return 0 if passed else 1
 

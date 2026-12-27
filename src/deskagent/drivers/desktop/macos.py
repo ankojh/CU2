@@ -3389,13 +3389,16 @@ def is_finder_alias(
         return True
     lister = xattr_lister
     if lister is None:
-        if not hasattr(os, "listxattr"):
+        # FIXME: CPython has os.listxattr only on Linux, so on macOS this always
+        # returns False and Finder aliases are never detected.
+        listxattr: Callable[..., list[str]] | None = getattr(os, "listxattr", None)
+        if listxattr is None:
             return False
 
         def _default_lister(fd: int, entry: str) -> list[str]:
             for path in (f"/dev/fd/{fd}/{entry}", f"/proc/self/fd/{fd}/{entry}"):
                 try:
-                    return os.listxattr(path, follow_symlinks=False)
+                    return listxattr(path, follow_symlinks=False)
                 except OSError:
                     continue
             return []

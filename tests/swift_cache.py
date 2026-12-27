@@ -11,10 +11,22 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import platform
+import shutil
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
+
+import pytest
+
+
+def require_swiftc() -> str:
+    """Return swiftc's path, or skip the calling test outside macOS."""
+    swiftc = shutil.which("swiftc")
+    if platform.system() != "Darwin" or swiftc is None:
+        pytest.skip("needs macOS with swiftc")
+    return swiftc
 
 
 def cached_swift_harness(swiftc: str, arguments: list[str], timeout: float = 120) -> Path:
