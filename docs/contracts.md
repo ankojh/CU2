@@ -36,7 +36,7 @@ Use `uv run --no-sync ...` after `uv sync --locked --python 3.12`.
 Python is CPython 3.12 only (`requires-python = ">=3.12,<3.13"`). Base dependencies are Pydantic 2,
 jsonschema and platformdirs; development dependencies are pytest, pytest-asyncio, Hypothesis, mypy
 and Ruff. `uv.lock` pins resolved versions. The CI workflow tests on Linux x86-64 CPU (Linux X11 target)
-and the supported `macos-15` Apple silicon runner while keeping the macOS 14+ arm64 target;
+and the supported `macos-26` Apple silicon runner while keeping the macOS 14+ arm64 target;
 contract tests need no display and use the fake clock.
 
 ## Wire limits and strict JSON

@@ -17,6 +17,7 @@ import threading
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
@@ -641,6 +642,12 @@ class OrdersServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], runtime: OrdersRuntime) -> None:
         super().__init__(address, OrdersHandler)
         self.runtime = runtime
+
+    def server_bind(self) -> None:
+        # HTTPServer looks up the host's full name here, which can take many
+        # seconds on macOS. This server only ever uses its loopback address.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", int(self.server_address[1])
 
 
 def _write_atomic(path: Path, text: str) -> None:

@@ -1707,11 +1707,13 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
     }
 
     private static func launchAppLabel(input: [String: Any], object: [String: Any]?) -> String {
-        let raw = (object?["name"] as? String)
-            ?? (input["name"] as? String)
-            ?? (object?["bundle_id"] as? String).flatMap { $0.split(separator: ".").last.map(String.init) }
-            ?? (input["bundle_id"] as? String).flatMap { $0.split(separator: ".").last.map(String.init) }
-        guard let raw else { return "the app" }
+        // Separate typed steps: some Swift versions time out on one long ?? chain.
+        let name: String? = (object?["name"] as? String) ?? (input["name"] as? String)
+        func lastPart(_ value: Any?) -> String? {
+            (value as? String)?.split(separator: ".").last.map(String.init)
+        }
+        guard let raw = name ?? lastPart(object?["bundle_id"]) ?? lastPart(input["bundle_id"])
+        else { return "the app" }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("://"),
               !trimmed.contains("\n"), !trimmed.contains("\r") else { return "the app" }
