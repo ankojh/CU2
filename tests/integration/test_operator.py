@@ -1506,6 +1506,7 @@ def test_cli_refuses_piped_invocation_and_workspace_inside_state_root(tmp_path: 
 # ---------------------------------------------------------------------------
 
 
+@linux_cli
 @pytest.mark.browser
 @pytest.mark.allow_loopback
 def test_orders_search_cli_real_chromium_loopback_fixture(tmp_path: Path) -> None:
@@ -2597,7 +2598,9 @@ def test_control_socket_permissions_peer_uid_bounded_commands_and_fence_order(
         raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         raw.settimeout(1.0)
         raw.connect(str(paths.stop_socket))
-        raw.sendall(b'{"v":1,"command":"stop"}\n')
+        # The refusal may arrive, and the socket close, before this is even sent.
+        with contextlib.suppress(BrokenPipeError):
+            raw.sendall(b'{"v":1,"command":"stop"}\n')
         unauthorized = json.loads(raw.recv(1024).decode("utf-8"))
         raw.close()
         assert unauthorized == {"v": 1, "ok": False, "error": "unauthorized_peer"}
@@ -2716,7 +2719,9 @@ def test_control_socket_slow_planner_stop_from_another_process_cancels_no_draft(
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(1.0)
         sock.connect(str(paths.stop_socket))
-        sock.sendall(b'{"v":1,"command":"stop"}\n')
+        # The refusal may arrive, and the socket close, before this is even sent.
+        with contextlib.suppress(BrokenPipeError):
+            sock.sendall(b'{"v":1,"command":"stop"}\n')
         refused = json.loads(sock.recv(1024).decode("utf-8"))
         sock.close()
         assert refused["error"] == "unauthorized_peer"

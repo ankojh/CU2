@@ -2280,8 +2280,9 @@ async def test_session_teardown_closes_pages_and_cleans_profile(
         assert session.open_page_count == 1
         page = session.page
         await page.evaluate("window.open('/popup')")
-        await _wait_until(lambda: session.event_counts.get("popup_blocked", 0) >= 1)
-        assert session.open_page_count == 1
+        assert await _wait_until(lambda: session.event_counts.get("popup_blocked", 0) >= 1)
+        # The popup is recorded first and closed right after.
+        assert await _wait_until(lambda: session.open_page_count == 1)
         marker = profile_dir / "marker.txt"
         marker.write_text("cleanup", encoding="utf-8")
         await session.close()
