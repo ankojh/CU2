@@ -266,12 +266,25 @@ explicitly gated and never counted as passes. Static Swift/Xcode-project/
 internal-frame contracts and the Python/worker side are verified where
 executable.
 
+## Prompt scene capture
+
+The prompt bar reads the focused window with a 150 ms deadline. SceneReader
+asks for a control’s role and subrole in one Accessibility request. It checks
+missing attributes separately within the same deadline. A busy or invalid
+element, an unreadable identity or a secure text field stops traversal of that
+subtree before any label or children are requested. The scene is context only.
+The driver still resolves targets and the action gates still run.
+
+Run `uv run --frozen pytest tests/desktop/test_prompt_bar.py -k scene` on macOS
+for the offline checks. These verify call counts and failure handling with fake
+responses. Use real fixtures to measure latency before claiming a speedup.
+
 ## Cua Driver pin (both paths)
 
 Values were verified against the GitHub release manifest and the downloaded
 asset on 2026-12-21:
 
-- asset `cua-driver-rs-v0.55.0-darwin-arm64.tar.gz`, size `70055788`,
+- asset `cua-driver-rs-0.55.0-darwin-arm64.tar.gz`, size `70055788`,
   SHA-256 `2749dfbc95d5735fd848926725bb8dae137a3526c239e1ef2cd7ae0767956878`;
 - installed app `/Applications/CuaDriver.app`, bundle ID `com.trycua.driver`,
   version `0.55.0`, executable `cua-driver`;

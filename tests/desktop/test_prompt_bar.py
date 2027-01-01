@@ -7,6 +7,7 @@ driver and open no window. The source checks at the end run on every platform.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import math
@@ -1597,7 +1598,9 @@ class Agent:
             self.process.kill()
             for event in self.events("start"):
                 if _alive(event["pid"]):
-                    os.kill(event["pid"], 9)
+                    # The fake CLI may exit between the liveness probe and cleanup.
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(event["pid"], 9)
 
 
 @pytest.fixture(scope="session")
@@ -6328,6 +6331,31 @@ def _scene_nodes() -> dict[str, dict[str, Any]]:
         },
         "5": {"role": "AXButton", "title": "SECRET-CHILD-OF-SUBROLE"},
         "6": {"role": "AXButton", "title": "SECRET-CHILD-OF-ROLE"},
+    }
+
+
+@pytest.mark.macos
+def test_scene_identity_batches_and_fails_closed(make_agent: Callable[..., Agent]) -> None:
+    agent = make_agent()
+    read = functools.partial(agent.send, "sceneIdentity")
+    assert read(fields=["AXButton", "AXCloseButton"]) == {
+        "calls": ["batch"],
+        "role": "AXButton",
+        "subrole": "AXCloseButton",
+    }
+    assert read(fields=["AXTextField", "AXSecureTextField"])["subrole"] == "AXSecureTextField"
+    assert read(fields=["AXSecureTextField", None])["role"] == ""
+    assert read(fields=["AXGroup", None]) == {
+        "calls": ["batch", "AXSubrole"],
+        "role": "AXGroup",
+        "subrole": "",
+    }
+    assert read(fields=["AXTextField", None], busy=True)["role"] == ""
+    assert read(fields=[], timeout=True) == {"calls": ["batch"], "role": "", "subrole": ""}
+    assert read(fields=["AXButton"], AXRole="AXTextField", AXSubrole="AXSecureTextField") == {
+        "calls": ["batch", "AXRole", "AXSubrole"],
+        "role": "AXTextField",
+        "subrole": "AXSecureTextField",
     }
 
 

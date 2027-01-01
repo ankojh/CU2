@@ -557,8 +557,12 @@ private final class SceneProbeFixture {
     func probe(root: Int) -> SceneProbe {
         SceneProbe(
             root: root,
-            role: { [self] in text($0, "role") },
-            subrole: { [self] in text($0, "subrole") },
+            identity: { [self] id in
+                guard clock < deadline else { return nil }
+                let role = text(id, "role")
+                guard clock < deadline else { return nil }
+                return (role, text(id, "subrole"))
+            },
             title: { [self] in text($0, "title") },
             description: { [self] in text($0, "description") },
             children: { [self] in children($0) },
@@ -1099,6 +1103,19 @@ enum Harness {
                     "maxAge": SceneReader.maxAge,
                     "budget": SceneReader.budget,
                 ]
+            case "sceneIdentity":
+                var calls: [String] = []
+                let pair = SceneReader.identity(batch: {
+                    calls.append("batch")
+                    return (command["timeout"] as? Bool == true ? .cannotComplete : .success,
+                            command["fields"] as? [Any])
+                }, single: { key in
+                    calls.append(key)
+                    if command["busy"] as? Bool == true { return (.cannotComplete, nil) }
+                    guard let value = command[key] as? String else { return (.attributeUnsupported, nil) }
+                    return (.success, value)
+                })
+                return ["calls": calls, "role": pair?.0 ?? "", "subrole": pair?.1 ?? ""]
             case "sceneControls":
                 let rawNodes = command["nodes"] as? [String: Any] ?? [:]
                 var nodes: [Int: [String: Any]] = [:]

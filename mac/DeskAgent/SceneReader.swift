@@ -4,8 +4,7 @@ import Foundation
 
 struct SceneProbe {
     let root: Int
-    let role: (Int) -> String
-    let subrole: (Int) -> String
+    let identity: (Int) -> (String, String)?
     let title: (Int) -> String
     let description: (Int) -> String
     let children: (Int) -> [Int]
@@ -66,6 +65,30 @@ final class SceneReader {
 
     static func bounded(_ text: String) -> String { String(LiveRequest.sanitize(text).prefix(200)) }
 
+    /// Ask only for identity until we know this is not a secure subtree.
+    /// Some apps return a per-attribute error for an absent subrole. Confirm
+    /// missing fields individually, never treating a timeout as a safe field.
+    static func identity(batch: () -> (AXError, [Any]?),
+                         single: (String) -> (AXError, String?)) -> (String, String)? {
+        let (status, fields) = batch()
+        guard status != .cannotComplete, status != .invalidUIElement else { return nil }
+        let pair = status == .success && fields?.count == 2 ? fields : nil
+        let role: String
+        if let value = pair?[0] as? String {
+            role = value
+        } else {
+            let (error, value) = single(kAXRoleAttribute)
+            guard error == .success, let value else { return nil }
+            role = value
+        }
+        guard !role.isEmpty, role != "AXSecureTextField" else { return nil }
+        if let subrole = pair?[1] as? String { return (role, subrole) }
+        let (error, subrole) = single(kAXSubroleAttribute)
+        if error == .attributeUnsupported || error == .noValue { return (role, "") }
+        guard error == .success, let subrole else { return nil }
+        return (role, subrole)
+    }
+
     static func capture(pid: pid_t?, name: String, windows: [FrontWindowInfo],
                         scale: CGFloat, deadline: TimeInterval) -> String {
         guard let pid, pid != getpid(), let front = windows.first(where: { $0.pid == pid }) else { return "" }
@@ -81,8 +104,22 @@ final class SceneReader {
         if let raw = attribute(app, kAXFocusedWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID() {
             var elements = [unsafeBitCast(raw, to: AXUIElement.self)]
             func text(_ id: Int, _ key: String) -> String { attribute(elements[id], key) as? String ?? "" }
+            let keys = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
             let probe = SceneProbe(root: 0,
-                role: { text($0, kAXRoleAttribute) }, subrole: { text($0, kAXSubroleAttribute) },
+                identity: { id in
+                    let element = elements[id]
+                    return identity(batch: {
+                        guard ProcessInfo.processInfo.systemUptime < deadline else { return (.cannotComplete, nil) }
+                        var values: CFArray?
+                        let error = AXUIElementCopyMultipleAttributeValues(element, keys, [], &values)
+                        return (error, values as? [Any])
+                    }, single: { key in
+                        guard ProcessInfo.processInfo.systemUptime < deadline else { return (.cannotComplete, nil) }
+                        var value: CFTypeRef?
+                        let error = AXUIElementCopyAttributeValue(element, key as CFString, &value)
+                        return (error, value as? String)
+                    })
+                },
                 title: { text($0, kAXTitleAttribute) }, description: { text($0, kAXDescriptionAttribute) },
                 children: { id in
                     let children = attribute(elements[id], kAXChildrenAttribute) as? [AXUIElement] ?? []
@@ -104,9 +141,7 @@ final class SceneReader {
             "AXPopUpButton", "AXComboBox", "AXSlider", "AXLink", "AXMenuButton"]
         while let id = pending.popLast(), seen.count < 240, result.count < maxControls, probe.now() < deadline {
             guard seen.insert(id).inserted else { continue }
-            let role = probe.role(id)
-            guard probe.now() < deadline else { break }
-            let subrole = probe.subrole(id)
+            guard let (role, subrole) = probe.identity(id) else { continue }
             if role == "AXSecureTextField" || subrole == "AXSecureTextField" { continue }
             guard probe.now() < deadline else { break }
             if actionable.contains(role) {
