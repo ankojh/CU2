@@ -334,8 +334,36 @@ final class RunLog {
         "bg_overlay_or_modal", "bg_overlay_unknown", "bg_stale_token", "bg_token_mismatch",
         "bg_element_disabled", "bg_element_secure", "bg_no_axpress", "bg_app_unknown",
         "bg_app_unsupported", "bg_app_demoted", "bg_role_unsupported", "bg_doc_changed",
-        "bg_target_frontmost",
+        "bg_target_frontmost", "owner_changed",
     ]
+
+    static let ownerTakeoverEventKinds: Set<String> = [
+        "click", "scroll", "key", "system", "secure_input",
+    ]
+
+    static let ownerTakeoverReasonCodes: Set<String> = [
+        "owner_window_hit", "owner_process_hit", "owner_browser_window_hit",
+        "uncertain_origin", "no_window_for_click", "no_frontmost_process",
+        "no_focused_window", "window_list_unavailable", "target_without_window",
+        "tap_create_failed", "tap_disabled", "tap_timeout", "permission_lost",
+        "secure_input",
+    ]
+
+    /// Content-free CU-26 owner takeover event: event kind and fixed reason code
+    /// only. Never records app names, window titles, typed characters, or key codes.
+    func ownerTakeover(kind: String, reason: String) {
+        let at = clock()
+        let safeKind = Self.ownerTakeoverEventKinds.contains(kind) ? kind : "unknown"
+        let safeReason = Self.ownerTakeoverReasonCodes.contains(reason) ? reason : "unknown"
+        emit { run in
+            run.timed([
+                "event": "owner_takeover",
+                "at": at,
+                "kind": safeKind,
+                "reason": safeReason,
+            ])
+        }
+    }
 
     static let backgroundEventCodes: Set<String> = [
         "target_came_front", "front_changed", "clipboard_changed",

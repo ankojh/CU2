@@ -27,6 +27,22 @@ final class PromptAgent: ObservableObject {
     /// True after the owner switched away twice within 10 s. Acting tools are denied
     /// with a plain reason until the owner says or presses continue.
     @Published private(set) var paused = false
+    /// Plain owner-facing pause line kept per worker (never lost when panel focus moves).
+    /// Always nil for ordinary/single-worker pauses.
+    @Published private(set) var pauseReason: String? = nil
+    /// Details of an owner-input pause so Continue tells the model which window to re-read.
+    struct OwnerPauseContext: Equatable {
+        let reasonCode: OwnerTakeoverReasonCode
+        let window: OwnerTakeoverWindowKey?
+        let appName: String?
+        let isPauseAll: Bool
+        let message: String
+    }
+    private(set) var ownerPauseContext: OwnerPauseContext? = nil
+    /// Last window this worker read or acted on (used by CU-26 owner takeover routing).
+    private var lastWindowTarget: OwnerTakeoverTarget? = nil
+    /// Exact window targeted by each in-flight tool call (CU-26 scoped cancel).
+    private var inFlightActionTargets: [String: OwnerTakeoverWindowKey] = [:]
     /// Plain notice shown beside `phase` while waiting on a shared driver restart
     /// or owed fresh look in multi-worker mode. Always nil with one worker.
     @Published private(set) var waitNotice: String? = nil
@@ -155,6 +171,10 @@ final class PromptAgent: ObservableObject {
         }
         pendingInstantOpenSucceeded = false
         paused = false
+        pauseReason = nil
+        ownerPauseContext = nil
+        lastWindowTarget = nil
+        inFlightActionTargets = [:]
         carriedSummary = ""
         unfinishedContext = nil
         recentScreenText = ""
@@ -329,6 +349,8 @@ final class PromptAgent: ObservableObject {
         let deadline: TimeInterval
         let expectedTurnID: Int
         let checkedSpeechGeneration: Int
+        let targets: [OwnerTakeoverTarget]
+        let capturedRevisions: [OwnerWindowRevisionStamp]
         var timer: DispatchWorkItem?
     }
 
@@ -426,6 +448,120 @@ final class PromptAgent: ObservableObject {
         activeInstantLease = nil
         activeStepGroupLease = nil
         coordinator.leases.revokeWorker(workerID, outcome: outcome, now: leaseNow())
+    }
+
+    // MARK: - CU-26 owner takeover targets & revisions
+
+    /// Targets owned by this worker for multi-worker owner takeover routing.
+    /// Includes active lease windows, queued lease waits, the last window read
+    /// or acted on, and any pending/unused background foreground request or grant.
+    /// Always empty in single-worker mode.
+    func ownerTakeoverTargets() -> [OwnerTakeoverTarget] {
+        guard !coordinator.isSingleWorker else { return [] }
+        var raw: [OwnerTakeoverTarget] = []
+        for handle in coordinator.leases.activeHandles(forWorker: workerID) {
+            if handle.requirement.conflictsWithAll && handle.requirement.targets.isEmpty {
+                raw.append(OwnerTakeoverTarget(
+                    workerID: workerID, pid: 0, processStartNs: 0, windowID: nil, displayName: nil
+                ))
+            } else {
+                for spec in handle.requirement.targets {
+                    raw.append(OwnerTakeoverTarget(
+                        workerID: workerID,
+                        pid: spec.app.pid,
+                        processStartNs: spec.app.processStartNs,
+                        windowID: spec.windowID,
+                        displayName: spec.displayName
+                    ))
+                }
+            }
+        }
+        for wait in pendingLeaseWaits.values {
+            raw.append(contentsOf: wait.targets)
+        }
+        if let lastWindowTarget {
+            raw.append(lastWindowTarget)
+        }
+        if let req = backgroundWindowGate?.pendingForegroundRequest {
+            raw.append(OwnerTakeoverTarget(
+                workerID: workerID,
+                pid: req.pid,
+                processStartNs: req.processStartNs,
+                windowID: req.windowID,
+                displayName: req.appLabel
+            ))
+        }
+        if let grant = backgroundWindowGate?.activeForegroundGrant {
+            raw.append(OwnerTakeoverTarget(
+                workerID: workerID,
+                pid: grant.pid,
+                processStartNs: grant.processStartNs,
+                windowID: grant.windowID,
+                displayName: grant.appLabel
+            ))
+        }
+        var seen = Set<String>()
+        var result: [OwnerTakeoverTarget] = []
+        for target in raw {
+            let key = "\(target.pid):\(target.processStartNs):\(target.windowID.map(String.init) ?? "nil")"
+            if seen.insert(key).inserted {
+                result.append(target)
+            }
+        }
+        return result
+    }
+
+    private func ownerTargets(from req: LeaseRequirement) -> [OwnerTakeoverTarget] {
+        guard !coordinator.isSingleWorker else { return [] }
+        if req.conflictsWithAll && req.targets.isEmpty {
+            return [OwnerTakeoverTarget(workerID: workerID, pid: 0, processStartNs: 0, windowID: nil, displayName: nil)]
+        }
+        return req.targets.map {
+            OwnerTakeoverTarget(
+                workerID: workerID,
+                pid: $0.app.pid,
+                processStartNs: $0.app.processStartNs,
+                windowID: $0.windowID,
+                displayName: $0.displayName
+            )
+        }
+    }
+
+    private func captureOwnerRevisionStamps(for req: LeaseRequirement) -> [OwnerWindowRevisionStamp] {
+        guard !coordinator.isSingleWorker else { return [] }
+        if req.targets.isEmpty {
+            return [coordinator.ownerWindowRevisions.globalStamp()]
+        }
+        return req.targets.map {
+            coordinator.ownerWindowRevisions.stamp(
+                pid: $0.app.pid,
+                processStartNs: $0.app.processStartNs,
+                windowID: $0.windowID
+            )
+        }
+    }
+
+    private func ownerRevisionChanged(since stamps: [OwnerWindowRevisionStamp]) -> Bool {
+        guard !coordinator.isSingleWorker, !stamps.isEmpty else { return false }
+        return stamps.contains { coordinator.ownerWindowRevisions.hasChanged(since: $0) }
+    }
+
+    private func buildOwnerResumeNote(_ ctx: OwnerPauseContext) -> String {
+        if ctx.isPauseAll {
+            return "[DeskAgent note: The owner may have used one of your windows while this task was paused (DeskAgent could not tell which task was touched). Read your target window again before acting, compare it with what you expected, keep any changes the owner made, and ask the owner if they conflict.]"
+        }
+        let label = (ctx.appName?.isEmpty == false) ? ctx.appName! : "that window"
+        if let win = ctx.window {
+            let liveStart = groundingProcessStartNs(win.pid)
+            let processAlive = liveStart > 0 && (win.processStartNs <= 0 || liveStart == win.processStartNs)
+            let gate = windowGates.first ?? frontWindowGate
+            let exists = processAlive && (gate?.windowExists(pid: win.pid, windowID: win.windowID) ?? true)
+            if !exists {
+                return "[DeskAgent note: The owner used \(label) (pid \(win.pid), window \(win.windowID)) while this task was paused, and that window is now gone. Do not assume its old state; check what windows are open, keep any changes the owner made, and ask the owner if they conflict.]"
+            }
+            return "[DeskAgent note: The owner used \(label) (pid \(win.pid), window \(win.windowID)) while this task was paused. Read that window again before acting, compare it with what you expected, keep the owner's changes, and ask the owner if they conflict.]"
+        }
+        return "[DeskAgent note: The owner used \(label) while this task was paused. Read that window again before acting, compare it with what you expected, keep the owner's changes, and ask the owner if they conflict.]"
     }
 
     private func cancelPendingLeaseWaits(reason: String, code: String) {
@@ -534,7 +670,8 @@ final class PromptAgent: ObservableObject {
                 session: current,
                 startedAt: pending.startedAt,
                 budget: remaining,
-                acquiredLease: handle
+                acquiredLease: handle,
+                capturedRevisions: pending.capturedRevisions
             )
         case .denied(let reason, let code):
             current.replyHook(requestId: pending.hook.requestId, decision: "deny", reason: reason)
@@ -1019,7 +1156,91 @@ final class PromptAgent: ObservableObject {
     /// Pauses the current task: acting tools are denied with a plain reason until
     /// the owner says or presses continue. Stop still works while paused.
     func pause() {
-        guard phase == .running, !paused else { return }
+        performPause(ownerPause: nil, eventKind: nil, forPauseAll: false)
+    }
+
+    /// Pauses this worker because the owner touched its window (or an ambiguous
+    /// event occurred with two workers). Uses the existing pause path and adds
+    /// owner-input cleanup: revoking pending/unused foreground grants, cancelling
+    /// pending gate checks, and cancelling an in-flight action on the touched
+    /// window via CU-22 scoped cancellation.
+    func pauseForOwnerInput(
+        reason: String,
+        reasonCode: OwnerTakeoverReasonCode,
+        window: OwnerTakeoverWindowKey?,
+        appName: String?,
+        eventKind: String,
+        forPauseAll: Bool = false
+    ) {
+        let ctx = OwnerPauseContext(
+            reasonCode: reasonCode,
+            window: window,
+            appName: appName,
+            isPauseAll: forPauseAll,
+            message: reason
+        )
+        performPause(ownerPause: ctx, eventKind: eventKind, forPauseAll: forPauseAll)
+    }
+
+    private func performPause(ownerPause: OwnerPauseContext?, eventKind: String?, forPauseAll: Bool) {
+        if let ownerPause {
+            guard phase == .running else { return }
+            // The owner keeps working in the window. The coordinator has already asked
+            // for another look; nothing else is left to end.
+            if paused, let known = ownerPauseContext,
+               known.isPauseAll || !ownerPause.isPauseAll,
+               backgroundWindowGate?.pendingForegroundRequest == nil,
+               backgroundWindowGate?.activeForegroundGrant == nil {
+                return
+            }
+            log.ownerTakeover(kind: eventKind ?? "unknown", reason: ownerPause.reasonCode.rawValue)
+            pauseReason = ownerPause.message
+            ownerPauseContext = ownerPause
+            if paused {
+                // Already paused (for example waiting on "Bring forward once"):
+                // still revoke pending/unused approvals and waiting checks.
+                fastPathGrants.revokeAll()
+                visualCropStore.clear()
+                visualCropLedger.clear()
+                revokeOwnDrawPermits()
+                for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
+                backgroundWindowGate?.cancelWatchers(clearLookAgain: false)
+                backgroundWindowGate?.revokeActiveState()
+                foregroundPrompt = nil
+                gateRunner.cancelAll(reason: ownerPause.message)
+                cancelPendingLeaseWaits(reason: ownerPause.message, code: "paused")
+                releaseAllWorkerLeases(outcome: .paused)
+                return
+            }
+        } else {
+            guard phase == .running, !paused else { return }
+        }
+        let hasActingOnWindow: Bool
+        if let ownerPause {
+            if ownerPause.isPauseAll || ownerPause.window == nil {
+                hasActingOnWindow = hasDriverWriteInFlight
+            } else if let win = ownerPause.window {
+                let targetHit = inFlightActionTargets.values.contains {
+                    $0.pid == win.pid && $0.windowID == win.windowID
+                }
+                let hookLeaseHit = activeHookLeases.values.contains { lease in
+                    lease.requirement.conflictsWithAll || lease.requirement.targets.contains {
+                        $0.app.pid == win.pid && ($0.windowID == nil || $0.windowID == win.windowID)
+                    }
+                }
+                let instantHit = activeInstantLease?.requirement.targets.contains {
+                    $0.app.pid == win.pid && ($0.windowID == nil || $0.windowID == win.windowID)
+                } ?? false
+                let groupHit = activeStepGroupLease?.requirement.targets.contains {
+                    $0.app.pid == win.pid && ($0.windowID == nil || $0.windowID == win.windowID)
+                } ?? false
+                hasActingOnWindow = hasDriverWriteInFlight && (targetHit || hookLeaseHit || instantHit || groupHit)
+            } else {
+                hasActingOnWindow = false
+            }
+        } else {
+            hasActingOnWindow = false
+        }
         paused = true
         sceneReader.invalidate(reason: .takeover)
         fastPathGrants.revokeAll()
@@ -1028,6 +1249,11 @@ final class PromptAgent: ObservableObject {
         revokeOwnDrawPermits()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
         backgroundWindowGate?.cancelWatchers(clearLookAgain: false)
+        if let ownerPause {
+            backgroundWindowGate?.revokeActiveState()
+            foregroundPrompt = nil
+            gateRunner.cancelAll(reason: ownerPause.message)
+        }
         let wasDirectRun = endDirectRun(reason: "paused")
         continuingAfterStepUp = false
         if let active = activeStepGroupSession {
@@ -1036,6 +1262,8 @@ final class PromptAgent: ObservableObject {
         }
         if wasDirectRun {
             paused = false
+            pauseReason = nil
+            ownerPauseContext = nil
             turnLive = false
             message = "Stopped. A direct API task can't be paused and continued. Type the request again to start over."
             finishLog(outcome: "stopped", ok: false)
@@ -1045,17 +1273,41 @@ final class PromptAgent: ObservableObject {
             activeInstantSignalRelay = nil
             relay.cancel()
         }
-        cancelPendingLeaseWaits(reason: "DeskAgent is paused by the owner. Stop working now and wait: tell the owner you are paused and do not call more tools until they say continue.", code: "paused")
+        let waitReason = ownerPause?.message
+            ?? "DeskAgent is paused by the owner. Stop working now and wait: tell the owner you are paused and do not call more tools until they say continue."
+        cancelPendingLeaseWaits(reason: waitReason, code: "paused")
         releaseAllWorkerLeases(outcome: .paused)
+        if ownerPause != nil {
+            if hasActingOnWindow && !wasDirectRun {
+                if !forPauseAll && !coordinator.isSingleWorker && !(coordinator.scopedCancel != nil && driverSessionID != nil) {
+                    coordinator.freezeSiblingsForPendingDriverReset(excluding: self)
+                }
+                if !coordinator.isSingleWorker,
+                   let cap = coordinator.scopedCancel,
+                   let sid = driverSessionID {
+                    coordinator.attemptScopedCancelOrReset(sessionID: sid, from: self, cap: cap)
+                } else {
+                    beginDriverReset()
+                }
+            }
+        }
     }
 
     /// Leaves the paused state and asks the model to carry on with the task.
     func resume() {
         guard paused else { return }
+        let ownerPause = ownerPauseContext
         paused = false
+        pauseReason = nil
+        ownerPauseContext = nil
         backgroundTurnIdleWhilePaused = false
         backgroundWindowGate?.clearPendingRequest()
         foregroundPrompt = nil
+        if let ownerPause {
+            let note = buildOwnerResumeNote(ownerPause)
+            enqueue(note, context: "", ownNote: true)
+            return
+        }
         guard !prompt.isEmpty else { return }
         add("continue")
     }
@@ -1250,8 +1502,11 @@ final class PromptAgent: ObservableObject {
             context = ""
         }
         let resuming = paused
+        let resumedOwnerPause = paused ? ownerPauseContext : nil
         if paused {
             paused = false
+            pauseReason = nil
+            ownerPauseContext = nil
             backgroundTurnIdleWhilePaused = false
             if actionMode == .background {
                 backgroundWindowGate?.clearPendingRequest()
@@ -1268,6 +1523,9 @@ final class PromptAgent: ObservableObject {
             cancelNoteLearning()
             if prompt.isEmpty && !ownerWords.isEmpty { prompt = ownerWords }
             var content = text
+            if let resumedOwnerPause {
+                content += "\n\n" + buildOwnerResumeNote(resumedOwnerPause)
+            }
             if !context.isEmpty { content += "\n\n[\(context)]" }
             if actionMode == .foreground, ModelRouter.involvesDrawing(text), !drawingInstructionsSent {
                 content += "\n\n" + Self.drawingInstructions
@@ -1312,6 +1570,10 @@ final class PromptAgent: ObservableObject {
         if !continuing && !continuingAfterStepUp {
             backgroundWindowGate?.beginRun()
             foregroundPrompt = nil
+            pauseReason = nil
+            ownerPauseContext = nil
+            lastWindowTarget = nil
+            inFlightActionTargets = [:]
             stuckDetector.reset()
             taskEscalation.reset()
             taskEscalation.noteTaskStarted(at: log.now())
@@ -1337,6 +1599,9 @@ final class PromptAgent: ObservableObject {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
         var content = text
+        if let resumedOwnerPause {
+            content += "\n\n" + buildOwnerResumeNote(resumedOwnerPause)
+        }
         if !continuing, let pending = unfinishedContext, log.now() < pending.expiresAt {
             unfinishedContext = nil
             if (speechMessage || wasAwaitingAnswer), !text.lowercased().hasPrefix("[continuing") {
@@ -1629,6 +1894,8 @@ final class PromptAgent: ObservableObject {
     /// anything.
     private func revokeTurn(ownerStop: Bool, wasDirectRun: Bool, acting: Bool) -> TurnStop {
         paused = false
+        pauseReason = nil
+        ownerPauseContext = nil
         waitNotice = nil
         for gate in windowGates {
             gate.cancelWatchers()
@@ -1668,6 +1935,7 @@ final class PromptAgent: ObservableObject {
         sceneReader.invalidate(reason: ownerStop ? .stop : .takeover)
         cancelPanelActions()
         inFlightActions = [:]
+        inFlightActionTargets = [:]
         readLookMarks = [:]
         inFlightApps = [:]
         gateRunner.cancelAll(reason: "Stopped.")
@@ -1767,6 +2035,10 @@ final class PromptAgent: ObservableObject {
         foregroundPrompt = nil
         backgroundTurnIdleWhilePaused = false
         paused = false
+        pauseReason = nil
+        ownerPauseContext = nil
+        lastWindowTarget = nil
+        inFlightActionTargets = [:]
         waitNotice = nil
         cancelPanelActions()
         denyHeldHooks(reason: "Stopped.")
@@ -2483,6 +2755,7 @@ final class PromptAgent: ObservableObject {
         lastTurnEndedAt = nil
         turnLive = false
         inFlightActions = [:]
+        inFlightActionTargets = [:]
         readLookMarks = [:]
         sceneReader.invalidate(reason: .stop)
         cancelPanelActions()
@@ -2492,6 +2765,9 @@ final class PromptAgent: ObservableObject {
         }
         backgroundWindowGate?.cancelWatchers()
         backgroundTurnIdleWhilePaused = false
+        lastWindowTarget = nil
+        ownerPauseContext = nil
+        pauseReason = nil
     }
 
     private func handle(_ event: [String: Any], on current: ClaudeSession) {
@@ -2565,6 +2841,7 @@ final class PromptAgent: ObservableObject {
                 for block in blocks where block["type"] as? String == "tool_result" {
                     guard let id = block["tool_use_id"] as? String else { continue }
                     let tool = inFlightActions.removeValue(forKey: id) ?? ""
+                    inFlightActionTargets.removeValue(forKey: id)
                     let actionApp = inFlightApps.removeValue(forKey: id)
                     for gate in windowGates { gate.actionResult(toolUseID: id) }
                     backgroundWindowGate?.actionResult(toolUseID: id)
@@ -3043,9 +3320,16 @@ final class PromptAgent: ObservableObject {
                 self?.panelActionEnded(toolUseID: key)
             },
             leaseCheck: leaseHandle.map { handle in
-                { [weak self] _, _, _ in
+                let capturedRevisions = self.captureOwnerRevisionStamps(for: handle.requirement)
+                return { [weak self] _, _, _ in
                     guard let self else {
                         return FastPathDeny(code: "lease_revoked", reason: ActionLeases.lostLeaseReason())
+                    }
+                    if !self.coordinator.isSingleWorker, self.ownerRevisionChanged(since: capturedRevisions) {
+                        return FastPathDeny(
+                            code: "owner_changed",
+                            reason: "The owner used that window before this action could run. Read the window again before trying."
+                        )
                     }
                     guard let failure = self.validateLeaseBeforeInput(handle) else {
                         return nil
@@ -4229,6 +4513,15 @@ final class PromptAgent: ObservableObject {
                     tool: tool, arguments: hook.input, lookup: leaseLookup()
                 )
                 leases.noteFreshLook(workerID: workerID, app: target?.app, mark: mark)
+                if let target {
+                    lastWindowTarget = OwnerTakeoverTarget(
+                        workerID: workerID,
+                        pid: target.app.pid,
+                        processStartNs: target.app.processStartNs,
+                        windowID: target.windowID,
+                        displayName: target.displayName
+                    )
+                }
             }
             if waitNotice != nil && coordinator.driverReady && !leases.needsRestartLook(workerID: workerID) {
                 waitNotice = nil
@@ -4327,7 +4620,8 @@ final class PromptAgent: ObservableObject {
 
     private func runGates(for hook: ClaudeSession.HookCallback, tool: String,
                           session current: ClaudeSession, startedAt: TimeInterval,
-                          budget: TimeInterval, acquiredLease: ActionLeaseHandle? = nil) {
+                          budget: TimeInterval, acquiredLease: ActionLeaseHandle? = nil,
+                          capturedRevisions: [OwnerWindowRevisionStamp]? = nil) {
         let leasesRef = coordinator.leases
         let clockRef = coordinator.clock
         // Until the hook is allowed nothing has touched the app, so giving the
@@ -4352,8 +4646,12 @@ final class PromptAgent: ObservableObject {
         let expectedTurnID = turnID
         let deadlineAt = log.now() + budget
         var currentLease = acquiredLease
+        var revisions: [OwnerWindowRevisionStamp] = capturedRevisions ?? []
         if currentLease == nil {
             let req = leaseRequirement(tool: tool, arguments: hook.input)
+            if capturedRevisions == nil && !coordinator.isSingleWorker {
+                revisions = captureOwnerRevisionStamps(for: req)
+            }
             if req.requiresLease {
                 let holderID = "hook:\(hook.requestId)"
                 let now = leaseNow()
@@ -4396,6 +4694,8 @@ final class PromptAgent: ObservableObject {
                         deadline: deadlineAt,
                         expectedTurnID: expectedTurnID,
                         checkedSpeechGeneration: checkedSpeechGeneration,
+                        targets: ownerTargets(from: req),
+                        capturedRevisions: revisions,
                         timer: timer
                     )
                     DispatchQueue.main.asyncAfter(deadline: .now() + max(0, budget), execute: timer)
@@ -4406,6 +4706,10 @@ final class PromptAgent: ObservableObject {
                     return
                 }
             }
+        }
+        if capturedRevisions == nil && revisions.isEmpty && !coordinator.isSingleWorker,
+           let acquired = currentLease {
+            revisions = captureOwnerRevisionStamps(for: acquired.requirement)
         }
         let leaseForCheck = currentLease
         gateRunner.run(
@@ -4432,7 +4736,8 @@ final class PromptAgent: ObservableObject {
                    self.speechGeneration != checkedSpeechGeneration {
                     self.runGates(for: hook, tool: tool, session: current,
                                   startedAt: startedAt, budget: self.gateLimit - duration,
-                                  acquiredLease: leaseForCheck)
+                                  acquiredLease: leaseForCheck,
+                                  capturedRevisions: revisions)
                     return
                 }
                 // Another worker may have restarted the driver during the check.
@@ -4443,7 +4748,7 @@ final class PromptAgent: ObservableObject {
                     return
                 }
                 if result.allowed, isCurrentTurn, self.turnLive, self.phase == .running {
-                    // Last check just before allow: same epoch, owner, process start, and window.
+                    // Last check just before allow: same epoch, owner, process start, window, and owner revision.
                     if let leaseForCheck, let failure = self.validateLeaseBeforeInput(leaseForCheck) {
                         self.panelActionEnded(toolUseID: toolUseID)
                         let code = failure == .expired ? "lease_expired" : "lease_revoked"
@@ -4452,8 +4757,38 @@ final class PromptAgent: ObservableObject {
                         self.log.hookDenied(tool: tool, duration: duration, reason: code)
                         return
                     }
+                    if !self.coordinator.isSingleWorker,
+                       !Self.readOnlyTools.contains(tool),
+                       (self.paused || self.ownerRevisionChanged(since: revisions)) {
+                        giveBack(leaseForCheck)
+                        self.panelActionEnded(toolUseID: toolUseID)
+                        let isPausedNow = self.paused
+                        let denyReason = isPausedNow
+                            ? (self.pauseReason ?? "DeskAgent is paused by the owner. Stop working now and wait: tell the owner you are paused and do not call more tools until they say continue.")
+                            : "The owner used that window before this action could run. Read the window again before trying."
+                        let denyCode = isPausedNow ? "paused" : "owner_changed"
+                        current.replyHook(requestId: hook.requestId, decision: "deny", reason: denyReason)
+                        self.log.hookDenied(tool: tool, duration: duration, reason: denyCode)
+                        return
+                    }
                     if let leaseForCheck {
                         self.activeHookLeases[toolUseID ?? "hook:\(hook.requestId)"] = leaseForCheck
+                        if !self.coordinator.isSingleWorker, let target = leaseForCheck.requirement.targets.first {
+                            self.lastWindowTarget = OwnerTakeoverTarget(
+                                workerID: self.workerID,
+                                pid: target.app.pid,
+                                processStartNs: target.app.processStartNs,
+                                windowID: target.windowID,
+                                displayName: target.displayName
+                            )
+                            if let id = toolUseID, let wid = target.windowID {
+                                self.inFlightActionTargets[id] = OwnerTakeoverWindowKey(
+                                    pid: target.app.pid,
+                                    processStartNs: target.app.processStartNs,
+                                    windowID: wid
+                                )
+                            }
+                        }
                     }
                     if tool == "draw", let store = self.drawPermits,
                        let permit = DrawPermit.from(
@@ -4783,6 +5118,9 @@ final class PromptAgent: ObservableObject {
         } else if next != .running, let held = activity {
             ProcessInfo.processInfo.endActivity(held)
             activity = nil
+        }
+        if !coordinator.isSingleWorker {
+            coordinator.updateOwnerTakeoverState()
         }
         onPhaseChanged?(next)
     }

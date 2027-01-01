@@ -134,7 +134,9 @@ enum WorkerCursorPanelsHarness {
             return
         }
         check(panelA.isVisible && panelB.isVisible, "both panels visible after tick")
-        check(NSEvent.mouseLocation == pointerBefore, "real pointer position unchanged")
+        // Whoever uses this Mac may move the mouse meanwhile; only a move without the hardware is ours.
+        let ownerMovedMouse = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved) < 1
+        check(NSEvent.mouseLocation == pointerBefore || ownerMovedMouse, "real pointer position unchanged")
         check(app.isActive == activeBefore, "app activation state unchanged")
 
         // 3. Check panel safety properties for both panels.

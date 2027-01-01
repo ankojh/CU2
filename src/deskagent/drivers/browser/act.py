@@ -1535,6 +1535,37 @@ class BrowserDriver:
             return _ok(intent, effect=ResultEffect.NONE)
         return _refused(intent, ErrorCode.REFUSAL)
 
+    async def read_field_value(self, ref: str, deadline: int) -> str | None:
+        """Read the current input value for an observed ref without modifying the page.
+
+        Returns ``None`` if the control cannot be located or read (fail closed).
+        """
+        from playwright.async_api import Error as PlaywrightError
+
+        self._require_open()
+        if type(deadline) is not int or deadline < 0:
+            raise ValueError("deadline must be a non-negative integer")
+        self.controller.require_active(self.controller.epoch)
+        remaining = self._remaining_ms(deadline)
+        if remaining <= 0:
+            raise BrowserTimeout("field read deadline elapsed")
+        recipe = self._recipes.get(ref)
+        if recipe is None:
+            return None
+        timeout_ms = max(1, min(self._target_wait_ms, remaining))
+        try:
+            target = await self.resolver.locate(recipe, timeout_ms=timeout_ms)
+            self.controller.require_active(self.controller.epoch)
+            value: str = await target.locator.input_value(
+                timeout=max(1, min(self._target_wait_ms, self._remaining_ms(deadline)))
+            )
+            self.controller.require_active(self.controller.epoch)
+            return value
+        except (StopRequested, BrowserTimeout):
+            raise
+        except (ResolutionError, PlaywrightError, DeskAgentError):
+            return None
+
     async def read(self, check: Check, deadline: int) -> Verdict:
         self._require_open()
         if type(deadline) is not int or deadline < 0:

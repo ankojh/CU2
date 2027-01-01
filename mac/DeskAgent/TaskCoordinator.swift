@@ -83,6 +83,8 @@ final class TaskCoordinator {
 
     /// One shared action lease table for all workers on this coordinator (CU-21).
     let leases = ActionLeases()
+    /// Monotonic revision table bumped whenever owner input touches a window/app/all (CU-26).
+    let ownerWindowRevisions = OwnerWindowRevisionTable()
     /// One shared panel click-through / placement-hold counter across workers (CU-21).
     let panelReservations = PanelShieldReservations()
     /// Monotonic clock passed into `ActionLeases` (which holds no clock of its own).
@@ -154,6 +156,27 @@ final class TaskCoordinator {
     /// Invoked once by `stopAll` on the main thread (used by `App.swift` to invalidate local approvals).
     var onEmergencyStop: (() -> Void)?
 
+    /// Multi-worker owner takeover dependencies (never instantiated with one worker).
+    var makeOwnerTakeoverSource: () -> OwnerTakeoverEventSource = { LiveOwnerTakeoverEventSource() }
+    var readOwnerTakeoverWindows: () -> [OwnerTakeoverWindow]? = OwnerTakeoverSystem.copyOnScreenWindows
+    var ownerTakeoverFrontmostPID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var isVerifiedDriverPID: (pid_t) -> Bool = { OwnerTakeoverSystem.isPinnedDriverPID($0) }
+    /// DeskAgent windows that currently let clicks through (worker cursors, shielded panel).
+    var passThroughWindowIDsProvider: () -> Set<Int> = { [] }
+    /// Nil: watch DeskAgent's own key windows while the monitor runs.
+    var ownKeyFocusProvider: (() -> Bool)?
+    var browserTakeoverTargetsProvider: () -> [OwnerTakeoverTarget] = { [] }
+    var onBrowserWorkerTakeover: ((_ labels: [String], _ reason: OwnerTakeoverReasonCode, _ window: OwnerTakeoverWindowKey?) -> Void)?
+    var ownerTakeoverSelfPID: pid_t = getpid()
+    var ownerTakeoverDispatchToMain: (@escaping () -> Void) -> Void = { work in
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+    private(set) var ownerTakeoverMonitor: OwnerTakeoverMonitor?
+
     private var scopedCancelGeneration = 0
     private var scopedCancelTimeoutItem: DispatchWorkItem?
     private var stopAllInProgress = false
@@ -212,6 +235,7 @@ final class TaskCoordinator {
     }
 
     deinit {
+        stopOwnerTakeoverMonitor()
         removeEnvironmentObservers()
         discardSpare()
     }
@@ -307,6 +331,138 @@ final class TaskCoordinator {
         // Called from the worker's deinit, when a weak reference to it is already nil.
         if focusedWorker == nil || focusedWorker === worker {
             focus(workers.compactMap { $0.agent }.first)
+        }
+        updateOwnerTakeoverState()
+    }
+
+    // MARK: - Owner takeover monitoring (two workers only)
+
+    private func stopOwnerTakeoverMonitor() {
+        let monitor = ownerTakeoverMonitor
+        ownerTakeoverMonitor = nil
+        monitor?.stop()
+    }
+
+    /// Starts or stops the dedicated owner takeover monitor.
+    /// Complete no-op in single-worker mode (no tap, no window list, no timer).
+    func updateOwnerTakeoverState() {
+        guard !isSingleWorker else { return }
+        let workers = activeWorkers()
+        let shouldMonitor = !shuttingDown && !stopAllInProgress
+            && workers.count >= 2
+            && workers.contains(where: { $0.phase == .running })
+        guard shouldMonitor else {
+            stopOwnerTakeoverMonitor()
+            return
+        }
+        guard ownerTakeoverMonitor == nil else { return }
+        let keyFocus: () -> Bool
+        if let ownKeyFocusProvider {
+            keyFocus = ownKeyFocusProvider
+        } else {
+            let watcher = OwnKeyFocusWatcher()
+            keyFocus = { watcher.isFocused }
+        }
+        let monitor = OwnerTakeoverMonitor(
+            source: makeOwnerTakeoverSource(),
+            readWindows: readOwnerTakeoverWindows,
+            frontmostPID: ownerTakeoverFrontmostPID,
+            processStartNs: { [weak self] pid in
+                self?.activeWorkers().first?.groundingProcessStartNs(pid)
+                    ?? SceneReader.processLaunchTimeNs(pid: pid)
+            },
+            isVerifiedDriverPID: isVerifiedDriverPID,
+            ownKeyFocus: keyFocus,
+            snapshotProvider: { [weak self] in
+                OwnerTakeoverSnapshot(
+                    targets: self?.ownerTakeoverTargets() ?? [],
+                    passThroughWindowIDs: self?.passThroughWindowIDsProvider() ?? [],
+                    selfPID: self?.ownerTakeoverSelfPID ?? getpid()
+                )
+            },
+            clock: clock,
+            dispatchToMain: ownerTakeoverDispatchToMain,
+            onAction: { [weak self] action in
+                self?.handleOwnerTakeoverAction(action)
+            }
+        )
+        ownerTakeoverMonitor = monitor
+        monitor.start()
+    }
+
+    private func ownerTakeoverTargets() -> [OwnerTakeoverTarget] {
+        activeWorkers().filter { $0.phase == .running }.flatMap { $0.ownerTakeoverTargets() }
+            + browserTakeoverTargetsProvider()
+    }
+
+    private func handleOwnerTakeoverAction(_ action: OwnerTakeoverMonitor.Action) {
+        // Stop wins over pause: a stopped monitor no longer delivers anything.
+        guard !isSingleWorker, !shuttingDown else { return }
+        let workers = activeWorkers()
+        guard workers.count >= 2,
+              workers.contains(where: { $0.phase == .running }) else {
+            return
+        }
+        switch action.decision {
+        case .ignore:
+            return
+        case .pauseAll(let reason):
+            ownerWindowRevisions.bumpAll()
+            leases.markOwnerInputAll()
+            let message = OwnerTakeoverRouter.panelMessage(for: reason, appName: nil)
+            for worker in workers where worker.phase == .running {
+                worker.pauseForOwnerInput(
+                    reason: message,
+                    reasonCode: reason,
+                    window: nil,
+                    appName: nil,
+                    eventKind: action.eventKind,
+                    forPauseAll: true
+                )
+            }
+            let browserLabels = browserTakeoverTargetsProvider().map(\.workerID)
+            if !browserLabels.isEmpty {
+                onBrowserWorkerTakeover?(browserLabels, reason, nil)
+            }
+        case .pauseWorkers(let workerIDs, let browserLabels, let reason, let window, let appName):
+            if let window {
+                if reason == .ownerWindowHit {
+                    ownerWindowRevisions.bumpWindow(window)
+                } else {
+                    ownerWindowRevisions.bumpProcess(pid: window.pid, processStartNs: window.processStartNs)
+                    ownerWindowRevisions.bumpWindow(window)
+                }
+                leases.markOwnerInput(
+                    app: LeaseAppKey(pid: window.pid, processStartNs: window.processStartNs),
+                    displayLabel: appName
+                )
+            } else if reason == .secureInput {
+                let snapTargets = ownerTakeoverTargets()
+                let idSet = Set(workerIDs)
+                var bumped = Set<LeaseAppKey>()
+                for target in snapTargets where idSet.contains(target.workerID) && target.pid > 0 {
+                    let key = LeaseAppKey(pid: target.pid, processStartNs: target.processStartNs)
+                    if bumped.insert(key).inserted {
+                        ownerWindowRevisions.bumpProcess(pid: key.pid, processStartNs: key.processStartNs)
+                        leases.markOwnerInput(app: key, displayLabel: appName ?? target.displayName)
+                    }
+                }
+            }
+            let message = OwnerTakeoverRouter.panelMessage(for: reason, appName: appName)
+            let idSet = Set(workerIDs)
+            for worker in workers where idSet.contains(worker.workerID) && worker.phase == .running {
+                worker.pauseForOwnerInput(
+                    reason: message,
+                    reasonCode: reason,
+                    window: window,
+                    appName: appName,
+                    eventKind: action.eventKind,
+                    forPauseAll: false
+                )
+            }
+            if !browserLabels.isEmpty {
+                onBrowserWorkerTakeover?(browserLabels, reason, window)
+            }
         }
     }
 
@@ -709,6 +865,7 @@ final class TaskCoordinator {
         stopAllInProgress = true
         defer { stopAllInProgress = false }
 
+        stopOwnerTakeoverMonitor()
         cancelPendingScopedCancel()
 
         let targets = activeWorkers()
@@ -731,6 +888,7 @@ final class TaskCoordinator {
     /// was running an acting tool.
     func shutdown() {
         shuttingDown = true
+        stopOwnerTakeoverMonitor()
         cancelPendingScopedCancel()
         removeEnvironmentObservers()
         discardSpare()
@@ -863,6 +1021,7 @@ final class TaskCoordinator {
                 return false
             }
             guard let worker = activeWorkers().first(where: { $0.workerID == owner }) else { return false }
+            if !isSingleWorker && worker.paused { return false }
             return worker.validateLeaseBeforeInput(live) == nil
         }
     }
@@ -893,5 +1052,39 @@ final class TaskCoordinator {
         runOnMain {
             _ = leases.release(epoch: epoch, outcome: outcome, now: clock())
         }
+    }
+}
+
+/// Knows from any thread whether a DeskAgent window has the keyboard. The tap asks
+/// when the key arrives: a moment later Return may already have closed the panel.
+final class OwnKeyFocusWatcher {
+    private let lock = NSLock()
+    private var focused = NSApp?.keyWindow != nil
+    private var observers: [NSObjectProtocol] = []
+
+    init() {
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.set(true)
+            },
+            center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.set(false)
+            },
+        ]
+    }
+
+    deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    var isFocused: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return focused
+    }
+
+    private func set(_ value: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        focused = value
     }
 }

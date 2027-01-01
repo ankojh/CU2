@@ -230,7 +230,7 @@ extension PanelPresentation {
                 p.showContinue = false
                 p.placeholder = "Waiting for your choice…"
             } else {
-                p.message = "Paused. Say or press continue."
+                p.message = agent.pauseReason ?? "Paused. Say or press continue."
                 p.showContinue = true
                 p.placeholder = "Say or type continue…"
             }

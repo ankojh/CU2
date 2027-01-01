@@ -1364,6 +1364,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_cu20(gen, tokens)
     elif scenario == "cu21":
         scenario_cu21(gen, tokens)
+    elif scenario == "cu26":
+        scenario_cu26(gen, tokens)
     elif scenario == "cu22":
         scenario_cu22(gen, tokens)
     elif scenario == "cu23":
@@ -1671,6 +1673,74 @@ def scenario_cu22(gen, tokens):
             time.sleep(0.1)
     else:
         finish_turn(gen, "Unknown cu22 mode.")
+
+
+def scenario_cu26(gen, tokens):
+    mode = tokens[1] if len(tokens) > 1 else "ownerflow"
+    pid = int(tokens[2]) if len(tokens) > 2 else 100
+    wid = int(tokens[3]) if len(tokens) > 3 else 101
+    label = tokens[4] if len(tokens) > 4 else "x"
+
+    def _do_read(suffix):
+        look = {"type": "tool_use", "id": f"cu26-r-{suffix}-{gen}",
+                "name": "mcp__cua__get_window_state",
+                "input": {"pid": pid, "window_id": wid}}
+        say(look, message_id=f"cu26-rm-{suffix}-{gen}")
+        r = _cu20_hook(look, f"cu26-rh-{suffix}-{gen}")
+        post = f"cu26-rp-{suffix}-{gen}"
+        with _control_cond:
+            _control_responses[post] = None
+        emit({"type": "control_request", "request_id": post,
+              "request": {"subtype": "hook_callback", "callback_id": "post", "tool_use_id": look["id"],
+                          "input": {"hook_event_name": "PostToolUse", "tool_name": look["name"],
+                                    "tool_input": look["input"], "tool_use_id": look["id"],
+                                    "tool_response": [{"type": "text", "text": "ok"}]}}})
+        wait_control(post, 10)
+        results(tool_result(look["id"], content="ok", is_error=not r["allowed"]))
+        return r
+
+    def _do_type(suffix, text="hello"):
+        t = {"type": "tool_use", "id": f"cu26-t-{suffix}-{gen}",
+             "name": "mcp__cua__type_text",
+             "input": {"pid": pid, "window_id": wid, "text": text}}
+        say(t, message_id=f"cu26-tm-{suffix}-{gen}")
+        r = _cu20_hook(t, f"cu26-th-{suffix}-{gen}")
+        if r["allowed"]:
+            log("tool_run", tool="type_text", arguments=r["effective"], tool_use_id=t["id"], at=time.time())
+        results(tool_result(t["id"], content="ok", is_error=not r["allowed"]))
+        return r
+
+    def _wait_barrier(name):
+        path = os.path.join(HOME, name)
+        while not is_interrupted(gen):
+            if os.path.exists(path):
+                return True
+            time.sleep(0.02)
+        return False
+
+    if mode == "readhold":
+        _do_read("h")
+        log("cu26_step", label=label, step="read_done", at=time.time())
+        if _wait_barrier(f"release_{label}"):
+            finish_turn(gen, f"cu26 readhold ok {label}")
+    elif mode == "ownerflow":
+        _do_read("1")
+        log("cu26_step", label=label, step="read1", at=time.time())
+        if not _wait_barrier(f"release_{label}_1"):
+            return
+        r1 = _do_type("1")
+        log("cu26_step", label=label, step="type1", allowed=r1["allowed"], reason=r1["reason"], at=time.time())
+        if not _wait_barrier(f"release_{label}_2"):
+            return
+        r2 = _do_type("2")
+        log("cu26_step", label=label, step="type2", allowed=r2["allowed"], reason=r2["reason"], at=time.time())
+        _do_read("2")
+        log("cu26_step", label=label, step="read2", at=time.time())
+        r3 = _do_type("3")
+        log("cu26_step", label=label, step="type3", allowed=r3["allowed"], reason=r3["reason"], at=time.time())
+        finish_turn(gen, f"cu26 ownerflow done {label}")
+    else:
+        finish_turn(gen, "Unknown cu26 mode.")
 
 
 def scenario_cu21(gen, tokens):
@@ -2188,6 +2258,7 @@ def harness_binary() -> Path:
             str(MAC / "PromptAgent.swift"),
             str(MAC / "TaskCoordinator.swift"),
             str(MAC / "ActionLeases.swift"),
+            str(MAC / "OwnerTakeover.swift"),
             str(MAC / "SceneReader.swift"),
             str(MAC / "SpeechEvents.swift"),
             str(MAC / "SpeechActivityGate.swift"),
@@ -20532,3 +20603,483 @@ def test_cu23_live_fixture_background_press_preserves_focus_and_clipboard(tmp_pa
             proc.terminate()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5)
+
+
+# CU-26: pause only the task whose window the owner touches.
+
+
+def test_cu26_owner_takeover_source_contract() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = OwnerTakeover.swift;" in project
+    assert "/* OwnerTakeover.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* OwnerTakeover.swift in Sources */," in project
+
+    takeover_src = (MAC / "OwnerTakeover.swift").read_text(encoding="utf-8")
+    takeover_code = "\n".join(
+        line for line in takeover_src.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "import AppKit" not in takeover_code
+    assert "keyboardGetUnicodeString" not in takeover_code
+    assert "CGEventTapCreate" not in takeover_code
+    assert "CGEvent.tapCreate" in takeover_code
+    assert "options: .listenOnly" in takeover_code
+    assert "CGPreflightListenEventAccess()" in takeover_code
+    assert "IsSecureEventInputEnabled()" in takeover_code
+    assert "AXIsProcessTrustedWithOptions" not in takeover_code
+    assert "CGRequestListenEventAccess" not in takeover_code
+
+    # RunLog logs only fixed kind and reason code — never app name or characters.
+    runlog_src = (MAC / "RunLog.swift").read_text(encoding="utf-8")
+    assert "func ownerTakeover(kind: String, reason: String)" in runlog_src
+    assert '"owner_changed"' in runlog_src
+
+    # Panel renders per-worker pauseReason when present.
+    panel_src = (MAC / "PanelView.swift").read_text(encoding="utf-8")
+    assert "agent.pauseReason" in panel_src
+
+    # Single-worker gate in TaskCoordinator.updateOwnerTakeoverState().
+    coord_src = (MAC / "TaskCoordinator.swift").read_text(encoding="utf-8")
+    assert "guard !isSingleWorker else { return }" in coord_src
+    assert "onBrowserWorkerTakeover" in coord_src
+
+    # App.swift wires passThroughWindowIDsProvider and browserTakeoverTargetsProvider.
+    app_src = (MAC / "App.swift").read_text(encoding="utf-8")
+    assert "passThroughWindowIDsProvider" in app_src
+    assert "browserTakeoverTargetsProvider" in app_src
+
+
+@pytest.mark.macos
+def test_cu26_owner_takeover_router_unit() -> None:
+    swiftc = require_swiftc()
+    binary = cached_swift_harness(
+        swiftc,
+        [
+            "-parse-as-library",
+            "-Onone",
+            str(MAC / "OwnerTakeover.swift"),
+            str(REPO_ROOT / "tests/fixtures/owner_takeover_harness.swift"),
+        ],
+        timeout=120,
+    )
+    proc = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    data = json.loads(proc.stdout.strip())
+    assert proc.returncode == 0 and data["ok"] is True, f"failures={data.get('failures')}"
+    assert data["passed"] > 0
+
+
+@pytest.mark.macos
+def test_cu26_owner_edits_a_while_b_reads_and_finishes(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if OwnerTakeoverRouter, pauseForOwnerInput, markOwnerInput, or resume note regresses.
+    log_dir = tmp_path / "cu26_edit_a"
+    agent.send("cu20Setup", dir=str(log_dir), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu26Configure")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    agent.send("cu20Run", key="A", text="cu26 ownerflow 100 101 flowA")
+    agent.send("cu20Run", key="B", text="cu26 readhold 200 201 holdB")
+    _wait(
+        lambda: (
+            (
+                any(
+                    e.get("label") == "flowA" and e.get("step") == "read1"
+                    for e in agent.events("cu26_step")
+                )
+                and any(
+                    e.get("label") == "holdB" and e.get("step") == "read_done"
+                    for e in agent.events("cu26_step")
+                )
+            )
+            or None
+        ),
+        "both read",
+    )
+
+    # Owner clicks in A's window (101) -> only A pauses; B is untouched.
+    snap = agent.send("cu26InjectEvent", kind="click", x=50, y=50, source_pid=0)
+    assert snap["A"]["paused"] is True
+    assert snap["A"]["pause_reason"] == "Paused: you used AppA."
+    assert snap["B"]["paused"] is False
+    assert snap["B"]["pause_reason"] is None
+
+    # A's next typing call is refused and never reaches the driver.
+    (agent.home / "release_flowA_1").write_text("go")
+    _wait(
+        lambda: (
+            any(
+                e.get("label") == "flowA" and e.get("step") == "type1"
+                for e in agent.events("cu26_step")
+            )
+            or None
+        ),
+        "type1 answered",
+    )
+    t1 = next(
+        e
+        for e in agent.events("cu26_step")
+        if e.get("label") == "flowA" and e.get("step") == "type1"
+    )
+    assert t1["allowed"] is False
+    assert not any(
+        e.get("tool") == "type_text" and "cu26-t-1-" in e.get("tool_use_id", "")
+        for e in agent.events("tool_run")
+    )
+
+    # B finishes with its result while A stays paused.
+    (agent.home / "release_holdB").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B done")
+    assert agent.send("cu20State")["B"]["message"] == "cu26 readhold ok holdB"
+    assert agent.send("cu26State")["A"]["paused"] is True
+
+    # Typing in DeskAgent's own panel above a frontmost target is not a takeover.
+    agent.send("cu26InjectEvent", kind="key", source_pid=0, own_key_focus=True)
+    assert agent.send("cu26State")["A"]["pause_reason"] == "Paused: you used AppA."
+
+    # Resume A -> own note sent; typing BEFORE fresh read is refused; AFTER fresh read allowed.
+    agent.send("cu26Resume", key="A")
+    (agent.home / "release_flowA_2").write_text("go")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "flowA finished")
+    steps = {e["step"]: e for e in agent.events("cu26_step") if e.get("label") == "flowA"}
+    assert steps["type2"]["allowed"] is False
+    assert "Look again" in (steps["type2"]["reason"] or "")
+    assert steps["type3"]["allowed"] is True
+
+    # Run log must contain content-free owner_takeover event and never the app name.
+    logged = "".join(p.read_text() for p in (log_dir / "runs-A").glob("*.jsonl"))
+    assert '"owner_takeover"' in logged
+    assert '"owner_window_hit"' in logged
+    takeover_lines = [
+        json.loads(line) for line in logged.splitlines() if '"owner_takeover"' in line
+    ]
+    for entry in takeover_lines:
+        assert "AppA" not in json.dumps(entry)
+        assert entry["kind"] == "click"
+
+    # Resume note mentions owner used window.
+    prompt_msgs = [
+        e
+        for e in agent.events("prompt")
+        if "owner used" in json.dumps(e).lower()
+        and "read that window again" in json.dumps(e).lower()
+    ]
+    assert prompt_msgs
+
+
+@pytest.mark.macos
+def test_cu26_resume_note_says_when_window_is_gone(agent: Agent, tmp_path: Path) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu26_gone"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu26Configure")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    agent.send("cu20Run", key="A", text="cu26 readhold 100 101 goneA")
+    _wait(
+        lambda: (
+            any(
+                e.get("label") == "goneA" and e.get("step") == "read_done"
+                for e in agent.events("cu26_step")
+            )
+            or None
+        ),
+        "A read window",
+    )
+    snap = agent.send("cu26InjectEvent", kind="click", x=50, y=50, source_pid=0)
+    assert snap["A"]["paused"] is True
+    agent.send("cu26RemoveWindow", window_id=101)
+    agent.send("cu26Resume", key="A")
+    _wait(
+        lambda: any("now gone" in json.dumps(e).lower() for e in agent.events("prompt")) or None,
+        "resume note mentions window gone",
+    )
+    (agent.home / "release_goneA").write_text("go")
+
+
+@pytest.mark.macos
+def test_cu26_owner_input_while_waiting_for_lease_in_gate_and_before_send(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # 1) Waiting for lease.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu26_wait"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu26Configure")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    agent.send("cu20Run", key="B", text="cu21 holdclick 100 101 leaseB")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "B holds AppA")
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 leaseA")
+    _wait(lambda: agent.send("cu21State")["waiter_count"] == 1 or None, "A waits on AppA")
+
+    snap = agent.send("cu26InjectEvent", kind="click", x=50, y=50, source_pid=0)
+    assert snap["A"]["paused"] is True
+    assert snap["B"]["paused"] is True  # B holds the lease on 101 too!
+    assert agent.send("cu21State")["waiter_count"] == 0
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "A denied")
+    assert "denied" in agent.send("cu20State")["A"]["message"]
+    (agent.home / "release_leaseB").write_text("go")
+
+    # 2) Waiting in gate (delayed bring_to_front) and owner clicks window.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu26_gate"), realGates=True)
+    agent.send("cu21ConfigureWorld", delayBring=True)
+    agent.send("cu21SetWorld", frontPid=200)
+    agent.send("cu26Configure", frontPid=200)
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    agent.send("cu20Run", key="A", text="cu21 holdtype 100 101 gateA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A in gate")
+    snap = agent.send("cu26InjectEvent", kind="click", x=50, y=50, source_pid=0)
+    assert snap["A"]["paused"] is True
+    agent.send("cu21CompletePendingBrings")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "gateA finished")
+    assert "denied" in agent.send("cu20State")["A"]["message"]
+    assert not any(
+        e.get("tool") == "type_text" and "cu21-t-" in e.get("tool_use_id", "")
+        for e in agent.events("tool_run")
+    )
+
+    # 3) Allowed but not sent: window revision bumped directly before send.
+    rev_log = tmp_path / "cu26_rev"
+    agent.send("cu20Setup", dir=str(rev_log), realGates=True)
+    agent.send("cu21ConfigureWorld", delayBring=True)
+    agent.send("cu21SetWorld", frontPid=200)
+    agent.send("cu26Configure", frontPid=200)
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    agent.send("cu20Run", key="A", text="cu21 holdtype 100 101 revA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A in gate rev")
+    agent.send("cu26BumpWindowRevision", pid=100, window_id=101, start=1000)
+    agent.send("cu21CompletePendingBrings")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "revA denied")
+    assert "denied" in agent.send("cu20State")["A"]["message"]
+    logged = "".join(p.read_text() for p in (rev_log / "runs-A").glob("*.jsonl"))
+    assert '"owner_changed"' in logged
+
+
+@pytest.mark.macos
+def test_cu26_background_pending_and_unused_grant_revoked_on_owner_input(
+    agent: Agent, tmp_path: Path
+) -> None:
+    agent.send("cu23Setup", dir=str(tmp_path / "cu26_bg"), withSupport=True, withForegroundB=True)
+    agent.send(
+        "cu26Configure",
+        frontPid=300,
+        windows=[
+            {
+                "window_id": 101,
+                "pid": 100,
+                "x": 0,
+                "y": 0,
+                "width": 600,
+                "height": 400,
+                "name": "AppA",
+            },
+            {
+                "window_id": 201,
+                "pid": 200,
+                "x": 620,
+                "y": 0,
+                "width": 260,
+                "height": 400,
+                "name": "AppB",
+            },
+            {
+                "window_id": 301,
+                "pid": 300,
+                "x": 900,
+                "y": 0,
+                "width": 400,
+                "height": 300,
+                "name": "AppC",
+            },
+        ],
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    # 1) Pending "Bring forward once" request cleared on owner click in A's window.
+    agent.send("cu23SetWorld", modals={"100": True})
+    _cu23_write_cfg(agent, "cu26_p1", {"pid": 100, "window_id": 101, "snapshot_id": "s00002601"})
+    agent.send("cu20Run", key="A", text="cu23 read_click cu26_p1")
+    _wait(
+        lambda: agent.send("cu26State")["A"]["pending_fg_request_present"] is True or None,
+        "fg req pending",
+    )
+    snap = agent.send("cu26InjectEvent", kind="click", x=50, y=50, source_pid=0)
+    assert snap["A"]["paused"] is True
+    assert snap["A"]["pending_fg_request_present"] is False
+    assert snap["A"]["foreground_prompt_present"] is False
+
+    # 2) Approved but unused one-time foreground grant revoked on owner click in A's window.
+    _cu23_write_cfg(agent, "cu26_p2", {"pid": 100, "window_id": 101, "snapshot_id": "s00002602"})
+    agent.send("cu20Run", key="A", text="cu23 read_click cu26_p2")
+    _wait(
+        lambda: agent.send("cu26State")["A"]["pending_fg_request_present"] is True or None,
+        "fg req2 pending",
+    )
+    (agent.home / "cu23_next_turn.json").write_text(
+        json.dumps(
+            {
+                "calls": [
+                    {
+                        "name": "mcp__cua__click",
+                        "args": {"pid": 100, "window_id": 101, "element_token": "s00002602:1"},
+                        "wait_for": "go_cu26_unused",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    ap = agent.send("cu23ApproveOnce")
+    assert ap["approved"] is True
+    assert agent.send("cu26State")["A"]["active_fg_grant_present"] is True
+    snap = agent.send("cu26InjectEvent", kind="click", x=50, y=50, source_pid=0)
+    assert snap["A"]["paused"] is True
+    assert snap["A"]["active_fg_grant_present"] is False
+    (agent.home / "go_cu26_unused").write_text("go", encoding="utf-8")
+
+
+@pytest.mark.macos
+def test_cu26_pause_all_cases_visible_on_both_workers(agent: Agent, tmp_path: Path) -> None:
+    cases = [
+        (
+            "uncertain",
+            lambda a: a.send("cu26InjectEvent", kind="click", x=10, y=10, source_pid=888),
+        ),
+        (
+            "no_focused",
+            lambda a: (
+                a.send(
+                    "cu26SetWindows",
+                    windows=[
+                        {
+                            "window_id": 201,
+                            "pid": 200,
+                            "x": 620,
+                            "y": 0,
+                            "width": 600,
+                            "height": 400,
+                            "name": "AppB",
+                        }
+                    ],
+                    frontPid=100,
+                ),
+                a.send("cu26InjectEvent", kind="key", source_pid=0),
+            )[-1],
+        ),
+        ("tap_lost", lambda a: a.send("cu26InjectFault", fault="tap_disabled")),
+        ("permission_lost", lambda a: a.send("cu26SetTapState", listen=False, checkHealth=True)),
+    ]
+    for name, trigger in cases:
+        agent.send("cu20Setup", dir=str(tmp_path / f"cu26_{name}"), realGates=True)
+        agent.send("cu21ConfigureWorld")
+        agent.send("cu26Configure")
+        agent.send("cu20Prepare")
+        _wait(lambda: len(agent.events("initialized")) >= 2 or None, f"{name} init")
+        agent.send("cu20Run", key="A", text=f"cu26 readhold 100 101 a_{name}")
+        agent.send("cu20Run", key="B", text=f"cu26 readhold 200 201 b_{name}")
+        _wait(
+            lambda n=name: (
+                (
+                    any(e.get("label") == f"a_{n}" for e in agent.events("cu26_step"))
+                    and any(e.get("label") == f"b_{n}" for e in agent.events("cu26_step"))
+                )
+                or None
+            ),
+            f"{name} both read",
+        )
+        snap = trigger(agent)
+        assert snap["A"]["paused"] is True and snap["B"]["paused"] is True, name
+        assert snap["A"]["pause_reason"] and "Paused:" in snap["A"]["pause_reason"], name
+        assert snap["B"]["pause_reason"] and "Paused:" in snap["B"]["pause_reason"], name
+        (agent.home / f"release_a_{name}").write_text("go")
+        (agent.home / f"release_b_{name}").write_text("go")
+
+    # Secure input pauses worker whose target process is frontmost (leaves B running).
+    agent.send("cu20Setup", dir=str(tmp_path / "cu26_secure"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu26Configure", frontPid=100)
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "secure init")
+    agent.send("cu20Run", key="A", text="cu26 readhold 100 101 a_sec")
+    agent.send("cu20Run", key="B", text="cu26 readhold 200 201 b_sec")
+    _wait(
+        lambda: (
+            (
+                any(e.get("label") == "a_sec" for e in agent.events("cu26_step"))
+                and any(e.get("label") == "b_sec" for e in agent.events("cu26_step"))
+            )
+            or None
+        ),
+        "secure both read",
+    )
+    snap = agent.send("cu26SetTapState", secure=True, checkHealth=True)
+    assert snap["A"]["paused"] is True
+    assert "secure input" in (snap["A"]["pause_reason"] or "").lower()
+    assert snap["B"]["paused"] is False
+    (agent.home / "release_a_sec").write_text("go")
+    (agent.home / "release_b_sec").write_text("go")
+
+
+@pytest.mark.macos
+def test_cu26_stop_while_paused_during_storm_and_event_after_stop(
+    agent: Agent, tmp_path: Path
+) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu26_stop"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu26Configure")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both init")
+    agent.send("cu20Run", key="A", text="cu26 readhold 100 101 stopA")
+    agent.send("cu20Run", key="B", text="cu26 readhold 200 201 stopB")
+    _wait(
+        lambda: any(e.get("label") == "stopA" for e in agent.events("cu26_step")) or None,
+        "A read",
+    )
+
+    # Stop while paused clears paused & reason.
+    agent.send("cu26InjectEvent", kind="click", x=50, y=50, source_pid=0)
+    assert agent.send("cu26State")["A"]["paused"] is True
+    stopped = agent.send("cu20StopAll", reason="Emergency stop.")
+    assert stopped["A"]["phase"] == "stopped" and stopped["B"]["phase"] == "stopped"
+    st = agent.send("cu26State")
+    assert st["A"]["paused"] is False and st["A"]["pause_reason"] is None
+
+    # Deferred event arriving AFTER stopAll changes nothing (stop wins over pause).
+    agent.send("cu20Run", key="A", text="cu26 readhold 100 101 stormA")
+    _wait(
+        lambda: any(e.get("label") == "stormA" for e in agent.events("cu26_step")) or None,
+        "stormA read",
+    )
+    agent.send("cu26SetDeferDispatch", defer=True)
+    for i in range(25):
+        agent.send("cu26InjectEvent", kind="scroll", x=50, y=50 + i, source_pid=0)
+    agent.send("cu20StopAll", reason="Stop during storm.")
+    after = agent.send("cu26FlushDeferred")
+    assert after["A"]["phase"] == "stopped"
+    assert after["A"]["paused"] is False
+    assert after["A"]["pause_reason"] is None
+    (agent.home / "release_stopA").write_text("go")
+    (agent.home / "release_stopB").write_text("go")
+    (agent.home / "release_stormA").write_text("go")
+
+
+@pytest.mark.macos
+def test_cu26_single_worker_never_creates_source_or_reads_windows(
+    agent: Agent, tmp_path: Path
+) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu26_single"), single=True, realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu26Configure")
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: len(agent.events("initialized")) >= 1 or None, "A initialized")
+    agent.send("cu20Run", key="A", text="cu21 lookclick 100 101 one")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "A done")
+    st = agent.send("cu26State")
+    assert st["source_created"] == 0
+    assert st["window_list_reads"] == 0
+    assert st["monitor_active"] is False

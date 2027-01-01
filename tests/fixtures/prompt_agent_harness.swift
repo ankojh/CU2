@@ -2470,6 +2470,78 @@ enum Harness {
         var cu23OnScreenWindows: [FrontWindowInfo] = []
         var cu23AllWindows: [FrontWindowInfo] = []
 
+        final class CU26FakeEventSource: OwnerTakeoverEventSource {
+            var onEvent: ((OwnerTakeoverEvent) -> Void)?
+            var onFault: ((OwnerTakeoverSourceFault) -> Void)?
+            var isRunning = false
+            var listenAccess = true
+            var secureInput = false
+            var retryCalls = 0
+            var startCalls = 0
+            var stopCalls = 0
+
+            func start() -> Bool {
+                startCalls += 1
+                guard listenAccess else {
+                    onFault?(.permissionLost)
+                    return false
+                }
+                isRunning = true
+                return true
+            }
+
+            func stop() {
+                stopCalls += 1
+                isRunning = false
+            }
+
+            @discardableResult
+            func retryEnableOnce() -> Bool {
+                retryCalls += 1
+                guard listenAccess else { return false }
+                isRunning = true
+                return true
+            }
+
+            func hasListenAccess() -> Bool { listenAccess }
+            func isSecureEventInputEnabled() -> Bool { secureInput }
+        }
+
+        var cu26Source: CU26FakeEventSource?
+        var cu26SourceCreated = 0
+        var cu26WindowListReads = 0
+        var cu26Windows: [OwnerTakeoverWindow]? = []
+        var cu26FrontPid: pid_t? = 100
+        var cu26OwnKeyFocus = false
+        var cu26VerifiedDriverPIDs: Set<pid_t> = [777]
+        var cu26DeferDispatch = false
+        var cu26DeferredWork: [() -> Void] = []
+
+        func cu26WorkerState(_ key: String) -> [String: Any] {
+            guard let w = cu20Workers[key] else { return [:] }
+            var info = cu20WorkerState(key)
+            info["pause_reason"] = w.pauseReason ?? NSNull()
+            info["owner_pause_code"] = w.ownerPauseContext?.reasonCode.rawValue ?? NSNull()
+            info["foreground_prompt_present"] = w.foregroundPrompt != nil
+            info["active_fg_grant_present"] = w.backgroundWindowGate?.activeForegroundGrant != nil
+            info["pending_fg_request_present"] = w.backgroundWindowGate?.pendingForegroundRequest != nil
+            info["active_lease_count"] = cu20Coordinator?.leases.activeHandles(forWorker: w.workerID).count ?? 0
+            return info
+        }
+
+        func cu26StateSnapshot() -> [String: Any] {
+            [
+                "ok": true,
+                "source_created": cu26SourceCreated,
+                "window_list_reads": cu26WindowListReads,
+                "monitor_active": cu20Coordinator?.ownerTakeoverMonitor?.isActive ?? false,
+                "deferred_count": cu26DeferredWork.count,
+                "retry_calls": cu26Source?.retryCalls ?? 0,
+                "A": cu26WorkerState("A"),
+                "B": cu26WorkerState("B"),
+            ]
+        }
+
         func cu23ParseWindows(_ raw: [[String: Any]]) -> [FrontWindowInfo] {
             raw.compactMap { entry in
                 guard let wid = fixtureInt(entry["window_id"]),
@@ -8414,6 +8486,163 @@ enum Harness {
                         for: ModelRoute(alias: ModelRouter.fast, involvesDrawing: false)
                     ),
                 ]
+            case "cu26Configure":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                cu26Source = nil
+                cu26SourceCreated = 0
+                cu26WindowListReads = 0
+                cu26DeferDispatch = (command["deferDispatch"] as? Bool) ?? false
+                cu26DeferredWork.removeAll()
+                cu26OwnKeyFocus = false
+                if let pid = fixtureInt(command["frontPid"]) {
+                    cu26FrontPid = pid_t(pid)
+                } else {
+                    cu26FrontPid = cu21FrontPid
+                }
+                if let rawWins = command["windows"] as? [[String: Any]] {
+                    cu26Windows = rawWins.compactMap { entry in
+                        guard let wid = fixtureInt(entry["window_id"]),
+                              let pid = fixtureInt(entry["pid"]) else { return nil }
+                        let layer = fixtureInt(entry["layer"]) ?? 0
+                        let x = (entry["x"] as? NSNumber)?.doubleValue ?? 0
+                        let y = (entry["y"] as? NSNumber)?.doubleValue ?? 0
+                        let w = (entry["width"] as? NSNumber)?.doubleValue ?? 600
+                        let h = (entry["height"] as? NSNumber)?.doubleValue ?? 400
+                        let onScreen = (entry["on_screen"] as? Bool) ?? true
+                        let name = entry["name"] as? String
+                        return OwnerTakeoverWindow(
+                            windowID: wid, pid: pid_t(pid), layer: layer,
+                            bounds: CGRect(x: x, y: y, width: w, height: h),
+                            isOnScreen: onScreen, displayName: name
+                        )
+                    }
+                } else {
+                    cu26Windows = [
+                        OwnerTakeoverWindow(
+                            windowID: 101, pid: 100, layer: 0,
+                            bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+                            isOnScreen: true, displayName: "AppA"
+                        ),
+                        OwnerTakeoverWindow(
+                            windowID: 201, pid: 200, layer: 0,
+                            bounds: CGRect(x: 620, y: 0, width: 600, height: 400),
+                            isOnScreen: true, displayName: "AppB"
+                        ),
+                    ]
+                }
+                coord.makeOwnerTakeoverSource = {
+                    let src = CU26FakeEventSource()
+                    cu26Source = src
+                    cu26SourceCreated += 1
+                    return src
+                }
+                coord.readOwnerTakeoverWindows = {
+                    cu26WindowListReads += 1
+                    return cu26Windows
+                }
+                coord.ownerTakeoverFrontmostPID = { cu26FrontPid }
+                coord.ownKeyFocusProvider = { cu26OwnKeyFocus }
+                coord.isVerifiedDriverPID = { cu26VerifiedDriverPIDs.contains($0) }
+                coord.ownerTakeoverSelfPID = 999
+                coord.ownerTakeoverDispatchToMain = { work in
+                    if cu26DeferDispatch {
+                        cu26DeferredWork.append(work)
+                    } else if Thread.isMainThread {
+                        work()
+                    } else {
+                        DispatchQueue.main.async(execute: work)
+                    }
+                }
+                return cu26StateSnapshot()
+            case "cu26SetDeferDispatch":
+                cu26DeferDispatch = (command["defer"] as? Bool) ?? false
+                return cu26StateSnapshot()
+            case "cu26FlushDeferred":
+                let items = cu26DeferredWork
+                cu26DeferredWork.removeAll()
+                for item in items { item() }
+                return cu26StateSnapshot()
+            case "cu26SetWindows":
+                if command["windowsNil"] as? Bool == true {
+                    cu26Windows = nil
+                } else if let rawWins = command["windows"] as? [[String: Any]] {
+                    cu26Windows = rawWins.compactMap { entry in
+                        guard let wid = fixtureInt(entry["window_id"]),
+                              let pid = fixtureInt(entry["pid"]) else { return nil }
+                        let layer = fixtureInt(entry["layer"]) ?? 0
+                        let x = (entry["x"] as? NSNumber)?.doubleValue ?? 0
+                        let y = (entry["y"] as? NSNumber)?.doubleValue ?? 0
+                        let w = (entry["width"] as? NSNumber)?.doubleValue ?? 600
+                        let h = (entry["height"] as? NSNumber)?.doubleValue ?? 400
+                        let onScreen = (entry["on_screen"] as? Bool) ?? true
+                        let name = entry["name"] as? String
+                        return OwnerTakeoverWindow(
+                            windowID: wid, pid: pid_t(pid), layer: layer,
+                            bounds: CGRect(x: x, y: y, width: w, height: h),
+                            isOnScreen: onScreen, displayName: name
+                        )
+                    }
+                }
+                if command["frontPidNil"] as? Bool == true {
+                    cu26FrontPid = nil
+                } else if let pid = fixtureInt(command["frontPid"]) {
+                    cu26FrontPid = pid_t(pid)
+                }
+                return cu26StateSnapshot()
+            case "cu26InjectEvent":
+                cu26OwnKeyFocus = (command["own_key_focus"] as? Bool) ?? false
+                let kindRaw = (command["kind"] as? String) ?? "click"
+                let kind = OwnerTakeoverEventKind(rawValue: kindRaw) ?? .click
+                let x = (command["x"] as? NSNumber)?.doubleValue ?? 10
+                let y = (command["y"] as? NSNumber)?.doubleValue ?? 10
+                let sourcePID = pid_t(fixtureInt(command["source_pid"]) ?? 0)
+                let userData = (command["user_data"] as? NSNumber)?.int64Value ?? 0
+                let isEscape = (command["is_escape"] as? Bool) ?? false
+                let ev = OwnerTakeoverEvent(
+                    kind: kind,
+                    location: CGPoint(x: x, y: y),
+                    sourcePID: sourcePID,
+                    userData: userData,
+                    isEscape: isEscape
+                )
+                cu26Source?.onEvent?(ev)
+                return cu26StateSnapshot()
+            case "cu26InjectFault":
+                let raw = (command["fault"] as? String) ?? "tap_disabled"
+                let fault = OwnerTakeoverSourceFault(rawValue: raw) ?? .tapDisabled
+                cu26Source?.onFault?(fault)
+                return cu26StateSnapshot()
+            case "cu26SetTapState":
+                if let listen = command["listen"] as? Bool { cu26Source?.listenAccess = listen }
+                if let running = command["running"] as? Bool { cu26Source?.isRunning = running }
+                if let secure = command["secure"] as? Bool { cu26Source?.secureInput = secure }
+                if (command["checkHealth"] as? Bool) ?? true {
+                    cu20Coordinator?.ownerTakeoverMonitor?.checkHealth()
+                }
+                return cu26StateSnapshot()
+            case "cu26RemoveWindow":
+                if let wid = fixtureInt(command["window_id"]) {
+                    cu21Windows.removeAll { $0.windowID == wid }
+                    cu23OnScreenWindows.removeAll { $0.windowID == wid }
+                    cu23AllWindows.removeAll { $0.windowID == wid }
+                    cu26Windows?.removeAll { $0.windowID == wid }
+                }
+                return cu26StateSnapshot()
+            case "cu26BumpWindowRevision":
+                if let pid = fixtureInt(command["pid"]),
+                   let wid = fixtureInt(command["window_id"]) {
+                    let start = fixtureInt(command["start"]) ?? (cu21ProcessStarts[pid_t(pid)] ?? 0)
+                    cu20Coordinator?.ownerWindowRevisions.bumpWindow(
+                        OwnerTakeoverWindowKey(pid: pid_t(pid), processStartNs: start, windowID: wid)
+                    )
+                }
+                return cu26StateSnapshot()
+            case "cu26Resume":
+                let key = (command["key"] as? String) ?? "A"
+                cu20Workers[key]?.resume()
+                return cu26StateSnapshot()
+            case "cu26State":
+                return cu26StateSnapshot()
             default: fatalError("unknown command")
             }
             return state()

@@ -650,6 +650,21 @@ final class ActionLeases {
         let causingWorkerID: String
         let displayLabel: String?
         let isDriverRestart: Bool
+        let isOwnerInput: Bool
+
+        init(
+            seq: UInt64,
+            causingWorkerID: String,
+            displayLabel: String?,
+            isDriverRestart: Bool,
+            isOwnerInput: Bool = false
+        ) {
+            self.seq = seq
+            self.causingWorkerID = causingWorkerID
+            self.displayLabel = displayLabel
+            self.isDriverRestart = isDriverRestart
+            self.isOwnerInput = isOwnerInput
+        }
     }
 
     private var activeByEpoch: [UInt64: ActiveLease] = [:]
@@ -729,6 +744,14 @@ final class ActionLeases {
 
     static let driverRestartLookReason =
         "Computer control restarted after the other task stopped. Look again before you try this."
+
+    static func ownerFreshLookReason(for label: String?) -> String {
+        let name = normalizedLabel(label)
+        return "You used \(name) while this task was paused. Look again before you try this."
+    }
+
+    static let ownerAllFreshLookReason =
+        "DeskAgent could not tell which window you used while this task was paused. Look again before you try this."
 
     static func lostLeaseReason() -> String {
         "The window lease changed before this action could run. Look again before you try this."
@@ -1237,6 +1260,35 @@ final class ActionLeases {
         )
     }
 
+    /// Records that the owner touched `app` while multi-worker monitoring was active,
+    /// so every worker — including the paused worker itself — must take a fresh look
+    /// before acting there. No-op with one worker.
+    func markOwnerInput(app: LeaseAppKey, displayLabel: String?) {
+        guard tracksUnknownOutcomes else { return }
+        dirtySequence += 1
+        dirtyApps[app] = DirtyMark(
+            seq: dirtySequence,
+            causingWorkerID: "",
+            displayLabel: displayLabel,
+            isDriverRestart: false,
+            isOwnerInput: true
+        )
+    }
+
+    /// Records an ambiguous owner takeover (or tap/permission loss) requiring every
+    /// worker to take a fresh look before acting again. No-op with one worker.
+    func markOwnerInputAll() {
+        guard tracksUnknownOutcomes else { return }
+        dirtySequence += 1
+        dirtyAll = DirtyMark(
+            seq: dirtySequence,
+            causingWorkerID: "",
+            displayLabel: nil,
+            isDriverRestart: false,
+            isOwnerInput: true
+        )
+    }
+
     /// True while `workerID` still owes a fresh look after a shared driver restart.
     func needsRestartLook(workerID: String) -> Bool {
         guard let allDirty = dirtyAll,
@@ -1337,9 +1389,14 @@ final class ActionLeases {
                 ? (workerObservedAny[workerID] ?? 0) >= allDirty.seq
                 : requirement.targets.allSatisfy { (observed[$0.app] ?? 0) >= allDirty.seq }
             if !seen {
-                let reason = allDirty.isDriverRestart
-                    ? Self.driverRestartLookReason
-                    : Self.freshLookReason(for: allDirty.displayLabel)
+                let reason: String
+                if allDirty.isOwnerInput {
+                    reason = Self.ownerAllFreshLookReason
+                } else if allDirty.isDriverRestart {
+                    reason = Self.driverRestartLookReason
+                } else {
+                    reason = Self.freshLookReason(for: allDirty.displayLabel)
+                }
                 return (allDirty.displayLabel ?? "", reason)
             }
         }
@@ -1349,7 +1406,10 @@ final class ActionLeases {
                observedAll < mark.seq,
                (observed[target.app] ?? 0) < mark.seq {
                 let label = mark.displayLabel ?? target.displayName ?? ""
-                return (label, Self.freshLookReason(for: label))
+                let reason = mark.isOwnerInput
+                    ? Self.ownerFreshLookReason(for: label)
+                    : Self.freshLookReason(for: label)
+                return (label, reason)
             }
         }
         if requirement.conflictsWithAll {

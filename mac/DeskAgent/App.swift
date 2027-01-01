@@ -232,6 +232,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         promptAgent.visualCropIgnoredWindowIDs = { [weak self] in
             self?.workerCursors?.windowIDs ?? []
         }
+        promptAgent.coordinator.passThroughWindowIDsProvider = { [weak self] in
+            guard let self else { return [] }
+            var ids = self.workerCursors?.windowIDs ?? []
+            if self.promptAgent.coordinator.panelReservations.isIgnoringMouse,
+               let panel = self.promptBar.windowID {
+                ids.insert(panel)
+            }
+            return ids
+        }
+        promptAgent.coordinator.browserTakeoverTargetsProvider = { [weak self] in
+            guard let self else { return [] }
+            return self.browserTargetBounds.allBounds().values.compactMap { entry in
+                guard let pid = entry.browserPID, pid > 0 else { return nil }
+                let startNs = SceneReader.processLaunchTimeNs(pid: pid)
+                return OwnerTakeoverTarget(
+                    workerID: entry.worker,
+                    pid: pid,
+                    processStartNs: startNs,
+                    windowID: nil,
+                    displayName: RunLog.appName(tool: "click", input: ["pid": Int(pid)]),
+                    isBrowserWorker: true
+                )
+            }
+        }
         installObservers()
         refreshPermissionBaseline()
         permissions.recheckCuaIdentity()

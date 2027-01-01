@@ -62,6 +62,55 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   Accessibility, `draw` returns a plain `accessibility_missing` error and the
   panel shows one button, **Open Accessibility Settings…**.
 
+## What pauses a task
+
+- **Single task (default):** DeskAgent uses the existing switch-away check.
+  Switching to another app twice within 10 seconds pauses the task until you
+  say or press **Continue**. No extra event tap, window-list read, or timer is
+  created when only one worker is enabled.
+- **Two workers (`OwnerTakeover.swift`, off in production today):** while at
+  least two workers are registered and one is running, a dedicated listen-only
+  event tap watches clicks (mouse down), scrolls, and key presses — never
+  pointer movement, never typed characters, and only key code 53 (Escape,
+  which keeps its own meaning). It never asks for permissions.
+  - **What pauses one task:** a click or scroll on that task's window, a key
+    press while that task's window is focused, a click/scroll/key on another
+    window or dialog of the same process (pauses every worker targeting that
+    process), or macOS Secure Event Input while a target's process is in front.
+    That task's leases end, pending and unused one-time foreground grants are
+    revoked, its window revision advances (any allowed-but-unsent call sees it
+    and is refused), and an in-flight action on that window is cancelled
+    through CU-22 scoped cancellation. The panel shows one plain line (for
+    example, "Paused: you used Notes.") kept on that worker even when it is not
+    focused. Only the owner's **Continue** (or a message to that worker)
+    resumes it; the continue note tells the model to re-read the window, keep
+    the owner's changes, and ask if they conflict (or says if the window is
+    gone).
+  - **What pauses all tasks:** an event of uncertain origin (neither hardware
+    input nor the verified pinned driver), no window under a click/scroll, no
+    frontmost process, no focused layer-0 window while a target's process is in
+    front, an unreadable window list, a native target without a known process,
+    or a missing/disabled/timed-out event tap or lost Input Monitoring
+    permission.
+  - **What does not pause a task:** pointer movement, Escape, DeskAgent's own
+    tagged drawing events, verified pinned driver events, clicks/scrolls/keys
+    inside DeskAgent's own windows (panel, approval, setup, review), or input
+    in an app that no worker targets. Worker cursors let clicks through, so a
+    click on one counts for the window below it. The same holds for floating or
+    invisible windows of other apps, because macOS does not say whether those
+    take the click.
+  - **Stop wins over pause:** **Stop** works while paused, while the tap is
+    broken, and during an event storm; any takeover event that arrives after a
+    stop is ignored.
+  - **Browser workers:** the Swift router identifies browser workers by label
+    from `BrowserTargetBoundsStore` and delivers them through
+    `TaskCoordinator.onBrowserWorkerTakeover`, which is **not connected to
+    Python yet**. Python's `BrowserSearchWorker.pause()` and `resume()` exist
+    and are tested independently.
+  - **Run log:** records only the event kind (`click`, `scroll`, `key`,
+    `system`, `secure_input`) and fixed reason code — never app names, window
+    titles, typed characters, or key codes.
+
 ## What leaves the Mac
 
 - DeskAgent does not call Anthropic itself and holds no Anthropic API key for
