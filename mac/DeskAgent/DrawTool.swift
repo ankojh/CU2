@@ -515,11 +515,20 @@ struct DrawPermit: Equatable {
     let windowID: Int
     let canvas: CGRect?
     let imageSize: CGSize?
+    let owner: String?
+
+    init(pid: pid_t, windowID: Int, canvas: CGRect?, imageSize: CGSize?, owner: String? = nil) {
+        self.pid = pid
+        self.windowID = windowID
+        self.canvas = canvas
+        self.imageSize = imageSize
+        self.owner = owner
+    }
 
     /// Extracts the fields the gates saw from a tool-call argument dictionary.
     /// Missing geometry is allowed and resolved against the live window by the
     /// service; malformed provided geometry does not issue a permit.
-    static func from(arguments: [String: Any]) -> DrawPermit? {
+    static func from(arguments: [String: Any], owner: String? = nil) -> DrawPermit? {
         guard let target = try? DrawTool.target(arguments) else { return nil }
         guard let canvas = try? DrawTool.rawCanvas(arguments) else { return nil }
         let imageSize: CGSize?
@@ -530,7 +539,7 @@ struct DrawPermit: Equatable {
             imageSize = parsed
         }
         return DrawPermit(pid: target.pid, windowID: target.windowID,
-                          canvas: canvas, imageSize: imageSize)
+                          canvas: canvas, imageSize: imageSize, owner: owner)
     }
 
     func matches(_ request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil) -> Bool {
@@ -562,12 +571,28 @@ final class DrawPermitStore {
         lock.unlock()
     }
 
+    func issue(_ permit: DrawPermit, owner: String) {
+        issue(DrawPermit(
+            pid: permit.pid, windowID: permit.windowID,
+            canvas: permit.canvas, imageSize: permit.imageSize, owner: owner
+        ))
+    }
+
     /// Uses up one permit matching this request. True only when one was waiting.
-    func consume(for request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil) -> Bool {
+    func consume(for request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil,
+                 owner: String? = nil, allowAnyOwner: Bool = true) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let index = permits.firstIndex(where: { $0.matches(request, windowFrame: windowFrame,
-                                                                  webContentFrame: webContentFrame) }) else { return false }
+        guard let index = permits.firstIndex(where: { permit in
+            let ownerOK: Bool
+            if let owner {
+                ownerOK = permit.owner == owner
+            } else {
+                ownerOK = allowAnyOwner || permit.owner == nil
+            }
+            return ownerOK && permit.matches(request, windowFrame: windowFrame,
+                                             webContentFrame: webContentFrame)
+        }) else { return false }
         permits.remove(at: index)
         return true
     }
@@ -578,10 +603,22 @@ final class DrawPermitStore {
         lock.unlock()
     }
 
+    func removeAll(owner: String, includeUnowned: Bool = false) {
+        lock.lock()
+        permits.removeAll { $0.owner == owner || (includeUnowned && $0.owner == nil) }
+        lock.unlock()
+    }
+
     var count: Int {
         lock.lock()
         defer { lock.unlock() }
         return permits.count
+    }
+
+    func count(owner: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return permits.filter { $0.owner == owner }.count
     }
 
     func snapshot() -> [DrawPermit] {

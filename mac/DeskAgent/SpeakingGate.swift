@@ -5,11 +5,22 @@ import Foundation
 final class SpeakingGate: ActionGate {
     static let holdReason = "The owner is still speaking. Prepare this step but do not do it yet."
     var onHold: ((Bool) -> Void)?
+    var onSpeakingChanged: ((Bool) -> Void)?
+    var onWordsChanged: ((TimeInterval) -> Void)?
+    var ownerSpeaking: () -> Bool = { false }
+    var ownerWordsChangedAt: () -> TimeInterval? = { nil }
     var isSpeaking = false {
-        didSet { if !isSpeaking { onHold?(false) } }
+        didSet {
+            onSpeakingChanged?(isSpeaking)
+            if !isSpeaking { onHold?(false) }
+        }
     }
     var lastWordsChangedAt: TimeInterval?
-    func wordsChanged() { lastWordsChangedAt = now() }
+    func wordsChanged() {
+        let at = now()
+        lastWordsChangedAt = at
+        onWordsChanged?(at)
+    }
     var budget: () -> TimeInterval = { ActionGateRunner.limit }
     private let now: () -> TimeInterval
     private var labels: [String: String] = [:]
@@ -23,14 +34,15 @@ final class SpeakingGate: ActionGate {
     func check(tool: String, arguments: [String: Any], state: ActionState,
                completion: @escaping (GateDecision) -> Void) {
         guard !state.stopped else { completion(.deny("Stopped.")); return }
-        guard isSpeaking else { completion(.allow); return }
+        guard isSpeaking || ownerSpeaking() else { completion(.allow); return }
         let name = tool.components(separatedBy: "__").last ?? tool
         if name == "run_script" { completion(.deny(Self.holdReason)); return }
         if safe(tool: name, args: arguments) { completion(.allow); return }
         onHold?(true)
         // Leave a full second for the front-window and panel gates. The runner's
         // startedAt includes a preceding driver restart hold.
-        let changing = lastWordsChangedAt.map { now() - $0 < 1.2 } ?? false
+        let wordsAt = isSpeaking ? lastWordsChangedAt : (ownerWordsChangedAt() ?? lastWordsChangedAt)
+        let changing = wordsAt.map { now() - $0 < 1.2 } ?? false
         let holdLimit: TimeInterval = changing ? 1 : 5
         let remaining = min(holdLimit, max(0, budget() - 1)) - (now() - state.startedAt)
         guard remaining > 0.02 else { onHold?(false); completion(.deny(Self.holdReason)); return }

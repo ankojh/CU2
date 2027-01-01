@@ -43,6 +43,7 @@ final class RunLog {
 
     private struct ActiveRun {
         let id: String
+        let workerID: String?
         let file: URL
         let startAt: Double
         var model: String
@@ -53,7 +54,9 @@ final class RunLog {
         var autoID = 0
 
         func timed(_ event: [String: Any]) -> [String: Any] {
-            event.merging(["run": id, "generation": generation, "clock": "system_uptime"]) { value, _ in value }
+            var extra: [String: Any] = ["run": id, "generation": generation, "clock": "system_uptime"]
+            if let workerID, !workerID.isEmpty { extra["worker"] = workerID }
+            return event.merging(extra) { value, _ in value }
         }
     }
 
@@ -115,6 +118,8 @@ final class RunLog {
     }
 
     let directory: URL
+    private let stateFileSuffix: String?
+    private let workerID: String?
     private let clock: Clock
     private let queue = DispatchQueue(label: "local.deskagent.runlog", qos: .utility)
     private let lock = NSLock()
@@ -122,11 +127,21 @@ final class RunLog {
     private var sink: FileSink?
     private let stateDirURL: URL
 
-    init(directory: URL? = nil, clock: @escaping Clock = { ProcessInfo.processInfo.systemUptime }) {
+    init(directory: URL? = nil, stateFileSuffix: String? = nil, workerID: String? = nil,
+         clock: @escaping Clock = { ProcessInfo.processInfo.systemUptime }) {
         let dir = directory ?? Self.defaultDirectory
         self.directory = dir
+        self.stateFileSuffix = stateFileSuffix
+        self.workerID = workerID
         self.clock = clock
         self.stateDirURL = dir.deletingLastPathComponent().appendingPathComponent("run", isDirectory: true)
+    }
+
+    private func stateFileURL() -> URL {
+        if let stateFileSuffix, !stateFileSuffix.isEmpty {
+            return stateDirURL.appendingPathComponent("prompt-state-\(getpid())-\(stateFileSuffix).json")
+        }
+        return stateDirURL.appendingPathComponent("prompt-state-\(getpid()).json")
     }
 
     /// Monotonic now, for callers that must stamp an event before acting.
@@ -143,7 +158,7 @@ final class RunLog {
         let url = directory.appendingPathComponent("\(day)-\(id).jsonl")
         lock.lock()
         if active != nil { lock.unlock(); return }
-        let run = ActiveRun(id: id, file: url, startAt: at, model: model, generation: generation)
+        let run = ActiveRun(id: id, workerID: workerID, file: url, startAt: at, model: model, generation: generation)
         active = run
         lock.unlock()
 
@@ -161,7 +176,7 @@ final class RunLog {
         if active?.id == id { sink = newSink }
         lock.unlock()
 
-        let stateURL = stateDirURL.appendingPathComponent("prompt-state-\(getpid()).json")
+        let stateURL = stateFileURL()
         queue.async { [weak self] in
             self?.prepareDirectory()
             newSink.write(Self.encode(run.timed(start)))
@@ -621,7 +636,7 @@ final class RunLog {
         if Self.logTextEnabled, let message { entry["message"] = Self.sanitize(message) }
         let line = Self.encode(run.timed(entry))
         let dir = directory
-        let state = stateDirURL.appendingPathComponent("prompt-state-\(getpid()).json")
+        let state = stateFileURL()
         queue.async {
             currentSink?.write(line)
             currentSink?.close()

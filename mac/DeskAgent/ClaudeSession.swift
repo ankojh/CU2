@@ -67,6 +67,11 @@ final class ClaudeSession {
     /// The process ended on its own (or its stdout closed).
     var onEnded: (() -> Void)?
 
+    /// Opaque id of this one process. Credentials handed to it are bound to it.
+    let id = UUID().uuidString.lowercased()
+    /// Called once with `id` when the process is over, however it ended.
+    var onReleased: ((String) -> Void)?
+
     private var process: Process?
     private var input: FileHandle?
     private var generation = 0
@@ -286,6 +291,7 @@ final class ClaudeSession {
         try? input?.close()
         input = nil
         failPending("Stopped.")
+        release()
         guard let child = process else { return }
         process = nil
         guard child.isRunning else { return }
@@ -391,7 +397,14 @@ final class ClaudeSession {
         try? input?.close()
         input = nil
         failPending("Claude Code stopped.")
+        release()
         onEnded?()
+    }
+
+    private func release() {
+        let released = onReleased
+        onReleased = nil
+        released?(id)
     }
 
     private func failPending(_ reason: String) {

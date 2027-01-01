@@ -36,17 +36,29 @@ final class PromptAgent: ObservableObject {
 
     /// The prompt bar, so the gate can see when DeskAgent's panel has the keyboard
     /// and hand it back before typing.
-    weak var panelKeyboard: PanelKeyboardState?
+    /// There is one panel, so every worker sees it through the coordinator.
+    var panelKeyboard: PanelKeyboardState? {
+        get { coordinator.panelKeyboard }
+        set { coordinator.panelKeyboard = newValue }
+    }
     /// The side panel, so the click gate can make it ignore the mouse while a
     /// pointer action runs under it.
-    weak var panelShield: PanelMouseShield?
+    var panelShield: PanelMouseShield? {
+        get { coordinator.panelShield }
+        set { coordinator.panelShield = newValue }
+    }
     let speakingGate = SpeakingGate()
     lazy var liveRequestDriver = LiveRequestDriver(agent: self)
     /// Draw socket path and per-instance token for the CLI's `--mcp-tools`
     /// child. Given only through the environment, never argv or the run log.
-    var drawEnvironment: () -> [String: String] = { [:] }
+    /// The argument is the id of the process that will hold the credentials.
+    var drawEnvironment: (String) -> [String: String] = { _ in [:] }
+    /// Forgets a process's draw credentials once it has ended.
+    var releaseDrawCredentials: ((String) -> Void)?
     /// Cancels any drawing in progress and releases the mouse button at once.
     var cancelDrawing: (() -> Void)?
+    /// Cancels only the active drawing started by the given process.
+    var cancelDrawingForOwner: ((String) -> Void)?
     /// One-use draw permits issued when the gates allow a `draw` call in the
     /// live turn; the draw service consumes a matching one before drawing.
     var drawPermits: DrawPermitStore?
@@ -127,14 +139,17 @@ final class PromptAgent: ObservableObject {
         let wasRunning = phase == .running
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
         cancelNoteLearning()
-        liveRequestDriver.cancelUtterance()
-        liveRequestDriver.awaitingAnswer = false
+        if coordinator.isFocusedWorker(self) {
+            liveRequestDriver.cancelUtterance()
+            liveRequestDriver.awaitingAnswer = false
+        }
         pendingInstantOpenSucceeded = false
         paused = false
         carriedSummary = ""
         unfinishedContext = nil
         recentScreenText = ""
         noteLearning = nil
+        learningSession = nil
         learningTurnPending = false
         carriedOwnerMessages = []
         interrupted = ""
@@ -151,7 +166,7 @@ final class PromptAgent: ObservableObject {
         denyHeldHooks(reason: reason)
         if acting { beginDriverReset() }
         if let current = session { endSession(current) }
-        discardSpare()
+        if coordinator.isSingleWorker { coordinator.discardSpare() }
         if wasRunning {
             message = reason
             finishLog(outcome: "stopped", ok: false)
@@ -161,17 +176,56 @@ final class PromptAgent: ObservableObject {
         }
     }
 
+    let coordinator: TaskCoordinator
+    let workerID: String
+    let usesDefaultDriverSession: Bool
+    private(set) var driverSessionID: String?
+    /// The process whose draw permits and drawings are this worker's. A spare
+    /// gets its draw credentials before a worker owns it, so they follow the
+    /// process, not the worker. Kept after the process ends, so that what it
+    /// still had can be revoked.
+    private(set) var drawOwner: String
     private let log: RunLog
     private var runLogged = false
 
-    init(runLog: RunLog? = nil, gates: [ActionGate]? = nil) {
-        let log = runLog ?? RunLog()
+    convenience init(runLog: RunLog? = nil, gates: [ActionGate]? = nil) {
+        let coordinator = TaskCoordinator()
+        let identity = coordinator.allocateIdentity()
+        self.init(coordinator: coordinator, identity: identity, runLog: runLog, gates: gates)
+        coordinator.attachInitializedWorker(self)
+    }
+
+    init(
+        coordinator: TaskCoordinator,
+        identity: TaskWorkerIdentity,
+        runLog: RunLog? = nil,
+        gates: [ActionGate]? = nil
+    ) {
+        self.coordinator = coordinator
+        self.workerID = identity.workerID
+        self.usesDefaultDriverSession = identity.usesDefaultDriverSession
+        self.driverSessionID = identity.initialDriverSessionID
+        self.drawOwner = identity.workerID
+        let log = runLog ?? RunLog(
+            stateFileSuffix: identity.usesDefaultDriverSession ? nil : identity.workerID,
+            workerID: identity.usesDefaultDriverSession ? nil : identity.workerID
+        )
         self.log = log
         let gate = FrontWindowGate(log: log)
         let clickGate = PanelClickGate()
         let documents = DocumentGuard()
         self.gates = gates ?? [speakingGate, documents, gate, clickGate]
         speakingGate.budget = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
+        speakingGate.ownerSpeaking = { [weak self] in self?.coordinator.ownerIsSpeaking ?? false }
+        speakingGate.ownerWordsChangedAt = { [weak self] in self?.coordinator.ownerLastWordsChangedAt }
+        speakingGate.onSpeakingChanged = { [weak self] speaking in
+            guard let self else { return }
+            self.coordinator.setOwnerSpeaking(speaking, from: self)
+        }
+        speakingGate.onWordsChanged = { [weak self] at in
+            guard let self else { return }
+            self.coordinator.noteOwnerWordsChanged(at: at, from: self)
+        }
         speakingGate.isDocumentTarget = { args in
             let bundles: Set<String> = ["com.apple.TextEdit", "com.apple.Notes", "com.apple.iWork.Pages", "com.apple.Stickies"]
             if let pid = (args["pid"] as? NSNumber)?.int32Value {
@@ -197,7 +251,24 @@ final class PromptAgent: ObservableObject {
             RunLog.appName(tool: "click", input: ["pid": Int(pid)])
         }
         clickGate.panel = { [weak self] in self?.panelShield }
-        fastPathGrants.onRevoke = { [weak self] in self?.drawPermits?.removeAll() }
+        fastPathGrants.onRevoke = { [weak self] in self?.revokeOwnDrawPermits() }
+    }
+
+    private func revokeOwnDrawPermits() {
+        drawPermits?.removeAll(owner: drawOwner, includeUnowned: coordinator.isSingleWorker)
+    }
+
+    private func cancelOwnDrawing() {
+        if let cancelDrawingForOwner {
+            cancelDrawingForOwner(drawOwner)
+        } else if coordinator.isSingleWorker {
+            cancelDrawing?()
+        }
+    }
+
+    private func rotateDriverSessionID() {
+        guard !usesDefaultDriverSession else { return }
+        driverSessionID = coordinator.allocateDriverSessionLabel()
     }
 
     /// Default gate list is wired in `init(runLog:gates:)`.
@@ -217,8 +288,8 @@ final class PromptAgent: ObservableObject {
 
     private func cancelPanelActions() {
         fastPathGrants.revokeAll()
-        drawPermits?.removeAll()
-        cancelDrawing?()
+        revokeOwnDrawPermits()
+        cancelOwnDrawing()
         for gate in actionEndGates { gate.cancelAllActions() }
     }
 
@@ -282,6 +353,13 @@ final class PromptAgent: ObservableObject {
         "get_screen_size", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
         "parse_visual_regions", "clipboard_write", "run_script",
     ])).map { "mcp__cua__" + $0 }
+
+    /// Driver tools whose pinned 0.55.0 schema in `profiles/desktop.json` accepts
+    /// a `session` string parameter. Non-first workers overwrite `session` only
+    /// on these tools and strip any model-supplied `session` on all others.
+    static let sessionScopedTools: Set<String> = [
+        "click", "get_window_state", "list_windows", "press_key", "scroll", "type_text", "zoom",
+    ]
 
     /// Driver tools that only read. Every other tool, including unknown ones,
     /// is treated as acting and makes Stop ask the driver to stop.
@@ -388,13 +466,8 @@ final class PromptAgent: ObservableObject {
 
     private let gateRunner = ActionGateRunner()
     private var session: ClaudeSession?
-    private var spareSession: ClaudeSession?
-    private var spareReady = false
-    private var spareModel: String?
-    private var wakeObserver: NSObjectProtocol?
-    private var spaceObserver: NSObjectProtocol?
-    private var displayObserver: NSObjectProtocol?
     private var shuttingDown = false
+    var isShuttingDown: Bool { shuttingDown }
     private var contextTokens = 0
     private var carriedSummary = ""
     private var sessionReady = false
@@ -413,12 +486,14 @@ final class PromptAgent: ObservableObject {
     private var carriedOwnerMessages: [Outgoing] = []
     private var reportedModelName: String?
     private var noteLearning: (bundleID: String, ownerText: String, screenText: String)?
+    private weak var learningSession: ClaudeSession?
     private var learningTurnPending = false
     private var loggedModelResolution = false
     /// Bounded plain text from recent tool results, used only so a learned
     /// fact copied from the screen can be rejected. Never logged.
     private var recentScreenText = ""
     private var applyingModel: String?
+    private var applyingModelToken = 0
     private var modelWaiters: [() -> Void] = []
     /// Messages waiting for the hook setup to finish before they are written.
     private var outbox: [Outgoing] = []
@@ -435,8 +510,6 @@ final class PromptAgent: ObservableObject {
     private var panelKeyEvents = 0
     private static let instantPausedMessage = "DeskAgent is paused."
     private static let instantPanelKeyboardMessage = "DeskAgent's panel still has the keyboard."
-    private let instantReceiptQueue = DispatchQueue(label: "local.deskagent.instant.receipts", qos: .userInitiated)
-    private var cachedInstantReceiptStore: FastPathReceiptStore?
     var instantReceiptStoreFactory: () throws -> FastPathReceiptStore = { try FastPathReceiptStore() }
     var instantToolDispatcher: InstantToolDispatching?
     var instantStateReader: InstantCommandStateReading = InstantAccessibilityReader()
@@ -566,10 +639,6 @@ final class PromptAgent: ObservableObject {
     }
     private(set) var turnID = 0
     private var heldHooks: [String: HeldHook] = [:]
-    /// False from the moment Stop asks the driver to stop until it is back up.
-    private var driverReady = true
-    private var driverResetActive = false
-    private var driverResetGeneration = 0
     private var stepCounter = 0
     /// Tool call id -> the ids of the steps shown for it.
     private var stepByTool: [String: [Int]] = [:]
@@ -578,38 +647,43 @@ final class PromptAgent: ObservableObject {
     private var accessTimer: Timer?
     private var driverVerified: Bool?
 
+    var hasActingToolInFlight: Bool {
+        inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
+    }
+
+    /// Also true for a step group or an instant command, which reach the driver
+    /// without a tool call from the model.
+    private var hasDriverWriteInFlight: Bool {
+        hasActingToolInFlight || instantDispatchInFlight || activeStepGroupSession != nil
+    }
+
     // MARK: - Running
+
+    /// Called by `TaskCoordinator` when a shared system event arrives.
+    func handleEnvironmentEvent(_ event: TaskEnvironmentEvent) {
+        switch event {
+        case .wake:
+            sceneReader.invalidate(reason: .wake)
+            prewarm()
+        case .spaceChange:
+            sceneReader.invalidate(reason: .spaceChange)
+        case .displayChange:
+            sceneReader.invalidate(reason: .displayChange)
+        }
+    }
 
     /// Start the CLI ahead of time so the first prompt does not wait for it.
     /// Nothing is sent to the provider until a prompt is submitted.
     func prewarm() {
         guard !shuttingDown, driverVerified == true, hasAccess == true else { return }
-        if wakeObserver == nil {
-            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-            ) { [weak self] _ in
-                self?.sceneReader.invalidate(reason: .wake)
-                self?.discardSpare()
-                self?.prewarm()
-            }
+        coordinator.ensureEnvironmentObservers()
+        if coordinator.isSingleWorker {
+            coordinator.discardSpareIfModelMismatches(desiredModel)
         }
-        if spaceObserver == nil {
-            spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
-            ) { [weak self] _ in
-                self?.sceneReader.invalidate(reason: .spaceChange)
-            }
-        }
-        if displayObserver == nil {
-            displayObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-            ) { [weak self] _ in
-                self?.sceneReader.invalidate(reason: .displayChange)
-            }
-        }
-        if spareSession != nil, spareModel != desiredModel { discardSpare() }
         if session == nil { startSession() }
-        if !Self.performanceDisabled("spare"), phase != .running, sessionReady, spareSession == nil { startSession(warming: true) }
+        if !Self.performanceDisabled("spare"), phase != .running, sessionReady, !coordinator.hasSpare {
+            startSession(warming: true)
+        }
     }
 
     func run(_ text: String, context: String = "") {
@@ -625,7 +699,7 @@ final class PromptAgent: ObservableObject {
         fastPathGrants.revokeAll()
         visualCropStore.clear()
         visualCropLedger.clear()
-        drawPermits?.removeAll()
+        revokeOwnDrawPermits()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
         let wasDirectRun = endDirectRun(reason: "paused")
         continuingAfterStepUp = false
@@ -840,11 +914,13 @@ final class PromptAgent: ObservableObject {
                     at: log.now()
                 )
                 outbox.append(item)
+                let generation = turnID
                 if let current = session, sessionReady {
                     applyModelChange(refused: { [weak self] current in
                         self?.recoverAfterEngineLoss(current)
                     }, then: instantOpening ? nil : { [weak self, weak current] in
-                        guard let self, let current, self.session === current else { return }
+                        guard let self, let current, self.session === current,
+                              self.turnID == generation, self.phase == .running else { return }
                         self.flushOutbox(on: current)
                     })
                 } else if session == nil {
@@ -958,6 +1034,7 @@ final class PromptAgent: ObservableObject {
                                       finishSpeechGeneration: finishSpeechGeneration))
         outbox = initialOutbox
         setPhase(.running)
+        let startTurnID = turnID
         if let current = session {
             if !sessionReady {
                 if desiredModel != sessionModel {
@@ -968,7 +1045,8 @@ final class PromptAgent: ObservableObject {
                 applyModelChange(refused: { [weak self] current in
                     self?.recoverAfterEngineLoss(current)
                 }, then: { [weak self, weak current] in
-                    guard let self, let current, self.session === current else { return }
+                    guard let self, let current, self.session === current,
+                          self.turnID == startTurnID, self.phase == .running else { return }
                     self.flushOutbox(on: current)
                 })
             } else {
@@ -1063,10 +1141,29 @@ final class PromptAgent: ObservableObject {
         return ModelRouter.route(combined, preference: ModelRouter.auto).alias == ModelRouter.smart
     }
 
-    /// Stops the current turn without killing the process or forgetting the
+    /// What `revokeTurn` found, needed to finish the stop.
+    struct TurnStop {
+        let worker: PromptAgent
+        let wasRunning: Bool
+        let acting: Bool
+        let wasDirectRun: Bool
+        let interruptedAt: Double?
+    }
+
+    /// Stops this worker without killing the process or forgetting the
     /// conversation. Pending gate checks and later actions from this turn are
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
+        let stopped = revokeForOwnerStop(reason: reason)
+        // Stop an action still running in the driver, whatever tool it is.
+        if stopped.acting { beginDriverReset() }
+        finishStop(stopped, reason: reason, ownerStop: true)
+    }
+
+    /// The part of an owner Stop that takes every right to act away, without
+    /// touching the driver or waiting for anything. `TaskCoordinator.stopAll`
+    /// does this for every worker before it stops the driver.
+    func revokeForOwnerStop(reason: String) -> TurnStop {
         continuingAfterStepUp = false
         fastPathGrants.revokeAll()
         groundingEvidenceStore.clear()
@@ -1082,39 +1179,43 @@ final class PromptAgent: ObservableObject {
             relay.cancel()
         }
         cancelNoteLearning()
-        liveRequestDriver.cancelUtterance()
+        if coordinator.isFocusedWorker(self) {
+            liveRequestDriver.cancelUtterance()
+            liveRequestDriver.awaitingAnswer = false
+        }
         unfinishedContext = nil
         pendingInstantOpenSucceeded = false
-        liveRequestDriver.awaitingAnswer = false
         guard phase == .running else {
-            finishLog(outcome: "stopped", ok: false)
-            return
+            return TurnStop(worker: self, wasRunning: false, acting: false,
+                            wasDirectRun: wasDirectRun, interruptedAt: nil)
         }
-        _ = interruptTurn(reason: reason, ownerStop: true, directRun: wasDirectRun)
+        interrupted = prompt
+        return revokeTurn(ownerStop: true, wasDirectRun: wasDirectRun)
     }
 
-    /// Interrupts the current model turn. Owner Stop also cancels the spoken
-    /// request and clears locally queued owner messages. An internal interrupt
-    /// (stuck step-up or giving up) leaves the live request, speech generation
-    /// and speaking gate untouched and returns locally queued owner messages.
+    /// Interrupts the current model turn from inside (stuck step-up or giving
+    /// up). Leaves the live request, speech generation and speaking gate
+    /// untouched and returns locally queued owner messages.
     @discardableResult
-    private func interruptTurn(reason: String, ownerStop: Bool, directRun: Bool = false) -> [Outgoing] {
-        guard phase == .running else {
-            if ownerStop { finishLog(outcome: "stopped", ok: false) }
-            return []
-        }
-        let queuedOwner = ownerStop ? [] : (sceneOutbox + outbox)
+    private func interruptTurn(reason: String) -> [Outgoing] {
+        guard phase == .running else { return [] }
+        let queuedOwner = sceneOutbox + outbox
+        let stopped = revokeTurn(ownerStop: false, wasDirectRun: false)
+        if stopped.acting { beginDriverReset() }
+        finishStop(stopped, reason: reason, ownerStop: false)
+        return queuedOwner
+    }
+
+    /// Ends the live turn: its generation, queues, grants, permits, pending gate
+    /// checks and held hooks. The denies go to the CLI before it has answered
+    /// anything.
+    private func revokeTurn(ownerStop: Bool, wasDirectRun: Bool) -> TurnStop {
         paused = false
         for gate in windowGates {
             gate.cancelWatchers()
             if ownerStop { gate.resetOwnerTracking() }
         }
         let interruptedAt = log.now()
-        if ownerStop {
-            interrupted = prompt
-            unfinishedContext = nil
-            liveRequestDriver.awaitingAnswer = false
-        }
         instantOpening = false
         instantDispatchInFlight = false
         turnLive = false
@@ -1143,21 +1244,27 @@ final class PromptAgent: ObservableObject {
         }
         sceneReader.invalidate(reason: ownerStop ? .stop : .takeover)
         cancelPanelActions()
-        let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
+        let acting = hasActingToolInFlight
         inFlightActions = [:]
         inFlightApps = [:]
-        // 1. End pending gate checks and held hooks now; the denies go to the
-        //    CLI before it has answered anything.
         gateRunner.cancelAll(reason: "Stopped.")
         denyHeldHooks(reason: "Stopped.")
-        // 2. Stop an action still running in the driver, whatever tool it is.
-        if acting { beginDriverReset() }
-        // 3. Interrupt the turn. If no acknowledgement arrives in time, kill.
-        //    A direct API run has no CLI turn: an interrupt there would wait for
-        //    a result that never comes and swallow the next task's.
-        if !directRun { interruptCurrentTurn(ownerStop: ownerStop) }
-        // 4. A model picked (or stepped up) during this run takes effect when
-        //    the turn ends.
+        return TurnStop(worker: self, wasRunning: true, acting: acting, wasDirectRun: wasDirectRun,
+                        interruptedAt: interruptedAt)
+    }
+
+    /// Runs after the turn is revoked and any driver reset has been started.
+    func finishStop(_ stopped: TurnStop, reason: String, ownerStop: Bool) {
+        guard stopped.wasRunning else {
+            finishLog(outcome: "stopped", ok: false)
+            return
+        }
+        // Interrupt the turn. If no acknowledgement arrives in time, kill.
+        // A direct API run has no CLI turn: an interrupt there would wait for
+        // a result that never comes and swallow the next task's.
+        if !stopped.wasDirectRun { interruptCurrentTurn(ownerStop: ownerStop) }
+        // A model picked (or stepped up) during this run takes effect when
+        // the turn ends.
         if desiredModel != sessionModel, sessionReady {
             applyModelChange(refused: { [weak self] current in
                 guard let self else { return }
@@ -1168,7 +1275,7 @@ final class PromptAgent: ObservableObject {
                 }
             })
         }
-        log.interrupt(at: interruptedAt)
+        log.interrupt(at: stopped.interruptedAt)
         if cliPlannerAdapter.active {
             cliPlannerAdapter.cancel(reason: reason)
             cliPlannerAdapter.recordToLog(log, outcome: "cancelled")
@@ -1177,7 +1284,6 @@ final class PromptAgent: ObservableObject {
         finishLog(outcome: "stopped", ok: false)
         setPhase(.stopped)
         prewarm()
-        return queuedOwner
     }
 
     /// Sends the CLI interrupt and tracks the old turn's result without
@@ -1252,24 +1358,24 @@ final class PromptAgent: ObservableObject {
         beginTaskContext()
         carriedOwnerMessages = []
         noteLearning = nil
+        learningSession = nil
         learningTurnPending = false
         prompt = ""
         steps = []
         stepByTool = [:]
         message = ""
+        rotateDriverSessionID()
         finishLog(outcome: "stopped", ok: false)
         log.flush()
         setPhase(.idle)
         prewarm()
     }
 
-    func shutdown() {
+    func shutdownForCoordinator() -> Bool {
         shuttingDown = true
         continuingAfterStepUp = false
         heardNotSentTimer?.cancel()
         heardNotSentTimer = nil
-        removeEnvironmentObservers()
-        discardSpare()
         accessTimer?.invalidate()
         drawAccessTimer?.invalidate()
         drawAccessTimer = nil
@@ -1294,40 +1400,33 @@ final class PromptAgent: ObservableObject {
             finishLog(outcome: "stopped", ok: false)
         }
         log.flush()
-        guard running, acting else { return }
-        // The app is quitting, so do not leave an acting tool running.
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: Self.driver)
-        child.arguments = ["stop"]
-        child.standardInput = FileHandle.nullDevice
-        child.standardOutput = FileHandle.nullDevice
-        child.standardError = FileHandle.nullDevice
-        if (try? child.run()) != nil { child.waitUntilExit() }
+        return running && acting
+    }
+
+    func shutdown() {
+        let wasRunning = phase == .running
+        let wasActing = shutdownForCoordinator()
+        coordinator.workerDidShutdown(self, wasRunning: wasRunning, wasActing: wasActing)
     }
 
     // MARK: - Session
 
-    private func discardSpare() {
-        let old = spareSession
-        spareSession = nil
-        spareReady = false
-        spareModel = nil
-        old?.onEnded = nil
-        old?.terminate()
-    }
-
     private func bindActive(_ current: ClaudeSession) {
         current.onEvent = { [weak self, weak current] event in
             guard let self, let current, self.session === current else { return }
-            self.handle(event)
+            self.handle(event, on: current)
         }
         current.onHook = { [weak self, weak current] hook in
             guard let self, let current else { return }
             guard self.session === current else {
-                current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+                if hook.eventName == "PostToolUse" {
+                    current.replyPostHook(requestId: hook.requestId)
+                } else {
+                    current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+                }
                 return
             }
-            self.handleHook(hook)
+            self.handleHook(hook, on: current)
         }
         current.onFrameRejected = { [weak self, weak current] code in
             guard let self, let current, self.session === current else { return }
@@ -1341,31 +1440,12 @@ final class PromptAgent: ObservableObject {
         }
     }
 
-    private func startSession(warming: Bool = false) {
-        guard !shuttingDown else { return }
-        if warming {
-            guard !Self.performanceDisabled("spare"), spareSession == nil else { return }
-        } else {
-            guard session == nil else { return }
-            if let spare = spareSession, spareReady, spareModel == desiredModel {
-                spareSession = nil
-                spareReady = false
-                spareModel = nil
-                session = spare
-                sessionReady = true
-                sessionModel = desiredModel
-                bindActive(spare)
-                flushOutbox(on: spare)
-                if phase != .running { startSession(warming: true) }
-                return
-            }
-            discardSpare()
-        }
+    private func cliLaunchSpec(for current: ClaudeSession) -> (claude: String, arguments: [String], environment: [String: String], directory: URL)? {
         guard let claude = Self.claudePath() else {
             if phase == .running {
                 fail("Claude Code isn't installed. Install it, sign in once, then try again.")
             }
-            return
+            return nil
         }
         let root: URL
         do {
@@ -1374,7 +1454,7 @@ final class PromptAgent: ObservableObject {
                                                     attributes: [.posixPermissions: 0o700])
         } catch {
             if phase == .running { fail(error.localizedDescription) }
-            return
+            return nil
         }
         let config: [String: Any] = ["mcpServers": [
             "cua": ["command": Self.driver, "args": ["mcp"]],
@@ -1394,50 +1474,64 @@ final class PromptAgent: ObservableObject {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
             "TMPDIR": NSTemporaryDirectory(), "LANG": "en_US.UTF-8", "MCP_TOOL_TIMEOUT": "90000",
         ]
-        for (key, value) in drawEnvironment() { environment[key] = value }
+        for (key, value) in drawEnvironment(current.id) { environment[key] = value }
+        return (claude, arguments, environment, root)
+    }
+
+    private func startSession(warming: Bool = false) {
+        guard !shuttingDown else { return }
+        if warming {
+            guard !Self.performanceDisabled("spare"), !coordinator.hasSpare else { return }
+            let spare = ClaudeSession()
+            guard let spec = cliLaunchSpec(for: spare) else { return }
+            spare.onReleased = releaseDrawCredentials
+            coordinator.prewarmSpare(
+                spare,
+                model: desiredModel,
+                claudePath: spec.claude,
+                arguments: spec.arguments,
+                environment: spec.environment,
+                directory: spec.directory
+            )
+            return
+        }
+        guard session == nil else { return }
+        if let spare = coordinator.takeSpare(model: desiredModel) {
+            session = spare
+            drawOwner = spare.id
+            sessionReady = true
+            sessionModel = desiredModel
+            reportedModelName = nil
+            bindActive(spare)
+            flushOutbox(on: spare)
+            if phase != .running { startSession(warming: true) }
+            return
+        }
         let current = ClaudeSession()
+        guard let spec = cliLaunchSpec(for: current) else { return }
+        current.onReleased = releaseDrawCredentials
         do {
-            try current.launch(path: claude, arguments: arguments, environment: environment, directory: root)
+            try current.launch(path: spec.claude, arguments: spec.arguments,
+                               environment: spec.environment, directory: spec.directory)
         } catch {
+            current.terminate()
             if phase == .running { fail(error.localizedDescription) }
             return
         }
-        if warming {
-            spareSession = current
-            spareReady = false
-            spareModel = desiredModel
-            // A spare has received no user message and is never allowed to act.
-            current.onHook = { [weak current] hook in
-                current?.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
-            }
-            current.onEnded = { [weak self, weak current] in
-                guard let self, let current, self.spareSession === current else { return }
-                self.spareSession = nil
-                self.spareReady = false
-                self.spareModel = nil
-            }
-        } else {
-            session = current
-            sessionReady = false
-            sessionModel = desiredModel
-            reportedModelName = nil
-            bindActive(current)
-        }
+        session = current
+        drawOwner = current.id
+        sessionReady = false
+        sessionModel = desiredModel
+        reportedModelName = nil
+        bindActive(current)
         current.initialize { [weak self, weak current] result in
-            guard let self, let current else { return }
-            if warming {
-                guard self.spareSession === current else { return }
-                if case .success = result { self.spareReady = true }
-                else { self.discardSpare() }
-                return
-            }
-            guard self.session === current else { return }
+            guard let self, let current, self.session === current else { return }
             switch result {
-            case .success:
+            case .success where current.isRunning:
                 self.sessionReady = true
                 self.prewarm()
                 self.flushOutbox(on: current)
-            case .failure, .timeout:
+            case .success, .failure, .timeout:
                 // Never run without the gate in place.
                 self.session = nil
                 self.sessionReady = false
@@ -1531,10 +1625,14 @@ final class PromptAgent: ObservableObject {
         session = nil
         sessionReady = false
         sessionModel = nil
+        applyingModel = nil
+        applyingModelToken += 1
         noteLearning = nil
+        learningSession = nil
         learningTurnPending = false
         inFlightApps = [:]
         reportedModelName = nil
+        rotateDriverSessionID()
         current.onEvent = nil
         current.onHook = nil
         current.onEnded = nil
@@ -1549,20 +1647,27 @@ final class PromptAgent: ObservableObject {
         cancelPanelActions()
         for gate in windowGates { gate.cancelWatchers() }
         dropHeldHooks(for: current)
+        drainModelWaiters()
     }
 
     private func sessionEnded(_ current: ClaudeSession) {
         guard session === current else { return }
         visualCropStore.clear()
         visualCropLedger.clear()
-        liveRequestDriver.cancelUtterance()
+        if coordinator.isFocusedWorker(self) {
+            liveRequestDriver.cancelUtterance()
+        }
         session = nil
         sessionReady = false
         sessionModel = nil
+        applyingModel = nil
+        applyingModelToken += 1
         noteLearning = nil
+        learningSession = nil
         learningTurnPending = false
         inFlightApps = [:]
         reportedModelName = nil
+        rotateDriverSessionID()
         interruptKill?.cancel()
         interruptKill = nil
         interruptGeneration += 1
@@ -1573,6 +1678,7 @@ final class PromptAgent: ObservableObject {
         cancelPanelActions()
         for gate in windowGates { gate.cancelWatchers() }
         dropHeldHooks(for: current)
+        drainModelWaiters()
         if phase == .running {
             fail("Claude Code stopped unexpectedly. Try again.")
         }
@@ -1586,7 +1692,7 @@ final class PromptAgent: ObservableObject {
         guard phase == .running else { return }
         sceneReader.invalidate(reason: .focusChange)
         fastPathGrants.revokeAll()
-        drawPermits?.removeAll()
+        revokeOwnDrawPermits()
         beginDriverReset()
         add("[DeskAgent stopped that batch because another window of the same app came to the front. Look at the window again before the next action.]")
     }
@@ -1626,6 +1732,9 @@ final class PromptAgent: ObservableObject {
         message = ""
         turnID += 1
         fastPathGrants.revokeAll()
+        groundingEvidenceStore.clear()
+        visualCropStore.clear()
+        visualCropLedger.clear()
         sceneReader.invalidate(reason: .stop)
         guard !carried.isEmpty else {
             fail("Claude Code stopped unexpectedly. Try again.")
@@ -1637,68 +1746,37 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Driver restart
 
-    /// Asks the shared driver daemon to stop (the only thing that ends an
-    /// action in progress), starts it again straight away, and reports ready
-    /// once `cua-driver status` succeeds. Hooks wait for that.
+    /// Delegates to `TaskCoordinator` so one reset runs at a time across all workers.
     private func beginDriverReset() {
-        driverReady = false
-        driverResetActive = true
-        driverResetGeneration += 1
-        let generation = driverResetGeneration
+        coordinator.requestDriverReset(from: self)
+    }
+
+    /// Called by `TaskCoordinator` when a shared driver reset begins.
+    /// A sibling worker that did not ask for the reset is stopped if it has an
+    /// action in flight (unknown outcome, never repeated); an idle sibling
+    /// waits in its existing hook hold and continues.
+    func driverResetDidStart(initiatedBy requester: PromptAgent?) {
         sceneReader.invalidate(reason: .takeover)
         groundingEvidenceStore.clear()
         visualCropStore.clear()
         visualCropLedger.clear()
         for gate in windowGates { gate.driverDidReset() }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let stop = Process()
-            stop.executableURL = URL(fileURLWithPath: PromptAgent.driver)
-            stop.arguments = ["stop"]
-            stop.standardInput = FileHandle.nullDevice
-            stop.standardOutput = FileHandle.nullDevice
-            stop.standardError = FileHandle.nullDevice
-            if (try? stop.run()) != nil { stop.waitUntilExit() }
-
-            let serve = Process()
-            serve.executableURL = URL(fileURLWithPath: PromptAgent.driver)
-            serve.arguments = ["serve"]
-            serve.standardInput = FileHandle.nullDevice
-            serve.standardOutput = FileHandle.nullDevice
-            serve.standardError = FileHandle.nullDevice
-            try? serve.run()
-
-            let deadline = Date().addingTimeInterval(10.0)
-            var ready = false
-            while Date() < deadline {
-                let status = Process()
-                status.executableURL = URL(fileURLWithPath: PromptAgent.driver)
-                status.arguments = ["status"]
-                status.standardInput = FileHandle.nullDevice
-                status.standardOutput = FileHandle.nullDevice
-                status.standardError = FileHandle.nullDevice
-                if (try? status.run()) != nil {
-                    status.waitUntilExit()
-                    if status.terminationStatus == 0 {
-                        ready = true
-                        break
-                    }
-                }
-                Thread.sleep(forTimeInterval: 0.04)
-            }
-            DispatchQueue.main.async {
-                guard let self, self.driverResetGeneration == generation else { return }
-                self.driverResetActive = false
-                if ready { self.driverBecameReady() }
-            }
-        }
+        guard requester !== self, phase == .running, hasDriverWriteInFlight else { return }
+        let reason = "Stopped because computer control had to restart while an action was running. Check what happened before trying again."
+        finishStop(revokeForOwnerStop(reason: reason), reason: reason, ownerStop: true)
     }
 
-    private func driverBecameReady() {
-        driverReady = true
+    /// Called by `TaskCoordinator` when the shared driver reports ready again.
+    func driverDidBecomeReady() {
         let hooks = heldHooks.values.sorted { $0.startedAt < $1.startedAt }
         heldHooks.removeAll()
         for held in hooks {
             held.timer?.cancel()
+            guard session === held.session else {
+                held.session.replyHook(requestId: held.hook.requestId, decision: "deny", reason: "Stopped.")
+                log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt, reason: "stopped")
+                continue
+            }
             let waited = log.now() - held.startedAt
             if waited > 0 { log.hookWait(tool: held.tool, duration: waited) }
             runGates(for: held.hook, tool: held.tool, session: held.session,
@@ -1726,11 +1804,11 @@ final class PromptAgent: ObservableObject {
             return
         }
         applyingModel = target
+        applyingModelToken += 1
+        let token = applyingModelToken
         current.setModel(target) { [weak self, weak current] result in
             guard let self else { completion?(); return }
-            guard let current, self.session === current else {
-                self.applyingModel = nil
-                self.drainModelWaiters()
+            guard let current, self.session === current, self.applyingModelToken == token else {
                 completion?()
                 return
             }
@@ -1830,16 +1908,7 @@ final class PromptAgent: ObservableObject {
     }
 
     deinit {
-        removeEnvironmentObservers()
-    }
-
-    private func removeEnvironmentObservers() {
-        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
-        wakeObserver = nil
-        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
-        spaceObserver = nil
-        if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
-        displayObserver = nil
+        coordinator.unregister(self)
     }
 
     private func finishLog(outcome: String, ok: Bool) {
@@ -1894,7 +1963,7 @@ final class PromptAgent: ObservableObject {
         }
     }
 
-    private func handle(_ event: [String: Any]) {
+    private func handle(_ event: [String: Any], on current: ClaudeSession) {
         let type = event["type"] as? String ?? ""
         cliPlannerAdapter.observeEvent(event, at: log.now())
         if type == "system" || type == "assistant" {
@@ -1903,8 +1972,9 @@ final class PromptAgent: ObservableObject {
             noteReportedModel(raw)
         }
         if type == "result" {
-            if learningTurnPending {
+            if learningTurnPending && (learningSession == nil || learningSession === current) {
                 learningTurnPending = false
+                learningSession = nil
                 if let learning = noteLearning {
                     noteLearning = nil
                     let reply = event["result"] as? String ?? ""
@@ -2013,6 +2083,9 @@ final class PromptAgent: ObservableObject {
         guard let uuid, let index = pendingAcks.firstIndex(where: { $0.uuid == uuid }) else { return }
         let delivered = pendingAcks.remove(at: index)
         if delivered.finishSpeechGeneration == speechGeneration { speakingGate.isSpeaking = false }
+        learningTurnPending = false
+        learningSession = nil
+        noteLearning = nil
         awaitingResult = true
         turnLive = true
         awaitingInterruptResult = false
@@ -2043,7 +2116,7 @@ final class PromptAgent: ObservableObject {
         let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isError = event["is_error"] as? Bool == true || subtype != "success"
         turnLive = false
-        drawPermits?.removeAll()
+        revokeOwnDrawPermits()
         for gate in windowGates { gate.cancelWatchers() }
         if isError {
             let changedModel = desiredModel != sessionModel
@@ -2143,7 +2216,13 @@ final class PromptAgent: ObservableObject {
         }
         guard let next else { return }
         let delay = max(0.005, next - now)
-        let item = DispatchWorkItem { [weak self] in self?.watchdogFired() }
+        let expectedTurnID = turnID
+        let expectedSession = session
+        let item = DispatchWorkItem { [weak self, weak expectedSession] in
+            guard let self, self.turnID == expectedTurnID else { return }
+            if let expectedSession, self.session !== expectedSession { return }
+            self.watchdogFired()
+        }
         watchdog = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
@@ -2396,6 +2475,8 @@ final class PromptAgent: ObservableObject {
             },
             grantStore: fastPathGrants,
             drawPermits: drawPermits,
+            drawPermitOwner: drawOwner,
+            drawPermitIncludeUnowned: coordinator.isSingleWorker,
             panelReserve: { [weak self] env, resolvedTarget, resolvedStepTargets, key in
                 guard let self, let clickGate = self.panelClickGates.first,
                       let bridged = FastPathPanelBridge.toolAndArguments(
@@ -2414,47 +2495,21 @@ final class PromptAgent: ObservableObject {
 
     /// Lazily creates one receipt store off the main thread and reuses it.
     private func withInstantReceiptStore(_ body: @escaping (FastPathReceiptStore?) -> Void) {
-        let factory = instantReceiptStoreFactory
-        instantReceiptQueue.async { [weak self] in
-            guard let self else { body(nil); return }
-            if let existing = self.cachedInstantReceiptStore {
-                body(existing)
-                return
-            }
-            guard let created = try? factory() else {
-                body(nil)
-                return
-            }
-            self.cachedInstantReceiptStore = created
-            body(created)
-        }
+        coordinator.withReceiptStore(factory: instantReceiptStoreFactory, body)
     }
 
-    /// Runs launch recovery off the main thread using the shared receipt store.
-    /// Only reports notices for receipts newly left unresolved by this recovery;
-    /// already-BLOCKED receipts are not repeated on every launch.
+    /// Runs launch recovery once per coordinator off the main thread using the
+    /// shared receipt store. Only reports notices for receipts newly left
+    /// unresolved by this recovery; already-BLOCKED receipts are not repeated.
     func recoverInstantReceipts(completion: (([FastPathOperatorNotice]) -> Void)? = nil) {
-        let clockNs = instantClockNs
-        withInstantReceiptStore { [weak self] store in
-            guard let store else {
-                DispatchQueue.main.async { completion?([]) }
-                return
+        coordinator.recoverReceiptsIfNeeded(
+            factory: instantReceiptStoreFactory,
+            clockNs: instantClockNs
+        ) { [weak self] freshNotices in
+            for notice in freshNotices {
+                self?.reportUnresolvedOutcome(notice)
             }
-            let alreadyBlocked = Set(store.listReceipts().filter { $0.state == .blocked }.map(\.id))
-            let result = try? FastPathRecovery.recover(
-                store: store, checksByReceipt: [:], readers: [:],
-                clockNs: clockNs, isStopped: { false }, operatorReport: nil
-            )
-            let freshNotices = (result?.notices ?? []).filter { notice in
-                guard let id = notice.receiptID else { return true }
-                return !alreadyBlocked.contains(id)
-            }
-            DispatchQueue.main.async { [weak self] in
-                for notice in freshNotices {
-                    self?.reportUnresolvedOutcome(notice)
-                }
-                completion?(freshNotices)
-            }
+            completion?(freshNotices)
         }
     }
 
@@ -2600,7 +2655,7 @@ final class PromptAgent: ObservableObject {
             isProtectedOSApp: ctx.isProtectedOSApp,
             isOwnPanel: ctx.isOwnPanel
         ) { [weak self] result, coverage, reobserved, narrowed in
-            if let self {
+            if let self, self.turnID == ctx.startTurnID {
                 self.log.grounding(
                     outcome: result.outcomeName,
                     code: result.code,
@@ -2725,6 +2780,7 @@ final class PromptAgent: ObservableObject {
                 finishImmediate(code: "stopped")
                 return
             }
+            weak var createdSession: StepGroupSession?
             let session = StepGroupSession(
                 plan: plan,
                 resolvedBundleID: ctx.bundleID,
@@ -2786,21 +2842,26 @@ final class PromptAgent: ObservableObject {
                 }
             ) { [weak self] result in
                 if let self {
-                    self.activeStepGroupSession = nil
-                    self.log.stepGroup(
-                        code: result.code,
-                        verifiedSteps: result.metrics.verifiedSteps,
-                        stoppedAtStep: result.stoppedAtStep,
-                        effectKnown: result.effectKnown,
-                        planningTurns: result.metrics.planningTurns,
-                        driverCalls: result.metrics.driverCalls,
-                        groundingCalls: result.metrics.groundingCalls,
-                        writeCalls: result.metrics.writeCalls,
-                        durationMs: result.metrics.durationMs
-                    )
+                    if self.activeStepGroupSession === createdSession {
+                        self.activeStepGroupSession = nil
+                    }
+                    if self.turnID == ctx.startTurnID {
+                        self.log.stepGroup(
+                            code: result.code,
+                            verifiedSteps: result.metrics.verifiedSteps,
+                            stoppedAtStep: result.stoppedAtStep,
+                            effectKnown: result.effectKnown,
+                            planningTurns: result.metrics.planningTurns,
+                            driverCalls: result.metrics.driverCalls,
+                            groundingCalls: result.metrics.groundingCalls,
+                            writeCalls: result.metrics.writeCalls,
+                            durationMs: result.metrics.durationMs
+                        )
+                    }
                 }
                 completion(result)
             }
+            createdSession = session
             self.activeStepGroupSession = session
             session.start()
         }
@@ -2838,16 +2899,19 @@ final class PromptAgent: ObservableObject {
             return
         }
         let startedAt = log.now()
+        let startTurnID = turnID
         func finish(_ result: VisualCropResult) {
-            log.visualCrop(
-                outcome: result.outcomeName,
-                code: result.code,
-                byteCount: result.byteCount,
-                pixelWidth: result.pixelWidth,
-                pixelHeight: result.pixelHeight,
-                maskCount: result.maskCount,
-                durationMs: (log.now() - startedAt) * 1000.0
-            )
+            if turnID == startTurnID {
+                log.visualCrop(
+                    outcome: result.outcomeName,
+                    code: result.code,
+                    byteCount: result.byteCount,
+                    pixelWidth: result.pixelWidth,
+                    pixelHeight: result.pixelHeight,
+                    maskCount: result.maskCount,
+                    durationMs: (log.now() - startedAt) * 1000.0
+                )
+            }
             completion(result)
         }
         guard case .visualNeeded(let triggerCode) = trigger.result, !triggerCode.isEmpty else {
@@ -3049,7 +3113,7 @@ final class PromptAgent: ObservableObject {
         }
 
         let reader = instantStateReader
-        instantReceiptQueue.async { [weak self] in
+        coordinator.instantReceiptQueue.async { [weak self] in
             let baselineResult = reader.readBaseline(for: intent, target: target)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.phase == .running, self.turnID == generation else { return }
@@ -3227,7 +3291,7 @@ final class PromptAgent: ObservableObject {
                 }
                 let dispatcher = self.makeFastPathOutcomeDispatcher(
                     dispatchAsync: { [weak self] _, reply in
-                        guard let self else {
+                        guard let self, self.phase == .running, self.turnID == generation else {
                             reply(.rejected(code: "stopped"))
                             return
                         }
@@ -3289,7 +3353,7 @@ final class PromptAgent: ObservableObject {
                     waitNs: self.instantVerifyWaitNs,
                     pollDelaysMs: self.instantVerifyPollDelaysMs,
                     attemptOnce: self.instantVerifyAttemptOnce,
-                    workQueue: self.instantReceiptQueue,
+                    workQueue: self.coordinator.instantReceiptQueue,
                     useAsyncDispatch: true,
                     signalSource: self.changeSignalSource,
                     signalScope: signalScope,
@@ -3303,7 +3367,7 @@ final class PromptAgent: ObservableObject {
                         )
                     },
                     onSignalRelay: { [weak self] relay in
-                        guard let self else {
+                        guard let self, self.phase == .running, self.turnID == generation else {
                             relay.cancel()
                             return
                         }
@@ -3385,15 +3449,16 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Gates
 
-    private func handleHook(_ hook: ClaudeSession.HookCallback) {
+    private func handleHook(_ hook: ClaudeSession.HookCallback, on current: ClaudeSession) {
         if hook.eventName == "PostToolUse" {
-            handlePostHook(hook)
+            handlePostHook(hook, on: current)
             return
         }
         let tool = FrontWindowGate.shortTool(hook.toolName)
-        guard let current = session, sessionReady, turnLive, phase == .running else {
-            // A callback from a stopped or finished turn: deny at once.
-            session?.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
+        guard session === current, sessionReady, turnLive, phase == .running else {
+            // A callback from a stopped, finished or replaced turn: deny on the
+            // process that sent it, never on another process.
+            current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
             log.hookDenied(tool: tool, duration: 0, reason: "stopped")
             return
         }
@@ -3465,7 +3530,7 @@ final class PromptAgent: ObservableObject {
             return
         }
         log.mark(.commandReady, id: hook.toolUseID)
-        if !driverReady {
+        if !coordinator.driverReady {
             holdHook(hook, tool: tool, session: current, startedAt: startedAt)
             return
         }
@@ -3475,12 +3540,13 @@ final class PromptAgent: ObservableObject {
     /// A tool finished. Tell the front-window gate so it learns snapshot ids and
     /// browser tabs, and lets it raise the window opened by launch_app before the
     /// CLI hears the hook is done.
-    private func handlePostHook(_ hook: ClaudeSession.HookCallback) {
+    private func handlePostHook(_ hook: ClaudeSession.HookCallback, on current: ClaudeSession) {
         let tool = FrontWindowGate.shortTool(hook.toolName)
-        guard let current = session, sessionReady, turnLive, phase == .running else {
-            session?.replyPostHook(requestId: hook.requestId)
+        guard session === current, sessionReady, turnLive, phase == .running else {
+            current.replyPostHook(requestId: hook.requestId)
             return
         }
+        let generation = turnID
         if !Self.readOnlyTools.contains(tool) { sceneReader.invalidate(reason: .mutation) }
         speakingGate.observe(tool: tool, input: hook.input, response: hook.toolResponse)
         for documents in gates.compactMap({ $0 as? DocumentGuard }) {
@@ -3497,7 +3563,7 @@ final class PromptAgent: ObservableObject {
             guard !replied else { return }
             replied = true
             guard let self, let current, self.session === current else { return }
-            let context = notes.isEmpty ? nil : notes.joined(separator: " ")
+            let context = notes.isEmpty || self.turnID != generation ? nil : notes.joined(separator: " ")
             current.replyPostHook(requestId: hook.requestId, additionalContext: context)
         }
         var remaining = observers.count
@@ -3516,18 +3582,55 @@ final class PromptAgent: ObservableObject {
     private func holdHook(_ hook: ClaudeSession.HookCallback, tool: String,
                           session current: ClaudeSession, startedAt: TimeInterval) {
         // If the last reset gave up, try bringing the driver up again.
-        if !driverResetActive { beginDriverReset() }
+        if !coordinator.driverResetActive { beginDriverReset() }
         let limit = min(Self.driverHoldLimit, max(0, gateLimit))
         let timer = DispatchWorkItem { [weak self, weak current] in
-            guard let self, self.heldHooks[hook.requestId] != nil else { return }
+            guard let self, let held = self.heldHooks[hook.requestId],
+                  let current, held.session === current, held.startedAt == startedAt else { return }
             self.heldHooks.removeValue(forKey: hook.requestId)
+            self.panelActionEnded(toolUseID: hook.toolUseID)
             let duration = self.log.now() - startedAt
-            current?.replyHook(requestId: hook.requestId, decision: "deny", reason: Self.driverNotReadyReason)
+            current.replyHook(requestId: hook.requestId, decision: "deny", reason: Self.driverNotReadyReason)
             self.log.hookDenied(tool: tool, duration: duration, reason: "driver_not_ready")
         }
         heldHooks[hook.requestId] = HeldHook(hook: hook, tool: tool, session: current,
                                              startedAt: startedAt, timer: timer)
         DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: timer)
+    }
+
+    /// For non-first workers, sets `session` on the calls whose pinned 0.55.0
+    /// schema accepts it and strips any model-supplied `session` everywhere else.
+    /// The first worker sends nothing new to the driver.
+    private func scopedDriverArguments(tool: String, arguments: [String: Any]) -> [String: Any] {
+        guard let driverSessionID else { return arguments }
+        var updated = arguments
+        if Self.sessionScopedTools.contains(tool) {
+            updated["session"] = driverSessionID
+        } else {
+            updated.removeValue(forKey: "session")
+        }
+        if tool == "run_steps", let steps = updated["steps"] as? [[String: Any]] {
+            updated["steps"] = steps.map { Self.strippingSession(fromStep: $0) }
+        }
+        return updated
+    }
+
+    private static func strippingSession(fromStep step: [String: Any]) -> [String: Any] {
+        var copy = step
+        copy.removeValue(forKey: "session")
+        for nestedKey in ["args", "arguments"] {
+            if var nested = copy[nestedKey] as? [String: Any] {
+                nested.removeValue(forKey: "session")
+                copy[nestedKey] = nested
+            }
+        }
+        for (key, value) in copy where !["tool", "action", "args", "arguments", "wait_for", "expect", "timeout_ms"].contains(key) {
+            if var nested = value as? [String: Any] {
+                nested.removeValue(forKey: "session")
+                copy[key] = nested
+            }
+        }
+        return copy
     }
 
     private func runGates(for hook: ClaudeSession.HookCallback, tool: String,
@@ -3544,10 +3647,12 @@ final class PromptAgent: ObservableObject {
         }
         let toolUseID = hook.toolUseID
         let checkedSpeechGeneration = speechGeneration
+        let expectedTurnID = turnID
         gateRunner.run(
             gates: gates, tool: tool, arguments: hook.input,
             state: { [weak self] in
-                ActionState(stopped: !(self?.turnLive ?? false), toolUseID: toolUseID, startedAt: startedAt)
+                ActionState(stopped: !(self?.turnLive ?? false) || self?.turnID != expectedTurnID,
+                            toolUseID: toolUseID, startedAt: startedAt)
             },
             onWait: { [weak self] seconds in
                 self?.log.hookWait(tool: tool, duration: seconds)
@@ -3557,16 +3662,24 @@ final class PromptAgent: ObservableObject {
                 guard let self, let current, self.session === current else { return }
                 let gateAt = self.log.now()
                 let duration = gateAt - startedAt
+                let isCurrentTurn = self.turnID == expectedTurnID
                 // Speech may begin while front-window raising is asynchronous.
                 // Re-enter from the speaking gate with the original deadline.
-                if result.allowed, self.speechGeneration != checkedSpeechGeneration {
+                if result.allowed, isCurrentTurn, self.turnLive, self.phase == .running,
+                   self.speechGeneration != checkedSpeechGeneration {
                     self.runGates(for: hook, tool: tool, session: current,
                                   startedAt: startedAt, budget: self.gateLimit - duration)
                     return
                 }
-                if result.allowed, self.turnLive, self.phase == .running {
+                // Another worker may have restarted the driver during the check.
+                if result.allowed, isCurrentTurn, self.turnLive, self.phase == .running,
+                   !self.coordinator.driverReady {
+                    self.holdHook(hook, tool: tool, session: current, startedAt: startedAt)
+                    return
+                }
+                if result.allowed, isCurrentTurn, self.turnLive, self.phase == .running {
                     if tool == "draw", let store = self.drawPermits,
-                       let permit = DrawPermit.from(arguments: result.arguments) {
+                       let permit = DrawPermit.from(arguments: result.arguments, owner: self.drawOwner) {
                         store.issue(permit)
                     }
                     if let id = toolUseID {
@@ -3605,6 +3718,7 @@ final class PromptAgent: ObservableObject {
                        arguments["screenshot_out_file"] == nil {
                         arguments["include_screenshot"] = false
                     }
+                    arguments = self.scopedDriverArguments(tool: tool, arguments: arguments)
                     self.log.actionStart(id: toolUseID, tool: tool,
                                          app: RunLog.appName(tool: tool, input: result.arguments), gateAt: gateAt)
                     self.cliPlannerAdapter.noteDispatch(at: gateAt)
@@ -3612,7 +3726,7 @@ final class PromptAgent: ObservableObject {
                                       updatedInput: arguments)
                 } else {
                     let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
-                    if !result.allowed {
+                    if isCurrentTurn, !result.allowed {
                         if ["paused", "owner_typing", "panel_keyboard"].contains(result.code) {
                             self.sceneReader.invalidate(reason: .takeover)
                         } else if ["own_panel", "desktop_scope", "background_tab", "look_again"].contains(result.code)
@@ -3621,9 +3735,11 @@ final class PromptAgent: ObservableObject {
                         }
                     }
                     current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
-                    self.panelActionEnded(toolUseID: toolUseID)
-                    if !result.allowed, reason == SpeakingGate.holdReason {
-                        self.speakingDeniedInRun = true
+                    if isCurrentTurn {
+                        self.panelActionEnded(toolUseID: toolUseID)
+                        if !result.allowed, reason == SpeakingGate.holdReason {
+                            self.speakingDeniedInRun = true
+                        }
                     }
                     self.log.hookDenied(tool: tool, duration: duration,
                                         reason: result.allowed ? "stopped" : result.code)
@@ -3637,9 +3753,10 @@ final class PromptAgent: ObservableObject {
         heldHooks.removeAll()
         for held in hooks {
             held.timer?.cancel()
-            guard let current = session, current === held.session else { continue }
-            current.replyHook(requestId: held.hook.requestId, decision: "deny", reason: reason)
-            log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt, reason: "stopped")
+            held.session.replyHook(requestId: held.hook.requestId, decision: "deny", reason: reason)
+            if session === held.session {
+                log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt, reason: "stopped")
+            }
         }
     }
 
@@ -3755,11 +3872,13 @@ final class PromptAgent: ObservableObject {
               let current = session, sessionReady else { return }
         let question = AppNotes.learningPrompt(appName: app.name)
         noteLearning = (bundleID: app.bundleID, ownerText: prompt, screenText: recentScreenText)
+        learningSession = current
         learningTurnPending = true
         do {
             try current.sendUser(text: question, uuid: UUID().uuidString.lowercased())
         } catch {
             noteLearning = nil
+            learningSession = nil
             learningTurnPending = false
         }
     }
@@ -3807,7 +3926,7 @@ final class PromptAgent: ObservableObject {
                 verifiedSteps: taskEscalation.verifiedSteps,
                 tried: [stuckDetector.triedSummary()]
             )
-            let queuedOwner = interruptTurn(reason: "Stopped.", ownerStop: false)
+            let queuedOwner = interruptTurn(reason: "Stopped.")
             carriedOwnerMessages.append(contentsOf: queuedOwner)
             continuingAfterStepUp = true
             enqueue(handoff, context: "")
@@ -3826,7 +3945,7 @@ final class PromptAgent: ObservableObject {
                 timeToSwitchMs: taskEscalation.timeToSwitchMs()
             )
         case .stop(let reason):
-            let queuedOwner = interruptTurn(reason: "I'm stuck: \(reason.plain).", ownerStop: false)
+            let queuedOwner = interruptTurn(reason: "I'm stuck: \(reason.plain).")
             carriedOwnerMessages.append(contentsOf: queuedOwner)
             let waiting = pendingAcks + carriedOwnerMessages
             guard !waiting.isEmpty else { return }
@@ -4277,8 +4396,9 @@ final class PromptAgent: ObservableObject {
         }
         activeDirectPlanner = planner
         // Start a fresh run ID on the shared ledger while reusing the planner and its URLSession.
+        let runIDPrefix = usesDefaultDriverSession ? "run-\(generation)" : "run-\(workerID)-\(generation)"
         planner.startNewRun(
-            runID: "run-\(generation)-\(UUID().uuidString.lowercased())",
+            runID: "\(runIDPrefix)-\(UUID().uuidString.lowercased())",
             capMicroUSD: directAPIRunCapMicroUSD,
             deadlineAt: planner.ledger.runDeadline()
         )
@@ -4304,7 +4424,7 @@ final class PromptAgent: ObservableObject {
         }
 
         let dispatchInitial: (String) -> Void = { [weak self, weak planner] rawScene in
-            guard let self, let planner,
+            guard let self, let planner, self.activeDirectPlanner === planner,
                   self.directRunActive, self.phase == .running, self.turnID == generation else {
                 return
             }
@@ -4375,7 +4495,7 @@ final class PromptAgent: ObservableObject {
         let summaryBytes = DeterministicJSON.encodeAny(summary) ?? Data("{}".utf8)
         let summaryJSON = String(decoding: summaryBytes, as: UTF8.self)
         let nextWithScene: (String) -> Void = { [weak self, weak planner] rawScene in
-            guard let self, let planner,
+            guard let self, let planner, self.activeDirectPlanner === planner,
                   self.directRunActive, self.phase == .running, self.turnID == generation else {
                 return
             }
@@ -4457,11 +4577,11 @@ final class PromptAgent: ObservableObject {
         let turnNumber = directPlanningTurnCount
 
         planner.propose(request) { [weak self, weak planner] result in
-            guard let self, let planner else { return }
-            self.lastPlannerCostTotals = planner.costTotals
+            guard let self, let planner, self.activeDirectPlanner === planner else { return }
             guard self.directRunActive, self.phase == .running, self.turnID == generation else {
                 return
             }
+            self.lastPlannerCostTotals = planner.costTotals
             switch result {
             case .failure(let failure):
                 self.directRunActive = false
@@ -4643,7 +4763,10 @@ final class PromptAgent: ObservableObject {
                         readers: readers,
                         receiptStore: self.directAPIReceiptStore
                     ) { [weak self, weak planner] stepResult in
-                        guard let self, let planner else { return }
+                        guard let self, let planner, self.activeDirectPlanner === planner,
+                              self.directRunActive, self.phase == .running, self.turnID == generation else {
+                            return
+                        }
                         if (stepResult.metrics.driverCalls > 0 || stepResult.metrics.writeCalls > 0),
                            self.directFirstDispatch == nil {
                             self.directFirstDispatch = dispatchAttemptedAt
@@ -4689,9 +4812,6 @@ final class PromptAgent: ObservableObject {
                             callsInFlight: planner.ledger.callsInFlight,
                             usageConflict: planner.lastUsageConflict
                         )
-                        guard self.directRunActive, self.phase == .running, self.turnID == generation else {
-                            return
-                        }
                         // Unknown write outcome or unresolved receipt: NEVER ask the model again or hand off.
                         let unresolved = self.directHasUnresolvedReceipt(stepResult)
                         if unresolved {
@@ -4778,7 +4898,7 @@ final class PromptAgent: ObservableObject {
                         let summaryBytes = DeterministicJSON.encodeAny(stepResult.replanSummary()) ?? Data("{}".utf8)
                         let summaryJSON = String(decoding: summaryBytes, as: UTF8.self)
                         let nextWithScene: (String) -> Void = { [weak self, weak planner] rawScene in
-                            guard let self, let planner,
+                            guard let self, let planner, self.activeDirectPlanner === planner,
                                   self.directRunActive, self.phase == .running, self.turnID == generation else {
                                 return
                             }

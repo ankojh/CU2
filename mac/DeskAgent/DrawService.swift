@@ -21,7 +21,9 @@ final class DrawService {
     private let listenerQueue = DispatchQueue(label: "local.deskagent.draw.listener", qos: .userInitiated)
     private let jobQueue = DispatchQueue(label: "local.deskagent.draw.jobs", qos: .userInteractive)
     private let lock = NSLock()
+    private var processTokens: [String: String] = [:]
     private var activeCall: DrawCall?
+    private var activeCallOwner: String?
     private var activeFD: Int32 = -1
     private var reportedMissing = false
 
@@ -67,6 +69,28 @@ final class DrawService {
         ]
     }
 
+    /// Socket credentials for one CLI process, so that permits and cancellation
+    /// stay with it.
+    func environment(forOwner owner: String) -> [String: String] {
+        let ownerToken = lock.withLock { () -> String in
+            if let existing = processTokens.first(where: { $0.value == owner })?.key {
+                return existing
+            }
+            let fresh = DrawWire.makeToken()
+            processTokens[fresh] = owner
+            return fresh
+        }
+        return [
+            "DESKAGENT_DRAW_SOCKET": socketPath,
+            "DESKAGENT_DRAW_TOKEN": ownerToken,
+        ]
+    }
+
+    /// A process has ended: its credentials stop working.
+    func forget(owner: String) {
+        lock.withLock { processTokens = processTokens.filter { $0.value != owner } }
+    }
+
     var isListening: Bool { listenFD >= 0 }
 
     func start() throws {
@@ -101,6 +125,14 @@ final class DrawService {
     func cancelAll() {
         lock.lock()
         let call = activeCall
+        lock.unlock()
+        call?.cancel()
+    }
+
+    /// Cancels the active draw only if it belongs to `owner`.
+    func cancelAll(owner: String) {
+        lock.lock()
+        let call = activeCallOwner == owner ? activeCall : nil
         lock.unlock()
         call?.cancel()
     }
@@ -173,7 +205,19 @@ final class DrawService {
             return
         }
         let presented = tokenLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard DrawWire.constantTimeEquals(presented, token) else {
+        let authResult: (authorized: Bool, owner: String?, allowAnyOwner: Bool) = lock.withLock {
+            let hasOwned = !processTokens.isEmpty
+            for (candidateToken, owner) in processTokens {
+                if DrawWire.constantTimeEquals(presented, candidateToken) {
+                    return (true, owner, false)
+                }
+            }
+            if DrawWire.constantTimeEquals(presented, token) {
+                return (true, nil, !hasOwned)
+            }
+            return (false, nil, false)
+        }
+        guard authResult.authorized else {
             reject(fd, code: "unauthorized", message: "Not allowed to draw for this DeskAgent.")
             return
         }
@@ -192,6 +236,7 @@ final class DrawService {
             return
         }
         activeCall = call
+        activeCallOwner = authResult.owner
         activeFD = fd
         lock.unlock()
 
@@ -217,11 +262,16 @@ final class DrawService {
                 source.cancel()
                 return
             }
-            let response = self.performRequest(arguments, call: call)
+            let response = self.performRequest(
+                arguments, call: call,
+                owner: authResult.owner,
+                allowAnyOwner: authResult.allowAnyOwner
+            )
             self.lock.lock()
             let stillActive = self.activeCall === call
             if stillActive {
                 self.activeCall = nil
+                self.activeCallOwner = nil
                 self.activeFD = -1
             }
             self.lock.unlock()
@@ -231,7 +281,8 @@ final class DrawService {
     }
 
     /// Runs one draw call. Also usable directly by tests with a custom call.
-    func performRequest(_ arguments: [String: Any], call: DrawCall) -> [String: Any] {
+    func performRequest(_ arguments: [String: Any], call: DrawCall,
+                        owner: String? = nil, allowAnyOwner: Bool = true) -> [String: Any] {
         let trusted = runtime.isTrusted()
         if !runtime.recordsEvents && !trusted {
             let shouldReport = lock.withLock { () -> Bool in
@@ -273,7 +324,8 @@ final class DrawService {
             // this target and the resolved canvas in the live turn. Each permit
             // is one use. Missing geometry is resolved the same way on both sides.
             guard permits.consume(for: request, windowFrame: snapshot.bounds,
-                                  webContentFrame: webFrame) else {
+                                  webContentFrame: webFrame,
+                                  owner: owner, allowAnyOwner: allowAnyOwner) else {
                 return DrawTool.errorDictionary(
                     code: "draw_not_authorized",
                     message: "Drawing wasn't approved for this target and canvas. Ask again in this request.")

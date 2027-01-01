@@ -1360,8 +1360,105 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_learning(gen)
     elif scenario == "cu07":
         scenario_cu07(gen, tokens)
+    elif scenario == "cu20":
+        scenario_cu20(gen, tokens)
     else:
         finish_turn(gen, "Unknown scenario.")
+
+
+def _cu20_hook(t, request_id):
+    full_name = t["name"]
+    short = full_name.replace("mcp__cua__", "")
+    log("hook_request", tool=short, tool_use_id=t["id"], request_id=request_id, input=t["input"], at=time.time())
+    with _control_cond:
+        _control_responses[request_id] = None
+    emit({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {
+            "subtype": "hook_callback",
+            "callback_id": "pre",
+            "tool_use_id": t["id"],
+            "input": {"tool_name": full_name, "tool_input": t["input"], "tool_use_id": t["id"]},
+        },
+    })
+    resp = wait_control(request_id, 10)
+    output = {}
+    if resp is not None and resp.get("subtype") == "success":
+        output = (resp.get("response") or {}).get("hookSpecificOutput") or {}
+    decision = output.get("permissionDecision") if output else None
+    updated = output.get("updatedInput") if output else None
+    reason = output.get("permissionDecisionReason") if output else None
+    allowed = decision == "allow"
+    effective = updated if isinstance(updated, dict) else t["input"]
+    log("hook_reply", tool=short, decision=decision, allowed=allowed,
+        updatedInput=updated, effective=effective, reason=reason,
+        tool_use_id=t["id"], request_id=request_id, at=time.time())
+    return {"allowed": allowed, "effective": effective, "reason": reason,
+            "decision": decision, "updatedInput": updated}
+
+
+def scenario_cu20(gen, tokens):
+    mode = tokens[1] if len(tokens) > 1 else "sameid"
+    label = tokens[2] if len(tokens) > 2 else "x"
+    if mode == "sameid":
+        # Identical message_id, tool_use_id and hook request_id across workers.
+        t1 = {"type": "tool_use", "id": "tool-1", "name": "mcp__cua__click",
+              "input": {"pid": 100, "window_id": 101, "name": "Expand", "session": "spoofed-by-model"}}
+        say(t1, message_id="msg-1")
+        r1 = _cu20_hook(t1, "cli-1")
+        results(tool_result("tool-1", content="ok", is_error=not r1["allowed"]))
+        t2 = {"type": "tool_use", "id": "tool-2", "name": "mcp__cua__double_click",
+              "input": {"pid": 100, "window_id": 101, "name": "Expand", "session": "spoofed-unpinned"}}
+        say(t2, message_id="msg-2")
+        r2 = _cu20_hook(t2, "cli-2")
+        results(tool_result("tool-2", content="ok", is_error=not r2["allowed"]))
+        t3 = {"type": "tool_use", "id": "tool-3", "name": "mcp__cua__run_steps",
+              "input": {"pid": 100, "window_id": 101, "session": "spoofed-batch",
+                        "steps": [{"tool": "click", "args": {"name": "Expand", "session": "spoofed-step"}}]}}
+        say(t3, message_id="msg-3")
+        r3 = _cu20_hook(t3, "cli-3")
+        results(tool_result("tool-3", content="ok", is_error=not r3["allowed"]))
+        finish_turn(gen, f"cu20 done {label}")
+    elif mode == "holdact":
+        t1 = {"type": "tool_use", "id": f"tool-{gen}", "name": "mcp__cua__click",
+              "input": {"pid": 100, "window_id": 101, "name": "Expand"}}
+        say(t1, message_id=f"msg-{gen}")
+        r1 = _cu20_hook(t1, f"cli-act-{gen}")
+        if r1["allowed"]:
+            log("tool_run", tool="click", arguments=r1["effective"], tool_use_id=f"tool-{gen}", at=time.time())
+        while not is_interrupted(gen):
+            if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                break
+            time.sleep(0.02)
+        if not is_interrupted(gen):
+            results(tool_result(f"tool-{gen}", content="ok", is_error=not r1["allowed"]))
+            finish_turn(gen, f"cu20 act done {label}")
+    elif mode == "holdidle":
+        while not is_interrupted(gen):
+            if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                break
+            time.sleep(0.02)
+        if is_interrupted(gen):
+            return
+        t1 = {"type": "tool_use", "id": f"tool-{gen}", "name": "mcp__cua__list_windows", "input": {}}
+        say(t1, message_id=f"msg-{gen}")
+        r1 = _cu20_hook(t1, f"cli-idle-{gen}")
+        results(tool_result(f"tool-{gen}", content="ok", is_error=not r1["allowed"]))
+        finish_turn(gen, f"cu20 idle done {label}")
+    elif mode == "canary":
+        t1 = {"type": "tool_use", "id": f"tool-{gen}", "name": "mcp__cua__list_windows", "input": {}}
+        say(t1, message_id=f"msg-{gen}")
+        r1 = _cu20_hook(t1, f"cli-canary-{gen}")
+        results(tool_result(f"tool-{gen}", content=f"SCREEN_CANARY_{label}", is_error=not r1["allowed"]))
+        finish_turn(gen, f"Should I continue {label}?")
+    elif mode == "die":
+        t1 = {"type": "tool_use", "id": f"tool-{gen}", "name": "mcp__cua__list_windows", "input": {}}
+        say(t1, message_id=f"msg-{gen}")
+        _cu20_hook(t1, f"cli-die-{gen}")
+        os._exit(9)
+    else:
+        finish_turn(gen, "Unknown cu20 mode.")
 
 
 def scenario_cu07(gen, tokens):
@@ -1670,6 +1767,7 @@ def harness_binary() -> Path:
             "-D",
             "DESKAGENT_DEV_HARNESS",
             str(MAC / "PromptAgent.swift"),
+            str(MAC / "TaskCoordinator.swift"),
             str(MAC / "SceneReader.swift"),
             str(MAC / "SpeechEvents.swift"),
             str(MAC / "SpeechActivityGate.swift"),
@@ -7017,8 +7115,9 @@ def test_scene_scope_static_contract() -> None:
         "sceneReader.invalidate(reason: .exclusion)",
     ):
         assert call in agent_src, f"missing PromptAgent invalidation hook: {call}"
-    assert "activeSpaceDidChangeNotification" in agent_src
-    assert "didChangeScreenParametersNotification" in agent_src
+    coord_src = (MAC / "TaskCoordinator.swift").read_text(encoding="utf-8")
+    assert "activeSpaceDidChangeNotification" in coord_src
+    assert "didChangeScreenParametersNotification" in coord_src
 
 
 def _parse_scene_payload(scene_text: str) -> dict[str, Any]:
@@ -9633,7 +9732,11 @@ def test_cu08_fast_path_auth_registered_and_choke_point_structure() -> None:
     assert "documentHasText(" in pa_src
     assert "FastPathPanelBridge.toolAndArguments(" in pa_src
     assert "fastPathGrants.revokeAll()" in pa_src
-    assert "fastPathGrants.onRevoke = { [weak self] in self?.drawPermits?.removeAll() }" in pa_src
+    assert "fastPathGrants.onRevoke = { [weak self] in self?.revokeOwnDrawPermits() }" in pa_src
+    assert (
+        "drawPermits?.removeAll(owner: drawOwner, includeUnowned: coordinator.isSingleWorker)"
+        in pa_src
+    )
     sg_src = (MAC / "SpeakingGate.swift").read_text(encoding="utf-8")
     assert "static let riskyActionWords" in sg_src
     dg_src = (MAC / "DocumentGuard.swift").read_text(encoding="utf-8")
@@ -17721,3 +17824,391 @@ def test_cu18_stop_or_pause_during_handoff_sends_nothing(
         assert esc["escalated"] is False
     finally:
         agent.send("cu16AgentResetDirect")
+
+
+# --------------------------------------------------------------------------
+# CU-20: TaskCoordinator and per-worker isolation
+
+
+def test_cu20_task_coordinator_source_contract() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = TaskCoordinator.swift;" in project
+    assert "/* TaskCoordinator.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* TaskCoordinator.swift in Sources */," in project
+
+    coord_src = (MAC / "TaskCoordinator.swift").read_text(encoding="utf-8")
+    assert "init(maxWorkers: Int = 1, driverSessionsProven: Bool = false)" in coord_src
+    assert "if maxWorkers > 1 && driverSessionsProven" in coord_src
+    assert "self.maxWorkers = 1" in coord_src
+    assert "self.maxWorkers = min(maxWorkers, 2)" in coord_src
+
+    # Production code never enables a second worker and has no menu/default/env toggle.
+    for swift_file in sorted(MAC.glob("*.swift")):
+        src = "\n".join(
+            line
+            for line in swift_file.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("//")
+        )
+        assert "driverSessionsProven: true" not in src, swift_file.name
+        if swift_file.name != "TaskCoordinator.swift":
+            assert "maxWorkers:" not in src, swift_file.name
+        assert "DESKAGENT_MAX_WORKERS" not in src, swift_file.name
+        assert "driverSessionsProven" not in src or swift_file.name == "TaskCoordinator.swift"
+
+    # Pinned 0.55.0 session-accepting tool set matches profiles/desktop.json.
+    desktop = json.loads((REPO_ROOT / "profiles/desktop.json").read_text(encoding="utf-8"))
+    pinned_session_tools = {
+        name
+        for name, spec in desktop["cua_driver"]["tool_schemas"].items()
+        if "session" in spec["input_schema"]["properties"]
+    }
+    agent_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    block = agent_src.split("static let sessionScopedTools: Set<String> = [", 1)[1].split("]", 1)[0]
+    swift_session_tools = set(re.findall(r'"([^"]+)"', block))
+    assert swift_session_tools == pinned_session_tools
+
+    # handleHook and handlePostHook reply on the hook's own ClaudeSession, never session?.
+    assert (
+        "private func handleHook(_ hook: ClaudeSession.HookCallback, on current: ClaudeSession)"
+        in agent_src
+    )
+    assert (
+        "private func handlePostHook(_ hook: ClaudeSession.HookCallback, on current: ClaudeSession)"
+        in agent_src
+    )
+    assert "session?.replyHook(" not in agent_src
+    assert "session?.replyPostHook(" not in agent_src
+
+    # Global Stop and shutdown route through TaskCoordinator.
+    app_src = (MAC / "App.swift").read_text(encoding="utf-8")
+    assert "promptAgent.coordinator.shutdown()" in app_src
+    assert "promptAgent.coordinator.stopAll(" in app_src
+    assert "agent.coordinator.stopAll(" in app_src
+    bar_src = (MAC / "PromptBar.swift").read_text(encoding="utf-8")
+    assert "agent.coordinator.stopAll()" in bar_src
+
+
+def _cu20_phases(agent: Agent) -> tuple[str, str]:
+    state = agent.send("cu20State")
+    return state["A"]["phase"], state["B"]["phase"]
+
+
+@pytest.mark.macos
+def test_cu20_default_limit_refuses_second_worker(agent: Agent) -> None:
+    res = agent.send("cu20DefaultLimitCheck")
+    assert res["ok"] is True
+    assert res["default_max"] == 1
+    assert res["default_proven"] is False
+    assert res["first_uses_default"] is True
+    assert res["first_session_id"] is None
+    assert res["second_created"] is False
+    assert "1 task" in res["second_error"]
+    assert res["unproven_max"] == 1
+    assert res["unproven_second_created"] is False
+    assert "1 task" in res["unproven_error"]
+    assert res["count"] == 1
+
+
+@pytest.mark.macos
+def test_cu20_interleaved_identical_ids_and_session_injection(agent: Agent, tmp_path: Path) -> None:
+    setup = agent.send("cu20Setup", dir=str(tmp_path / "cu20"))
+    assert setup["ok"] is True
+    assert setup["A"]["uses_default_session"] is True
+    assert setup["A"]["driver_session_id"] is None
+    assert setup["B"]["uses_default_session"] is False
+    assert isinstance(setup["B"]["driver_session_id"], str)
+    b_session = setup["B"]["driver_session_id"]
+
+    agent.send("cu20Prepare")
+    _wait(
+        lambda: len(agent.events("initialized")) >= 2 or None,
+        "both worker CLIs initialized",
+    )
+    agent.send("cu20Run", key="A", text="cu20 sameid alpha")
+    agent.send("cu20Run", key="B", text="cu20 sameid beta")
+    _wait(
+        lambda: (
+            (
+                agent.send("cu20State")["A"]["phase"] == "done"
+                and agent.send("cu20State")["B"]["phase"] == "done"
+            )
+            or None
+        ),
+        "both workers finished interleaved same-id turns",
+    )
+    st = agent.send("cu20State")
+    assert st["A"]["message"] == "cu20 done alpha"
+    assert st["B"]["message"] == "cu20 done beta"
+    assert st["A"]["driver_session_id"] is None
+    assert st["B"]["driver_session_id"] == b_session
+
+    # Check per-worker hook replies: A untouched (first worker), B overwrites pinned and strips unpinned.
+    replies = agent.events("hook_reply")
+    pids = {e["pid"] for e in replies if e.get("request_id") == "cli-1"}
+    assert len(pids) == 2
+    by_pid: dict[int, list[dict[str, Any]]] = {}
+    for e in replies:
+        if e.get("request_id") in {"cli-1", "cli-2", "cli-3"}:
+            by_pid.setdefault(e["pid"], []).append(e)
+    prompts = agent.events("prompt")
+    pid_a = next(p["pid"] for p in prompts if "alpha" in p["content"])
+    pid_b = next(p["pid"] for p in prompts if "beta" in p["content"])
+    assert pid_a != pid_b
+
+    a_click = next(e for e in by_pid[pid_a] if e["tool"] == "click")
+    # The first worker's calls are exactly what they were before there were workers.
+    assert a_click["effective"]["session"] == "spoofed-by-model"
+    b_click = next(e for e in by_pid[pid_b] if e["tool"] == "click")
+    assert b_click["updatedInput"]["session"] == b_session
+    b_dbl = next(e for e in by_pid[pid_b] if e["tool"] == "double_click")
+    assert "session" not in b_dbl["effective"]
+    b_batch = next(e for e in by_pid[pid_b] if e["tool"] == "run_steps")
+    assert "session" not in b_batch["effective"]
+    assert "session" not in b_batch["effective"]["steps"][0]["args"]
+
+    # Each worker logged its own three actions in its own file, with its own run id.
+    runs: dict[str, set[str]] = {}
+    for key in ("A", "B"):
+        files = sorted((tmp_path / "cu20" / f"runs-{key}").glob("*.jsonl"))
+        assert len(files) == 1, files
+        rows = [json.loads(line) for line in files[0].read_text().splitlines()]
+        rows = [row for row in rows if "run" in row]
+        runs[key] = {row["run"] for row in rows}
+        assert len(runs[key]) == 1
+        assert [r["id"] for r in rows if r["event"] == "action_start"] == [
+            "tool-1",
+            "tool-2",
+            "tool-3",
+        ]
+        assert {r.get("worker") for r in rows} == ({None} if key == "A" else {"worker-B"})
+    assert runs["A"] != runs["B"]
+
+
+@pytest.mark.macos
+def test_cu20_token_speaking_permit_and_receipt_isolation(agent: Agent, tmp_path: Path) -> None:
+    setup = agent.send("cu20Setup", dir=str(tmp_path / "cu20_iso"), realGates=True)
+    assert setup["ok"] is True
+
+    # Token learned by A is unknown to B.
+    agent.send(
+        "cu20ObserveToken", key="A", token="saaaaaaaa:1", pid=100, window_id=101, label="Expand"
+    )
+    info_a = agent.send("cu20TokenInfo", key="A", token="saaaaaaaa:1")
+    info_b = agent.send("cu20TokenInfo", key="B", token="saaaaaaaa:1")
+    assert info_a["front_known"] is True and info_a["speaking_known"] is True
+    assert info_b["front_known"] is False and info_b["speaking_known"] is False
+    assert info_b["front_decision"].startswith("deny")
+
+    # Owner speaking on focused A holds risky steps on B without bumping B's generation.
+    agent.send("cu20SetFocused", key="A")
+    agent.send("cu20SetSpeaking", key="A", speaking=True)
+    b_check = agent.send(
+        "cu20SpeakingCheck", key="B", tool="press_key", arguments={"key": "return"}
+    )
+    assert b_check["decision"] in {"wait", "deny"}
+    assert b_check["speech_generation"] == 0
+    # When the panel moves to B while A was speaking, nobody is left to say the
+    # owner stopped, so the hold must go with the focus.
+    moved = agent.send("cu20SetFocused", key="B")
+    assert moved["B"]["owner_is_speaking"] is False
+    agent.send("cu20SetFocused", key="A")
+    agent.send("cu20SetSpeaking", key="A", speaking=False)
+
+    # Draw permits are owned per worker; A revoking drops only A's permit, and B cannot consume A's.
+    agent.send("cu20PermitOp", op="issue", key="A", pid=100, window_id=101)
+    agent.send("cu20PermitOp", op="issue", key="B", pid=200, window_id=201)
+    consumed_wrong = agent.send("cu20PermitOp", op="consume", key="B", pid=100, window_id=101)
+    assert consumed_wrong["ok"] is False
+    after_revoke = agent.send("cu20PermitOp", op="revoke", key="A")
+    assert after_revoke["A"]["permit_count"] == 0
+    assert after_revoke["B"]["permit_count"] == 1
+
+    # Receipt recovery runs once per coordinator even when called by both workers.
+    rec = agent.send("cu20RecoverReceipts")
+    assert rec["ok"] is True
+    assert rec["factory_calls"] == 1
+
+
+@pytest.mark.macos
+def test_cu20_stop_new_conversation_and_driver_reset_isolation(
+    agent: Agent, tmp_path: Path
+) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu20_reset"))
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    before_b_session = agent.send("cu20State")["B"]["driver_session_id"]
+    nc = agent.send("cu20NewConversation", key="B")
+    assert nc["driver_session_id"] != before_b_session
+
+    # A acting, B idle: A stops -> single driver reset; B waits and finishes.
+    agent.send("cu20Run", key="A", text="cu20 holdact a1")
+    agent.send("cu20Run", key="B", text="cu20 holdidle b1")
+    _wait(lambda: agent.send("cu20State")["A"]["has_acting_in_flight"] or None, "A acting")
+    stops_before = agent.driver_calls().count(["stop"])
+    agent.send("cu20Stop", key="A")
+    (agent.home / "release_b1").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B idle continues")
+    assert agent.send("cu20State")["A"]["phase"] == "stopped"
+    assert agent.driver_calls().count(["stop"]) - stops_before == 1
+
+    # Both acting + A requests reset -> B is stopped too and its action is not repeated.
+    agent.send("cu20Run", key="A", text="cu20 holdact a2")
+    agent.send("cu20Run", key="B", text="cu20 holdact b2")
+    _wait(
+        lambda: (
+            (
+                agent.send("cu20State")["A"]["has_acting_in_flight"]
+                and agent.send("cu20State")["B"]["has_acting_in_flight"]
+            )
+            or None
+        ),
+        "both acting",
+    )
+    stops_before = agent.driver_calls().count(["stop"])
+    agent.send("cu20RequestDriverReset", key="A")
+    agent.send("cu20RequestDriverReset", key="B")
+    _wait(
+        lambda: agent.send("cu20State")["B"]["phase"] == "stopped" or None,
+        "acting B stopped on reset",
+    )
+    _wait(
+        lambda: agent.send("cu20State")["A"]["driver_reset_active"] is False or None,
+        "the reset is over",
+    )
+    assert agent.driver_calls().count(["stop"]) - stops_before == 1
+
+    (agent.home / "release_a2").write_text("go")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "A finishes a2")
+
+    # stopAll with both busy revokes both synchronously.
+    agent.send("cu20Run", key="A", text="cu20 holdact a3")
+    agent.send("cu20Run", key="B", text="cu20 holdact b3")
+    _wait(
+        lambda: (
+            (
+                agent.send("cu20State")["A"]["has_acting_in_flight"]
+                and agent.send("cu20State")["B"]["has_acting_in_flight"]
+            )
+            or None
+        ),
+        "both acting for stopAll",
+    )
+    stopped = agent.send("cu20StopAll", reason="Global stop.")
+    assert stopped["A"]["phase"] == "stopped"
+    assert stopped["B"]["phase"] == "stopped"
+    assert stopped["A"]["has_acting_in_flight"] is False
+    assert stopped["B"]["has_acting_in_flight"] is False
+    runs = [e["arguments"] for e in agent.events("tool_run")]
+    assert len(runs) == 5, "every allowed action ran once; none was repeated"
+
+
+@pytest.mark.macos
+def test_cu20_history_canary_isolation_across_workers(agent: Agent, tmp_path: Path) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu20_hist"), realGates=True)
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    canary_a = "CANARY_ALPHA_9f8e7d"
+    canary_b = "CANARY_BETA_1a2b3c"
+    agent.send("cu20Run", key="A", text=f"cu20 canary {canary_a}")
+    agent.send("cu20Run", key="B", text=f"cu20 canary {canary_b}")
+    _wait(
+        lambda: (
+            (
+                agent.send("cu20State")["A"]["phase"] == "done"
+                and agent.send("cu20State")["B"]["phase"] == "done"
+            )
+            or None
+        ),
+        "both canary runs done",
+    )
+    prompts = agent.events("prompt")
+    a_prompts = [p["content"] for p in prompts if canary_a in p["content"]]
+    b_prompts = [p["content"] for p in prompts if canary_b in p["content"]]
+    assert a_prompts and all(canary_b not in p for p in a_prompts)
+    assert b_prompts and all(canary_a not in p for p in b_prompts)
+
+    # A short answer carries each worker's own unfinished question, and a new
+    # process for A starts without B's words too.
+    agent.send("cu20Run", key="A", text="cu20 canary FOLLOW_A")
+    agent.send("cu20Run", key="B", text="cu20 canary FOLLOW_B")
+    _wait(lambda: _cu20_phases(agent) == ("done", "done") or None, "follow-ups done")
+    agent.send("cu20NewConversation", key="A")
+    agent.send("cu20Run", key="A", text="cu20 canary FRESH_A")
+    _wait(lambda: _cu20_phases(agent) == ("done", "done") or None, "fresh A done")
+    words = {"A": (canary_a, "FOLLOW_A", "FRESH_A"), "B": (canary_b, "FOLLOW_B")}
+    written: dict[int, str] = {}
+    for p in agent.events("prompt"):
+        written[p["pid"]] = written.get(p["pid"], "") + p["content"]
+    for text in written.values():
+        owners = {key for key, marks in words.items() if any(m in text for m in marks)}
+        assert len(owners) <= 1, text
+    for key, other in (("A", "B"), ("B", "A")):
+        logged = "".join(p.read_text() for p in (tmp_path / "cu20_hist" / f"runs-{key}").glob("*"))
+        assert logged and not any(mark in logged for mark in words[other])
+
+    # Direct API request on B never contains A's canary.
+    agent.send("cu20InstallDirect", key="B")
+    agent.send("cu20Run", key="B", text="Check window B")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B direct done")
+    bodies = agent.send("cu20CollectDirectBodies")["bodies"].get("B", [])
+    assert bodies and all(canary_a not in b for b in bodies)
+
+
+@pytest.mark.macos
+def test_cu20_one_spare_goes_to_one_worker_with_its_own_draw_credentials(
+    agent: Agent, tmp_path: Path
+) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu20_spare"))
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.send("cu20State")["A"]["spare_ready"] or None, "A warmed a spare")
+    first_a = agent.send("cu20State")["A"]["draw_owner"]
+    taken = agent.send("cu20TakeEngineTogether")
+    assert first_a in taken["A"]["released_owners"], "the old process keeps no draw credentials"
+    _wait(
+        lambda: agent.send("cu20State")["B"]["draw_owner"] != taken["B"]["worker_id"] or None,
+        "B has an engine",
+    )
+    agent.send("cu20Run", key="A", text="cu20 sameid alpha")
+    agent.send("cu20Run", key="B", text="cu20 sameid beta")
+    _wait(lambda: _cu20_phases(agent) == ("done", "done") or None, "both done")
+    state = agent.send("cu20State")
+    assert state["A"]["draw_owner"] != state["B"]["draw_owner"]
+
+    tokens = {e["pid"]: e["env"].get("DESKAGENT_DRAW_TOKEN") for e in agent.events("start")}
+    prompts = [p for p in agent.events("prompt") if "cu20 sameid" in p["content"]]
+    assert len(prompts) == 2 and len({p["pid"] for p in prompts}) == 2
+    for key, word in (("A", "alpha"), ("B", "beta")):
+        pid = next(p["pid"] for p in prompts if word in p["content"])
+        assert tokens[pid] == f"draw-{state[key]['draw_owner']}", (
+            "permits and the socket token must name the same process"
+        )
+
+
+@pytest.mark.macos
+def test_cu20_a_lost_engine_or_worker_leaves_the_other_alone(agent: Agent, tmp_path: Path) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu20_lost"), realGates=True)
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    agent.send("cu20Run", key="B", text="cu20 holdidle b1")
+    _wait(
+        lambda: any("holdidle b1" in p["content"] for p in agent.events("prompt")) or None,
+        "B is in a turn",
+    )
+    agent.send("cu20PermitOp", op="issue", key="B", pid=200, window_id=201)
+    before = agent.send("cu20State")["B"]
+    agent.send("cu20Run", key="A", text="cu20 die a1")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "failed" or None, "A lost its engine")
+    after = agent.send("cu20State")["B"]
+    for field in ("phase", "turn_id", "draw_owner", "driver_session_id", "permit_count"):
+        assert after[field] == before[field], field
+    assert after["permit_count"] == 1
+
+    # A speaks, then A goes away altogether: B gets the panel and is not held for ever.
+    agent.send("cu20SetSpeaking", key="A", speaking=True)
+    dropped = agent.send("cu20DropWorker", key="A")
+    assert dropped["count"] == 1
+    assert dropped["focused_is_other"] is True
+    assert agent.send("cu20State")["B"]["owner_is_speaking"] is False
+    (agent.home / "release_b1").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B finishes")
+    assert agent.send("cu20State")["B"]["message"] == "cu20 idle done b1"

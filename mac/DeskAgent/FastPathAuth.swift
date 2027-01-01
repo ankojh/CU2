@@ -998,6 +998,8 @@ final class FastPathDispatcher {
     private let windowSnapshot: (CommandTarget) -> FastPathWindowSnapshot?
     private let grantStore: FastPathGrantStore
     private let drawPermits: DrawPermitStore?
+    private let drawPermitOwner: String?
+    private let drawPermitIncludeUnowned: Bool
     private let panelReserve: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget], String) -> Void)?
     private let panelRelease: ((String) -> Void)?
     private let dispatchDriverOutcome: OutcomeDriverDispatch
@@ -1019,6 +1021,8 @@ final class FastPathDispatcher {
         windowSnapshot: @escaping (CommandTarget) -> FastPathWindowSnapshot?,
         grantStore: FastPathGrantStore,
         drawPermits: DrawPermitStore? = nil,
+        drawPermitOwner: String? = nil,
+        drawPermitIncludeUnowned: Bool = true,
         panelReserve: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget], String) -> Void)? = nil,
         panelRelease: ((String) -> Void)? = nil,
         dispatchDriverOutcome: @escaping OutcomeDriverDispatch,
@@ -1029,9 +1033,19 @@ final class FastPathDispatcher {
         self.nowUptime = nowUptime; self.targetResolver = targetResolver
         self.evidenceResolver = evidenceResolver; self.frontWindowCheck = frontWindowCheck
         self.windowSnapshot = windowSnapshot; self.grantStore = grantStore
-        self.drawPermits = drawPermits; self.panelReserve = panelReserve
+        self.drawPermits = drawPermits; self.drawPermitOwner = drawPermitOwner
+        self.drawPermitIncludeUnowned = drawPermitIncludeUnowned
+        self.panelReserve = panelReserve
         self.panelRelease = panelRelease; self.dispatchDriverOutcome = dispatchDriverOutcome
         self.dispatchDriverOutcomeAsync = dispatchDriverOutcomeAsync
+    }
+
+    private func revokeIssuedDrawPermits(_ store: DrawPermitStore?) {
+        if let owner = drawPermitOwner {
+            store?.removeAll(owner: owner, includeUnowned: drawPermitIncludeUnowned)
+        } else {
+            store?.removeAll()
+        }
     }
 
     func discardGrant(_ grant: FastPathGrant?) {
@@ -1112,14 +1126,14 @@ final class FastPathDispatcher {
                     effect: auth.classification.effect
                 )
             case .rejected(let code):
-                if auth.issuedDrawPermit { drawPermits?.removeAll() }
+                if auth.issuedDrawPermit { revokeIssuedDrawPermits(drawPermits) }
                 return .rejected(
                     code: code,
                     reason: "Driver rejected command before applying.",
                     effect: auth.classification.effect
                 )
             case .noReply(let code):
-                if auth.issuedDrawPermit { drawPermits?.removeAll() }
+                if auth.issuedDrawPermit { revokeIssuedDrawPermits(drawPermits) }
                 return .noReply(
                     code: code,
                     effect: auth.classification.effect
@@ -1355,7 +1369,11 @@ final class FastPathDispatcher {
             guard let permit = DrawPermit.from(arguments: drawArgs) else {
                 return .denied(code: "invalid_draw_permit", reason: "Draw target geometry is invalid.")
             }
-            drawPermits.issue(permit)
+            if let owner = drawPermitOwner {
+                drawPermits.issue(permit, owner: owner)
+            } else {
+                drawPermits.issue(permit)
+            }
             issuedDrawPermit = true
         }
 
@@ -1390,6 +1408,8 @@ final class FastPathDispatcher {
         case .authorized(let auth):
             let releasePanel = panelRelease
             let permits = drawPermits
+            let permitOwner = drawPermitOwner
+            let includeUnowned = drawPermitIncludeUnowned
             var completed = false
             let finish: (FastPathDriverOutcome) -> Void = { driverOutcome in
                 guard !completed else { return }
@@ -1402,14 +1422,26 @@ final class FastPathDispatcher {
                         effect: auth.classification.effect
                     ))
                 case .rejected(let code):
-                    if auth.issuedDrawPermit { permits?.removeAll() }
+                    if auth.issuedDrawPermit {
+                        if let permitOwner {
+                            permits?.removeAll(owner: permitOwner, includeUnowned: includeUnowned)
+                        } else {
+                            permits?.removeAll()
+                        }
+                    }
                     completion(.rejected(
                         code: code,
                         reason: "Driver rejected command before applying.",
                         effect: auth.classification.effect
                     ))
                 case .noReply(let code):
-                    if auth.issuedDrawPermit { permits?.removeAll() }
+                    if auth.issuedDrawPermit {
+                        if let permitOwner {
+                            permits?.removeAll(owner: permitOwner, includeUnowned: includeUnowned)
+                        } else {
+                            permits?.removeAll()
+                        }
+                    }
                     completion(.noReply(
                         code: code,
                         effect: auth.classification.effect

@@ -267,8 +267,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             drawService = nil
         }
-        promptAgent.drawEnvironment = { [weak self] in self?.drawService?.environment() ?? [:] }
+        promptAgent.drawEnvironment = { [weak self] owner in self?.drawService?.environment(forOwner: owner) ?? [:] }
+        promptAgent.releaseDrawCredentials = { [weak self] owner in self?.drawService?.forget(owner: owner) }
         promptAgent.cancelDrawing = { [weak self] in self?.drawService?.cancelAll() }
+        promptAgent.cancelDrawingForOwner = { [weak self] owner in self?.drawService?.cancelAll(owner: owner) }
         promptAgent.drawPermits = permits
         #if DESKAGENT_DEV_HARNESS
         // Dev-harness seam for the recorded drawing checks: draw a JSON request
@@ -402,7 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
         promptBar.voice.stopListening(reason: .quit)
-        promptAgent.shutdown()
+        promptAgent.coordinator.shutdown()
         drawService?.stop()
         drawService = nil
         if let proposalPort { CFMessagePortInvalidate(proposalPort) }
@@ -652,7 +654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ]
         for (center, name, reason) in stopNames {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                if reason == "lock" || reason == "sleep" { self?.promptAgent.stop(reason: "Stopped because the Mac locked or slept.") }
+                if reason == "lock" || reason == "sleep" { self?.promptAgent.coordinator.stopAll(reason: "Stopped because the Mac locked or slept.") }
                 self?.signalStopImmediately(reason: reason)
             }
         }
@@ -666,7 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         for name in ["com.apple.screenIsLocked", "com.apple.screensaver.didstart"] {
             distributed.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
-                self?.promptAgent.stop(reason: "Stopped because the screen locked.")
+                self?.promptAgent.coordinator.stopAll(reason: "Stopped because the screen locked.")
                 self?.signalStopImmediately(reason: "lock")
             }
         }
@@ -1134,7 +1136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func stopMenuClicked() {
-        promptAgent.stop()
+        promptAgent.coordinator.stopAll()
         signalStopImmediately(reason: "operator_stop")
     }
 
@@ -1769,10 +1771,10 @@ enum PromptCommand {
         }
         let stopForLock = {
             if agent.phase == .running {
-                agent.stop(reason: "Stopped because the Mac locked.")
+                agent.coordinator.stopAll(reason: "Stopped because the Mac locked.")
             } else {
                 line("Stopped because the Mac locked.")
-                agent.shutdown()
+                agent.coordinator.shutdown()
                 Darwin.exit(5)
             }
         }

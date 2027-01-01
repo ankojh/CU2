@@ -68,7 +68,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
         let actions = PanelActions(
             toggleListening: { [weak self] in self?.toggleListening() },
-            stop: { [weak self] in self?.agent.stop() },
+            stop: { [weak self] in self?.agent.coordinator.stopAll() },
             resume: { [weak self] in self?.resume() },
             submit: { [weak self] in self?.submit($0) },
             toggleSteps: { [weak self] in self?.ui.showSteps.toggle() },
@@ -80,6 +80,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         panel.contentView = NSHostingView(rootView: root)
 
         // Ticket 07: PanelVoice (ticket 06) owns recognition; the live driver owns submission.
+        agent.coordinator.setFocusedWorker(agent)
         agent.liveRequestDriver.panelUI = ui
         agent.liveRequestDriver.onFinishedSpeech = { [weak voice] end in voice?.beginNextTranscript(after: end) }
         liveSpeechListener = voice.addEventListener { [weak agent] event in
@@ -245,7 +246,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
     private func escape() {
         if agent.phase == .running {
-            agent.stop()
+            agent.coordinator.stopAll()
         } else {
             hide()
         }

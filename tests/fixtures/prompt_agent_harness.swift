@@ -2366,6 +2366,70 @@ enum Harness {
             skillProposals.append(fields)
             return skillProposalOutcome
         }
+        var cu20Coordinator: TaskCoordinator?
+        var cu20Workers: [String: PromptAgent] = [:]
+        var cu20LogDirs: [String: URL] = [:]
+        var cu20Permits = DrawPermitStore()
+        var cu20CancelOwners: [String] = []
+        var cu20ReleasedOwners: [String] = []
+        var cu20DevEvents: [String: [[String: Any]]] = [:]
+        var cu20Phases: [String: [String]] = [:]
+        var cu20Steps: [String: [String]] = [:]
+        var cu20ReceiptFactoryCalls = 0
+        let cu20ReceiptLock = NSLock()
+        var cu20ReceiptNotices: [String: Int] = [:]
+        var cu20DirectTransports: [String: FakeDirectHTTPTransport] = [:]
+        var cu20DirectBodies: [String: [String]] = [:]
+        var cu20FrontGates: [String: FrontWindowGate] = [:]
+        var cu20DocGates: [String: DocumentGuard] = [:]
+        var cu20SpeakingGates: [String: SpeakingGate] = [:]
+        var cu20ClickGates: [String: PanelClickGate] = [:]
+        func cu20WorkerState(_ key: String) -> [String: Any] {
+            guard let w = cu20Workers[key] else { return ["ok": false, "error": "missing_worker"] }
+            let permitCount = cu20Permits.count(owner: w.drawOwner)
+            let stateDir = cu20LogDirs[key]?
+                .deletingLastPathComponent()
+                .appendingPathComponent("run", isDirectory: true)
+            let stateFiles = (stateDir.flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) }) ?? []
+            let logFiles = (cu20LogDirs[key].flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) }) ?? []
+            return [
+                "ok": true,
+                "key": key,
+                "worker_id": w.workerID,
+                "draw_owner": w.drawOwner,
+                "has_keyboard_panel": w.panelKeyboard != nil,
+                "owner_is_speaking": w.coordinator.ownerIsSpeaking,
+                "uses_default_session": w.usesDefaultDriverSession,
+                "driver_session_id": w.driverSessionID as Any? ?? NSNull(),
+                "phase": "\(w.phase)",
+                "phases": cu20Phases[key] ?? [],
+                "steps": w.steps.map(\.text),
+                "on_steps": cu20Steps[key] ?? [],
+                "message": w.message,
+                "prompt": w.prompt,
+                "paused": w.paused,
+                "turn_id": w.turnID,
+                "speech_generation": w.speechGeneration,
+                "is_speaking": w.speakingGate.isSpeaking,
+                "has_acting_in_flight": w.hasActingToolInFlight,
+                "focused": w.coordinator.isFocusedWorker(w),
+                "driver_ready": w.coordinator.driverReady,
+                "driver_reset_active": w.coordinator.driverResetActive,
+                "driver_reset_generation": w.coordinator.driverResetGeneration,
+                "spare_ready": w.coordinator.spareReady,
+                "spare_exists": w.coordinator.hasSpare,
+                "spare_model": w.coordinator.spareModel as Any? ?? NSNull(),
+                "worker_count": w.coordinator.registeredWorkerCount,
+                "max_workers": w.coordinator.maxWorkers,
+                "permit_count": permitCount,
+                "cancel_owners": cu20CancelOwners,
+                "released_owners": cu20ReleasedOwners,
+                "dev_events": cu20DevEvents[key] ?? [],
+                "state_files": stateFiles.sorted(),
+                "log_files": logFiles.sorted(),
+                "direct_bodies": cu20DirectBodies[key] ?? [],
+            ]
+        }
         var devEvents: [[String: Any]] = []
         var streamSession: ClaudeSession?
         var streamBuffer = LineBuffer()
@@ -2416,8 +2480,8 @@ enum Harness {
                 "phase": "\(agent.phase)", "steps": agent.steps.map(\.text), "message": agent.message,
                 "prompt": agent.prompt, "hasAccess": agent.hasAccess as Any? ?? NSNull(),
                 "phases": phases, "onSteps": onSteps, "model": agent.model,
-                "sessionReady": mirrorBool("sessionReady"), "driverReady": mirrorBool("driverReady"),
-                "spareReady": mirrorBool("spareReady"), "spareExists": mirrorNonNil("spareSession"),
+                "sessionReady": mirrorBool("sessionReady"), "driverReady": agent.coordinator.driverReady,
+                "spareReady": agent.coordinator.spareReady, "spareExists": agent.coordinator.hasSpare,
                 "desiredModel": agent.desiredModel, "isSpeaking": agent.speakingGate.isSpeaking,
                 "speechGeneration": agent.speechGeneration,
                 "awaitingAnswer": agent.liveRequestDriver.awaitingAnswer,
@@ -7245,6 +7309,377 @@ enum Harness {
                     "desired_model": agent.desiredModel,
                     "stuck_stepped_up": fixtureStuckDetector(agent)?.steppedUp ?? false,
                 ]
+            case "cu20DefaultLimitCheck":
+                let coord = TaskCoordinator()
+                do {
+                    let w1 = try coord.createWorker(gates: [PassThroughGate()])
+                    var secondError = ""
+                    var secondCreated = false
+                    do {
+                        _ = try coord.createWorker(gates: [PassThroughGate()])
+                        secondCreated = true
+                    } catch {
+                        secondError = error.localizedDescription
+                    }
+                    let unproven = TaskCoordinator(maxWorkers: 2, driverSessionsProven: false)
+                    var unprovenSecondCreated = false
+                    var unprovenError = ""
+                    do {
+                        let only = try unproven.createWorker(gates: [PassThroughGate()])
+                        try withExtendedLifetime(only) {
+                            _ = try unproven.createWorker(gates: [PassThroughGate()])
+                            unprovenSecondCreated = true
+                        }
+                    } catch {
+                        unprovenError = error.localizedDescription
+                    }
+                    let result: [String: Any] = [
+                        "ok": true,
+                        "default_max": coord.maxWorkers,
+                        "default_proven": coord.driverSessionsProven,
+                        "first_id": w1.workerID,
+                        "first_uses_default": w1.usesDefaultDriverSession,
+                        "first_session_id": w1.driverSessionID as Any? ?? NSNull(),
+                        "second_created": secondCreated,
+                        "second_error": secondError,
+                        "unproven_max": unproven.maxWorkers,
+                        "unproven_second_created": unprovenSecondCreated,
+                        "unproven_error": unprovenError,
+                        "count": coord.registeredWorkerCount,
+                    ]
+                    coord.shutdown()
+                    unproven.shutdown()
+                    return result
+                } catch {
+                    coord.shutdown()
+                    return ["ok": false, "error": error.localizedDescription]
+                }
+            case "cu20Setup":
+                cu20Coordinator?.shutdown()
+                cu20Workers.removeAll()
+                cu20LogDirs.removeAll()
+                cu20Permits = DrawPermitStore()
+                cu20CancelOwners.removeAll()
+                cu20ReleasedOwners.removeAll()
+                cu20DevEvents.removeAll()
+                cu20Phases.removeAll()
+                cu20Steps.removeAll()
+                cu20ReceiptFactoryCalls = 0
+                cu20ReceiptNotices.removeAll()
+                cu20DirectTransports.removeAll()
+                cu20DirectBodies.removeAll()
+                cu20FrontGates.removeAll()
+                cu20DocGates.removeAll()
+                cu20SpeakingGates.removeAll()
+                cu20ClickGates.removeAll()
+                let basePath = (command["dir"] as? String) ?? NSTemporaryDirectory()
+                let baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
+                let coord = TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+                let receiptDir = baseURL.appendingPathComponent("receipts", isDirectory: true)
+                for key in ["A", "B"] {
+                    let logsDir = baseURL.appendingPathComponent("runs-\(key)", isDirectory: true)
+                    cu20LogDirs[key] = logsDir
+                    let useRealGates = (command["realGates"] as? Bool) ?? false
+                    let log = RunLog(
+                        directory: logsDir,
+                        stateFileSuffix: key == "A" ? nil : "worker-\(key)",
+                        workerID: key == "A" ? nil : "worker-\(key)"
+                    )
+                    // With real gates the worker wires its own, as in the app.
+                    let w = try! coord.createWorker(runLog: log, gates: useRealGates ? nil : [PassThroughGate()])
+                    if useRealGates {
+                        cu20SpeakingGates[key] = w.speakingGate
+                        cu20DocGates[key] = w.gates.compactMap { $0 as? DocumentGuard }.first
+                        cu20FrontGates[key] = w.gates.compactMap { $0 as? FrontWindowGate }.first
+                        cu20ClickGates[key] = w.gates.compactMap { $0 as? PanelClickGate }.first
+                    }
+                    w.drawEnvironment = { owner in ["DESKAGENT_DRAW_TOKEN": "draw-\(owner)"] }
+                    w.releaseDrawCredentials = { owner in cu20ReleasedOwners.append(owner) }
+                    w.drawPermits = cu20Permits
+                    w.cancelDrawingForOwner = { owner in cu20CancelOwners.append(owner) }
+                    w.changeSignalSource = nil
+                    w.instantReceiptStoreFactory = {
+                        cu20ReceiptLock.lock()
+                        cu20ReceiptFactoryCalls += 1
+                        cu20ReceiptLock.unlock()
+                        return try FastPathReceiptStore(
+                            directoryURL: receiptDir,
+                            keyStore: InMemoryReceiptKeyStore()
+                        )
+                    }
+                    cu20Phases[key] = []
+                    cu20Steps[key] = []
+                    cu20DevEvents[key] = []
+                    w.onPhaseChanged = { p in cu20Phases[key]?.append("\(p)") }
+                    w.onStep = { s in cu20Steps[key]?.append(s) }
+                    #if DESKAGENT_DEV_HARNESS
+                    w.onDevToolEvent = { row in cu20DevEvents[key]?.append(row) }
+                    #endif
+                    if useRealGates, let dg = cu20DocGates[key], let fw = cu20FrontGates[key] {
+                        dg.isDocument = { args in
+                            (args["bundle_id"] as? String) == "com.apple.TextEdit"
+                        }
+                        dg.hasText = { _, _ in true }
+                        fw.frontmostPid = { 100 }
+                        fw.windows = {
+                            [
+                                FrontWindowInfo(windowID: 101, pid: 100, layer: 0,
+                                                bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+                                                isOnScreen: true, ownerName: "AppA", title: "A", zIndex: 0),
+                                FrontWindowInfo(windowID: 201, pid: 200, layer: 0,
+                                                bounds: CGRect(x: 620, y: 0, width: 600, height: 400),
+                                                isOnScreen: true, ownerName: "AppB", title: "B", zIndex: 1),
+                            ]
+                        }
+                        fw.allWindows = fw.windows
+                        fw.runningApps = {
+                            [
+                                FrontRunningApp(pid: 100, name: "AppA", bundleID: "com.example.AppA"),
+                                FrontRunningApp(pid: 200, name: "AppB", bundleID: "com.example.AppB"),
+                            ]
+                        }
+                    }
+                    cu20Workers[key] = w
+                }
+                cu20Coordinator = coord
+                return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu20Prepare":
+                let keys = (command["keys"] as? [String]) ?? ["A", "B"]
+                for key in keys { cu20Workers[key]?.prepare() }
+                return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu20Run":
+                let key = command["key"] as? String ?? "A"
+                let text = command["text"] as? String ?? ""
+                let context = command["context"] as? String ?? ""
+                cu20Workers[key]?.run(text, context: context)
+                return cu20WorkerState(key)
+            case "cu20AddLive":
+                let key = command["key"] as? String ?? "A"
+                cu20Workers[key]?.addLiveMessage(command["text"] as? String ?? "")
+                return cu20WorkerState(key)
+            case "cu20Stop":
+                let key = command["key"] as? String ?? "A"
+                cu20Workers[key]?.stop(reason: command["reason"] as? String ?? "Stopped.")
+                return cu20WorkerState(key)
+            case "cu20StopAll":
+                cu20Coordinator?.stopAll(reason: command["reason"] as? String ?? "Stopped.")
+                return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu20NewConversation":
+                let key = command["key"] as? String ?? "A"
+                cu20Workers[key]?.newConversation()
+                return cu20WorkerState(key)
+            case "cu20State":
+                return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu20SetFocused":
+                let key = command["key"] as? String ?? "A"
+                let ok = cu20Workers[key].map { cu20Coordinator?.setFocusedWorker($0) ?? false } ?? false
+                return ["ok": ok, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu20SetSpeaking":
+                let key = command["key"] as? String ?? "A"
+                let speaking = (command["speaking"] as? Bool) ?? false
+                if let w = cu20Workers[key] {
+                    if speaking { w.speechGeneration += 1 }
+                    w.speakingGate.isSpeaking = speaking
+                }
+                return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu20SpeakingCheck":
+                let key = command["key"] as? String ?? "B"
+                let tool = command["tool"] as? String ?? "click"
+                let args = command["arguments"] as? [String: Any] ?? [:]
+                guard let w = cu20Workers[key] else { return ["ok": false] }
+                let gate = cu20SpeakingGates[key] ?? w.speakingGate
+                var decision = "none"
+                var reason = ""
+                gate.check(
+                    tool: tool, arguments: args,
+                    state: ActionState(stopped: false, toolUseID: "sp-1", startedAt: ProcessInfo.processInfo.systemUptime)
+                ) { d in
+                    switch d {
+                    case .allow: decision = "allow"
+                    case .allowWithChanges: decision = "allowWithChanges"
+                    case .wait: decision = "wait"
+                    case .deny(let r): decision = "deny"; reason = r
+                    case .denyWithCode(let r, _): decision = "deny"; reason = r
+                    }
+                }
+                return ["ok": true, "decision": decision, "reason": reason, "speech_generation": w.speechGeneration]
+            case "cu20ObserveToken":
+                let key = command["key"] as? String ?? "A"
+                let token = command["token"] as? String ?? "s11111111:1"
+                let pid = fixtureInt(command["pid"]) ?? 100
+                let wid = fixtureInt(command["window_id"]) ?? 101
+                let label = command["label"] as? String ?? "Expand"
+                let response: [String: Any] = [
+                    "pid": pid, "window_id": wid,
+                    "snapshot_id": String(token.split(separator: ":").first ?? "s11111111"),
+                    "elements": [[
+                        "element_token": token,
+                        "role": "AXButton",
+                        "name": label,
+                    ]],
+                ]
+                cu20SpeakingGates[key]?.observe(tool: "get_window_state", input: ["pid": pid, "window_id": wid], response: response)
+                cu20DocGates[key]?.observe(tool: "get_window_state", input: ["pid": pid, "window_id": wid], response: response)
+                let sem = DispatchSemaphore(value: 0)
+                cu20FrontGates[key]?.postToolUse(tool: "get_window_state", toolUseID: "obs-1",
+                                                 input: ["pid": pid, "window_id": wid],
+                                                 response: response) { _ in sem.signal() }
+                let _ = sem.wait(timeout: .now() + 0.5)
+                return ["ok": true]
+            case "cu20TokenInfo":
+                let key = command["key"] as? String ?? "B"
+                let token = command["token"] as? String ?? "s11111111:1"
+                let fwKnown = cu20FrontGates[key]?.snapshotTarget(for: token) != nil
+                let sgKnown = (cu20SpeakingGates[key]?.tokenInfo(token).known) ?? false
+                var fwDecision = "none"
+                if let fw = cu20FrontGates[key] {
+                    try? fw.check(
+                        tool: "click",
+                        arguments: ["element_token": token],
+                        state: ActionState(stopped: false, toolUseID: "tok-1", startedAt: ProcessInfo.processInfo.systemUptime)
+                    ) { d in
+                        switch d {
+                        case .allow: fwDecision = "allow"
+                        case .allowWithChanges: fwDecision = "allowWithChanges"
+                        case .wait: fwDecision = "wait"
+                        case .deny: fwDecision = "deny"
+                        case .denyWithCode(_, let code): fwDecision = "deny:\(code)"
+                        }
+                    }
+                }
+                return ["ok": true, "front_known": fwKnown, "speaking_known": sgKnown, "front_decision": fwDecision]
+            case "cu20PermitOp":
+                let op = command["op"] as? String ?? "issue"
+                let key = command["key"] as? String ?? "A"
+                let pid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let wid = fixtureInt(command["window_id"]) ?? 101
+                guard let w = cu20Workers[key] else { return ["ok": false] }
+                let canvas = CGRect(x: 0, y: 0, width: 100, height: 100)
+                let imageSize = CGSize(width: 200, height: 200)
+                switch op {
+                case "issue":
+                    cu20Permits.issue(DrawPermit(pid: pid, windowID: wid, canvas: canvas, imageSize: imageSize), owner: w.drawOwner)
+                    return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+                case "consume":
+                    let req = DrawRequest(
+                        pid: pid, windowID: wid, imageSize: imageSize, canvas: canvas,
+                        strokes: [DrawStrokeSpec(shape: .points([CGPoint(x: 10, y: 10), CGPoint(x: 50, y: 50)], smooth: false))],
+                        speed: .normal, preserveAspect: true
+                    )
+                    let ok = cu20Permits.consume(for: req, windowFrame: CGRect(origin: .zero, size: imageSize),
+                                                 owner: w.drawOwner, allowAnyOwner: false)
+                    return ["ok": ok, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+                case "revoke":
+                    w.fastPathGrants.revokeAll()
+                    return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+                default:
+                    return ["ok": false, "error": "unknown_permit_op"]
+                }
+            case "cu20Pause":
+                let key = command["key"] as? String ?? "A"
+                cu20Workers[key]?.pause()
+                return cu20WorkerState(key)
+            case "cu20Resume":
+                let key = command["key"] as? String ?? "A"
+                cu20Workers[key]?.resume()
+                return cu20WorkerState(key)
+            case "cu20Prewarm":
+                let key = command["key"] as? String ?? "A"
+                cu20Workers[key]?.prewarm()
+                return cu20WorkerState(key)
+            case "cu20TakeEngineTogether":
+                // Both need an engine in the same main-thread step; there is one spare.
+                cu20Workers["A"]?.newConversation()
+                cu20Workers["B"]?.prepare()
+                cu20Workers["B"]?.prewarm()
+                return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu20DropWorker":
+                let key = command["key"] as? String ?? "A"
+                cu20SpeakingGates[key] = nil
+                cu20DocGates[key] = nil
+                cu20FrontGates[key] = nil
+                cu20ClickGates[key] = nil
+                cu20Workers[key]?.stop()
+                cu20Workers[key] = nil
+                return ["ok": true, "count": cu20Coordinator?.registeredWorkerCount ?? -1,
+                        "focused_is_other": cu20Workers.values.contains { $0.coordinator.isFocusedWorker($0) }]
+            case "cu20RequestDriverReset":
+                let key = command["key"] as? String
+                let requester = key.flatMap { cu20Workers[$0] }
+                cu20Coordinator?.requestDriverReset(from: requester)
+                return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu20RecoverReceipts":
+                let semA = DispatchSemaphore(value: 0)
+                let semB = DispatchSemaphore(value: 0)
+                cu20Workers["A"]?.recoverInstantReceipts { notices in
+                    cu20ReceiptNotices["A"] = notices.count
+                    semA.signal()
+                }
+                cu20Workers["B"]?.recoverInstantReceipts { notices in
+                    cu20ReceiptNotices["B"] = notices.count
+                    semB.signal()
+                }
+                let deadline = Date().addingTimeInterval(2.0)
+                while (cu20ReceiptNotices["A"] == nil || cu20ReceiptNotices["B"] == nil) && Date() < deadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                }
+                cu20ReceiptLock.lock()
+                let calls = cu20ReceiptFactoryCalls
+                cu20ReceiptLock.unlock()
+                return [
+                    "ok": true,
+                    "factory_calls": calls,
+                    "notices_A": cu20ReceiptNotices["A"] ?? -1,
+                    "notices_B": cu20ReceiptNotices["B"] ?? -1,
+                ]
+            case "cu20InstallDirect":
+                let key = command["key"] as? String ?? "A"
+                guard let w = cu20Workers[key] else { return ["ok": false] }
+                let transport = FakeDirectHTTPTransport()
+                cu20DirectTransports[key] = transport
+                cu20DirectBodies[key] = []
+                let baseDir = cu20LogDirs[key] ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                let ledger = CloudSpendLedger(
+                    fileURL: baseDir.appendingPathComponent("ledger.json"),
+                    limits: CloudSpendLimits(runCapMicroUSD: 50_000, dailyCapMicroUSD: 500_000)
+                )
+                let frames: [(String, String)] = [
+                    ("message_start", #"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":5}}}"#),
+                    ("content_block_start", #"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"final_response","input":{}}}"#),
+                    ("content_block_delta", #"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"status\":\"done\",\"message\":\"Done.\"}"}}"#),
+                    ("content_block_stop", #"{"type":"content_block_stop","index":0}"#),
+                    ("message_delta", #"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#),
+                    ("message_stop", #"{"type":"message_stop"}"#),
+                ]
+                var streamText = ""
+                for (event, data) in frames { streamText += "event: \(event)\ndata: \(data)\n\n" }
+                let stream = Data(streamText.utf8)
+                transport.enqueue(FakeDirectScriptedResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    connectionReused: false,
+                    bodyBytes: stream
+                ))
+                w.directAPIEnabled = { true }
+                w.directDailyCapProvider = { .valid(500_000) }
+                w.directPlannerFactory = { [weak transport] in
+                    AnthropicDirectPlanner(
+                        transport: transport ?? FakeDirectHTTPTransport(),
+                        credentialProvider: { "test-key-\(key)" },
+                        isEnabled: { true },
+                        ledger: ledger
+                    )
+                }
+                return ["ok": true]
+            case "cu20CollectDirectBodies":
+                for (key, t) in cu20DirectTransports {
+                    cu20DirectBodies[key] = t.rawRequestBodies.map { String(decoding: $0, as: UTF8.self) }
+                }
+                return ["ok": true, "bodies": cu20DirectBodies]
+            case "cu20Shutdown":
+                cu20Coordinator?.shutdown()
+                cu20Coordinator = nil
+                return ["ok": true]
             default: fatalError("unknown command")
             }
             return state()
@@ -7260,6 +7695,7 @@ enum Harness {
                 }
             }
             DispatchQueue.main.sync {
+                cu20Coordinator?.shutdown()
                 agent.shutdown()
                 UserDefaults.standard.removeObject(forKey: "promptModel")
                 exit(0)

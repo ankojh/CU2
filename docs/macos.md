@@ -181,13 +181,20 @@ appear as you speak; Stop always works).
   the SwiftUI side panel and its state machine (`PanelState`); placement and
   click pass-through are pure helpers in `PanelPlacement.swift` and
   `PanelClickGate.swift`.
-- `PromptAgent.swift` runs one Claude Code CLI process with `-p`, stream-json
-  input/output, `--strict-mcp-config` and two MCP servers: `cua` (the pinned
-  Cua Driver `mcp`) and `desk` (`DeskAgent --mcp-tools`, the `draw` tool).
-  Every acting tool passes the `ActionGate` chain before it runs
-  (`FrontWindowGate`, `SpeakingGate`, `PanelClickGate`), and a draw call needs
-  a one-use permit handed out by the gates. `RunLog.swift` writes the local run
-  log.
+- `PromptAgent.swift` holds one task's session, outbox, gates, scene, tool
+  correlation, grounding, crops, escalation and recovery state; it runs one
+  Claude Code CLI process with `-p`, stream-json input/output,
+  `--strict-mcp-config` and two MCP servers: `cua` (the pinned Cua Driver
+  `mcp`) and `desk` (`DeskAgent --mcp-tools`, the `draw` tool). Every acting
+  tool passes the `ActionGate` chain before it runs (`FrontWindowGate`,
+  `SpeakingGate`, `DocumentGuard`, `PanelClickGate`), and a draw call needs a
+  one-use owner-scoped permit handed out by the gates. `TaskCoordinator.swift`
+  owns the shared driver lifecycle and coalesced resets, the model-keyed spare
+  CLI pool, global `stopAll(reason:)`, shared wake/Space/display observers,
+  focused-panel and owner-speaking coordination, one-time receipt recovery, and
+  a worker registry capped at 1 in production until CU-04 proves multi-session
+  driver isolation. `RunLog.swift` writes the local run log (per-worker state
+  files for any non-first worker).
 - Drawing lives in `DrawGeometry.swift` (SVG paths, Catmull-Rom points,
   ellipses, flattening under 0.35 pt, resampling at most 4 pt apart),
   `DrawTool.swift`, `DrawEngine.swift`, `DrawService.swift`, `DrawMCP.swift`
