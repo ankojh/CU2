@@ -954,3 +954,210 @@ enum BridgeSelfTest {
         return status == 2 ? 0 : 9
     }
 }
+
+/// Validated viewport or window rectangle reported by an isolated browser worker (CU-24).
+struct BrowserRect: Equatable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
+
+/// Latest validated target bounds reported by one active browser worker (CU-24).
+/// Stores geometry and opaque identifiers only — never page text, labels, URLs or queries.
+struct BrowserTargetBounds: Equatable {
+    let worker: String
+    let tabID: String
+    let seq: Int64
+    let viewportRect: BrowserRect
+    let windowRect: BrowserRect?
+}
+
+/// Strict validator and per-worker store for `browser_target_bounds` events (CU-24).
+/// Invalid events are dropped without breaking the bridge. Nothing is drawn yet (CU-25).
+final class BrowserTargetBoundsStore {
+    static let maxWorkers = 2
+    static let maxCoordinate: Double = 100_000.0
+    static let maxDimension: Double = 100_000.0
+    static let maxExactIntDouble: Double = 9_007_199_254_740_991.0
+    static let eventTypeBounds = "browser_target_bounds"
+    static let eventTypeWorkerStarted = "browser_worker_started"
+    static let eventTypeWorkerEnded = "browser_worker_ended"
+
+    private static let baseKeys: Set<String> = ["type", "worker", "tab_id", "seq", "viewport_rect"]
+    private static let extendedKeys: Set<String> = ["type", "worker", "tab_id", "seq", "viewport_rect", "window_rect"]
+    private static let rectKeys: Set<String> = ["x", "y", "width", "height"]
+    private static let workerKeys: Set<String> = ["type", "worker"]
+
+    private let lock = NSLock()
+    private var activeWorkers = Set<String>()
+    private var latest: [String: BrowserTargetBounds] = [:]
+
+    private static func isBoolean(_ value: Any) -> Bool {
+        guard let number = value as? NSNumber else { return false }
+        return CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+
+    private static func isValidWorkerLabel(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 32 else { return false }
+        let scalars = Array(value.unicodeScalars)
+        guard let first = scalars.first else { return false }
+        let startAllowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789")
+        let bodyAllowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
+        guard startAllowed.contains(first) else { return false }
+        return scalars.allSatisfy { bodyAllowed.contains($0) }
+    }
+
+    private static func isSafeOpaqueID(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 128 else { return false }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")
+        return value.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private static func strictFiniteDouble(_ value: Any) -> Double? {
+        if isBoolean(value) { return nil }
+        guard let number = value as? NSNumber else { return nil }
+        let d = number.doubleValue
+        guard d.isFinite else { return nil }
+        return d
+    }
+
+    private static func strictPositiveSeq(_ value: Any) -> Int64? {
+        if isBoolean(value) { return nil }
+        guard let number = value as? NSNumber else { return nil }
+        let d = number.doubleValue
+        guard d.isFinite, d == floor(d), d >= 1.0, d <= maxExactIntDouble else { return nil }
+        return Int64(exactly: d)
+    }
+
+    private static func parseRect(_ value: Any) -> BrowserRect? {
+        guard let dict = value as? [String: Any], Set(dict.keys) == rectKeys else { return nil }
+        guard let rawX = dict["x"], let rawY = dict["y"],
+              let rawW = dict["width"], let rawH = dict["height"],
+              let x = strictFiniteDouble(rawX),
+              let y = strictFiniteDouble(rawY),
+              let width = strictFiniteDouble(rawW),
+              let height = strictFiniteDouble(rawH) else {
+            return nil
+        }
+        guard abs(x) <= maxCoordinate,
+              abs(y) <= maxCoordinate,
+              width > 0.0, width <= maxDimension,
+              height > 0.0, height <= maxDimension else {
+            return nil
+        }
+        return BrowserRect(x: x, y: y, width: width, height: height)
+    }
+
+    @discardableResult
+    func registerWorker(_ worker: String) -> Bool {
+        guard Self.isValidWorkerLabel(worker) else { return false }
+        lock.lock(); defer { lock.unlock() }
+        if !activeWorkers.contains(worker) && activeWorkers.count >= Self.maxWorkers {
+            return false
+        }
+        activeWorkers.insert(worker)
+        latest.removeValue(forKey: worker)
+        return true
+    }
+
+    func endWorker(_ worker: String) {
+        lock.lock(); defer { lock.unlock() }
+        activeWorkers.remove(worker)
+        latest.removeValue(forKey: worker)
+    }
+
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        activeWorkers.removeAll()
+        latest.removeAll()
+    }
+
+    @discardableResult
+    func ingest(_ body: [String: Any]) -> Bool {
+        guard let eventType = body["type"] as? String, eventType == Self.eventTypeBounds else {
+            return false
+        }
+        let keys = Set(body.keys)
+        guard keys == Self.baseKeys || keys == Self.extendedKeys else {
+            return false
+        }
+        guard let worker = body["worker"] as? String, Self.isValidWorkerLabel(worker) else {
+            return false
+        }
+        guard let tabID = body["tab_id"] as? String, Self.isSafeOpaqueID(tabID) else {
+            return false
+        }
+        guard let rawSeq = body["seq"], let seq = Self.strictPositiveSeq(rawSeq) else {
+            return false
+        }
+        guard let rawViewport = body["viewport_rect"], let viewportRect = Self.parseRect(rawViewport) else {
+            return false
+        }
+        let windowRect: BrowserRect?
+        if let rawWindow = body["window_rect"] {
+            guard let parsed = Self.parseRect(rawWindow) else {
+                return false
+            }
+            windowRect = parsed
+        } else {
+            windowRect = nil
+        }
+        lock.lock(); defer { lock.unlock() }
+        guard activeWorkers.contains(worker) else {
+            return false
+        }
+        if let existing = latest[worker], seq <= existing.seq {
+            return false
+        }
+        latest[worker] = BrowserTargetBounds(
+            worker: worker,
+            tabID: tabID,
+            seq: seq,
+            viewportRect: viewportRect,
+            windowRect: windowRect
+        )
+        return true
+    }
+
+    /// The worker named by a started or ended event, or nil when the event is not exact.
+    private static func workerLabel(in body: [String: Any], type: String) -> String? {
+        guard body["type"] as? String == type, Set(body.keys) == workerKeys,
+              let worker = body["worker"] as? String, isValidWorkerLabel(worker) else {
+            return nil
+        }
+        return worker
+    }
+
+    @discardableResult
+    func handleStartedEvent(_ body: [String: Any]) -> Bool {
+        guard let worker = Self.workerLabel(in: body, type: Self.eventTypeWorkerStarted) else {
+            return false
+        }
+        return registerWorker(worker)
+    }
+
+    @discardableResult
+    func handleEndedEvent(_ body: [String: Any]) -> Bool {
+        guard let worker = Self.workerLabel(in: body, type: Self.eventTypeWorkerEnded) else {
+            return false
+        }
+        endWorker(worker)
+        return true
+    }
+
+    func bounds(for worker: String) -> BrowserTargetBounds? {
+        lock.lock(); defer { lock.unlock() }
+        return latest[worker]
+    }
+
+    func allBounds() -> [String: BrowserTargetBounds] {
+        lock.lock(); defer { lock.unlock() }
+        return latest
+    }
+
+    func isWorkerActive(_ worker: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return activeWorkers.contains(worker)
+    }
+}

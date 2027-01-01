@@ -251,12 +251,13 @@ class StopController:
 
     def register_stop_hook(self, name: str, callback: Callable[[], None]) -> None:
         with self._lock:
-            if not any(existing == name and fn is callback for existing, fn in self._hooks):
+            if not any(existing == name and fn == callback for existing, fn in self._hooks):
                 self._hooks.append((name, callback))
 
     def unregister_stop_hook(self, callback: Callable[[], None]) -> None:
         with self._lock:
-            self._hooks = [(name, fn) for name, fn in self._hooks if fn is not callback]
+            # Equality, not identity: ``obj.method`` is a new object on every access.
+            self._hooks = [(name, fn) for name, fn in self._hooks if fn != callback]
 
     def register_release_handler(self, callback: Callable[[HeldInputs], None]) -> None:
         with self._lock:
@@ -265,7 +266,7 @@ class StopController:
     def unregister_release_handler(self, callback: Callable[[HeldInputs], None]) -> None:
         with self._lock:
             self._release_handlers = [
-                handler for handler in self._release_handlers if handler is not callback
+                handler for handler in self._release_handlers if handler != callback
             ]
 
     def register_stream(self, cancel: Callable[[], None]) -> str:

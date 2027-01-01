@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import select
@@ -1198,6 +1199,11 @@ def _portable_surface_hash(*parts: object) -> str:
     return "s" + hashlib.sha256(payload).hexdigest()[:20]
 
 
+_CHROMIUM_PROFILE_RE = re.compile(
+    r"--user-data-dir=(/.*?/playwright_chromiumdev_profile-[A-Za-z0-9]+)(?= |$)"
+)
+
+
 class BrowserSession:
     """One dedicated browser context and tab with a strict origin boundary."""
 
@@ -1220,8 +1226,10 @@ class BrowserSession:
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
+        self._cdp_session: Any = None
         self._proxy: AllowlistProxy | None = None
         self._session_root: Path | None = None
+        self._chromium_profile: Path | None = None
         self._started = False
         self._closed = False
         self._main_generation = 0
@@ -1400,7 +1408,15 @@ class BrowserSession:
         self._proxy.start()
         self._browser_env_snapshot = _browser_env(self._session_root)
         try:
-            self._playwright = await async_playwright().start()
+            starting = asyncio.ensure_future(async_playwright().start())
+            try:
+                self._playwright = await asyncio.shield(starting)
+            except asyncio.CancelledError:
+                # The helper process may exist already: take hold of it, so that
+                # the teardown below ends it.
+                with contextlib.suppress(Exception):
+                    self._playwright = await asyncio.wait_for(starting, timeout=5.0)
+                raise
             self._browser = await self._playwright.chromium.launch(
                 headless=self.config.headless,
                 chromium_sandbox=True,
@@ -1409,6 +1425,7 @@ class BrowserSession:
                 proxy={"server": self._proxy.endpoint, "bypass": ""},
                 timeout=self.config.navigation_timeout_ms * 2,
             )
+            self._chromium_profile = await self._find_chromium_profile()
             self._context = await self._browser.new_context(
                 accept_downloads=False,
                 service_workers="block",
@@ -1437,6 +1454,10 @@ class BrowserSession:
             await self._context.route_web_socket("**/*", self._handle_websocket)
             self._started = True
             await self._create_page_and_navigate()
+        except asyncio.CancelledError:
+            self._started = False
+            await self._teardown()
+            raise
         except Exception as exc:
             self._started = False
             await self._teardown()
@@ -1446,12 +1467,45 @@ class BrowserSession:
                 f"browser session failed to start: {type(exc).__name__}"
             ) from exc
 
+    async def _find_chromium_profile(self) -> Path | None:
+        """Return the profile directory that Playwright made for this browser.
+
+        It lies in the system's temporary directory, not below the session root,
+        and Playwright can leave it there when the browser dies.
+        """
+        if self._browser is None:
+            return None
+        try:
+            async with asyncio.timeout(2.0):
+                cdp = await self._browser.new_browser_cdp_session()
+                info = await cdp.send("SystemInfo.getInfo")
+                await cdp.detach()
+        except Exception:
+            return None
+        line = info.get("commandLine") if isinstance(info, Mapping) else None
+        found = _CHROMIUM_PROFILE_RE.search(line) if isinstance(line, str) else None
+        return Path(found.group(1)) if found is not None else None
+
+    async def _remove_profiles(self) -> None:
+        """Delete this session's own directories; a dying browser may still write."""
+        paths = [item for item in (self._session_root, self._chromium_profile) if item is not None]
+        for attempt in range(10):
+            if attempt:
+                await asyncio.sleep(0.05)
+            for path in paths:
+                if not path.is_symlink():
+                    shutil.rmtree(path, ignore_errors=True)
+            self._profile_clean = not any(path.exists() for path in paths)
+            if self._profile_clean:
+                return
+
     async def _create_page_and_navigate(self) -> None:
         if self._context is None:
             raise BrowserUnavailableError("browser context is unavailable")
         with contextlib.suppress(Exception):
             self._context.remove_listener("page", self._on_context_page)
         page = await self._context.new_page()
+        self._cdp_session = None
         self._page = page
         self._tab_id = new_uuid4()
         self.bump_document_generation()
@@ -2304,37 +2358,108 @@ class BrowserSession:
             return None
         return origin
 
+    async def browser_window_rect(self, *, timeout_ms: int = 150) -> dict[str, float] | None:
+        """Return the browser window rectangle from CDP when headed, else None.
+
+        In headless mode no window exists and screen position is never guessed.
+        Uses Playwright's private CDP session rather than any remote debugging port.
+        """
+        if self.config.headless or self._closed or self._context is None or self._page is None:
+            return None
+        if self._page.is_closed():
+            return None
+        timeout_s = max(0.01, min(timeout_ms, 500) / 1000.0)
+        try:
+            if self._cdp_session is None:
+                self._cdp_session = await asyncio.wait_for(
+                    self._context.new_cdp_session(self._page),
+                    timeout=timeout_s,
+                )
+            result = await asyncio.wait_for(
+                self._cdp_session.send("Browser.getWindowForTarget"),
+                timeout=timeout_s,
+            )
+        except Exception:
+            return None
+        if not isinstance(result, Mapping):
+            return None
+        raw_bounds = result.get("bounds")
+        if not isinstance(raw_bounds, Mapping):
+            window_id = result.get("windowId")
+            if type(window_id) is not int:
+                return None
+            try:
+                bounds_reply = await asyncio.wait_for(
+                    self._cdp_session.send("Browser.getWindowBounds", {"windowId": window_id}),
+                    timeout=timeout_s,
+                )
+            except Exception:
+                return None
+            raw_bounds = bounds_reply.get("bounds") if isinstance(bounds_reply, Mapping) else None
+        if not isinstance(raw_bounds, Mapping):
+            return None
+        left = raw_bounds.get("left")
+        top = raw_bounds.get("top")
+        width = raw_bounds.get("width")
+        height = raw_bounds.get("height")
+        vals = (left, top, width, height)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in vals):
+            return None
+        fx, fy, fw, fh = (float(v) for v in vals)
+        if not all(math.isfinite(v) for v in (fx, fy, fw, fh)):
+            return None
+        if (
+            fw <= 0
+            or fh <= 0
+            or abs(fx) > 100_000
+            or abs(fy) > 100_000
+            or fw > 100_000
+            or fh > 100_000
+        ):
+            return None
+        return {"x": fx, "y": fy, "width": fw, "height": fh}
+
     async def _teardown(self) -> None:
-        for task in list(self._tasks):
-            task.cancel()
-        if self._tasks:
-            with contextlib.suppress(Exception):
-                await asyncio.gather(*list(self._tasks), return_exceptions=True)
-            self._tasks.clear()
-        if self._context is not None:
-            with contextlib.suppress(Exception):
-                pages = list(self._context.pages)
-                for page in pages:
-                    with contextlib.suppress(Exception):
-                        await page.close()
-                await self._context.close()
-            self._closed_pages = 0
-        if self._browser is not None:
-            with contextlib.suppress(Exception):
-                await self._browser.close()
-        if self._playwright is not None:
-            with contextlib.suppress(Exception):
-                await self._playwright.stop()
-        self._context = None
-        self._browser = None
-        self._playwright = None
-        self._page = None
-        if self._proxy is not None:
-            self._proxy.close()
-            self._proxy = None
-        if self._session_root is not None:
-            shutil.rmtree(self._session_root, ignore_errors=True)
-            self._profile_clean = not self._session_root.exists()
+        try:
+            for task in list(self._tasks):
+                task.cancel()
+            if self._tasks:
+                with contextlib.suppress(Exception):
+                    await asyncio.gather(*list(self._tasks), return_exceptions=True)
+                self._tasks.clear()
+            if self._context is not None:
+                with contextlib.suppress(Exception):
+                    pages = list(self._context.pages)
+                    for page in pages:
+                        with contextlib.suppress(Exception):
+                            await page.close()
+                    await self._context.close()
+                self._closed_pages = 0
+            if self._browser is not None:
+                with contextlib.suppress(Exception):
+                    await self._browser.close()
+            if self._playwright is not None:
+                with contextlib.suppress(Exception):
+                    await self._playwright.stop()
+        except asyncio.CancelledError:
+            # Cleanup was cut short: stopping Playwright still ends its browser.
+            if self._playwright is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._playwright.stop(), timeout=2.0)
+            raise
+        finally:
+            self._cdp_session = None
+            self._context = None
+            self._browser = None
+            self._playwright = None
+            self._page = None
+            try:
+                if self._proxy is not None:
+                    self._proxy.close()
+                    self._proxy = None
+            finally:
+                if self._session_root is not None:
+                    await self._remove_profiles()
 
     async def close(self) -> None:
         if self._closed:

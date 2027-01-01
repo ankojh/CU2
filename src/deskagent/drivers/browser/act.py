@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -371,6 +372,8 @@ class BrowserDriver:
         assertion_wait_ms: int = RESULT_WAIT_MS,
         run_id: str | None = None,
         upstream_overrides: Mapping[str, str] | None = None,
+        worker_label: str | None = None,
+        on_target_bounds: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         if type(target_wait_ms) is not int or target_wait_ms <= 0:
             raise BrowserConfigurationError("target_wait_ms must be a positive integer")
@@ -417,7 +420,12 @@ class BrowserDriver:
         ):
             self.readers["orders_search_reader"] = OrdersSearchReader()
         self.run_id = run_id if run_id is not None else new_uuid4()
+        self._worker_label = worker_label
+        self._on_target_bounds = on_target_bounds
+        self._bounds_seq = 0
+        self._bounds_report_errors = 0
         self._session: BrowserSession | None = None
+        self._last_session: BrowserSession | None = None
         self._observer: BrowserObserver | None = None
         self._resolver: TargetResolver | None = None
         self._scope: Scope | None = None
@@ -476,6 +484,72 @@ class BrowserDriver:
     def expected_record_id(self) -> int | None:
         return self._expected_record_id
 
+    @property
+    def last_session(self) -> BrowserSession | None:
+        return self._session if self._session is not None else self._last_session
+
+    @property
+    def bounds_report_errors(self) -> int:
+        return self._bounds_report_errors
+
+    async def _emit_target_bounds(self, target: Any, remaining_ms: int) -> None:
+        callback = self._on_target_bounds
+        if callback is None:
+            return
+        timeout_ms = max(1, min(150, remaining_ms))
+        timeout_s = timeout_ms / 1000.0 + 0.05
+        try:
+            session = self._session
+            if session is None or session.closed:
+                return
+            tab_id = session.tab_id
+            box = await asyncio.wait_for(
+                target.locator.bounding_box(timeout=timeout_ms),
+                timeout=timeout_s,
+            )
+            if not isinstance(box, Mapping):
+                return
+            vals = (box.get("x"), box.get("y"), box.get("width"), box.get("height"))
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in vals):
+                return
+            fx, fy, fw, fh = (float(v) for v in vals)
+            if not all(math.isfinite(v) for v in (fx, fy, fw, fh)):
+                return
+            if (
+                fw <= 0
+                or fh <= 0
+                or abs(fx) > 100_000
+                or abs(fy) > 100_000
+                or fw > 100_000
+                or fh > 100_000
+            ):
+                return
+            window_rect: dict[str, float] | None = None
+            if not self.headless:
+                with contextlib.suppress(TimeoutError):
+                    window_rect = await asyncio.wait_for(
+                        session.browser_window_rect(timeout_ms=timeout_ms), timeout=timeout_s
+                    )
+            self._bounds_seq += 1
+            payload: dict[str, Any] = {
+                "type": "browser_target_bounds",
+                "tab_id": tab_id,
+                "seq": self._bounds_seq,
+                "viewport_rect": {
+                    "x": fx,
+                    "y": fy,
+                    "width": fw,
+                    "height": fh,
+                },
+            }
+            if self._worker_label is not None:
+                payload["worker"] = self._worker_label
+            if window_rect is not None:
+                payload["window_rect"] = window_rect
+            callback(payload)
+        except Exception:
+            self._bounds_report_errors += 1
+
     def _now_ns(self) -> int:
         return self.controller.now_ns()
 
@@ -508,6 +582,7 @@ class BrowserDriver:
                 upstream_overrides=self._upstream_overrides,
             )
             session = BrowserSession(config)
+            self._last_session = session
             await session.start()
             self._session = session
             self._scope = scope
@@ -1258,6 +1333,12 @@ class BrowserDriver:
             click_remaining = self._remaining_ms(intent.deadline_ns)
             if click_remaining <= 0:
                 return _refused(intent, ErrorCode.TIMEOUT)
+            if self._on_target_bounds is not None:
+                await self._emit_target_bounds(target, click_remaining)
+                self._assert_input_allowed(intent)
+                click_remaining = self._remaining_ms(intent.deadline_ns)
+                if click_remaining <= 0:
+                    return _refused(intent, ErrorCode.TIMEOUT)
             origin = self.session.current_origin
             with _PageSignalWaiter(
                 self.session.page if not bound.operation_read_only else None,
@@ -1295,6 +1376,12 @@ class BrowserDriver:
                 return _refused(intent, ErrorCode.INVALID)
             self._assert_input_allowed(intent)
             fill_remaining = self._remaining_ms(intent.deadline_ns)
+            if self._on_target_bounds is not None:
+                await self._emit_target_bounds(target, fill_remaining)
+                self._assert_input_allowed(intent)
+                fill_remaining = self._remaining_ms(intent.deadline_ns)
+                if fill_remaining <= 0:
+                    return _refused(intent, ErrorCode.TIMEOUT)
             requires_check = not bound.operation_read_only and (
                 intent.effect == Effect.COMMIT
                 or (spec.autosave and (spec.autosave_effect or "commit") == "commit")
@@ -1375,6 +1462,12 @@ class BrowserDriver:
             press_remaining = self._remaining_ms(intent.deadline_ns)
             if press_remaining <= 0:
                 return _refused(intent, ErrorCode.TIMEOUT)
+            if self._on_target_bounds is not None:
+                await self._emit_target_bounds(target, press_remaining)
+                self._assert_input_allowed(intent)
+                press_remaining = self._remaining_ms(intent.deadline_ns)
+                if press_remaining <= 0:
+                    return _refused(intent, ErrorCode.TIMEOUT)
             try:
                 await target.locator.press(
                     key,
@@ -1442,6 +1535,8 @@ class BrowserDriver:
         self._recipes = {}
         if self._session is not None:
             await self._session.close()
+        elif self._last_session is not None:
+            await self._last_session.close()
         if self._observer is not None:
             self._observer.invalidate()
 

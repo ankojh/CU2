@@ -180,3 +180,39 @@ suite never shares the operator’s profiles, credentials, displays or public
 network. Headed production mode on Linux additionally needs an isolated display
 such as Xvfb; macOS 14+ arm64 is exercised headless in CI with the same
 Playwright package/Chromium revision.
+
+## Isolated two-worker searches (CU-24)
+
+`src/deskagent/operator/browser_pair.py` provides `BrowserPair` and
+`BrowserSearchWorker` to run at most two scoped browser searches at the same
+time under one parent `StopController`. A pair runs once. It is off by default and unused by the
+prompt bar or single-task `OperatorSession`.
+
+- Each worker owns a distinct `BrowserDriver`, `BrowserSession` (temporary
+  profile directory, loopback allowlist proxy, context, cookies and tab UUID),
+  `StopController`, `PermitAuthority`, `BrowserRegistry`, reader instances,
+  `run_id`, `Scope` and origin allowlist. A third worker is refused immediately
+  with `BrowserPairLimitError`.
+- Cancellation forms a tree: tripping the parent controller stops both workers
+  and cancels their active tasks (including waits inside page loads or delayed
+  responses), while stopping, failing or closing one worker leaves the other
+  and the parent untouched. A stop cancels only the search task. Cleanup is a
+  separate task with a time limit, so a second stop or cancellation never cuts
+  it short, and one worker's cleanup failure never skips the other.
+  `BrowserSession.start()` also cleans up on `asyncio.CancelledError`.
+- `profile_clean` covers the session folder and the Chromium profile that
+  Playwright creates in the system's temporary directory, also after the
+  browser process was killed. If the browser itself cannot be launched,
+  Playwright may leave an empty profile folder there.
+- Each search uses the existing `observe → resolve → classify → authorize →
+  dispatch → read` path with no OS input and no custom page script. Results
+  carry only `worker`, `status`, `error_code`, `tab_id`, `run_id`, `query`,
+  `verdicts`, `receipt_ids`, `profile_clean` and `cleanup_error`.
+- Optional target bounds reporting emits `browser_target_bounds` events via the
+  existing `event` notification using Playwright's element bounding box (and
+  CDP window bounds only when headed; omitted in headless mode), with no page
+  text, label, URL or query. Reporting errors never stop or delay a search.
+  On macOS, `BrowserTargetBoundsStore` in `mac/DeskAgent/Bridge.swift` validates
+  these events strictly and stores only the latest entry per active worker for
+  CU-25; nothing is drawn yet. `browser_worker_started` makes a worker active,
+  and `browser_worker_ended` clears its entry.

@@ -3930,3 +3930,28 @@ def test_shipped_base_profile_loads_cleanly_with_deny_default_and_required_field
     assert profile.reviewed_rules == {}
     assert profile.digest == load_profile().digest
     assert default_profile_path().is_file()
+
+
+def test_stop_controller_unregisters_bound_methods() -> None:
+    # ``obj.method`` is a new object on every access, so identity never matches.
+    class Owner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def on_stop(self) -> None:
+            self.calls += 1
+
+        def on_release(self, _held: HeldInputs) -> None:
+            self.calls += 1
+
+    owner, other = Owner(), Owner()
+    controller = StopController()
+    for item in (owner, other):
+        controller.register_stop_hook("owner", item.on_stop)
+        controller.register_stop_hook("owner", item.on_stop)
+    controller.register_release_handler(owner.on_release)
+    controller.key_down("shift")
+    controller.unregister_stop_hook(owner.on_stop)
+    controller.unregister_release_handler(owner.on_release)
+    controller.trip(StopReason.OPERATOR)
+    assert (owner.calls, other.calls) == (0, 1)

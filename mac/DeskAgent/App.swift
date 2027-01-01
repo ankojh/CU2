@@ -131,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let approvalController = ApprovalController()
     private let keyStore = KeyStore()
     private let sessionController = SessionController()
+    private let browserTargetBounds = BrowserTargetBoundsStore()
     private let promptAgent = PromptAgent()
     #if DESKAGENT_DEV_HARNESS
     private lazy var devSpeechFile = DevSpeechFile.requested()
@@ -909,6 +910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.sessionStarted = false
+            self.browserTargetBounds.reset()
             self.sessionController.sessionEnded(reason: reason)
             self.sessionController.unbind()
             self.approvalController.invalidate(reason: reason)
@@ -1472,6 +1474,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.cuaWindowStateStatus = ok && !snapshot.isEmpty
                         ? "verified snapshot \(snapshot.prefix(48))"
                         : "blocked (\(message.body["error"] as? String ?? "unavailable"))"
+                } else if eventType == BrowserTargetBoundsStore.eventTypeBounds {
+                    _ = self.browserTargetBounds.ingest(message.body)
+                    return
+                } else if eventType == BrowserTargetBoundsStore.eventTypeWorkerStarted {
+                    _ = self.browserTargetBounds.handleStartedEvent(message.body)
+                    return
+                } else if eventType == BrowserTargetBoundsStore.eventTypeWorkerEnded {
+                    _ = self.browserTargetBounds.handleEndedEvent(message.body)
+                    return
                 } else if eventType == "approval_cancel" {
                     self.approvalController.invalidate(reason: "approval_cancel")
                     self.sessionController.handleEvent(message.body)
