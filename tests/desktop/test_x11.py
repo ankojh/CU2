@@ -1041,6 +1041,19 @@ for line in sys.stdin:
             time.sleep(5)
             continue
         tool = (message.get("params") or {}).get("name")
+        if mode == "probe":
+            args = message["params"]["arguments"]
+            pid = args["pid"]
+            snapshot = f"s{pid * 100 + request_id:08x}"
+            time.sleep(0.08)  # Leave a pending response for transport-close tests.
+            emit({"jsonrpc": "2.0", "id": request_id, "result": {"structuredContent": {
+                "window_title": "Records — DeskAgent Fixture", "window_id": args["window_id"],
+                "pid": pid, "window_bounds": {"width": 760, "height": 560},
+                "snapshot_id": snapshot, "session_id": args["session"],
+                "elements": [{"element_token": snapshot + ":0", "actions": ["press"],
+                              "role": "button", "label": (here / str(pid)).read_text()}],
+            }}})
+            continue
         if mode == "refused":
             emit({
                 "jsonrpc": "2.0",
@@ -1320,6 +1333,50 @@ def test_cua_typed_wrappers_validate_allowlist_and_share_session_label(tmp_path:
             refused_client.close()
     finally:
         client.close()
+
+
+def test_two_proxy_probe_uses_only_scoped_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from bench.driver_probe import BLOCKED, Blocked, ProbeClient, Report, Target, cancel, measure
+
+    fake = _make_fake_server(tmp_path, call_mode="probe")
+    if sys.platform == "darwin":
+        monkeypatch.setattr(ProbeClient, "_resolve_executable", lambda self: fake.executable)
+
+    def client(row: Report) -> ProbeClient:
+        return ProbeClient(fake.manifest, str(fake.executable), tmp_path, row)
+
+    def target(pid: int) -> Target:
+        def challenge() -> tuple[int, int, str]:
+            label = f"Fixture {pid} {time.monotonic_ns()}"
+            (fake.executable.parent / str(pid)).write_text(label)
+            return pid, pid + 10, label
+
+        return challenge
+
+    report: Report = {"read": {}, "batch": {}, "idle": {}}
+    measure(client, target(1), target(2), report)
+    for phase in ("read", "batch", "idle"):
+        row = report[phase]
+        assert row["cancel"] == ("closed" if phase == "idle" else "interrupted")
+        assert row["survival"] == "fresh B challenge" and row["stale"] == "refused locally"
+        assert row["overlap"] == "both pending" and row["session_ids"] == "distinct reported IDs"
+    calls = [m["params"] for m in _fake_records(fake) if m["method"] == "tools/call"]
+    assert all(
+        m["name"] == "get_window_state" and not m["arguments"]["include_screenshot"] for m in calls
+    )
+    assert len({m["arguments"]["session"] for m in calls if m["arguments"]["pid"] == 2}) == 1
+    bad = client({})
+    with bad, pytest.raises(Blocked, match="challenge"):
+        bad.read((2, 12, "stale"))
+    late = client({})
+    with late, ThreadPoolExecutor(max_workers=1) as pool:
+        # Queue behind the read to force a completed response before the close.
+        monkeypatch.setattr(late.sent, "wait", lambda timeout: pool.submit(lambda: True).result())
+        assert cancel(pool, late, target(1), "read") == BLOCKED and late.verified == 1
 
 
 # ---------------------------------------------------------------------------

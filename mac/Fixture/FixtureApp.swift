@@ -179,6 +179,8 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
     var focusStolen = false
     var revision = 0
     var visibleIds: [Int] = []
+    private var probeOwner: pid_t?
+    private var probePointer: NSPoint?
 
     init(config: FixtureConfig) {
         self.config = config
@@ -203,6 +205,13 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
         visibleIds = config.records.compactMap { ($0["id"] as? NSNumber)?.intValue }
         renderRows()
         persistState()
+        if config.fault == "session_probe" {
+            if config.targetId == 2 {
+                mainWindow.setFrameOrigin(NSPoint(x: 480, y: 80))
+            }
+            mainWindow.orderFrontRegardless()
+            return
+        }
         mainWindow.makeKeyAndOrderFront(nil)
         if config.noteField {
             mainWindow.makeFirstResponder(noteField)
@@ -574,6 +583,25 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
 
     private func dispatchCommand(_ action: String, _ params: [String: Any]) -> (Int, [String: Any]) {
         switch action {
+        case "probe" where config.fault == "session_probe":
+            guard let button = recordButtons[config.targetId], mainWindow.isVisible,
+                  let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+                return (409, ["code": "BLOCKED"])
+            }
+            // Fresh AX challenge and independent samples. Keep owner and coordinates local.
+            let pointer = NSEvent.mouseLocation
+            if probeOwner == nil {
+                probeOwner = owner
+                probePointer = pointer
+            }
+            let label = "Fixture \(config.targetId) " + String(UUID().uuidString.prefix(8))
+            button.title = label
+            button.setAccessibilityLabel(label)
+            return (200, [
+                "pid": Int(getpid()), "window": mainWindow.windowNumber, "label": label,
+                "focus": owner == probeOwner && owner != getpid() && !mainWindow.isKeyWindow,
+                "pointer": pointer == probePointer,
+            ])
         case "observe":
             logEvent("desktop_observe", [
                 "revision": revision, "focused_window": focusedWindow,
@@ -994,7 +1022,9 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
             fputs("fixture HTTP server failed\n", stderr)
             exit(3)
         }
-        NSApp.activate(ignoringOtherApps: true)
+        if config.fault != "session_probe" {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -1,0 +1,45 @@
+# CU-04 · Cua Driver session evidence
+
+Observed on BMBP (`macOS 27.2.1`, build `26B131`, arm64) at `66b2136` + uncommitted CU-04 probe (`exit 2`, `reason: CuaSchemaMismatch`).
+
+| Check | macOS 0.55.0 | Evidence required |
+| --- | --- | --- |
+| Signed installation | PASS (live BMBP) | Developer ID `com.trycua.driver`, team `YCK386LBJ7`, executable SHA-256 `cfcbf081f6aece19c723eb9b83b20ef94fcbf477ba5df33a9b35ff9f7fb6e250`, size `53103856`, `signature_valid: true`, `release_identity: true` |
+| MCP stdio 2024-11-05 | **BLOCKED (5/7 schema mismatch)** | `list_windows` and `zoom` match [profiles/desktop.json](../profiles/desktop.json). `click`, `get_window_state`, `press_key`, `scroll` and `type_text` mismatch the signed `0.55.0` binary (details below). |
+| Sessions and snapshots | BLOCKED live | Stopped before tool calls by fail-closed schema check. Distinct proxy processes/labels, session IDs, snapshot IDs and stale A token refusal in B remain unmeasured live. |
+| Targeting and overlap | BLOCKED live | Stopped before `get_window_state`. Both disposable fixtures launched cleanly and passed initial focus/pointer sampling. |
+| A closes, B survives | BLOCKED live | Stopped before read/batch/idle close trials. |
+| Focus and pointer | BLOCKED live | Initial samples passed; post-read samples did not run. |
+| Cursor visibility | BLOCKED | Independently note visible overlays before and after each stderr phase marker. In `0.55.0`, `get_agent_cursor_state` and `set_agent_cursor_*` take `session` only; `click` and `scroll` omit `cursor_id`. |
+| Native batch, writes, daemon isolation | Disabled | `0.55.0` advertises `run_steps` (`07874d328bc63bb8aab04e21adaa5671e08b109e325da026364dee51c667fa7e`) with `steps[].expect`/`wait_for`, max 64 steps, and `start_session`/`get_session`/`list_sessions`/`end_session`, none allowlisted in CU2. |
+
+## Observed `0.55.0` schema mismatch on BMBP
+
+`serverInfo`: `{"name": "cua-driver", "version": "0.55.0"}`. Only `get_window_state` would be called by the probe; no tool calls ran.
+
+| Tool | Pinned SHA-256 | Observed SHA-256 | Key diff (`exp` -> `obs`) |
+| --- | --- | --- | --- |
+| `list_windows` | `6c104a487a90a2ae...` | `6c104a487a90a2ae7cbab341ac1b89ed987b35c1e3ea5d64e2a4d8175b7059b2` | Identical |
+| `zoom` | `b92e43bdc62c0094...` | `b92e43bdc62c009400ba1746b14e5fd84565d7d9f885db868bbfb57b83a30f0b` | Identical |
+| `get_window_state` | `a3c4cfa53784e236...` | `bc455decae2e464dab45d4df3aef63046d6d448e76819dfbe9998f0f68d69fbc` | +`screenshot_format`, +`screenshot_quality`; `required` `["pid"]` -> `["pid","window_id"]` |
+| `click` | `ea9171c990cd313a...` | `8b016cede0520aac0f3500b1dbbf8dc99c21ad132b71add768cdaf3a14a637bc` | +`action`, +`debug_image_out`, +`post_action_wait`; -`coordinate_frame`, -`cursor_id`; dropped `count` bounds and `delivery_mode`/`scope` defaults |
+| `press_key` | `bb2b8990f889fd2a...` | `64869ac000579721f8928c8251440407d80bfffc2c55931810d9d77d5417ce9d` | +`post_action_wait`; -`coordinate_frame`; dropped `delivery_mode` default |
+| `scroll` | `b36622a97cb69bbf...` | `43293d0f95db1d729223e94e0b4018508ffc7bfc23b5954b685f3f4e3c60cf0b` | +`post_action_wait`; -`coordinate_frame`, -`cursor_id`; dropped `delivery_mode` default |
+| `type_text` | `74baaac2ed3e0fa9...` | `d4dbdbe81820efd1a1628a0b174972ecb6e7d99c00a30aa1e1134eacf8140ca6` | +`post_action_wait`; -`coordinate_frame`; dropped `delivery_mode` default |
+
+`run_steps` (not pinned) SHA-256: `07874d328bc63bb8aab04e21adaa5671e08b109e325da026364dee51c667fa7e`. `move_cursor` (not pinned) still carries `cursor_id`, whereas `click` and `scroll` do not. No 0.91.1 comparison or upgrade. All capabilities stay disabled.
+
+## Reproduce from the repo root
+
+Run `.venv/bin/python -m bench.driver_probe` offline for the empty report (exit 2).
+The synthetic transport check is `.venv/bin/python -m pytest -q tests/desktop/test_x11.py::test_two_proxy_probe_uses_only_scoped_reads`.
+
+For an authorized pilot only, use a disposable, unlocked Apple silicon macOS 14+ login with existing driver permissions, Xcode and the repo's Python 3.12 environment. Close other controllers and personal apps. Keep a blank owner window frontmost and the pointer still. Stop on takeover or any permission prompt. Grant nothing.
+
+```sh
+xcodebuild -project mac/DeskAgent.xcodeproj -scheme Fixture -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$PWD/build/cu04" build &&
+DESKAGENT_MAC_LIVE=1 .venv/bin/python -m bench.driver_probe --live
+```
+
+One run holds the session lease, launches two disposable fixtures and uses at most two proxies at once. Limits are 5 s per fixture startup, 2 s per fixture request, 4 s per MCP handshake request and 3 s per tool call (at most 13). No screenshots requested, global input, model calls or spend. Cleanup closes owned proxies and fixtures without resetting the shared daemon. Keep the JSON with the checkout revision and OS build. Exit 2 means blocked or incomplete cancellation. Exit 0 means observations collected. Retain each BLOCKED cell.
