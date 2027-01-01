@@ -205,11 +205,11 @@ struct GroundingCoverage: Equatable {
         "image", "imageview", "canvas", "drawing", "graphicsview", "graphics",
     ])
 
-    /// Largest fraction of the window area covered by an unlabelled leaf element
-    /// with a container, image, canvas, or unknown role.
-    static func largestOpaqueLeafFraction(in observation: GroundingObservation) -> Double {
+    /// Largest unlabelled leaf element with a container, image, canvas, or unknown role,
+    /// returning its element index, clipped screen-coordinate frame, and share of window area.
+    static func largestOpaqueLeaf(in observation: GroundingObservation) -> (elementIndex: Int, frame: CGRect, fraction: Double)? {
         let elements = observation.elements
-        guard !elements.isEmpty else { return 0.0 }
+        guard !elements.isEmpty else { return nil }
         let windowRect: CGRect? = elements
             .filter { ControlGroundingNormalizer.normalizeRole($0.role) == "window" }
             .compactMap(\.frame)
@@ -220,12 +220,12 @@ struct GroundingCoverage: Equatable {
                 .reduce(nil as CGRect?) { acc, rect in
                     acc.map { $0.union(rect) } ?? rect
                 }
-        guard let bounds = windowRect, bounds.width > 0, bounds.height > 0 else { return 0.0 }
+        guard let bounds = windowRect, bounds.width > 0, bounds.height > 0 else { return nil }
         let windowArea = Double(bounds.width * bounds.height)
-        guard windowArea.isFinite, windowArea > 0 else { return 0.0 }
+        guard windowArea.isFinite, windowArea > 0 else { return nil }
 
         let parentIndices = Set(elements.compactMap(\.parentIndex))
-        var maxFraction = 0.0
+        var best: (elementIndex: Int, frame: CGRect, fraction: Double)?
         for element in elements {
             guard !parentIndices.contains(element.elementIndex) else { continue }
             let role = ControlGroundingNormalizer.normalizeRole(element.role)
@@ -235,12 +235,22 @@ struct GroundingCoverage: Equatable {
             let intersection = frame.intersection(bounds)
             guard !intersection.isNull, !intersection.isEmpty,
                   intersection.width.isFinite, intersection.height.isFinite else { continue }
-            let fraction = Double(intersection.width * intersection.height) / windowArea
-            if fraction > maxFraction {
-                maxFraction = fraction
+            let fraction = min(1.0, max(0.0, Double(intersection.width * intersection.height) / windowArea))
+            if best == nil || fraction > best!.fraction {
+                best = (element.elementIndex, intersection, fraction)
             }
         }
-        return min(1.0, max(0.0, maxFraction))
+        return best
+    }
+
+    static func largestOpaqueLeafFrame(in observation: GroundingObservation) -> CGRect? {
+        largestOpaqueLeaf(in: observation)?.frame
+    }
+
+    /// Largest fraction of the window area covered by an unlabelled leaf element
+    /// with a container, image, canvas, or unknown role.
+    static func largestOpaqueLeafFraction(in observation: GroundingObservation) -> Double {
+        largestOpaqueLeaf(in: observation)?.fraction ?? 0.0
     }
 
     private static let interactiveRoles: Set<String> = [
@@ -1047,20 +1057,38 @@ enum GroundingTreeParser {
         return list.compactMap { $0 as? String }
     }
 
-    private static func parseFrame(_ raw: Any?) -> CGRect? {
+    /// Parses rectangles using either `width`/`height` or `w`/`h`.
+    /// Rejects malformed values or conflicting full/short extent keys.
+    static func parseFrame(_ raw: Any?) -> CGRect? {
         guard let dict = raw as? [String: Any],
               let x = doubleValue(dict["x"]),
               let y = doubleValue(dict["y"]),
-              let width = doubleValue(dict["width"]),
-              let height = doubleValue(dict["height"]),
-              x.isFinite, y.isFinite, width.isFinite, height.isFinite,
-              width >= 0, height >= 0 else {
+              x.isFinite, y.isFinite else {
+            return nil
+        }
+        guard let width = parseExtent(full: dict["width"], short: dict["w"]),
+              let height = parseExtent(full: dict["height"], short: dict["h"]),
+              width.isFinite, height.isFinite, width >= 0, height >= 0 else {
             return nil
         }
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
-    private static func intValue(_ value: Any?) -> Int? {
+    private static func parseExtent(full: Any?, short: Any?) -> Double? {
+        let hasFull = full != nil && !(full is NSNull)
+        let hasShort = short != nil && !(short is NSNull)
+        if hasFull && hasShort {
+            guard let f = doubleValue(full), let s = doubleValue(short), abs(f - s) <= 1e-6 else {
+                return nil
+            }
+            return f
+        }
+        if hasFull { return doubleValue(full) }
+        if hasShort { return doubleValue(short) }
+        return nil
+    }
+
+    static func intValue(_ value: Any?) -> Int? {
         if let number = value as? NSNumber {
             if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
             return number.intValue
@@ -1070,7 +1098,7 @@ enum GroundingTreeParser {
         return nil
     }
 
-    private static func doubleValue(_ value: Any?) -> Double? {
+    static func doubleValue(_ value: Any?) -> Double? {
         if let number = value as? NSNumber {
             if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
             return number.doubleValue
@@ -1164,6 +1192,11 @@ final class GroundingEvidenceStore {
     func target(for token: String) -> (pid: pid_t, windowID: Int)? {
         guard let entry = byToken[token] else { return nil }
         return (entry.handle.pid, entry.handle.windowID)
+    }
+
+    func latestSnapshot(pid: pid_t, windowID: Int) -> (snapshotID: String, revision: UInt64, sessionEpoch: Int)? {
+        guard let latest = latestByWindow[WindowKey(pid: pid, windowID: windowID)] else { return nil }
+        return (latest.snapshotID, latest.revision, latest.sessionEpoch)
     }
 
     func validatedEvidence(

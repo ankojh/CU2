@@ -930,6 +930,80 @@ private func fixtureGroundingRequest(from raw: [String: Any]) -> GroundingReques
     )
 }
 
+private func fixtureVisualCropTransformDict(_ t: VisualCropTransform) -> [String: Any] {
+    [
+        "source_width": t.sourceWidth,
+        "source_height": t.sourceHeight,
+        "crop_x": t.cropX,
+        "crop_y": t.cropY,
+        "crop_width": t.cropWidth,
+        "crop_height": t.cropHeight,
+        "encoded_width": t.encodedWidth,
+        "encoded_height": t.encodedHeight,
+        "window_x": t.windowBounds.x,
+        "window_y": t.windowBounds.y,
+        "window_width": t.windowBounds.width,
+        "window_height": t.windowBounds.height,
+        "expected_scale": t.expectedScale,
+        "pixels_per_point_x": t.pixelsPerPointX,
+        "pixels_per_point_y": t.pixelsPerPointY,
+    ]
+}
+
+private func fixtureVisualCropSummary(
+    _ result: VisualCropResult,
+    preparedMap: inout [String: VisualCropPrepared],
+    ticketMap: inout [String: VisualCropUploadTicket]
+) -> [String: Any] {
+    switch result {
+    case .prepared(let crop, let ticket):
+        let ckey = "vc\(preparedMap.count + 1)"
+        let tkey = "vt\(ticketMap.count + 1)"
+        preparedMap[ckey] = crop
+        ticketMap[tkey] = ticket
+        return [
+            "outcome": "prepared",
+            "code": "prepared",
+            "crop_key": ckey,
+            "ticket_key": tkey,
+            "frame_id": crop.frameID,
+            "frame_revision": Int(crop.frameRevision),
+            "mask_count": crop.maskCount,
+            "byte_count": crop.byteCount,
+            "pixel_width": crop.pixelWidth,
+            "pixel_height": crop.pixelHeight,
+            "mime_type": crop.mimeType,
+            "has_image": !crop.imageData.isEmpty,
+            "image_base64": crop.imageData.base64EncodedString(),
+            "transform": fixtureVisualCropTransformDict(crop.transform),
+            "binding_pid": Int(crop.binding.pid),
+            "binding_window_id": crop.binding.windowID,
+            "binding_scale": crop.binding.scale,
+            "binding_epoch": crop.binding.sessionEpoch,
+            "binding_snapshot_id": crop.binding.snapshotID,
+            "binding_turn_id": crop.binding.turnID,
+        ]
+    case .unchanged(let frameID, let frameRevision, let maskCount):
+        return [
+            "outcome": "unchanged",
+            "code": "unchanged",
+            "frame_id": frameID,
+            "frame_revision": Int(frameRevision),
+            "mask_count": maskCount,
+            "byte_count": 0,
+            "has_image": false,
+        ]
+    case .refused(let code, let maskCount):
+        return [
+            "outcome": "refused",
+            "code": code,
+            "mask_count": maskCount,
+            "byte_count": 0,
+            "has_image": false,
+        ]
+    }
+}
+
 /// Thread-safe fake state reader delegating comparison logic to InstantAccessibilityReader.
 private final class FakeInstantStateReader: InstantCommandStateReading {
     private let lock = NSLock()
@@ -1362,6 +1436,16 @@ enum Harness {
         var groundingDone = false
         var groundingProcessStarts: [pid_t: Int] = [:]
         var groundingAppIdentities: [pid_t: PromptAgent.GroundingAppIdentity] = [:]
+        var visualCropDefaultScale: Double = 1.0
+        var visualCropScreenScales: [(frame: CGRect, scale: Double)] = []
+        var visualCropDriverPIDs: Set<pid_t> = []
+        let visualCropProcessingQueue = DispatchQueue(label: "deskagent.test.visualcrop")
+        var visualCropProcessingHolds: [DispatchSemaphore] = []
+        var visualCropPreparedMap: [String: VisualCropPrepared] = [:]
+        var visualCropTransformMap: [String: VisualCropTransform] = [:]
+        var visualCropTicketMap: [String: VisualCropUploadTicket] = [:]
+        var visualCropLastResult: [String: Any]?
+        var visualCropDone = false
         var instantReader: FakeInstantStateReader?
         var instantPanelKB: FakePanelKeyboard?
         let instantLock = NSLock()
@@ -4010,6 +4094,382 @@ enum Harness {
                 client.reset()
                 let e2 = client.connectionEpoch
                 return ["ok": true, "e0": e0, "e1": e1, "e2": e2]
+            case "visualCropInstall":
+                visualCropDefaultScale = fixtureDouble(command["defaultScale"]) ?? 1.0
+                visualCropScreenScales = []
+                if let list = command["screenScales"] as? [[String: Any]] {
+                    for entry in list {
+                        if let rect = fixtureRect(entry), let s = fixtureDouble(entry["scale"]) {
+                            visualCropScreenScales.append((frame: rect, scale: s))
+                        }
+                    }
+                }
+                visualCropDriverPIDs = Set((command["driverPIDs"] as? [Any] ?? []).compactMap(fixtureInt).map(pid_t.init))
+                agent.visualCropDisplayScale = { bounds in
+                    let center = CGPoint(x: bounds.midX, y: bounds.midY)
+                    if let hit = visualCropScreenScales.first(where: { $0.frame.contains(center) }) {
+                        return hit.scale
+                    }
+                    return visualCropDefaultScale
+                }
+                agent.visualCropDriverPIDs = { visualCropDriverPIDs }
+                agent.visualCropProcessingQueue = visualCropProcessingQueue
+                visualCropLastResult = nil
+                visualCropDone = false
+                return ["ok": true, "self_pid": Int(getpid())]
+            case "visualCropSetDisplayScale":
+                if let s = fixtureDouble(command["defaultScale"]) {
+                    visualCropDefaultScale = s
+                }
+                if let list = command["screenScales"] as? [[String: Any]] {
+                    visualCropScreenScales = []
+                    for entry in list {
+                        if let rect = fixtureRect(entry), let s = fixtureDouble(entry["scale"]) {
+                            visualCropScreenScales.append((frame: rect, scale: s))
+                        }
+                    }
+                }
+                return ["ok": true]
+            case "visualCropSetDriverPIDs":
+                visualCropDriverPIDs = Set((command["driverPIDs"] as? [Any] ?? []).compactMap(fixtureInt).map(pid_t.init))
+                return ["ok": true]
+            case "visualCropHoldProcessing":
+                let sem = DispatchSemaphore(value: 0)
+                visualCropProcessingHolds.append(sem)
+                visualCropProcessingQueue.async {
+                    sem.wait()
+                }
+                return ["ok": true]
+            case "visualCropReleaseProcessing":
+                for sem in visualCropProcessingHolds {
+                    sem.signal()
+                }
+                visualCropProcessingHolds.removeAll()
+                return ["ok": true]
+            case "visualCropRegisterSecret":
+                if let secret = command["secret"] as? String {
+                    CloudPrivacy.registerSecret(secret)
+                }
+                return ["ok": true]
+            case "visualCropClearSecrets":
+                CloudPrivacy.clearSecrets()
+                return ["ok": true]
+            case "visualCropRun":
+                let pid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let wid = fixtureInt(command["windowID"]) ?? 101
+                let triggerPid = pid_t(fixtureInt(command["triggerPid"]) ?? Int(pid))
+                let triggerWid = fixtureInt(command["triggerWindowID"]) ?? wid
+                let triggerKind = (command["triggerKind"] as? String) ?? "visualNeeded"
+                let triggerCode = (command["triggerCode"] as? String) ?? "opaque_region"
+                let groundingResult: GroundingResult
+                switch triggerKind {
+                case "visualNeeded":
+                    groundingResult = .visualNeeded(code: triggerCode)
+                case "ambiguous":
+                    groundingResult = .ambiguous(candidateCount: 2, code: "ambiguous_candidates")
+                case "unavailable":
+                    groundingResult = .unavailable(code: "not_found")
+                case "stale":
+                    groundingResult = .stale(code: "epoch_mismatch")
+                case "resolved":
+                    if let key = command["handleKey"] as? String,
+                       let handle = groundingHandles[key],
+                       let ev = groundingEvidences[key] {
+                        groundingResult = .resolved(handle: handle, evidence: ev)
+                    } else {
+                        groundingResult = .unavailable(code: "missing_handle")
+                    }
+                default:
+                    groundingResult = .unavailable(code: "unknown_trigger")
+                }
+                let trigger = VisualCropTrigger(result: groundingResult, pid: triggerPid, windowID: triggerWid)
+                let roi = (command["roi"] as? [String: Any]).flatMap(fixtureRect)
+                visualCropLastResult = nil
+                visualCropDone = false
+                agent.captureVisualCrop(
+                    from: trigger,
+                    pid: pid,
+                    windowID: wid,
+                    regionOfInterestPoints: roi
+                ) { result in
+                    visualCropLastResult = fixtureVisualCropSummary(
+                        result,
+                        preparedMap: &visualCropPreparedMap,
+                        ticketMap: &visualCropTicketMap
+                    )
+                    visualCropDone = true
+                }
+                return ["ok": true]
+            case "visualCropPoll":
+                return [
+                    "ok": true,
+                    "done": visualCropDone,
+                    "result": visualCropLastResult ?? NSNull(),
+                    "state_calls": groundingDriver?.stateCalls ?? [],
+                    "dispatched_calls": groundingDriver?.dispatchedCalls ?? [],
+                    "warm_calls": groundingDriver?.warmCalls ?? 0,
+                    "epoch": groundingDriver?.connectionEpoch ?? 0,
+                    "ledger_count": agent.visualCropLedger.count,
+                ]
+            case "visualCropMapPixel":
+                guard let ckey = command["cropKey"] as? String,
+                      let transform = visualCropPreparedMap[ckey]?.transform ?? visualCropTransformMap[ckey],
+                      let cx = fixtureInt(command["x"]),
+                      let cy = fixtureInt(command["y"]) else {
+                    return ["ok": false, "error": "missing crop or coords"]
+                }
+                guard let pt = transform.mapPixel(x: cx, y: cy) else {
+                    return ["ok": true, "in_crop": false]
+                }
+                let back = transform.cropPixel(forGlobalPoint: CGPoint(x: pt.globalPointX, y: pt.globalPointY))
+                return [
+                    "ok": true,
+                    "in_crop": true,
+                    "window_pixel_x": pt.windowPixelX,
+                    "window_pixel_y": pt.windowPixelY,
+                    "window_point_x": pt.windowPointX,
+                    "window_point_y": pt.windowPointY,
+                    "global_point_x": pt.globalPointX,
+                    "global_point_y": pt.globalPointY,
+                    "roundtrip_x": back?.x ?? NSNull(),
+                    "roundtrip_y": back?.y ?? NSNull(),
+                ]
+            case "visualCropValidateAction":
+                guard let ckey = command["cropKey"] as? String,
+                      let crop = visualCropPreparedMap[ckey],
+                      let cx = fixtureInt(command["x"]),
+                      let cy = fixtureInt(command["y"]) else {
+                    return ["ok": false, "error": "missing crop or coords"]
+                }
+                let windows = frontWorld?.windows ?? []
+                let staleCode = VisualCropValidator.validateCropPixelForAction(
+                    binding: crop.binding,
+                    transform: crop.transform,
+                    cropX: cx,
+                    cropY: cy,
+                    windows: windows,
+                    displayScale: agent.visualCropDisplayScale,
+                    sessionEpoch: groundingDriver?.connectionEpoch,
+                    processStartNs: agent.groundingProcessStartNs(crop.binding.pid),
+                    bundleID: agent.groundingAppIdentity(crop.binding.pid)?.bundleID,
+                    turnID: agent.turnID,
+                    latestSnapshot: agent.groundingEvidenceStore.latestSnapshot(
+                        pid: crop.binding.pid,
+                        windowID: crop.binding.windowID
+                    ),
+                    driverPIDs: agent.visualCropDriverPIDs()
+                )
+                return [
+                    "ok": true,
+                    "valid": staleCode == nil,
+                    "stale_code": staleCode ?? NSNull(),
+                ]
+            case "visualCropIssueGrant":
+                guard let ckey = command["cropKey"] as? String,
+                      let crop = visualCropPreparedMap[ckey],
+                      let cx = fixtureInt(command["x"]),
+                      let cy = fixtureInt(command["y"]) else {
+                    return ["ok": false, "error": "missing crop or coords"]
+                }
+                let gen = Int64(agent.speechGeneration)
+                let rev: Int64 = 0
+                guard let envelope = VisualCropEnvelopeBuilder.clickEnvelope(
+                    from: crop,
+                    cropX: cx,
+                    cropY: cy,
+                    requestID: "vc-req-1",
+                    generation: gen,
+                    revision: rev,
+                    idempotencyKey: "vc:1"
+                ) else {
+                    return ["ok": true, "grant_issued": false, "error": "point_outside_crop"]
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                let epoch = agent.fastPathGrants.stopEpoch
+                let snap = frontWorld.flatMap { w in
+                    FastPathWindowSnapshot.capture(for: envelope.target, windows: w.windows, frontmostPid: w.frontPid)
+                }
+                guard let grant = agent.fastPathGrants.issue(
+                    for: envelope, status: .typed, generation: gen,
+                    revision: rev, expectedStopEpoch: epoch,
+                    stopped: false, windowSnapshot: snap, now: now, ttl: 5.0
+                ) else {
+                    return ["ok": true, "grant_issued": false]
+                }
+                let gkey = "vg\(groundingGrants.count + 1)"
+                groundingGrants[gkey] = grant
+                return ["ok": true, "grant_issued": true, "grant_key": gkey, "remaining_grants": agent.fastPathGrants.count]
+            case "visualCropDispatch":
+                guard let ckey = command["cropKey"] as? String,
+                      let crop = visualCropPreparedMap[ckey],
+                      let cx = fixtureInt(command["x"]),
+                      let cy = fixtureInt(command["y"]) else {
+                    return ["ok": false, "error": "missing crop or coords"]
+                }
+                let gen = Int64(agent.speechGeneration)
+                let rev: Int64 = 0
+                guard let envelope = VisualCropEnvelopeBuilder.clickEnvelope(
+                    from: crop,
+                    cropX: cx,
+                    cropY: cy,
+                    requestID: "vc-req-1",
+                    generation: gen,
+                    revision: rev,
+                    idempotencyKey: "vc:1"
+                ) else {
+                    return ["ok": true, "dispatch": ["ok": false, "code": "point_outside_crop"], "sent_calls": []]
+                }
+                let grant: FastPathGrant?
+                if let gkey = command["grantKey"] as? String {
+                    grant = groundingGrants.removeValue(forKey: gkey)
+                } else {
+                    grant = nil
+                }
+                var sentCalls: [[String: Any]] = []
+                let dispatcher = agent.makeFastPathOutcomeDispatcher(
+                    revisionForTarget: { _ in rev }
+                ) { env in
+                    if let bridged = FastPathPanelBridge.toolAndArguments(for: env) {
+                        sentCalls.append(["tool": bridged.tool, "arguments": bridged.arguments])
+                        groundingDriver?.recordDispatch(tool: bridged.tool, arguments: bridged.arguments)
+                    }
+                    return .acknowledged
+                }
+                let outcome = dispatcher.dispatchWithOutcome(envelope: envelope, grant: grant)
+                return [
+                    "ok": true,
+                    "dispatch": outcome.summaryDictionary(),
+                    "sent_calls": sentCalls,
+                    "remaining_grants": agent.fastPathGrants.count,
+                ]
+            case "visualCropMarkTicket":
+                guard let tkey = command["ticketKey"] as? String,
+                      let ticket = visualCropTicketMap[tkey],
+                      let status = command["status"] as? String else {
+                    return ["ok": false, "error": "missing ticket or status"]
+                }
+                let updated: Bool
+                switch status {
+                case "sent": updated = agent.visualCropLedger.markSent(ticket)
+                case "failed": updated = agent.visualCropLedger.markFailed(ticket)
+                case "cancelled": updated = agent.visualCropLedger.markCancelled(ticket)
+                default: updated = false
+                }
+                return ["ok": true, "updated": updated, "ledger_count": agent.visualCropLedger.count]
+            case "visualCropSetProvider":
+                let provider = (command["provider"] as? String) ?? ""
+                agent.setProvider(provider)
+                return ["ok": true, "awaiting_fresh_scope": agent.awaitingFreshScope]
+            case "visualCropSetUser":
+                let userID = (command["userID"] as? String) ?? ""
+                agent.setUser(userID)
+                return ["ok": true]
+            case "visualCropGrantScope":
+                let scope = (command["scope"] as? String) ?? SceneReader.defaultScope
+                let ok = agent.grantScope(scope, forProvider: command["provider"] as? String)
+                return ["ok": ok, "awaiting_fresh_scope": agent.awaitingFreshScope]
+            case "visualCropProcessWithLimit":
+                guard let replyRaw = command["reply"] as? [String: Any],
+                      let boundsRaw = command["windowBounds"] as? [String: Any],
+                      let boundsRect = fixtureRect(boundsRaw) else {
+                    return ["ok": false, "error": "missing reply or bounds"]
+                }
+                let scale = fixtureDouble(command["scale"]) ?? 1.0
+                let triggerCode = (command["triggerCode"] as? String) ?? "opaque_region"
+                let maxBytes = fixtureInt(command["maxEncodedBytes"]) ?? VisualCropLimits.maxEncodedBytes
+                let maxW = fixtureInt(command["maxCropWidth"]) ?? VisualCropLimits.maxCropWidth
+                let maxH = fixtureInt(command["maxCropHeight"]) ?? VisualCropLimits.maxCropHeight
+                let maxSteps = fixtureInt(command["maxDownscaleSteps"]) ?? VisualCropLimits.maxDownscaleSteps
+                let roi = (command["roi"] as? [String: Any]).flatMap(fixtureRect)
+                let parsed = VisualCropParser.parse(
+                    reply: fixtureDriverReply(from: replyRaw),
+                    pid: 100,
+                    windowID: 101,
+                    bundleID: "com.example.Editor",
+                    processStartNs: 1000,
+                    sessionEpoch: 1,
+                    revision: 1
+                )
+                switch VisualCropImageProcessor.process(
+                    parsed: parsed,
+                    triggerCode: triggerCode,
+                    windowBounds: SceneGeometry(boundsRect),
+                    expectedScale: scale,
+                    regionOfInterestPoints: roi,
+                    maxCropWidth: maxW,
+                    maxCropHeight: maxH,
+                    maxEncodedBytes: maxBytes,
+                    maxDownscaleSteps: maxSteps
+                ) {
+                case .failure(let err):
+                    return ["ok": true, "outcome": "refused", "code": err.code, "mask_count": err.maskCount]
+                case .success(let encoded):
+                    let tkey = "vtform\(visualCropTransformMap.count + 1)"
+                    visualCropTransformMap[tkey] = encoded.transform
+                    return [
+                        "ok": true,
+                        "outcome": "encoded",
+                        "crop_key": tkey,
+                        "byte_count": encoded.pngData.count,
+                        "mask_count": encoded.maskCount,
+                        "image_base64": encoded.pngData.base64EncodedString(),
+                        "transform": fixtureVisualCropTransformDict(encoded.transform),
+                    ]
+                }
+            case "visualCropLedgerCheck":
+                var fakeNow: TimeInterval = 0.0
+                let ledger = VisualCropUploadLedger(
+                    capacity: 2,
+                    inFlightTimeout: 10.0,
+                    now: { fakeNow }
+                )
+                let s1 = VisualCropScopeKey(taskID: "t1", provider: "p1", userID: "u1", pid: 100, windowID: 101)
+                let s2 = VisualCropScopeKey(taskID: "t1", provider: "p2", userID: "u1", pid: 100, windowID: 101)
+                let s3 = VisualCropScopeKey(taskID: "t1", provider: "p3", userID: "u1", pid: 100, windowID: 101)
+                let r1 = ledger.reserve(scope: s1, digest: "d1")
+                let concurrent = ledger.reserve(scope: s1, digest: "d1")
+                var sentFirst = false
+                var retryAfterFail = false
+                var unchangedAfterSent = false
+                var otherScopePrepared = false
+                if case .prepared(let ticket1) = r1 {
+                    let _ = ledger.markFailed(ticket1)
+                    if case .prepared(let ticket2) = ledger.reserve(scope: s1, digest: "d1") {
+                        retryAfterFail = true
+                        sentFirst = ledger.markSent(ticket2)
+                        if case .unchanged(_, let rev) = ledger.reserve(scope: s1, digest: "d1") {
+                            unchangedAfterSent = (rev == 1)
+                        }
+                    }
+                }
+                if case .prepared = ledger.reserve(scope: s2, digest: "d1") {
+                    otherScopePrepared = true
+                }
+                var lapsedReacquired = false
+                var lateMarkSentRejected = false
+                var freshMarkSentAccepted = false
+                if case .prepared(let oldTicket) = ledger.reserve(scope: s3, digest: "d3") {
+                    fakeNow = 11.0
+                    if case .prepared(let newTicket) = ledger.reserve(scope: s3, digest: "d3") {
+                        lapsedReacquired = true
+                        lateMarkSentRejected = !ledger.markSent(oldTicket)
+                        freshMarkSentAccepted = ledger.markSent(newTicket)
+                    }
+                }
+                let concurrentBlocked = (concurrent == .inFlight)
+                ledger.clear()
+                return [
+                    "ok": true,
+                    "concurrent_blocked": concurrentBlocked,
+                    "retry_after_fail": retryAfterFail,
+                    "sent_first": sentFirst,
+                    "unchanged_after_sent": unchangedAfterSent,
+                    "other_scope_prepared": otherScopePrepared,
+                    "lapsed_reacquired": lapsedReacquired,
+                    "late_mark_sent_rejected": lateMarkSentRejected,
+                    "fresh_mark_sent_accepted": freshMarkSentAccepted,
+                    "count_after_clear": ledger.count,
+                ]
             default: fatalError("unknown command")
             }
             return state()

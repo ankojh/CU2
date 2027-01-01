@@ -96,6 +96,24 @@ provider calls by default.
     interruptions, and carried task summaries while screen-, tool-, and
     model-derived text is scrubbed. Debug `message_sent` events report the
     validated `notes_chars` and `scene_chars` actually sent.
+  - Redacted visual crop fallback (CU-12, not yet wired into the live route)
+    runs only from an explicit `.visualNeeded` grounding result for the same
+    window and performs one window-only combined tree+screenshot read (never
+    desktop fallback or `screenshot_out_file`). Excluded apps, protected OS
+    surfaces, DeskAgent's own panel, and unapproved provider scopes are refused
+    before capture. Secure/password/secret rows across both `elements` and
+    `observations`, and rows whose text fields (including labels, transient
+    values, titles, descriptions, placeholders, and help text) `CloudPrivacy`
+    flags as sensitive, are painted solid black outward to whole pixels before
+    cropping, downscaling, or metadata-free PNG encoding, using
+    `screenshot_frame` pixels and screen-coordinate `frame` rects relative to
+    the verified window bounds. Truncated or malformed trees/`observations`,
+    invalid or disagreeing frame metadata, and unmaskable sensitive rows fail
+    closed with no image. Unchanged frames are suppressed per task, provider,
+    user, and window (and cleared on Stop, takeover, context switch, driver
+    reset, or session end); images are never written to disk or logged, and run
+    logs record only outcome, code, byte count, pixel size, mask count, and
+    duration.
   - The existing single-task path remains intact; hosted inference is used only
     in the new mode. Persistent raw screenshots, microphone capture, and
     automatic provider failover are outside scope.

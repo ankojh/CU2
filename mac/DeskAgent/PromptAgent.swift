@@ -141,6 +141,8 @@ final class PromptAgent: ObservableObject {
         resetTurn()
         turnID += 1
         fastPathGrants.revokeAll()
+        visualCropStore.clear()
+        visualCropLedger.clear()
         gateRunner.cancelAll(reason: reason)
         denyHeldHooks(reason: reason)
         if acting { beginDriverReset() }
@@ -451,6 +453,15 @@ final class PromptAgent: ObservableObject {
     }
 
     let groundingEvidenceStore = GroundingEvidenceStore()
+    let visualCropStore = VisualCropStore()
+    let visualCropLedger = VisualCropUploadLedger()
+    var visualCropDisplayScale: (CGRect) -> Double = { SceneReader.displayScale(for: $0) }
+    var visualCropDriverPIDs: () -> Set<pid_t> = {
+        Set(NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.trycua.driver")
+            .map(\.processIdentifier))
+    }
+    var visualCropProcessingQueue: DispatchQueue = DispatchQueue.global(qos: .userInitiated)
     var groundingToolDispatcher: GroundingToolDispatching?
     var groundingProcessStartNs: (pid_t) -> Int = { SceneReader.processLaunchTimeNs(pid: $0) }
     var groundingAppIdentity: (pid_t) -> GroundingAppIdentity? = { pid in
@@ -507,7 +518,7 @@ final class PromptAgent: ObservableObject {
         guard let ctx = unfinishedContext else { return false }
         return log.now() < ctx.expiresAt
     }
-    private var turnID = 0
+    private(set) var turnID = 0
     private var heldHooks: [String: HeldHook] = [:]
     /// False from the moment Stop asks the driver to stop until it is back up.
     private var driverReady = true
@@ -566,6 +577,8 @@ final class PromptAgent: ObservableObject {
         paused = true
         sceneReader.invalidate(reason: .takeover)
         fastPathGrants.revokeAll()
+        visualCropStore.clear()
+        visualCropLedger.clear()
         drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
     }
@@ -935,6 +948,8 @@ final class PromptAgent: ObservableObject {
     func stop(reason: String = "Stopped.") {
         fastPathGrants.revokeAll()
         groundingEvidenceStore.clear()
+        visualCropStore.clear()
+        visualCropLedger.clear()
         cancelNoteLearning()
         liveRequestDriver.cancelUtterance()
         unfinishedContext = nil
@@ -1360,6 +1375,8 @@ final class PromptAgent: ObservableObject {
 
     private func endSession(_ current: ClaudeSession) {
         guard session === current else { return }
+        visualCropStore.clear()
+        visualCropLedger.clear()
         session = nil
         sessionReady = false
         sessionModel = nil
@@ -1385,6 +1402,8 @@ final class PromptAgent: ObservableObject {
 
     private func sessionEnded(_ current: ClaudeSession) {
         guard session === current else { return }
+        visualCropStore.clear()
+        visualCropLedger.clear()
         liveRequestDriver.cancelUtterance()
         session = nil
         sessionReady = false
@@ -1477,6 +1496,8 @@ final class PromptAgent: ObservableObject {
         let generation = driverResetGeneration
         sceneReader.invalidate(reason: .takeover)
         groundingEvidenceStore.clear()
+        visualCropStore.clear()
+        visualCropLedger.clear()
         for gate in windowGates { gate.driverDidReset() }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let stop = Process()
@@ -2077,6 +2098,54 @@ final class PromptAgent: ObservableObject {
                 knownSnapshot: false,
                 staleHandle: true
             )
+        } else if envelope.branch == VisualCropEnvelopeBuilder.branch {
+            let activeDriver = groundingToolDispatcher ?? (windowGates.first?.raiser as? GroundingToolDispatching)
+            guard let gate = windowGates.first,
+                  let frameID = envelope.target.frameID,
+                  let crop = visualCropStore.record(for: frameID),
+                  let coords = VisualCropEnvelopeBuilder.windowPixelCoords(from: envelope),
+                  envelope.target.pid == Int64(crop.binding.pid),
+                  envelope.target.windowID == Int64(crop.binding.windowID),
+                  (envelope.target.bundleID == nil
+                      || envelope.target.bundleID?.isEmpty == true
+                      || envelope.target.bundleID?.lowercased() == crop.binding.bundleID.lowercased()),
+                  VisualCropValidator.validateForAction(
+                      binding: crop.binding,
+                      transform: crop.transform,
+                      windowPixelX: coords.x,
+                      windowPixelY: coords.y,
+                      windows: gate.windows(),
+                      displayScale: visualCropDisplayScale,
+                      sessionEpoch: activeDriver?.connectionEpoch,
+                      processStartNs: groundingProcessStartNs(crop.binding.pid),
+                      bundleID: groundingAppIdentity(crop.binding.pid)?.bundleID,
+                      turnID: turnID,
+                      latestSnapshot: groundingEvidenceStore.latestSnapshot(
+                          pid: crop.binding.pid,
+                          windowID: crop.binding.windowID
+                      ),
+                      driverPIDs: visualCropDriverPIDs()
+                  ) == nil else {
+                return FastPathTargetEvidence(
+                    bundleID: localBundle,
+                    isDocumentApp: isDocApp,
+                    documentHasText: docHasText,
+                    isProtectedOSApp: isProtectedOS,
+                    isOwnPanel: isOwnPanel,
+                    knownSnapshot: false,
+                    staleHandle: true
+                )
+            }
+            // Deliberately return no control evidence so pixel clicks stay protected.
+            return FastPathTargetEvidence(
+                bundleID: localBundle,
+                isDocumentApp: isDocApp,
+                documentHasText: docHasText,
+                isProtectedOSApp: isProtectedOS,
+                isOwnPanel: isOwnPanel,
+                knownSnapshot: false,
+                staleHandle: false
+            )
         } else if let token = envelope.target.elementToken {
             let info = speakingGate.tokenInfo(token)
             let snapTarget = windowGates.first?.snapshotTarget(for: token)
@@ -2211,6 +2280,87 @@ final class PromptAgent: ObservableObject {
         }
     }
 
+    private struct GroundingTargetContext {
+        let gate: FrontWindowGate
+        let window: FrontWindowInfo
+        let bundleID: String
+        let driver: GroundingToolDispatching
+        let isDocumentApp: Bool
+        let documentHasText: Bool?
+        let isProtectedOSApp: Bool
+        let isOwnPanel: Bool
+        let startTurnID: Int
+        let requireLiveTurn: Bool
+    }
+
+    /// Shared local identity, ownership, privacy, Stop, pause, turn, and cold-driver checks
+    /// used by both CU-11 (`groundControl`) and CU-12 (`captureVisualCrop`).
+    private func validateGroundingTarget(
+        pid: pid_t,
+        windowID: Int,
+        refuseProtectedOS: Bool
+    ) -> Result<GroundingTargetContext, VisualCropFailure> {
+        if paused {
+            return .failure(VisualCropFailure("paused"))
+        }
+        if phase == .stopped {
+            return .failure(VisualCropFailure("stopped"))
+        }
+        guard pid > 0, windowID > 0 else {
+            return .failure(VisualCropFailure("invalid_target"))
+        }
+        if pid == getpid() {
+            return .failure(VisualCropFailure("own_panel"))
+        }
+        guard let gate = windowGates.first else {
+            return .failure(VisualCropFailure("window_unverified"))
+        }
+        guard let window = gate.windows().first(where: { $0.windowID == windowID && $0.pid == pid }) else {
+            return .failure(VisualCropFailure("window_owner_pid_mismatch"))
+        }
+        guard let identity = groundingAppIdentity(pid) else {
+            return .failure(VisualCropFailure("app_identity_unavailable"))
+        }
+        let resolvedName = identity.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBundleID = identity.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBundlePath = identity.bundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !resolvedName.isEmpty, !resolvedBundleID.isEmpty, !resolvedBundlePath.isEmpty else {
+            return .failure(VisualCropFailure("app_identity_unavailable"))
+        }
+        if SceneReader.isExcludedTarget(
+            pid: pid,
+            name: resolvedName,
+            bundleID: resolvedBundleID,
+            bundlePath: resolvedBundlePath
+        ) {
+            return .failure(VisualCropFailure("excluded_app"))
+        }
+        let isProtectedOS = FastPathClassifier.isProtectedOSBundle(resolvedBundleID)
+        if refuseProtectedOS && isProtectedOS {
+            return .failure(VisualCropFailure("protected_os_surface"))
+        }
+        let driver = groundingToolDispatcher ?? (gate.raiser as? GroundingToolDispatching)
+        guard let driver, driver.isReadyForInstantCall else {
+            driver?.warmConnection()
+            return .failure(VisualCropFailure("driver_cold"))
+        }
+        let docGate = documentGuards.first
+        let isDocApp = docGate?.isDocumentApp(pid: Int(pid), bundleID: resolvedBundleID) ?? false
+        let docHasText = isDocApp ? docGate?.documentHasText(pid: Int(pid), windowID: windowID) : nil
+        return .success(GroundingTargetContext(
+            gate: gate,
+            window: window,
+            bundleID: resolvedBundleID,
+            driver: driver,
+            isDocumentApp: isDocApp,
+            documentHasText: docHasText,
+            isProtectedOSApp: isProtectedOS,
+            isOwnPanel: false,
+            startTurnID: turnID,
+            requireLiveTurn: turnLive || phase == .running
+        ))
+    }
+
     /// Real CU-11 grounding entry point off the cloud path.
     /// Reads `get_window_state(include_screenshot: false, tree_format: "elements")`
     /// through the ready-only driver connection, resolving app identity and window
@@ -2242,80 +2392,35 @@ final class PromptAgent: ObservableObject {
             )
             completion(result)
         }
-        if paused {
-            finishUnavailable("paused")
+        let ctx: GroundingTargetContext
+        switch validateGroundingTarget(pid: pid, windowID: windowID, refuseProtectedOS: false) {
+        case .success(let resolved):
+            ctx = resolved
+        case .failure(let err):
+            finishUnavailable(err.code)
             return
         }
-        if phase == .stopped {
-            finishUnavailable("stopped")
-            return
-        }
-        guard pid > 0, windowID > 0 else {
-            finishUnavailable("invalid_target")
-            return
-        }
-        guard let gate = windowGates.first else {
-            finishUnavailable("window_unverified")
-            return
-        }
-        guard gate.windows().contains(where: { $0.windowID == windowID && $0.pid == pid }) else {
-            finishUnavailable("window_owner_pid_mismatch")
-            return
-        }
-        guard let identity = groundingAppIdentity(pid) else {
-            finishUnavailable("app_identity_unavailable")
-            return
-        }
-        let resolvedName = identity.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedBundleID = identity.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedBundlePath = identity.bundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !resolvedName.isEmpty, !resolvedBundleID.isEmpty, !resolvedBundlePath.isEmpty else {
-            finishUnavailable("app_identity_unavailable")
-            return
-        }
-        if SceneReader.isExcludedTarget(
-            pid: pid,
-            name: resolvedName,
-            bundleID: resolvedBundleID,
-            bundlePath: resolvedBundlePath
-        ) {
-            finishUnavailable("excluded_app")
-            return
-        }
-        let driver = groundingToolDispatcher ?? (gate.raiser as? GroundingToolDispatching)
-        guard let driver, driver.isReadyForInstantCall else {
-            driver?.warmConnection()
-            finishUnavailable("driver_cold")
-            return
-        }
-        let startTurnID = turnID
-        let requireLiveTurn = turnLive || phase == .running
-        let docGate = documentGuards.first
-        let isDocApp = docGate?.isDocumentApp(pid: Int(pid), bundleID: resolvedBundleID) ?? false
-        let docHasText = isDocApp ? docGate?.documentHasText(pid: Int(pid), windowID: windowID) : nil
-        let isProtectedOS = FastPathClassifier.isProtectedOSBundle(resolvedBundleID)
-        let isOwnPanel = pid == getpid()
         ControlGroundingCoordinator.run(
             request: request,
             pid: pid,
             windowID: windowID,
-            bundleID: resolvedBundleID,
-            driver: driver,
+            bundleID: ctx.bundleID,
+            driver: ctx.driver,
             store: groundingEvidenceStore,
             processStartNs: groundingProcessStartNs,
             isStopped: { [weak self] in
                 guard let self else { return true }
-                if self.phase == .stopped || self.turnID != startTurnID { return true }
-                if requireLiveTurn && (!self.turnLive || self.phase != .running) { return true }
+                if self.phase == .stopped || self.turnID != ctx.startTurnID { return true }
+                if ctx.requireLiveTurn && (!self.turnLive || self.phase != .running) { return true }
                 return false
             },
             isPaused: { [weak self] in self?.paused ?? true },
             timeout: min(groundingDriverTimeout, 1.5),
             actionMayHaveBeenSent: actionMayHaveBeenSent,
-            isDocumentApp: isDocApp,
-            documentHasText: docHasText,
-            isProtectedOSApp: isProtectedOS,
-            isOwnPanel: isOwnPanel
+            isDocumentApp: ctx.isDocumentApp,
+            documentHasText: ctx.documentHasText,
+            isProtectedOSApp: ctx.isProtectedOSApp,
+            isOwnPanel: ctx.isOwnPanel
         ) { [weak self] result, coverage, reobserved, narrowed in
             if let self {
                 self.log.grounding(
@@ -2332,6 +2437,102 @@ final class PromptAgent: ObservableObject {
             }
             completion(result)
         }
+    }
+
+    /// Real CU-12 visual fallback entry point off the cloud path.
+    /// Starts only from an explicit `.visualNeeded` result for the same pid and window,
+    /// performs one combined tree+screenshot window read through the ready-only driver
+    /// connection, redacts sensitive pixels before encoding, binds geometry/scale/epoch/
+    /// process-start/snapshot/turn, and suppresses unchanged frames per scope.
+    /// Nothing calls this in production yet.
+    func captureVisualCrop(
+        from trigger: VisualCropTrigger,
+        pid: pid_t,
+        windowID: Int,
+        regionOfInterestPoints: CGRect? = nil,
+        completion: @escaping (VisualCropResult) -> Void
+    ) {
+        guard Thread.isMainThread else {
+            completion(.refused(code: "not_main_thread", maskCount: 0))
+            return
+        }
+        let startedAt = log.now()
+        func finish(_ result: VisualCropResult) {
+            log.visualCrop(
+                outcome: result.outcomeName,
+                code: result.code,
+                byteCount: result.byteCount,
+                pixelWidth: result.pixelWidth,
+                pixelHeight: result.pixelHeight,
+                maskCount: result.maskCount,
+                durationMs: (log.now() - startedAt) * 1000.0
+            )
+            completion(result)
+        }
+        guard case .visualNeeded(let triggerCode) = trigger.result, !triggerCode.isEmpty else {
+            finish(.refused(code: "not_visual_needed", maskCount: 0))
+            return
+        }
+        guard trigger.pid == pid, trigger.windowID == windowID else {
+            finish(.refused(code: "trigger_target_mismatch", maskCount: 0))
+            return
+        }
+        if awaitingFreshScope || allowedCloudScope.isEmpty {
+            finish(.refused(code: "scope_authorization_required", maskCount: 0))
+            return
+        }
+        let ctx: GroundingTargetContext
+        switch validateGroundingTarget(pid: pid, windowID: windowID, refuseProtectedOS: true) {
+        case .success(let resolved):
+            ctx = resolved
+        case .failure(let err):
+            groundingEvidenceStore.invalidateWindow(pid: pid, windowID: windowID)
+            visualCropStore.invalidateWindow(pid: pid, windowID: windowID)
+            finish(.refused(code: err.code, maskCount: 0))
+            return
+        }
+        let scope = VisualCropScopeKey(
+            taskID: activeTaskID,
+            provider: activeProvider,
+            userID: activeUserID,
+            pid: pid,
+            windowID: windowID
+        )
+        let bounds = SceneGeometry(ctx.window.bounds)
+        let scale = visualCropDisplayScale(ctx.window.bounds)
+        VisualCropCoordinator.run(
+            trigger: trigger,
+            pid: pid,
+            windowID: windowID,
+            bundleID: ctx.bundleID,
+            scope: scope,
+            initialWindowBounds: bounds,
+            initialScale: scale,
+            turnID: ctx.startTurnID,
+            driver: ctx.driver,
+            groundingStore: groundingEvidenceStore,
+            cropStore: visualCropStore,
+            ledger: visualCropLedger,
+            currentWindows: { [weak self] in self?.windowGates.first?.windows() ?? [] },
+            displayScale: visualCropDisplayScale,
+            processStartNs: groundingProcessStartNs,
+            isStopped: { [weak self] in
+                guard let self else { return true }
+                if self.phase == .stopped || self.turnID != ctx.startTurnID { return true }
+                if ctx.requireLiveTurn && (!self.turnLive || self.phase != .running) { return true }
+                return false
+            },
+            isPaused: { [weak self] in self?.paused ?? true },
+            currentTurnID: { [weak self] in self?.turnID ?? -1 },
+            timeout: min(groundingDriverTimeout, 1.5),
+            regionOfInterestPoints: regionOfInterestPoints,
+            isDocumentApp: ctx.isDocumentApp,
+            documentHasText: ctx.documentHasText,
+            isProtectedOSApp: ctx.isProtectedOSApp,
+            isOwnPanel: ctx.isOwnPanel,
+            processingQueue: visualCropProcessingQueue,
+            onFinished: finish
+        )
     }
 
     /// Picks the unambiguous frontmost on-screen window that is not DeskAgent's

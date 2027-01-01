@@ -408,6 +408,11 @@ enum FastPathClassifier {
                 return (.deny, "stale_handle")
             }
         }
+        if envelope.branch == "visual_crop" {
+            guard let ev = evidence, !ev.staleHandle else {
+                return (.deny, "stale_crop")
+            }
+        }
         guard let ev = evidence else { return (.protected, "missing_evidence") }
         if ev.isOwnPanel { return (.deny, "own_panel") }
         if ev.isSecureField || ev.role == "AXSecureTextField" { return (.deny, "password_field") }

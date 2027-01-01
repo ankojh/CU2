@@ -7,6 +7,7 @@ driver and open no window. The source checks at the end run on every platform.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import functools
 import json
@@ -1682,6 +1683,7 @@ def harness_binary() -> Path:
             str(MAC / "FastPathVerify.swift"),
             str(MAC / "InstantCommand.swift"),
             str(MAC / "ControlGrounding.swift"),
+            str(MAC / "VisualCrop.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
@@ -12712,6 +12714,45 @@ def test_cu11_blank_canvas_opaque_region_truncated_locked_not_actionable_and_not
     assert opaque["coverage"]["tier"] == "complete"
     assert opaque["coverage"]["opaque_region_fraction"] >= 0.40
 
+    # Same opaque region with w/h keys and non-zero screen origin.
+    wh_reply = _cu11_elements_reply(
+        "opwh",
+        [
+            _cu11_el(
+                0,
+                "opwh",
+                "AXWindow",
+                "Drawing",
+                frame={"x": 120, "y": 80, "w": 1000, "h": 800},
+            ),
+            _cu11_el(
+                1,
+                "opwh",
+                "AXButton",
+                "Close",
+                parent_index=0,
+                depth=1,
+                frame={"x": 130, "y": 88, "w": 14, "h": 14},
+            ),
+            _cu11_el(
+                2,
+                "opwh",
+                "AXGroup",
+                "",
+                parent_index=0,
+                depth=1,
+                frame={"x": 120, "y": 160, "w": 1000, "h": 720},
+            ),
+        ],
+    )
+    opaque_wh = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Export"},
+        reply=wh_reply,
+    )
+    assert opaque_wh["result"] == {"outcome": "visual_needed", "code": "opaque_region"}
+    assert opaque_wh["coverage"]["opaque_region_fraction"] >= 0.40
+
     # Unique match elsewhere in the same window still resolves.
     brush = agent.send(
         "groundingResolvePure",
@@ -13205,3 +13246,824 @@ def test_cu11_privacy_excluded_app_real_runlog_cold_driver_and_cloud_cache_isola
     assert "SecretButtonLabel" not in blob
     assert "top-secret-value" not in blob
     assert "SecretTabTitle" not in blob
+
+
+# --- CU-12: Redacted visual crop fallback ---
+
+
+def _cu12_solid_png_b64(
+    width: int,
+    height: int,
+    color: tuple[int, int, int, int] = (40, 140, 220, 255),
+    *,
+    paint_rects: list[tuple[int, int, int, int, tuple[int, int, int, int]]] | None = None,
+) -> str:
+    from deskagent.drivers.desktop.frames import RawImage, encode_png
+
+    buf = bytearray(bytes(color) * (width * height))
+    for rx, ry, rw, rh, rc in paint_rects or []:
+        pixel = bytes(rc)
+        for y in range(max(0, ry), min(height, ry + rh)):
+            start = (y * width + max(0, rx)) * 4
+            end = (y * width + min(width, rx + rw)) * 4
+            if end > start:
+                buf[start:end] = pixel * ((end - start) // 4)
+    raw = encode_png(RawImage(width=width, height=height, pixels=bytes(buf), channels=4))
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _cu12_noise_png_b64(width: int, height: int, seed: int = 42) -> str:
+    import random
+
+    from deskagent.drivers.desktop.frames import RawImage, encode_png
+
+    rng = random.Random(seed)
+    buf = bytearray(rng.randbytes(width * height * 4))
+    for i in range(3, len(buf), 4):
+        buf[i] = 255
+    raw = encode_png(RawImage(width=width, height=height, pixels=bytes(buf), channels=4))
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _cu12_pixel(png_b64: str, x: int, y: int) -> tuple[int, int, int, int]:
+    from deskagent.drivers.desktop.frames import decode_png
+
+    img = decode_png(base64.b64decode(png_b64))
+    off = (y * img.width + x) * img.channels
+    if img.channels == 4:
+        return (img.pixels[off], img.pixels[off + 1], img.pixels[off + 2], img.pixels[off + 3])
+    return (img.pixels[off], img.pixels[off + 1], img.pixels[off + 2], 255)
+
+
+def _cu12_image_reply(
+    snapshot_id: str,
+    elements: list[dict[str, Any]],
+    image_b64: str | None,
+    *,
+    window_bounds: dict[str, int | float] | None = None,
+    observations: list[dict[str, Any]] | None = None,
+    truncated: bool = False,
+    truncation_reason: str | None = None,
+    elements_complete: bool | None = None,
+    degraded_reason: str | None = None,
+    screenshot_error: str | None = None,
+    screenshot_frame_valid: bool = True,
+    coordinate_frame: str = "window",
+    frame_scale: float | None = 1.0,
+    screenshot_mime_type: str | None = "image/png",
+    pid: int = 100,
+    window_id: int = 101,
+) -> dict[str, Any]:
+    from deskagent.drivers.desktop.frames import decode_png
+
+    bounds = (
+        dict(window_bounds)
+        if window_bounds is not None
+        else {"x": 0, "y": 0, "width": 400, "height": 300}
+    )
+    payload: dict[str, Any] = {
+        "pid": pid,
+        "window_id": window_id,
+        "snapshot_id": snapshot_id,
+        "window_bounds": bounds,
+        "coordinate_frame": coordinate_frame,
+        "screenshot_frame_valid": screenshot_frame_valid,
+        "elements": elements,
+        "observations": list(observations or []),
+    }
+    if frame_scale is not None:
+        payload["frame_scale"] = frame_scale
+    if screenshot_mime_type is not None:
+        payload["screenshot_mime_type"] = screenshot_mime_type
+    if image_b64 is not None:
+        decoded = decode_png(base64.b64decode(image_b64))
+        payload["screenshot_width"] = decoded.width
+        payload["screenshot_height"] = decoded.height
+    if truncated:
+        payload["truncated"] = True
+    if truncation_reason is not None:
+        payload["truncation_reason"] = truncation_reason
+    if elements_complete is not None:
+        payload["elements_complete"] = elements_complete
+    if degraded_reason is not None:
+        payload["degraded_reason"] = degraded_reason
+    if screenshot_error is not None:
+        payload["screenshot_error"] = screenshot_error
+    out: dict[str, Any] = {"structuredContent": payload}
+    if image_b64 is not None:
+        out["content"] = [{"type": "image", "mimeType": "image/png", "data": image_b64}]
+    return {"kind": "result", "payload": out}
+
+
+def _cu12_wait_run(agent: Agent, what: str = "visual crop run") -> dict[str, Any]:
+    def probe() -> dict[str, Any] | None:
+        state = agent.send("visualCropPoll")
+        return state if state["done"] else None
+
+    return dict(_wait(probe, what))
+
+
+def _cu12_install_world(
+    agent: Agent,
+    *,
+    x: int = 0,
+    y: int = 0,
+    width: int = 400,
+    height: int = 300,
+    scale: float = 1.0,
+    screen_scales: list[dict[str, Any]] | None = None,
+    extra_windows: list[dict[str, Any]] | None = None,
+    driver_pids: list[int] | None = None,
+) -> int:
+    windows = [
+        _window(101, 100, owner="Editor", title="Draft", x=x, y=y, width=width, height=height),
+        _window(201, 200, owner="Passwords", title="Vault", x=0, y=0, width=400, height=300),
+    ]
+    if extra_windows:
+        windows = extra_windows + windows
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=windows,
+        running_apps=[
+            {"pid": 100, "name": "Editor", "bundle": "com.example.Editor"},
+            {"pid": 200, "name": "Passwords", "bundle": "com.apple.Passwords"},
+        ],
+        panel_shield={"x": 900, "y": 900, "width": 80, "height": 40, "visible": False},
+    )
+    assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+    agent.send("run", text="hang on the report")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the live turn")
+    installed = agent.send(
+        "visualCropInstall",
+        defaultScale=scale,
+        screenScales=screen_scales or [],
+        driverPIDs=driver_pids or [],
+    )
+    return int(installed["self_pid"])
+
+
+def test_cu12_round_trip_scales_negative_origin_and_downscale(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    screen_scales = [
+        {"x": 0, "y": 0, "width": 1000, "height": 800, "scale": 1.0},
+        {"x": -1000, "y": -200, "width": 1000, "height": 800, "scale": 2.0},
+    ]
+
+    # 1x on primary display.
+    b1 = {"x": 100, "y": 50, "width": 400, "height": 300}
+    _cu12_install_world(agent, **b1, screen_scales=screen_scales)
+    img_1x = _cu12_solid_png_b64(400, 300)
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "v1x",
+                [_cu11_el(0, "v1x", "AXWindow", "Canvas")],
+                img_1x,
+                window_bounds=b1,
+            )
+        ],
+    )
+    agent.send(
+        "visualCropRun", pid=100, windowID=101, roi={"x": 40, "y": 30, "width": 200, "height": 150}
+    )
+    r1 = _cu12_wait_run(agent, "1x crop")
+    assert r1["result"]["outcome"] == "prepared"
+    m1 = agent.send("visualCropMapPixel", cropKey=r1["result"]["crop_key"], x=50, y=25)
+    assert m1["in_crop"] is True
+    assert abs(m1["window_pixel_x"] - 90) <= 1
+    assert abs(m1["window_pixel_y"] - 55) <= 1
+    assert abs(m1["global_point_x"] - 190.5) <= 1.0
+    assert abs(m1["global_point_y"] - 105.5) <= 1.0
+    assert (m1["roundtrip_x"], m1["roundtrip_y"]) == (50, 25)
+    # Out-of-crop pixel is refused, never clamped.
+    ooc = agent.send("visualCropMapPixel", cropKey=r1["result"]["crop_key"], x=200, y=25)
+    assert ooc == {"ok": True, "in_crop": False}
+    assert agent.send("stop")["phase"] == "stopped"
+
+    # 2x on negative display origin with downscaled crop (still within 1.0 logical point).
+    agent2 = make_agent()
+    b2 = {"x": -800, "y": -150, "width": 400, "height": 300}
+    _cu12_install_world(agent2, **b2, screen_scales=screen_scales)
+    img_2x = _cu12_solid_png_b64(800, 600)
+    down = agent2.send(
+        "visualCropProcessWithLimit",
+        reply=_cu12_image_reply(
+            "v2x",
+            [_cu11_el(0, "v2x", "AXWindow", "Canvas")],
+            img_2x,
+            window_bounds=b2,
+        ),
+        windowBounds=b2,
+        scale=2.0,
+        roi={"x": 50, "y": 40, "width": 200, "height": 150},
+        maxCropWidth=100,
+        maxCropHeight=75,
+    )
+    assert down["outcome"] == "encoded"
+    t = down["transform"]
+    assert (t["source_width"], t["source_height"]) == (800, 600)
+    assert (t["encoded_width"], t["encoded_height"]) == (100, 75)
+    assert abs(t["pixels_per_point_x"] - 2.0) < 1e-6
+    assert abs(t["pixels_per_point_y"] - 2.0) < 1e-6
+    # Map a real point through the downscaled crop: pixel (25, 20) covers window pt (100..102, 70..72).
+    md = agent2.send("visualCropMapPixel", cropKey=down["crop_key"], x=25, y=20)
+    assert md["in_crop"] is True
+    expected_gx = -800 + (100 + 25.5 * 4) / 2.0
+    expected_gy = -150 + (80 + 20.5 * 4) / 2.0
+    assert abs(md["global_point_x"] - expected_gx) <= 1.0
+    assert abs(md["global_point_y"] - expected_gy) <= 1.0
+    assert abs(md["roundtrip_x"] - 25) <= 1
+    assert abs(md["roundtrip_y"] - 20) <= 1
+
+    # Initial pixel limit that would force half a pixel > 1.0 logical point -> distinct refusal.
+    too_wide = agent2.send(
+        "visualCropProcessWithLimit",
+        reply=_cu12_image_reply(
+            "v2xw",
+            [_cu11_el(0, "v2xw", "AXWindow", "Canvas")],
+            img_2x,
+            window_bounds=b2,
+        ),
+        windowBounds=b2,
+        scale=2.0,
+        maxCropWidth=100,
+        maxCropHeight=100,
+    )
+    assert too_wide["outcome"] == "refused"
+    assert too_wide["code"] == "region_too_large_for_precision"
+    assert agent2.send("stop")["phase"] == "stopped"
+
+
+def test_cu12_geometry_drift_refused_with_grant_and_no_driver_call(
+    make_agent: Callable[..., Agent],
+) -> None:
+    cases = [
+        ("resize", "window_resized"),
+        ("move", "window_moved"),
+        ("scale", "scale_changed"),
+        ("pid_reuse", "process_reused"),
+        ("driver_restart", "epoch_mismatch"),
+    ]
+    b = {"x": 10, "y": 20, "width": 400, "height": 300}
+    for kind, expected_code in cases:
+        agent = make_agent()
+        _cu12_install_world(agent, **b, scale=1.0)
+        img = _cu12_solid_png_b64(400, 300)
+        agent.send(
+            "groundingInstall",
+            warm=True,
+            epoch=1,
+            processStarts={"100": 1000},
+            replies=[
+                _cu12_image_reply(
+                    "gs1",
+                    [_cu11_el(0, "gs1", "AXWindow", "Canvas")],
+                    img,
+                    window_bounds=b,
+                )
+            ],
+        )
+        agent.send("visualCropRun", pid=100, windowID=101)
+        res = _cu12_wait_run(agent, f"crop for {kind}")
+        ckey = res["result"]["crop_key"]
+
+        # Without a grant, pixel click is protected (approval_required), never harmless.
+        no_grant = agent.send("visualCropDispatch", cropKey=ckey, x=50, y=50)
+        assert no_grant["dispatch"]["ok"] is False
+        assert no_grant["dispatch"]["code"] == "approval_required"
+        assert no_grant["sent_calls"] == []
+
+        grant = agent.send("visualCropIssueGrant", cropKey=ckey, x=50, y=50)
+        assert grant["grant_issued"] is True
+
+        if kind == "resize":
+            agent.send(
+                "frontSwap",
+                windows=[
+                    _window(
+                        101, 100, owner="Editor", title="Draft", x=10, y=20, width=420, height=300
+                    )
+                ],
+            )
+        elif kind == "move":
+            agent.send(
+                "frontSwap",
+                windows=[
+                    _window(
+                        101, 100, owner="Editor", title="Draft", x=30, y=20, width=400, height=300
+                    )
+                ],
+            )
+        elif kind == "scale":
+            agent.send("visualCropSetDisplayScale", defaultScale=2.0)
+        elif kind == "pid_reuse":
+            agent.send("groundingSetProcessStart", pid=100, startNs=9999)
+        elif kind == "driver_restart":
+            agent.send("groundingRestartDriver")
+
+        val = agent.send("visualCropValidateAction", cropKey=ckey, x=50, y=50)
+        assert val == {"ok": True, "valid": False, "stale_code": expected_code}
+
+        disp = agent.send(
+            "visualCropDispatch", cropKey=ckey, x=50, y=50, grantKey=grant["grant_key"]
+        )
+        assert disp["dispatch"]["ok"] is False
+        assert disp["dispatch"]["code"] == "stale_crop"
+        assert disp["sent_calls"] == []
+        assert disp["remaining_grants"] == 0
+        assert agent.send("stop")["phase"] == "stopped"
+
+
+def test_cu12_secure_field_masked_and_canary_absent(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    # Non-zero window origin (120, 80) at 2x (400x300 px) with real driver 0.55.0 shape.
+    bounds = {"x": 120, "y": 80, "width": 200, "height": 150}
+    _cu12_install_world(agent, **bounds, scale=2.0)
+    canary = "CANARY_SECRET_TOKEN_987654"
+    obs_canary = "OBS_STATIC_SECRET_123456"
+    agent.send("visualCropRegisterSecret", secret=canary)
+    agent.send("visualCropRegisterSecret", secret=obs_canary)
+    bg = (50, 160, 230, 255)
+    img = _cu12_solid_png_b64(
+        400,
+        300,
+        color=bg,
+        paint_rects=[
+            (40, 60, 120, 40, (255, 255, 255, 255)),
+            (40, 160, 160, 40, (240, 200, 100, 255)),
+        ],
+    )
+    elements = [
+        _cu11_el(
+            0,
+            "sec1",
+            "AXWindow",
+            "Login",
+            frame={"x": 120, "y": 80, "w": 200, "h": 150},
+        ),
+        {
+            "element_index": 1,
+            "element_token": "sec1:1",
+            "role": "AXTextField",
+            "label": "Account",
+            "is_password": True,
+            "value": canary,
+            "actions": [],
+            "depth": 1,
+            "enabled": True,
+            # Screen points (window origin 120,80 + local 20,30, size 60x20)
+            "frame": {"x": 140, "y": 110, "w": 60, "h": 20},
+            # Screenshot pixels (2x local -> 40,60, size 120x40)
+            "screenshot_frame": {"x": 40, "y": 60, "w": 120, "h": 40},
+        },
+    ]
+    observations = [
+        {
+            "role": "AXStaticText",
+            "placeholder": f"hint {obs_canary}",
+            # Screen points (local 20,80, size 80x20) with w/h keys, only in observations.
+            "frame": {"x": 140, "y": 160, "w": 80, "h": 20},
+            "screenshot_frame": {"x": 40, "y": 160, "w": 160, "h": 40},
+        }
+    ]
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "sec1",
+                elements,
+                img,
+                window_bounds=bounds,
+                observations=observations,
+                coordinate_frame="window",
+                screenshot_frame_valid=True,
+            )
+        ],
+    )
+    agent.send("visualCropRun", pid=100, windowID=101)
+    res = _cu12_wait_run(agent, "masked secure field + observation crop")
+    agent.send("visualCropClearSecrets")
+    assert res["result"]["outcome"] == "prepared"
+    assert res["result"]["mask_count"] == 2
+    out_b64 = res["result"]["image_base64"]
+    # Inside and just outside the password mask (40..160, 60..100).
+    assert _cu12_pixel(out_b64, 40, 60) == (0, 0, 0, 255)
+    assert _cu12_pixel(out_b64, 159, 99) == (0, 0, 0, 255)
+    assert _cu12_pixel(out_b64, 39, 60) == bg
+    assert _cu12_pixel(out_b64, 160, 99) == bg
+    # Inside and just outside the observation-only mask (40..200, 160..200).
+    assert _cu12_pixel(out_b64, 100, 180) == (0, 0, 0, 255)
+    assert _cu12_pixel(out_b64, 39, 180) == bg
+    assert _cu12_pixel(out_b64, 200, 180) == bg
+    # Canaries are absent from metadata and encoded PNG bytes.
+    result_blob = json.dumps(res["result"])
+    raw_png = base64.b64decode(out_b64)
+    assert canary not in result_blob and obs_canary not in result_blob
+    assert canary.encode("utf-8") not in raw_png and obs_canary.encode("utf-8") not in raw_png
+    assert agent.send("stop")["phase"] == "stopped"
+
+    def logged_visual() -> list[dict[str, Any]]:
+        entries = [e for path in _run_files(agent) for e in _read_log(path)]
+        return [e for e in entries if e.get("event") == "visual_crop"]
+
+    entries = _wait(logged_visual, "visual_crop log entry")
+    blob = json.dumps(entries)
+    assert canary not in blob and obs_canary not in blob
+    assert "Account" not in blob and "digest" not in blob
+    assert entries[0]["mask_count"] == 2
+    assert entries[0]["byte_count"] > 0
+
+
+def test_cu12_fail_closed_refusals_and_no_driver_call(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    bounds = {"x": 0, "y": 0, "width": 200, "height": 150}
+    _cu12_install_world(agent, **bounds, scale=1.0)
+    img = _cu12_solid_png_b64(200, 150)
+
+    # Non-visualNeeded trigger -> refused with zero driver calls.
+    agent.send("groundingInstall", warm=True, epoch=1, processStarts={"100": 1000})
+    agent.send("visualCropRun", pid=100, windowID=101, triggerKind="ambiguous")
+    r_trig = _cu12_wait_run(agent, "non-visualNeeded refused")
+    assert r_trig["result"]["outcome"] == "refused"
+    assert r_trig["result"]["code"] == "not_visual_needed"
+    assert r_trig["state_calls"] == []
+
+    # Excluded app -> refused with zero driver calls.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"200": 2000},
+        appIdentities={
+            "200": {
+                "name": "Passwords",
+                "bundleID": "com.apple.Passwords",
+                "bundlePath": "/System/Applications/Passwords.app",
+            }
+        },
+    )
+    agent.send("visualCropRun", pid=200, windowID=201)
+    r_excl = _cu12_wait_run(agent, "excluded app refused")
+    assert r_excl["result"]["outcome"] == "refused"
+    assert r_excl["result"]["code"] == "excluded_app"
+    assert r_excl["state_calls"] == []
+
+    # Truncated tree -> no image.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "tr1",
+                [_cu11_el(0, "tr1", "AXWindow", "Editor")],
+                img,
+                window_bounds=bounds,
+                truncated=True,
+                truncation_reason="max_elements",
+            )
+        ],
+    )
+    agent.send("visualCropRun", pid=100, windowID=101)
+    r_tr = _cu12_wait_run(agent, "truncated refused")
+    assert r_tr["result"]["code"] == "truncated_tree"
+    assert r_tr["result"]["has_image"] is False
+
+    # Secure field without a frame -> no image.
+    bad_sec = {
+        "element_index": 1,
+        "element_token": "sf1:1",
+        "role": "AXSecureTextField",
+        "label": "Password",
+        "actions": [],
+        "depth": 1,
+        "enabled": True,
+    }
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "sf1",
+                [_cu11_el(0, "sf1", "AXWindow", "Login"), bad_sec],
+                img,
+                window_bounds=bounds,
+            )
+        ],
+    )
+    agent.send("visualCropRun", pid=100, windowID=101)
+    r_sf = _cu12_wait_run(agent, "secure field without frame refused")
+    assert r_sf["result"]["code"] == "unmaskable_secure_element"
+    assert r_sf["result"]["has_image"] is False
+
+    # Disagreeing frame and screenshot_frame -> frame_mismatch, no image.
+    mismatch_el = {
+        "element_index": 1,
+        "element_token": "fm1:1",
+        "role": "AXSecureTextField",
+        "label": "PIN",
+        "actions": [],
+        "depth": 1,
+        "enabled": True,
+        "frame": {"x": 10, "y": 10, "w": 40, "h": 20},
+        "screenshot_frame": {"x": 120, "y": 80, "w": 40, "h": 20},
+    }
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "fm1",
+                [_cu11_el(0, "fm1", "AXWindow", "Login"), mismatch_el],
+                img,
+                window_bounds=bounds,
+            )
+        ],
+    )
+    agent.send("visualCropRun", pid=100, windowID=101)
+    r_fm = _cu12_wait_run(agent, "disagreeing frame refused")
+    assert r_fm["result"]["code"] == "frame_mismatch"
+    assert r_fm["result"]["has_image"] is False
+
+    # screenshot_frame_valid: false -> refused, no image.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "sv1",
+                [_cu11_el(0, "sv1", "AXWindow", "Editor")],
+                img,
+                window_bounds=bounds,
+                screenshot_frame_valid=False,
+            )
+        ],
+    )
+    agent.send("visualCropRun", pid=100, windowID=101)
+    r_sv = _cu12_wait_run(agent, "invalid screenshot frame refused")
+    assert r_sv["result"]["code"] == "screenshot_frame_invalid"
+    assert r_sv["result"]["has_image"] is False
+
+    # Locked screen -> no image.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "lk1",
+                [_cu11_el(0, "lk1", "AXWindow", "Editor")],
+                img,
+                window_bounds=bounds,
+                degraded_reason="screen_locked",
+            )
+        ],
+    )
+    agent.send("visualCropRun", pid=100, windowID=101)
+    r_lk = _cu12_wait_run(agent, "locked screen refused")
+    assert r_lk["result"]["code"] == "screen_locked"
+    assert r_lk["result"]["has_image"] is False
+
+    # Missing screenshot -> no image.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "ms1",
+                [_cu11_el(0, "ms1", "AXWindow", "Editor")],
+                None,
+                window_bounds=bounds,
+                screenshot_error="px_capture_unavailable",
+            )
+        ],
+    )
+    agent.send("visualCropRun", pid=100, windowID=101)
+    r_ms = _cu12_wait_run(agent, "missing screenshot refused")
+    assert r_ms["result"]["code"] == "px_capture_unavailable"
+    assert r_ms["result"]["has_image"] is False
+    assert agent.send("stop")["phase"] == "stopped"
+
+
+def test_cu12_occlusion_and_moved_overlay_and_own_panel(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    bounds = {"x": 0, "y": 0, "width": 400, "height": 300}
+    self_pid = _cu12_install_world(agent, **bounds, scale=1.0, driver_pids=[500])
+    img = _cu12_solid_png_b64(400, 300)
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu12_image_reply(
+                "oc1",
+                [_cu11_el(0, "oc1", "AXWindow", "Canvas")],
+                img,
+                window_bounds=bounds,
+            )
+        ],
+    )
+    agent.send("visualCropRun", pid=100, windowID=101)
+    res = _cu12_wait_run(agent, "crop for occlusion")
+    ckey = res["result"]["crop_key"]
+
+    # Driver's full-screen layer-0 overlay above target (identified by pid, not title) -> allowed.
+    agent.send(
+        "frontSwap",
+        windows=[
+            _window(
+                501, 500, owner="Helper", title="Any", x=0, y=0, width=1440, height=900, layer=0
+            ),
+            _window(101, 100, owner="Editor", title="Draft", x=0, y=0, width=400, height=300),
+        ],
+    )
+    assert agent.send("visualCropValidateAction", cropKey=ckey, x=50, y=50)["valid"] is True
+
+    # Non-driver overlay moves over target point after capture -> occluded, denied even with grant.
+    grant = agent.send("visualCropIssueGrant", cropKey=ckey, x=50, y=50)
+    assert grant["grant_issued"] is True
+    agent.send(
+        "frontSwap",
+        windows=[
+            _window(
+                301, 300, owner="Overlay", title="Toast", x=20, y=20, width=100, height=100, layer=3
+            ),
+            _window(101, 100, owner="Editor", title="Draft", x=0, y=0, width=400, height=300),
+        ],
+    )
+    val_occ = agent.send("visualCropValidateAction", cropKey=ckey, x=50, y=50)
+    assert val_occ == {"ok": True, "valid": False, "stale_code": "occluded"}
+    disp_occ = agent.send(
+        "visualCropDispatch", cropKey=ckey, x=50, y=50, grantKey=grant["grant_key"]
+    )
+    assert disp_occ["dispatch"]["code"] == "stale_crop"
+    assert disp_occ["sent_calls"] == []
+
+    # DeskAgent's own panel window (identified by self_pid) over target -> occluded_own_panel.
+    agent.send(
+        "frontSwap",
+        windows=[
+            _window(
+                901,
+                self_pid,
+                owner="DeskAgent",
+                title="Panel",
+                x=0,
+                y=0,
+                width=120,
+                height=120,
+                layer=3,
+            ),
+            _window(101, 100, owner="Editor", title="Draft", x=0, y=0, width=400, height=300),
+        ],
+    )
+    val_own = agent.send("visualCropValidateAction", cropKey=ckey, x=50, y=50)
+    assert val_own == {"ok": True, "valid": False, "stale_code": "occluded_own_panel"}
+    assert agent.send("stop")["phase"] == "stopped"
+
+
+def test_cu12_upload_once_scopes_retry_and_byte_limit(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    ledger_check = agent.send("visualCropLedgerCheck")
+    assert ledger_check == {
+        "ok": True,
+        "concurrent_blocked": True,
+        "retry_after_fail": True,
+        "sent_first": True,
+        "unchanged_after_sent": True,
+        "other_scope_prepared": True,
+        "lapsed_reacquired": True,
+        "late_mark_sent_rejected": True,
+        "fresh_mark_sent_accepted": True,
+        "count_after_clear": 0,
+    }
+
+    bounds = {"x": 0, "y": 0, "width": 200, "height": 150}
+    _cu12_install_world(agent, **bounds, scale=1.0)
+    img = _cu12_solid_png_b64(200, 150)
+    replies = [
+        _cu12_image_reply(
+            f"u{i}", [_cu11_el(0, f"u{i}", "AXWindow", "Canvas")], img, window_bounds=bounds
+        )
+        for i in range(1, 6)
+    ]
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=replies,
+    )
+
+    # First read prepares ticket 1; mark failed -> next identical read prepares again.
+    agent.send("visualCropRun", pid=100, windowID=101)
+    first = _cu12_wait_run(agent, "first prepare")
+    assert first["result"]["outcome"] == "prepared"
+    agent.send("visualCropMarkTicket", ticketKey=first["result"]["ticket_key"], status="failed")
+
+    agent.send("visualCropRun", pid=100, windowID=101)
+    retry = _cu12_wait_run(agent, "retry after fail")
+    assert retry["result"]["outcome"] == "prepared"
+    assert (
+        agent.send("visualCropMarkTicket", ticketKey=retry["result"]["ticket_key"], status="sent")[
+            "updated"
+        ]
+        is True
+    )
+
+    # Identical frame after sent -> unchanged with no image bytes.
+    agent.send("visualCropRun", pid=100, windowID=101)
+    same = _cu12_wait_run(agent, "unchanged suppressed")
+    assert same["result"]["outcome"] == "unchanged"
+    assert same["result"]["has_image"] is False
+    assert same["result"]["byte_count"] == 0
+
+    # Different provider requires fresh scope authorization, then uploads again.
+    sw = agent.send("visualCropSetProvider", provider="other-provider")
+    assert sw["awaiting_fresh_scope"] is True
+    agent.send("run", text="hang on the report")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the live turn after provider switch")
+    agent.send("visualCropRun", pid=100, windowID=101)
+    unauth = _cu12_wait_run(agent, "new provider unauth refused")
+    assert unauth["result"]["code"] == "scope_authorization_required"
+    assert agent.send("visualCropGrantScope", provider="other-provider")["ok"] is True
+    agent.send("visualCropRun", pid=100, windowID=101)
+    new_scope = _cu12_wait_run(agent, "new provider uploads")
+    assert new_scope["result"]["outcome"] == "prepared"
+
+    # Stop arriving during background image processing -> refused, no image, no ledger entry.
+    assert agent.send("stop")["phase"] == "stopped"
+    agent.send("run", text="hang on the report")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the live turn for stop-during-process")
+    before_calls = len(agent.send("visualCropPoll")["state_calls"])
+    agent.send("visualCropHoldProcessing")
+    agent.send("visualCropRun", pid=100, windowID=101)
+    _wait(
+        lambda: len(agent.send("visualCropPoll")["state_calls"]) > before_calls,
+        "driver read dispatched",
+    )
+    assert agent.send("stop")["phase"] == "stopped"
+    agent.send("visualCropReleaseProcessing")
+    stopped_res = _cu12_wait_run(agent, "stop during processing")
+    assert stopped_res["result"]["outcome"] == "refused"
+    assert stopped_res["result"]["code"] == "stopped"
+    assert stopped_res["result"]["has_image"] is False
+    assert stopped_res["ledger_count"] == 0
+
+    # Byte limit: downscales within 1-pt precision floor to fit, and refuses when impossible.
+    noise_bounds = {"x": 0, "y": 0, "width": 128, "height": 128}
+    noise = _cu12_noise_png_b64(128, 128, seed=7)
+    noise_reply = _cu12_image_reply(
+        "bl1", [_cu11_el(0, "bl1", "AXWindow", "Noise")], noise, window_bounds=noise_bounds
+    )
+    fit = agent.send(
+        "visualCropProcessWithLimit",
+        reply=noise_reply,
+        windowBounds=noise_bounds,
+        scale=1.0,
+        maxEncodedBytes=25000,
+        maxDownscaleSteps=5,
+    )
+    assert fit["outcome"] == "encoded"
+    assert fit["byte_count"] <= 25000
+    assert 64 <= fit["transform"]["encoded_width"] < 128
+
+    impossible = agent.send(
+        "visualCropProcessWithLimit",
+        reply=noise_reply,
+        windowBounds=noise_bounds,
+        scale=1.0,
+        maxEncodedBytes=1000,
+        maxDownscaleSteps=5,
+    )
+    assert impossible["outcome"] == "refused"
+    assert impossible["code"] == "image_too_large"

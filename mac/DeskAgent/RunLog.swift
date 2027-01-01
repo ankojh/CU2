@@ -415,6 +415,33 @@ final class RunLog {
         }
     }
 
+    /// Content-free CU-12 visual crop log entry.
+    /// Never accepts labels, titles, digests, image bytes, or coordinates.
+    func visualCrop(
+        outcome: String,
+        code: String,
+        byteCount: Int,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        maskCount: Int,
+        durationMs: Double
+    ) {
+        let time = clock()
+        emit { run in
+            run.timed([
+                "event": "visual_crop",
+                "at": time,
+                "outcome": outcome,
+                "code": code,
+                "byte_count": max(0, byteCount),
+                "pixel_width": max(0, pixelWidth),
+                "pixel_height": max(0, pixelHeight),
+                "mask_count": max(0, maskCount),
+                "duration_ms": max(0.0, durationMs),
+            ])
+        }
+    }
+
     /// Ends the active run and waits until its file is complete on disk.
     func endRun(outcome: String, ok: Bool, messageChars: Int, message: String? = nil) {
         let at = clock()
