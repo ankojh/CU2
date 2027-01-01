@@ -4,6 +4,14 @@ import Foundation
 
 final class ApprovalWindow: NSWindow {
     var onEscape: (() -> Void)?
+    private(set) var lastMouseDownAt: TimeInterval?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            lastMouseDownAt = ProcessInfo.processInfo.systemUptime
+        }
+        super.sendEvent(event)
+    }
 
     override func keyDown(with event: NSEvent) {
         // Never auto-confirm on Return/Enter or keypad Enter; only a
@@ -41,6 +49,27 @@ final class ApprovalController: NSObject {
 
     var onFenceChanged: ((Bool) -> Void)?
     var onStopRequested: (() -> Void)?
+    /// Optional confirm gate used only when serialized by `TaskApprovalQueue` (two-worker mode).
+    /// Nil in single-worker mode so existing approval timing is untouched.
+    var approveGuard: ((_ pointerDownAt: TimeInterval?, _ clickedAt: TimeInterval) -> Bool)?
+    /// Optional notification fired once when an active sheet finishes (two-worker queue sync).
+    var onFinished: ((_ approved: Bool, _ expired: Bool, _ reason: String) -> Void)?
+
+    static func sanitizedRecipient(from display: [String: Any]) -> String? {
+        guard let raw = display["recipient"] as? String else { return nil }
+        let cleaned = sanitize(raw)
+        return cleaned == "—" ? nil : cleaned
+    }
+
+    static func sanitizedSummary(from display: [String: Any]) -> String {
+        let op = sanitize(display["operation"])
+        let target = sanitize(display["target"])
+        let amount = sanitize(display["amount"])
+        if amount != "—" {
+            return "\(op) on \(target) (\(amount))"
+        }
+        return "\(op) on \(target)"
+    }
 
     private static let requiredDisplayKeys: Set<String> = [
         "operation", "account", "recipient", "target", "diff", "amount",
@@ -160,6 +189,22 @@ final class ApprovalController: NSObject {
         ]
         guard let digest = canonicalDisplayDigest(display) else { return false }
         return digest == "bb6cd4e6dd6bc3b64ee8976301e2c4a098eeed8bdbce56d29fa751256e41931b"
+    }
+
+    static func validatedCardFields(from prompt: [String: Any]) -> (id: String, target: String, recipient: String?, preview: String, expiresNs: Int64)? {
+        guard isValidPrompt(prompt),
+              let promptId = prompt["prompt_id"] as? String,
+              let display = prompt["display"] as? [String: Any],
+              let expires = prompt["expires_ns"] as? NSNumber else {
+            return nil
+        }
+        return (
+            id: promptId,
+            target: sanitize(display["target"]),
+            recipient: sanitizedRecipient(from: display),
+            preview: sanitizedSummary(from: display),
+            expiresNs: expires.int64Value
+        )
     }
 
     private static func isValidPrompt(_ prompt: [String: Any]) -> Bool {
@@ -328,6 +373,16 @@ final class ApprovalController: NSObject {
     }
 
     @objc private func approveClicked() {
+        if let approveGuard {
+            let now = ProcessInfo.processInfo.systemUptime
+            // Nil for Space or a VoiceOver press on the button itself.
+            let type = NSApp.currentEvent?.type
+            let byMouse = type == .leftMouseDown || type == .leftMouseUp
+            guard approveGuard(byMouse ? (window?.lastMouseDownAt ?? -1) : nil, now) else {
+                NSSound.beep()
+                return
+            }
+        }
         finish(approved: true, expired: false, invalidated: false, reason: "approved")
     }
 
@@ -374,6 +429,7 @@ final class ApprovalController: NSObject {
         ]
         if approved { response["approved_at_ns"] = Int(DispatchTime.now().uptimeNanoseconds) }
         callback?(response)
+        onFinished?(approved, expired, reason)
     }
 
     var isActive: Bool { active }

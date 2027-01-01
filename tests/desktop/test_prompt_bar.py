@@ -2426,6 +2426,7 @@ def harness_binary() -> Path:
             str(MAC / "PromptAgent.swift"),
             str(MAC / "TaskCoordinator.swift"),
             str(MAC / "TaskSplit.swift"),
+            str(MAC / "TaskControls.swift"),
             str(MAC / "ActionLeases.swift"),
             str(MAC / "OwnerTakeover.swift"),
             str(MAC / "SceneReader.swift"),
@@ -22004,3 +22005,380 @@ def test_cu27_new_request_to_a_finished_part(agent: Agent, tmp_path: Path) -> No
     _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "the newer request")
     message = agent.send("cu20State")["A"]["message"]
     assert message.startswith("hold done n3") and message.endswith(st["join_text"])
+
+
+# MARK: - CU-28 Controls, routing & serialized approvals
+
+
+def test_cu28_task_controls_source_contract() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = TaskControls.swift;" in project
+    assert "/* TaskControls.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* TaskControls.swift in Sources */," in project
+
+    controls_src = (MAC / "TaskControls.swift").read_text(encoding="utf-8")
+    controls_code = "\n".join(
+        line for line in controls_src.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "import AppKit" not in controls_code
+    assert "import SwiftUI" not in controls_code
+
+    docs_src = (REPO_ROOT / "docs/macos.md").read_text(encoding="utf-8")
+    assert "Task rows, routing and approval cards" in docs_src
+    assert "TaskMessageRouter" in docs_src
+    assert "TaskApprovalQueue" in docs_src
+
+
+@pytest.mark.macos
+def test_cu28_task_controls_pure_unit() -> None:
+    # Breaks if TaskControlsBuilder, TaskMessageRouter, TaskRouteQuestionState, or TaskApprovalQueue regresses.
+    swiftc = require_swiftc()
+    binary = cached_swift_harness(
+        swiftc,
+        [
+            "-parse-as-library",
+            "-Onone",
+            str(MAC / "TaskControls.swift"),
+            str(REPO_ROOT / "tests/fixtures/task_controls_harness.swift"),
+        ],
+        timeout=120,
+    )
+    proc = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    data = json.loads(proc.stdout.strip())
+    assert proc.returncode == 0 and data["ok"] is True, f"failures={data.get('failures')}"
+    assert data["passed"] > 0
+
+
+@pytest.mark.macos
+def test_cu28_accessibility_view_tree() -> None:
+    # Breaks if real view tree labels, roles, order, Return guard, or single-worker isolation regress.
+    swiftc = require_swiftc()
+    binary = cached_swift_harness(
+        swiftc,
+        [
+            "-parse-as-library",
+            "-Onone",
+            str(MAC / "TaskControls.swift"),
+            str(MAC / "PanelView.swift"),
+            str(REPO_ROOT / "tests/fixtures/task_controls_a11y_harness.swift"),
+        ],
+        timeout=120,
+    )
+    proc = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    data = json.loads(proc.stdout.strip())
+    assert proc.returncode == 0 and data["ok"] is True, f"failures={data.get('failures')}"
+    assert data["passed"] > 0
+
+
+def _cu28_pid_for_prompt(agent: Agent, needle: str) -> int:
+    return _wait(
+        lambda: next(
+            (int(e["pid"]) for e in agent.events("prompt") if needle in e.get("content", "")),
+            None,
+        ),
+        f"prompt containing {needle!r}",
+    )
+
+
+def _cu28_prompts_for_pid(agent: Agent, pid: int) -> list[str]:
+    return [e.get("content", "") for e in agent.events("prompt") if int(e.get("pid", -1)) == pid]
+
+
+@pytest.mark.macos
+def test_cu28_redirect_b_while_a_has_approval_open(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if routing to B touches A's open card/speech generation/leases, or if yes/Resume/stale clicks approve A.
+    log_dir = tmp_path / "cu28_redirect"
+    agent.send("cu23Setup", dir=str(log_dir), single=False, withForegroundB=True)
+    agent.send("cu23SetWorld", modals={"100": True})
+    _cu23_write_cfg(
+        agent,
+        "cu28_a",
+        {"pid": 100, "window_id": 101, "snapshot_id": "s00002801"},
+    )
+    agent.send("cu20Run", key="A", text="cu23 read_click cu28_a")
+    _wait(
+        lambda: (
+            (
+                agent.send("cu28State")["active_card_slot"] == "A"
+                and agent.send("cu28State")["A"]["paused"] is True
+            )
+            or None
+        ),
+        "A approval card open",
+    )
+    pid_a = _cu28_pid_for_prompt(agent, "cu23 read_click cu28_a")
+
+    agent.send("cu20Run", key="B", text="cu27 hold 200 201 AppB cu28_b")
+    _wait(lambda: (agent.home / "cu27_started_cu28_b").exists() or None, "B started")
+    pid_b = _cu28_pid_for_prompt(agent, "cu27 hold 200 201 AppB cu28_b")
+    assert pid_a != pid_b
+
+    before = agent.send("cu28State")
+    card_id = before["active_card_id"]
+    gen_a = before["A"]["speech_generation"]
+    assert card_id is not None
+    assert before["active_card_recipient"] == "None known"
+    assert before["should_show_rows"] is True
+    assert before["should_show_stop_all"] is True
+    row_a = next(r for r in before["rows"] if r["slot"] == "A")
+    assert row_a["show_resume"] is False and row_a["show_stop"] is True
+
+    routed = agent.send("cu28Route", text="change B to search for cats")
+    assert routed["decision"] == "task_b"
+    assert routed["active_card_id"] == card_id
+    assert routed["A"]["paused"] is True
+    assert routed["A"]["has_fg_prompt"] is True
+    assert routed["A"]["has_active_grant"] is False
+    assert routed["A"]["speech_generation"] == gen_a
+
+    _wait(
+        lambda: any("search for cats" in p for p in _cu28_prompts_for_pid(agent, pid_b)) or None,
+        "B received correction",
+    )
+    assert not any("search for cats" in p for p in _cu28_prompts_for_pid(agent, pid_a))
+
+    # Typed "yes", wrong id, click before 0.5s, and mouseDown before shown confirm nothing.
+    yes_res = agent.send("cu28Route", text="yes")
+    assert yes_res["A"]["has_active_grant"] is False and yes_res["active_card_id"] == card_id
+
+    now = before["clock"]
+    assert (
+        agent.send("cu28ApproveCard", key="A", cardID=card_id, source="click", pointerDownAt=now)[
+            "approved"
+        ]
+        is False
+    )
+    agent.send("cu23AdvanceClock", seconds=0.6)
+    now_after = agent.send("cu28State")["clock"]
+    assert (
+        agent.send(
+            "cu28ApproveCard", key="A", cardID="wrong-id", source="click", pointerDownAt=now_after
+        )["approved"]
+        is False
+    )
+    assert (
+        agent.send(
+            "cu28ApproveCard",
+            key="A",
+            cardID=card_id,
+            source="click",
+            pointerDownAt=now - 1.0,
+        )["approved"]
+        is False
+    )
+    assert agent.send("cu28State")["active_card_id"] == card_id
+
+    # Generic Resume goes on without the foreground step: the card is gone and allowed nothing.
+    res = agent.send("cu28Resume", key="A")
+    assert res["A"]["has_active_grant"] is False and res["active_card_id"] is None
+    late = agent.send(
+        "cu28ApproveCard", key="A", cardID=card_id, source="click", pointerDownAt=now_after
+    )
+    assert late["approved"] is False and late["A"]["has_active_grant"] is False
+
+    (agent.home / "cu27_go_cu28_b").write_text("ok", encoding="utf-8")
+    agent.send("cu28StopAll")
+    st_end = agent.send("cu28State")
+    assert st_end["active_card_id"] is None and st_end["queued_count"] == 0
+
+
+@pytest.mark.macos
+def test_cu28_stop_all_and_stop_b_typed_and_spoken(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if typed/spoken bare stop fails to stop both or "stop B" stops A.
+    log_dir = tmp_path / "cu28_stops"
+    agent.send("cu23Setup", dir=str(log_dir), single=False, withForegroundB=True)
+
+    agent.send("cu20Run", key="A", text="cu27 hold 100 101 AppA sA1")
+    agent.send("cu20Run", key="B", text="cu27 hold 200 201 AppB sB1")
+    _wait(
+        lambda: (
+            (
+                (agent.home / "cu27_started_sA1").exists()
+                and (agent.home / "cu27_started_sB1").exists()
+            )
+            or None
+        ),
+        "both started",
+    )
+
+    st = agent.send("cu28Route", text="stop B")
+    assert st["decision"] == "stop_b"
+    _wait(lambda: agent.send("cu28State")["B"]["phase"] == "stopped" or None, "B stopped")
+    assert agent.send("cu28State")["A"]["phase"] == "running"
+
+    agent.send("cu20Run", key="B", text="cu27 hold 200 201 AppB sB2")
+    _wait(lambda: (agent.home / "cu27_started_sB2").exists() or None, "B restarted")
+    agent.send("cu28VoiceStop", partial=False, text="stop")
+    _wait(
+        lambda: (
+            (
+                agent.send("cu28State")["A"]["phase"] == "stopped"
+                and agent.send("cu28State")["B"]["phase"] == "stopped"
+            )
+            or None
+        ),
+        "both stopped by voice stop",
+    )
+
+    for cmd, suffix in (("cancel", "3"), ("wait stop", "4")):
+        agent.send("cu20Run", key="A", text=f"cu27 hold 100 101 AppA sA{suffix}")
+        agent.send("cu20Run", key="B", text=f"cu27 hold 200 201 AppB sB{suffix}")
+        _wait(
+            lambda s=suffix: (
+                (
+                    (agent.home / f"cu27_started_sA{s}").exists()
+                    and (agent.home / f"cu27_started_sB{s}").exists()
+                )
+                or None
+            ),
+            f"both started {suffix}",
+        )
+        st_cmd = agent.send("cu28Route", text=cmd)
+        assert st_cmd["decision"] == "stop_all"
+        _wait(
+            lambda: (
+                (
+                    agent.send("cu28State")["A"]["phase"] == "stopped"
+                    and agent.send("cu28State")["B"]["phase"] == "stopped"
+                )
+                or None
+            ),
+            f"both stopped by {cmd}",
+        )
+
+
+@pytest.mark.macos
+def test_cu28_ambiguous_question_answer_escape_and_timeout(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if ambiguous correction guesses, drops text incorrectly, fails to expire/escape, or leaks text in logs.
+    log_dir = tmp_path / "cu28_question"
+    agent.send("cu23Setup", dir=str(log_dir), single=False, withForegroundB=True)
+    agent.send("cu20Run", key="A", text="cu27 hold 100 101 AppA qA")
+    agent.send("cu20Run", key="B", text="cu27 hold 200 201 AppB qB")
+    _wait(
+        lambda: (
+            (
+                (agent.home / "cu27_started_qA").exists()
+                and (agent.home / "cu27_started_qB").exists()
+            )
+            or None
+        ),
+        "both running",
+    )
+    pid_a = _cu28_pid_for_prompt(agent, "cu27 hold 100 101 AppA qA")
+    pid_b = _cu28_pid_for_prompt(agent, "cu27 hold 200 201 AppB qB")
+
+    asked = agent.send("cu28Route", text="no, the other file")
+    assert asked["decision"] == "ask"
+    assert asked["question_candidates"] == ["A", "B"]
+    assert asked["question_text"] == "no, the other file"
+    assert not any("the other file" in p for p in _cu28_prompts_for_pid(agent, pid_a))
+    assert not any("the other file" in p for p in _cu28_prompts_for_pid(agent, pid_b))
+
+    ans_b = agent.send("cu28AnswerQuestion", questionID=asked["question_id"], slot="B")
+    assert ans_b["sent"] is True and ans_b["question_id"] is None
+    _wait(
+        lambda: any("the other file" in p for p in _cu28_prompts_for_pid(agent, pid_b)) or None,
+        "B received answered text",
+    )
+    assert not any("the other file" in p for p in _cu28_prompts_for_pid(agent, pid_a))
+
+    asked2 = agent.send("cu28Route", text="actually the second tab")
+    ans_a = agent.send("cu28AnswerQuestion", questionID=asked2["question_id"], slot="A")
+    assert ans_a["sent"] is True
+    _wait(
+        lambda: any("second tab" in p for p in _cu28_prompts_for_pid(agent, pid_a)) or None,
+        "A received answered text",
+    )
+
+    asked3 = agent.send("cu28Route", text="wait, not that one")
+    assert asked3["question_id"] is not None
+    esc = agent.send("cu28DismissQuestion")
+    assert esc["question_id"] is None and esc["route_notice"] == "Dropped unsent message."
+    assert not any("not that one" in p for p in _cu28_prompts_for_pid(agent, pid_a))
+    assert not any("not that one" in p for p in _cu28_prompts_for_pid(agent, pid_b))
+
+    asked4 = agent.send("cu28Route", text="no, try again")
+    assert asked4["question_id"] is not None
+    agent.send("cu23AdvanceClock", seconds=30.1)
+    exp = agent.send("cu28Expire")
+    assert exp["question_id"] is None and exp["route_notice"] == "Message expired and was not sent."
+
+    raw_logs = json.dumps(exp["control_log_events"])
+    for secret in ("the other file", "second tab", "not that one", "AppA", "AppB"):
+        assert secret not in raw_logs
+    assert any(ev["code"] == "route_asked" for ev in exp["control_log_events"])
+    assert any(ev["code"] == "route_dropped_escape" for ev in exp["control_log_events"])
+    assert any(ev["code"] == "route_dropped_expired" for ev in exp["control_log_events"])
+
+    (agent.home / "cu27_go_qA").write_text("ok", encoding="utf-8")
+    (agent.home / "cu27_go_qB").write_text("ok", encoding="utf-8")
+    agent.send("cu28StopAll")
+
+
+@pytest.mark.macos
+def test_cu28_single_worker_unchanged(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if single-worker mode allocates queue/router/row state.
+    agent.send("cu23Setup", dir=str(tmp_path / "cu28_single"), single=True)
+    single = agent.send("cu28State")
+    assert single["is_single_worker"] is True
+    assert single["has_queue"] is False
+    assert single["has_question_state"] is False
+    assert single["should_show_rows"] is False
+    assert single["rows"] == []
+
+
+@pytest.mark.macos
+def test_cu28_mic_off_typed_controls(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if typed routing or Stop All depends on microphone/speech permission.
+    agent.send("cu23Setup", dir=str(tmp_path / "cu28_micoff"), single=False, withForegroundB=True)
+    agent.send("cu20Run", key="B", text="cu27 hold 200 201 AppB micB")
+    _wait(lambda: (agent.home / "cu27_started_micB").exists() or None, "B started")
+    pid_b = _cu28_pid_for_prompt(agent, "cu27 hold 200 201 AppB micB")
+    mic_res = agent.send("cu28MicOffSubmit", text="change B to check drafts")
+    assert mic_res["typed_only_available"] is True
+    assert mic_res["decision"] == "task_b"
+    _wait(
+        lambda: any("check drafts" in p for p in _cu28_prompts_for_pid(agent, pid_b)) or None,
+        "typed route worked with mic off",
+    )
+    (agent.home / "cu27_go_micB").write_text("ok", encoding="utf-8")
+    agent.send("cu28StopAll")
+
+
+@pytest.mark.macos
+def test_cu28_spoken_words_reach_only_their_task(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if live partials reach A before the sentence names B, if the hold on risky steps
+    # stays closed for ever, or if a sentence for idle B also starts A.
+    agent.send("cu23Setup", dir=str(tmp_path / "cu28_voice"), single=False, withForegroundB=True)
+    first = agent.send("cu28VoiceFinished", text="task B, write a note about dogs")
+    assert first["A"]["phase"] == "idle" and first["A"]["is_speaking"] is False
+    _wait(
+        lambda: agent.send("cu28State")["B"]["phase"] == "done" or None, "B ran the spoken request"
+    )
+    assert agent.send("cu28State")["B"]["is_speaking"] is False
+    assert len([e for e in agent.events("prompt") if "dogs" in e.get("content", "")]) == 1
+
+    agent.send("cu20Run", key="A", text="cu27 hold 100 101 AppA vA")
+    agent.send("cu20Run", key="B", text="cu27 hold 200 201 AppB vB")
+    for name in ("vA", "vB"):
+        _wait(lambda n=name: (agent.home / f"cu27_started_{n}").exists() or None, f"{name} runs")
+    pid_a = _cu28_pid_for_prompt(agent, "AppA vA")
+    pid_b = _cu28_pid_for_prompt(agent, "AppB vB")
+    gen_a = agent.send("cu28State")["A"]["speech_generation"]
+    spoken = agent.send("cu28VoiceFinished", text="change B to search for birds")
+    assert spoken["A"]["is_speaking"] is False
+    assert spoken["A"]["speech_generation"] == gen_a
+    _wait(
+        lambda: any("birds" in p for p in _cu28_prompts_for_pid(agent, pid_b)) or None,
+        "B heard the correction",
+    )
+    assert not any("birds" in p for p in _cu28_prompts_for_pid(agent, pid_a))
+
+    # Nothing says which task: held, and nobody is kept waiting by the speaking hold.
+    asked = agent.send("cu28VoiceFinished", text="no, the other file")
+    assert asked["question_text"] == "no, the other file"
+    assert asked["A"]["is_speaking"] is False
+    stopped = agent.send("cu28StopAll")
+    assert stopped["question_id"] is None
+    assert stopped["route_notice"] == "Dropped unsent message."
+    assert stopped["B"]["is_speaking"] is False

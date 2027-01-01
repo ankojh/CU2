@@ -61,6 +61,9 @@ struct BackgroundForegroundRequest: Equatable {
     fileprivate let argumentsDigest: String?
     fileprivate let normalizedArguments: [String: Any]
 
+    /// Read-only access to the normalized argument digest for approval-card binding.
+    var bindingDigest: String? { argumentsDigest }
+
     static func == (lhs: BackgroundForegroundRequest, rhs: BackgroundForegroundRequest) -> Bool {
         lhs.workerID == rhs.workerID
             && lhs.runID == rhs.runID

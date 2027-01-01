@@ -22,6 +22,10 @@ final class LiveRequestDriver {
     var onFinishedSpeech: ((TimeInterval) -> Void)?
     private var lastRecognizedWords = ""
     private var latestAudioEnd: TimeInterval = 0
+    private var pendingSpeechInterrupt = false
+    /// Two workers only: whether this utterance goes to the focused worker live.
+    /// Nil until its first words.
+    private var streamsUtterance: Bool?
     private var request: LiveRequest
     private var timer: Timer?
     private let appNames: [String]
@@ -59,7 +63,7 @@ final class LiveRequestDriver {
     }
     deinit { timer?.invalidate() }
     func receive(_ event: SpeechEvent) {
-        request.taskActive = agent?.phase == .running
+        request.taskActive = anyTaskActive
         request.followUpPending = agent?.followUpPending ?? false
         switch event {
         case .started:
@@ -84,13 +88,15 @@ final class LiveRequestDriver {
         }
     }
     func tick() {
-        request.taskActive = agent?.phase == .running
+        request.taskActive = anyTaskActive
         request.followUpPending = agent?.followUpPending ?? false
         apply(request.tick())
         updateTimer()
     }
     func cancelUtterance() {
         request.cancelUtterance()
+        pendingSpeechInterrupt = false
+        streamsUtterance = nil
         agent?.speechGeneration += 1
         agent?.speakingGate.isSpeaking = false
         panelUI?.holdingRiskyStep = false
@@ -138,35 +144,110 @@ final class LiveRequestDriver {
         }
     }
 
+    /// Two workers only. Decided once per utterance, at its first words: with
+    /// nothing running they reach the focused worker live, as with one worker;
+    /// otherwise they are held until the complete sentence names its task.
+    private func streamsToFocused(_ text: String, _ agent: PromptAgent) -> Bool {
+        if let streamsUtterance { return streamsUtterance }
+        let coordinator = agent.coordinator
+        var hold = coordinator.holdsSpeechUntilRouted
+        if !hold,
+           case .task(let slot, _, true) = TaskMessageRouter.route(
+            text: LiveRequest.ownerText(text), workers: coordinator.routeTargets()),
+           coordinator.worker(for: slot) !== agent {
+            hold = true
+        }
+        streamsUtterance = !hold
+        if !hold { agent.speechGeneration += 1 }
+        return !hold
+    }
+
     private func apply(_ commands: [LiveRequest.Command]) {
         let finished = commands.contains { if case .send(let text) = $0 { return text.hasPrefix("[finished speaking]") }; return false }
+        let multi = agent.map { !$0.coordinator.isSingleWorker } ?? false
+        var finishedElsewhere = false
+        var revision: String?
         for command in commands {
             switch command {
             case .warm: agent?.prewarm()
             case .inspectFront: inspectFront()
             case .openApp(let name):
+                if multi, let agent, !streamsToFocused("", agent) { continue }
                 let actionID = agent?.recordInstantOpen(name)
                 openApp(name) { [weak self] ok in
                     if let actionID { self?.agent?.recordInstantOpenResult(actionID, ok: ok) }
                 }
             case .send(let text):
+                if multi, let agent, streamsUtterance != true {
+                    if text.hasPrefix("[finished speaking]") {
+                        finishedElsewhere = !routeFinished(text, agent: agent, revision: revision)
+                        onFinishedSpeech?(latestAudioEnd)
+                        continue
+                    }
+                    if finished {
+                        // Later words for a sentence that was already sent.
+                        if text.hasPrefix("[correction]") { revision = text }
+                        continue
+                    }
+                    if !streamsToFocused(text, agent) { continue }
+                }
                 agent?.addLiveMessage(text)
                 if text.hasPrefix("[finished speaking]") { onFinishedSpeech?(latestAudioEnd) }
-            case .interrupt: agent?.interruptSpeechBatch()
-            case .stop: agent?.stop()
+            case .interrupt:
+                if multi, streamsUtterance != true {
+                    // No task is interrupted before the complete sentence names it.
+                    pendingSpeechInterrupt = true
+                } else {
+                    agent?.interruptSpeechBatch()
+                }
+            case .stop:
+                pendingSpeechInterrupt = false
+                streamsUtterance = nil
+                if multi, let agent {
+                    agent.coordinator.logTaskControl(code: "stop_all", reason: "voice", on: agent)
+                    agent.coordinator.stopAll()
+                } else {
+                    agent?.stop()
+                }
             case .speaking(let speaking):
+                streamsUtterance = nil
                 if speaking {
                     agent?.ownerStartedSpeaking()
-                    agent?.speechGeneration += 1
+                    if !multi { agent?.speechGeneration += 1 }
                     agent?.speakingGate.isSpeaking = true
-                } else if !finished {
+                } else if !finished || finishedElsewhere {
                     agent?.speakingGate.isSpeaking = false
                 }
             case .dropped:
+                pendingSpeechInterrupt = false
                 agent?.noteHeardNotSent()
             }
         }
     }
+
+    /// Sends one complete sentence to its task. True when the focused worker got it.
+    private func routeFinished(_ text: String, agent: PromptAgent, revision: String?) -> Bool {
+        let interrupt = pendingSpeechInterrupt
+        pendingSpeechInterrupt = false
+        var reachedFocused = false
+        agent.coordinator.routeAndDispatch(
+            text: String(text.dropFirst("[finished speaking]".count)),
+            from: agent,
+            isSpeech: true,
+            pendingSpeechInterrupt: interrupt,
+            speechRevision: revision,
+            onDelivered: { reachedFocused = $0 === agent }
+        )
+        return reachedFocused
+    }
+
+    /// With two workers a follow-up to either running task is never background talk.
+    private var anyTaskActive: Bool {
+        guard let agent else { return false }
+        if agent.phase == .running { return true }
+        return !agent.coordinator.isSingleWorker && agent.coordinator.hasAnyActiveWorker
+    }
+
     private static func installedApplications() -> [String: URL] {
         var result: [String: URL] = [:]
         var ambiguous: Set<String> = []

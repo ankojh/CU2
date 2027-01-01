@@ -171,6 +171,75 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   `PromptAgent` and AppKit so Python's `BrowserPair` / `BrowserSearchWorker`
   can plug in later; it is **not connected** yet.
 
+## Task rows, routing and approval cards (two workers)
+
+- **Single task (default):** when only one worker is enabled
+  (`TaskCoordinator.isSingleWorker`), none of these controls, the router, or
+  the approval queue are created. The panel, routing, events, size, and timing
+  remain unchanged.
+- **Task rows (`TaskControls.swift`, off in production today):** when two
+  workers are registered and at least one is busy, paused, or waiting, the
+  panel shows one row per task (**Task A** with a circle badge, **Task B** with
+  a diamond badge, matching the worker cursors so color is never the only
+  sign). Each row shows its target name, current activity, wait reason (if
+  any), state, and only the actions available now (**Pause**, **Resume**,
+  **Stop**). Rows with nothing to do show no buttons. **Stop All** is the first
+  and largest control whenever any task runs, waits, is paused, or a split plan
+  is being made; **Escape** keeps meaning Stop All even if only Task B is
+  running or a plan is being made. All typed controls work with the
+  microphone off and without any speech permission.
+- **How a message finds its task (`TaskMessageRouter`):**
+  - Explicit names (**A**, **B**, **task A**, **the first one**, **the second
+    one**, or a worker's unique target app name, matched longest-first as whole
+    words) route directly to that task. A task name is stripped only when the
+    rest of the sentence is still a complete request; otherwise all words are
+    kept.
+  - Letters inside ordinary phrases (**a**, **plan B**, **vitamin B**,
+    **press B**, **option A**) and quoted text are never treated as task names.
+  - **stop**, **cancel**, and **wait stop** without a name stop all tasks
+    (typed and spoken). **stop B** (or a unique target name) stops only that
+    task. Partial speech never routes or stops more than before; **stop** is
+    not delayed.
+  - A clearly new request ("open Calculator") takes the ordinary path. Without
+    a name, a message goes to the only busy task, as today. When both are busy
+    and nothing says which one is meant ("no, the other file", "make it blue"),
+    the panel asks with **Task A** / **Task B** buttons and holds the words
+    unsent. The words go only to the task you pick, or are dropped
+    after 30 seconds or with **Escape**, with a notice saying so.
+  - Spoken words reach a task live only while nothing runs. Otherwise they are
+    held until the sentence is complete and its task is known.
+  - Corrections routed to B go through B's own queue, leaving A's run, open approval
+    card, speech generation, and leases untouched. Speaking still holds risky
+    steps of both workers (`ownerIsSpeaking`), while a speech interrupt goes
+    only to the routed task once it is known.
+- **One approval card at a time (`TaskApprovalQueue`):** the queue serializes
+  both **Bring forward once** requests and the guarded session's approval
+  sheet so two approval prompts never appear together. Each card carries a
+  one-use id, task slot, target, recipient (**None known** when not named),
+  exact action preview, and expiry countdown, bound to worker, run, process
+  start, window, and normalized argument digest.
+  - Confirming requires the visible card's exact id and a click, Spacebar or
+    VoiceOver press on that card's own button that begins at least 0.5 seconds
+    after the card became visible. Old ids, double clicks, Return in the text field, **yes** / **ok**
+    / **continue** by voice or text, and generic **Resume** never confirm.
+    **Resume** goes on without the step and closes the card.
+  - Queued cards are re-checked before being shown; their timer starts only
+    when visible. Nothing expires into a yes, and **Stop All** empties the
+    queue. A worker's card is cancelled if that worker is stopped, paused by
+    owner input, or redirected with a new request.
+- **Keyboard, VoiceOver, and Reduce Motion:** Tab order is fixed: **Stop All**,
+  approval card, route question (when open), rows **A** then **B**, then the
+  text field (macOS moves Tab to buttons only with **Keyboard navigation** on).
+  A panel folded to its small form because a window fills the screen unfolds
+  for a card or question; otherwise it stays folded, and **⌥⇧Esc** stops all
+  tasks from anywhere. Controls carry labels naming their task (for example,
+  "Stop task B, Notes"), roles, and states. New cards and questions are
+  announced once. Focus never jumps away from the text field while typing, and
+  animations respect Reduce Motion.
+- **Run log:** records only fixed `task_control` codes (routing, stop scope,
+  question, and approval lifecycle/refusal codes) — never owner text, app
+  names, or recipients.
+
 ## What leaves the Mac
 
 - DeskAgent does not call Anthropic itself and holds no Anthropic API key for

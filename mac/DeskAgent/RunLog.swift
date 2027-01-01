@@ -398,6 +398,54 @@ final class RunLog {
         }
     }
 
+    static let taskControlEventCodes: Set<String> = [
+        "route_task_a", "route_task_b", "route_focused", "route_asked",
+        "route_answered_a", "route_answered_b",
+        "route_dropped_escape", "route_dropped_expired",
+        "stop_all", "stop_task_a", "stop_task_b",
+        "card_shown", "card_answered", "card_declined", "card_expired",
+        "card_refused", "card_cancelled",
+    ]
+
+    static let taskControlReasonCodes: Set<String> = [
+        "typed", "voice", "question", "escape", "expired", "ambiguous", "shared_target",
+        "no_active_card", "wrong_id", "already_used", "too_soon",
+        "click_before_shown", "invalid_binding", "stopped", "paused_by_owner",
+        "redirected", "approved", "denied", "foreground_once", "guarded_session",
+        "slot_a", "slot_b", "unknown",
+    ]
+
+    /// Content-free CU-28 routing/stop/approval telemetry: fixed codes only.
+    /// Never records owner text, app names, or recipients.
+    func taskControl(code: String, reason: String? = nil) {
+        let at = clock()
+        let safeCode = Self.taskControlEventCodes.contains(code) ? code : "unknown"
+        let safeReason = reason.map { Self.taskControlReasonCodes.contains($0) ? $0 : "unknown" }
+        let build: (ActiveRun) -> [String: Any] = { run in
+            var entry: [String: Any] = [
+                "event": "task_control",
+                "at": at,
+                "code": safeCode,
+            ]
+            if let safeReason { entry["reason"] = safeReason }
+            return run.timed(entry)
+        }
+        guard emit(build) == nil else { return }
+        // No run is open: append to the file of the run that just ended so
+        // late events (expiry, Stop All, dropped questions) are never lost.
+        lock.lock()
+        let ended = lastEnded
+        lock.unlock()
+        guard let ended else { return }
+        let line = Self.encode(build(ended))
+        queue.async {
+            guard FileManager.default.fileExists(atPath: ended.file.path) else { return }
+            let file = FileSink(url: ended.file)
+            file.write(line)
+            file.close()
+        }
+    }
+
     static let ownerTakeoverReasonCodes: Set<String> = [
         "owner_window_hit", "owner_process_hit", "owner_browser_window_hit",
         "uncertain_origin", "no_window_for_click", "no_frontmost_process",

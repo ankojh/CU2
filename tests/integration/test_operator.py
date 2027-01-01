@@ -3056,7 +3056,8 @@ def test_macos_session_controller_and_shared_status_contracts() -> None:
     assert "WKWebView" not in app_swift
     assert "approval_cancel" in session_swift
     assert "approval_cancel" in app_swift
-    assert 'approvalController.invalidate(reason: "approval_cancel")' in app_swift
+    assert 'invalidateApprovals(reason: "approval_cancel")' in app_swift
+    assert "approvalController.invalidate(reason: reason)" in app_swift
 
     # Trusted intent uses only the private fd2 I frame and refuses stopped/fenced.
     assert "controlFrameIntent: UInt8 = 0x49" in session_swift

@@ -129,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let windowProbe = WindowProbe()
     private let inputWatch = InputWatch()
     private let approvalController = ApprovalController()
+    private var activeGuardedCardID: String?
     private let keyStore = KeyStore()
     private let sessionController = SessionController()
     private let browserTargetBounds = BrowserTargetBoundsStore()
@@ -326,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         promptAgent.cancelDrawingForEpoch = { [weak self] epoch in self?.drawService?.cancelAll(epoch: epoch) }
         promptAgent.lastDrawEventAt = { [weak self] owner in self?.drawService?.lastEventTime(owner: owner) }
         promptAgent.coordinator.onEmergencyStop = { [weak self] in
-            self?.approvalController.invalidate(reason: "operator_stop")
+            self?.invalidateApprovals(reason: "operator_stop")
         }
         promptAgent.drawPermits = permits
         #if DESKAGENT_DEV_HARNESS
@@ -488,7 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let proposalPort { CFMessagePortInvalidate(proposalPort) }
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
-        approvalController.invalidate(reason: "shutdown")
+        invalidateApprovals(reason: "shutdown")
         inputWatch.stop()
         sessionController.unbind()
         bridge?.shutdown()
@@ -717,6 +718,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         approvalController.onStopRequested = { [weak self] in
             self?.signalStopImmediately(reason: "operator_denied_or_escape")
         }
+        if !promptAgent.coordinator.isSingleWorker {
+            approvalController.approveGuard = { [weak self] pointerDownAt, pressedAt in
+                guard let self,
+                      let cardID = self.activeGuardedCardID,
+                      let queue = self.promptAgent.coordinator.approvalQueue else {
+                    return false
+                }
+                let decision = queue.confirm(
+                    cardID: cardID,
+                    source: pointerDownAt.map { ApprovalConfirmSource.buttonClick(pointerDownAt: $0) }
+                        ?? .buttonKeyPress(at: pressedAt)
+                )
+                if case .approved = decision {
+                    return true
+                }
+                return false
+            }
+            approvalController.onFinished = { [weak self] approved, expired, _ in
+                guard let self else { return }
+                let finishedID = self.activeGuardedCardID
+                self.activeGuardedCardID = nil
+                guard let finishedID else { return }
+                if approved {
+                    self.promptAgent.coordinator.forgetGuardedApproval(id: finishedID)
+                    return
+                }
+                self.promptAgent.coordinator.approvalQueue?.cancelCard(
+                    id: finishedID,
+                    reason: expired ? .expired : .stopped
+                )
+            }
+        }
+    }
+
+    /// Closes the guarded session's sheet and, with two workers, drops its cards
+    /// still waiting behind another one.
+    private func invalidateApprovals(reason: String) {
+        approvalController.invalidate(reason: reason)
+        promptAgent.coordinator.cancelGuardedApprovals()
     }
 
     private func installObservers() {
@@ -972,7 +1012,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.browserTargetBounds.reset()
             self.sessionController.sessionEnded(reason: reason)
             self.sessionController.unbind()
-            self.approvalController.invalidate(reason: reason)
+            self.invalidateApprovals(reason: reason)
             self.inputWatch.setApprovalModeFenced(false)
             self.refreshFrontmostApp()
             self.operationText = "Stopped"
@@ -1004,7 +1044,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func finishStop(reason: String) {
         browserTargetBounds.stop()
-        approvalController.invalidate(reason: reason)
+        invalidateApprovals(reason: reason)
         inputWatch.setApprovalModeFenced(false)
         sessionController.finishStop(reason: reason)
         refreshFrontmostApp()
@@ -1544,7 +1584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     _ = self.browserTargetBounds.handleEndedEvent(message.body)
                     return
                 } else if eventType == "approval_cancel" {
-                    self.approvalController.invalidate(reason: "approval_cancel")
+                    self.invalidateApprovals(reason: "approval_cancel")
                     self.sessionController.handleEvent(message.body)
                     self.updateMenuPresentation()
                     return
@@ -1604,7 +1644,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     reply(["ok": false, "error": "host_unavailable"])
                     return
                 }
-                self.approvalController.present(prompt: message.body, reply: reply)
+                if self.promptAgent.coordinator.isSingleWorker {
+                    self.approvalController.present(prompt: message.body, reply: reply)
+                    return
+                }
+                guard let fields = ApprovalController.validatedCardFields(from: message.body) else {
+                    reply(["ok": false, "error": "invalid_approval_prompt"])
+                    return
+                }
+                var replied = false
+                let replyOnce: ([String: Any]) -> Void = { payload in
+                    guard !replied else { return }
+                    replied = true
+                    reply(payload)
+                }
+                let accepted = self.promptAgent.coordinator.enqueueGuardedApproval(
+                    id: fields.id,
+                    target: fields.target,
+                    recipient: fields.recipient,
+                    preview: fields.preview,
+                    onShow: { [weak self] in
+                        // The card before this one may still be closing its sheet.
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else {
+                                replyOnce(["ok": false, "error": "host_unavailable"])
+                                return
+                            }
+                            let queue = self.promptAgent.coordinator.approvalQueue
+                            guard queue?.activeCard?.id == fields.id else { return }
+                            if !self.approvalController.isActive {
+                                self.activeGuardedCardID = fields.id
+                                self.approvalController.present(prompt: message.body, reply: replyOnce)
+                                if self.approvalController.isActive { return }
+                                self.activeGuardedCardID = nil
+                            }
+                            queue?.cancelCard(id: fields.id, reason: .invalidBinding)
+                        }
+                    },
+                    onCancel: { [weak self] reason in
+                        if let self, self.activeGuardedCardID == fields.id {
+                            // Never leave a sheet on screen that can no longer be answered.
+                            self.activeGuardedCardID = nil
+                            self.approvalController.invalidate(reason: reason.rawValue)
+                        }
+                        replyOnce(["ok": false, "error": "approval_cancelled", "reason": reason.rawValue])
+                    }
+                )
+                if !accepted {
+                    replyOnce(["ok": false, "error": "approval_already_active"])
+                }
             }
         case "task":
             DispatchQueue.main.async { [weak self] in

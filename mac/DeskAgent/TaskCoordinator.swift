@@ -106,6 +106,18 @@ final class TaskCoordinator {
     private var workers: [WeakWorker] = []
     private var nextWorkerSequence: UInt64 = 0
     private var nextSessionSequence: UInt64 = 0
+    // MARK: - CU-28 Multi-worker controls (nil/empty with one worker)
+    private var workerSlots: [String: TaskSlot] = [:]
+    private(set) var approvalQueue: TaskApprovalQueue?
+    private(set) var routeQuestionState: TaskRouteQuestionState?
+    private(set) var routeNotice: String? {
+        didSet { routeNoticeUntil = routeNotice == nil ? nil : clock() + 12 }
+    }
+    private var routeNoticeUntil: TimeInterval?
+    var onTaskControlsChanged: (() -> Void)?
+    var guardedApprovalValidator: ((String) -> Bool)?
+    private var pendingGuardedPresenters: [String: () -> Void] = [:]
+    private var pendingGuardedCancels: [String: (ApprovalRefusalReason) -> Void] = [:]
 
     /// The single worker that the prompt panel, keyboard, mouse shield and live
     /// speech driver talk to. Defaults to the first registered worker.
@@ -262,6 +274,34 @@ final class TaskCoordinator {
             guard let self, !self.isSingleWorker else { return }
             self.activeWorkers().first(where: { $0.workerID == event.workerID })?.logLeaseEvent(event)
         }
+        if !isSingleWorker {
+            let queue = TaskApprovalQueue(clock: { [weak self] in
+                self?.clock() ?? ProcessInfo.processInfo.systemUptime
+            })
+            let questions = TaskRouteQuestionState(clock: { [weak self] in
+                self?.clock() ?? ProcessInfo.processInfo.systemUptime
+            })
+            self.approvalQueue = queue
+            self.routeQuestionState = questions
+            queue.isBindingValid = { [weak self] card in
+                self?.validateApprovalCard(card) ?? false
+            }
+            queue.onActiveCardChanged = { [weak self] _ in
+                self?.onTaskControlsChanged?()
+            }
+            queue.onCardShown = { [weak self] card in
+                self?.handleApprovalCardShown(card)
+            }
+            queue.onCardCancelled = { [weak self] card, reason in
+                self?.handleApprovalCardCancelled(card, reason: reason)
+            }
+            queue.onCardExpired = { [weak self] card in
+                self?.handleApprovalCardExpired(card)
+            }
+            queue.onLog = { [weak self] code, reason in
+                self?.logTaskControl(code: code, reason: reason)
+            }
+        }
     }
 
     deinit {
@@ -318,8 +358,14 @@ final class TaskCoordinator {
         if !workers.contains(where: { $0.agent === worker }) {
             workers.append(WeakWorker(worker))
         }
+        if !isSingleWorker {
+            _ = assignSlotIfNeeded(for: worker)
+        }
         if focusedWorker == nil {
             focusedWorker = worker
+        }
+        if !isSingleWorker {
+            onTaskControlsChanged?()
         }
     }
 
@@ -357,12 +403,471 @@ final class TaskCoordinator {
 
     func unregister(_ worker: PromptAgent) {
         leases.revokeWorker(worker.workerID, outcome: .workerDropped, now: clock())
+        if !isSingleWorker {
+            approvalQueue?.cancelWorker(workerID: worker.workerID, reason: .stopped)
+            workerSlots.removeValue(forKey: worker.workerID)
+        }
         workers.removeAll { $0.agent == nil || $0.agent === worker }
         // Called from the worker's deinit, when a weak reference to it is already nil.
         if focusedWorker == nil || focusedWorker === worker {
             focus(workers.compactMap { $0.agent }.first)
         }
         updateOwnerTakeoverState()
+        if !isSingleWorker {
+            onTaskControlsChanged?()
+        }
+    }
+
+    // MARK: - CU-28 Task controls, routing & serialized approvals (two workers only)
+
+    private func assignSlotIfNeeded(for worker: PromptAgent) -> TaskSlot? {
+        guard !isSingleWorker else { return nil }
+        if let existing = workerSlots[worker.workerID] {
+            return existing
+        }
+        let used = Set(workerSlots.values)
+        let assigned: TaskSlot?
+        if !used.contains(.a) {
+            assigned = .a
+        } else if !used.contains(.b) {
+            assigned = .b
+        } else {
+            assigned = nil
+        }
+        if let assigned {
+            workerSlots[worker.workerID] = assigned
+        }
+        return assigned
+    }
+
+    func slot(for worker: PromptAgent) -> TaskSlot? {
+        guard !isSingleWorker else { return nil }
+        return assignSlotIfNeeded(for: worker)
+    }
+
+    func worker(for slot: TaskSlot) -> PromptAgent? {
+        guard !isSingleWorker else { return nil }
+        return activeWorkers().first { workerSlots[$0.workerID] == slot }
+    }
+
+    var hasAnyActiveWorker: Bool {
+        activeWorkers().contains { $0.phase == .running || $0.paused }
+    }
+
+    func notifyTaskControlsChanged() {
+        guard !isSingleWorker else { return }
+        onTaskControlsChanged?()
+    }
+
+    func taskRowInputs() -> [TaskRowInput] {
+        guard !isSingleWorker else { return [] }
+        return activeWorkers().compactMap { worker -> TaskRowInput? in
+            guard let slot = assignSlotIfNeeded(for: worker) else { return nil }
+            let terminal: TaskRowState?
+            switch worker.phase {
+            case .done: terminal = .done
+            case .stopped: terminal = .stopped
+            case .failed: terminal = .failed
+            default: terminal = nil
+            }
+            let hasApproval = hasPendingApproval(for: worker)
+            let approvalReason = worker.foregroundPrompt?.promptLine
+            return TaskRowInput(
+                slot: slot,
+                targetName: worker.currentTargetName ?? "",
+                isRunning: worker.phase == .running,
+                isPaused: worker.paused,
+                hasPendingApproval: hasApproval,
+                lastStep: worker.steps.last?.text,
+                waitNotice: worker.waitNotice,
+                pauseReason: worker.pauseReason,
+                approvalReason: approvalReason,
+                message: worker.message.isEmpty ? nil : worker.message,
+                terminalState: terminal
+            )
+        }.sorted { $0.slot < $1.slot }
+    }
+
+    func routeTargets() -> [TaskRouteTarget] {
+        guard !isSingleWorker else { return [] }
+        return activeWorkers().compactMap { worker -> TaskRouteTarget? in
+            guard let slot = assignSlotIfNeeded(for: worker) else { return nil }
+            let hasApproval = hasPendingApproval(for: worker)
+            return TaskRouteTarget(
+                slot: slot,
+                targetName: worker.currentTargetName ?? "",
+                isBusy: worker.phase == .running || worker.paused || worker.waitNotice != nil,
+                isPaused: worker.paused,
+                hasPendingApproval: hasApproval
+            )
+        }.sorted { $0.slot < $1.slot }
+    }
+
+    /// While true, spoken words are held until the utterance is complete and its
+    /// task is known. Otherwise nothing runs and they reach the focused worker live.
+    var holdsSpeechUntilRouted: Bool {
+        guard !isSingleWorker else { return false }
+        return hasAnyActiveWorker
+            || isPlanningSplit
+            || approvalQueue?.activeCard != nil
+            || routeQuestionState?.current != nil
+    }
+
+    func hasPendingApproval(for worker: PromptAgent) -> Bool {
+        guard !isSingleWorker else { return false }
+        if worker.foregroundPrompt != nil || worker.backgroundWindowGate?.pendingForegroundRequest != nil {
+            return true
+        }
+        guard let queue = approvalQueue else { return false }
+        if queue.activeCard?.binding.workerID == worker.workerID { return true }
+        return queue.queuedCards.contains { $0.binding.workerID == worker.workerID }
+    }
+
+    func logTaskControl(code: String, reason: String? = nil, on worker: PromptAgent? = nil) {
+        guard !isSingleWorker else { return }
+        let target = worker ?? focusedWorker ?? activeWorkers().first
+        target?.logTaskControl(code: code, reason: reason)
+    }
+
+    func enqueueForegroundApproval(_ request: BackgroundForegroundRequest, for worker: PromptAgent) {
+        guard !isSingleWorker, let queue = approvalQueue else { return }
+        let card = ApprovalCard(
+            kind: .foregroundOnce,
+            slot: assignSlotIfNeeded(for: worker),
+            target: request.appLabel,
+            recipient: nil,
+            preview: request.promptLine,
+            confirmTitle: "Bring forward once",
+            declineTitle: "Stay paused",
+            lifetime: TaskApprovalQueue.defaultLifetime,
+            binding: ApprovalCardBinding(
+                workerID: request.workerID,
+                runID: request.runID,
+                pid: request.pid,
+                processStartNs: request.processStartNs,
+                windowID: request.windowID,
+                argumentsDigest: request.bindingDigest
+            )
+        )
+        queue.enqueue(card)
+        onTaskControlsChanged?()
+    }
+
+    func declineForegroundApproval(for worker: PromptAgent) {
+        guard !isSingleWorker, let queue = approvalQueue else { return }
+        if let active = queue.activeCard,
+           active.kind == .foregroundOnce,
+           active.binding.workerID == worker.workerID {
+            _ = queue.decline(cardID: active.id)
+        } else if let queued = queue.queuedCards.first(where: {
+            $0.kind == .foregroundOnce && $0.binding.workerID == worker.workerID
+        }) {
+            _ = queue.decline(cardID: queued.id)
+        }
+        onTaskControlsChanged?()
+    }
+
+    @discardableResult
+    func enqueueGuardedApproval(
+        id: String,
+        target: String,
+        recipient: String?,
+        preview: String,
+        onShow: @escaping () -> Void,
+        onCancel: @escaping (ApprovalRefusalReason) -> Void
+    ) -> Bool {
+        guard !isSingleWorker, let queue = approvalQueue else { return false }
+        let card = ApprovalCard(
+            id: id,
+            kind: .guardedSession,
+            slot: nil,
+            target: target,
+            recipient: recipient,
+            preview: preview,
+            confirmTitle: "Approve Exactly This",
+            declineTitle: "Deny & Stop",
+            // The sheet has its own 30 seconds and reports them; this is only a backstop.
+            lifetime: TaskApprovalQueue.defaultLifetime + 10,
+            binding: ApprovalCardBinding(
+                workerID: Self.guardedSessionID,
+                runID: 0,
+                pid: 0,
+                processStartNs: 0,
+                windowID: 0,
+                argumentsDigest: nil
+            )
+        )
+        pendingGuardedPresenters[id] = onShow
+        pendingGuardedCancels[id] = onCancel
+        let accepted = queue.enqueue(card)
+        if !accepted {
+            pendingGuardedPresenters.removeValue(forKey: id)
+            pendingGuardedCancels.removeValue(forKey: id)
+        }
+        onTaskControlsChanged?()
+        return accepted
+    }
+
+    private static let guardedSessionID = "guarded-session"
+
+    /// The guarded session ended or withdrew its request: none of its cards may
+    /// come up later.
+    func cancelGuardedApprovals() {
+        approvalQueue?.cancelWorker(workerID: Self.guardedSessionID, reason: .stopped)
+    }
+
+    /// The sheet was approved and has answered; its cancel handler is not needed.
+    func forgetGuardedApproval(id: String) {
+        pendingGuardedPresenters.removeValue(forKey: id)
+        pendingGuardedCancels.removeValue(forKey: id)
+    }
+
+    private func validateApprovalCard(_ card: ApprovalCard) -> Bool {
+        switch card.kind {
+        case .guardedSession:
+            return guardedApprovalValidator?(card.id) ?? true
+        case .foregroundOnce:
+            guard let worker = activeWorkers().first(where: { $0.workerID == card.binding.workerID }),
+                  worker.phase == .running,
+                  worker.paused,
+                  let bg = worker.backgroundWindowGate,
+                  let req = bg.pendingForegroundRequest else {
+                return false
+            }
+            guard req.runID == bg.runID,
+                  req.runID == card.binding.runID,
+                  req.workerID == card.binding.workerID,
+                  req.pid == card.binding.pid,
+                  req.processStartNs == card.binding.processStartNs,
+                  req.windowID == card.binding.windowID,
+                  req.bindingDigest == card.binding.argumentsDigest else {
+                return false
+            }
+            let liveStart = bg.processStartNs(req.pid)
+            guard liveStart > 0, liveStart == req.processStartNs else { return false }
+            return bg.allWindows().contains { $0.pid == req.pid && $0.windowID == req.windowID }
+        }
+    }
+
+    private func handleApprovalCardShown(_ card: ApprovalCard) {
+        if card.kind == .guardedSession {
+            let presenter = pendingGuardedPresenters.removeValue(forKey: card.id)
+            presenter?()
+        }
+        onTaskControlsChanged?()
+    }
+
+    private func handleApprovalCardCancelled(_ card: ApprovalCard, reason: ApprovalRefusalReason) {
+        switch card.kind {
+        case .foregroundOnce:
+            if let worker = activeWorkers().first(where: { $0.workerID == card.binding.workerID }) {
+                worker.clearForegroundPromptFromQueue()
+            }
+        case .guardedSession:
+            pendingGuardedPresenters.removeValue(forKey: card.id)
+            let cancel = pendingGuardedCancels.removeValue(forKey: card.id)
+            cancel?(reason)
+        }
+        onTaskControlsChanged?()
+    }
+
+    private func handleApprovalCardExpired(_ card: ApprovalCard) {
+        switch card.kind {
+        case .foregroundOnce:
+            if let worker = activeWorkers().first(where: { $0.workerID == card.binding.workerID }) {
+                worker.clearForegroundPromptFromQueue()
+            }
+        case .guardedSession:
+            pendingGuardedPresenters.removeValue(forKey: card.id)
+            let cancel = pendingGuardedCancels.removeValue(forKey: card.id)
+            cancel?(.expired)
+        }
+        onTaskControlsChanged?()
+    }
+
+    @discardableResult
+    func routeAndDispatch(
+        text: String,
+        from source: PromptAgent,
+        context: String = "",
+        isSpeech: Bool,
+        pendingSpeechInterrupt: Bool = false,
+        speechRevision: String? = nil,
+        onDelivered: ((PromptAgent) -> Void)? = nil
+    ) -> TaskRouteDecision {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .focused(text: "") }
+        let origin = isSpeech ? "voice" : "typed"
+        guard !isSingleWorker else { return .focused(text: trimmed) }
+        let targets = routeTargets()
+        let decision = TaskMessageRouter.route(text: trimmed, workers: targets, isPartial: false)
+        switch decision {
+        case .stopAll:
+            logTaskControl(code: "stop_all", reason: origin, on: source)
+            stopAll()
+        case .stopTask(let slot):
+            logTaskControl(code: slot == .a ? "stop_task_a" : "stop_task_b", reason: origin, on: source)
+            if let target = worker(for: slot), target.phase == .running || target.paused {
+                routeNotice = nil
+                target.stop()
+            } else {
+                routeNotice = "\(slot.displayName) is not running."
+            }
+            onTaskControlsChanged?()
+        case .task(let slot, let routedText, _):
+            logTaskControl(code: slot == .a ? "route_task_a" : "route_task_b", reason: origin, on: source)
+            if let target = worker(for: slot) {
+                routeNotice = nil
+                if dispatch(
+                    text: routedText,
+                    to: target,
+                    context: context,
+                    isSpeech: isSpeech,
+                    pendingSpeechInterrupt: pendingSpeechInterrupt,
+                    speechRevision: speechRevision
+                ) { onDelivered?(target) }
+            }
+            onTaskControlsChanged?()
+        case .ask(let candidates, let heldText, let reason):
+            let reasonCode = reason.contains("Both tasks are in ") ? "shared_target" : "ambiguous"
+            logTaskControl(code: "route_asked", reason: reasonCode, on: source)
+            // Only one message is held. Say so when a newer one replaces it.
+            let replaced = speechRevision == nil && routeQuestionState?.current != nil
+            routeNotice = replaced ? "The earlier message was not sent." : nil
+            routeQuestionState?.ask(
+                candidates: candidates,
+                text: heldText,
+                reason: reason,
+                pendingSpeechInterrupt: pendingSpeechInterrupt
+            )
+            onTaskControlsChanged?()
+        case .focused(let routedText):
+            logTaskControl(code: "route_focused", reason: origin, on: source)
+            routeNotice = nil
+            if dispatch(
+                text: routedText,
+                to: source,
+                context: context,
+                isSpeech: isSpeech,
+                pendingSpeechInterrupt: pendingSpeechInterrupt,
+                speechRevision: speechRevision
+            ) { onDelivered?(source) }
+            onTaskControlsChanged?()
+        }
+        return decision
+    }
+
+    private static let nonConfirmingWords: Set<String> = [
+        "yes", "yeah", "yep", "ok", "okay", "sure", "continue", "proceed", "resume", "approve", "confirm",
+    ]
+
+    private func isNonConfirmingReply(_ text: String) -> Bool {
+        let stripped = text
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet.punctuationCharacters))
+        return Self.nonConfirmingWords.contains(stripped)
+    }
+
+    /// Returns false when the words were refused and reached nobody.
+    @discardableResult
+    private func dispatch(
+        text: String,
+        to target: PromptAgent,
+        context: String,
+        isSpeech: Bool,
+        pendingSpeechInterrupt: Bool,
+        speechRevision: String? = nil
+    ) -> Bool {
+        if !isSingleWorker && hasPendingApproval(for: target) && isNonConfirmingReply(text) {
+            routeNotice = "Use the approval card button to approve."
+            logTaskControl(code: "card_refused", reason: "wrong_id", on: target)
+            onTaskControlsChanged?()
+            return false
+        }
+        if isSpeech {
+            target.speechGeneration += 1
+            // Risky steps of this task stay held until its model has the new words;
+            // the engine's receipt for this generation ends the hold.
+            target.speakingGate.isSpeaking = true
+            target.noteOwnerRedirect(text)
+            if target.phase == .running {
+                if pendingSpeechInterrupt { target.interruptSpeechBatch() }
+                if let speechRevision { target.addLiveMessage(speechRevision) }
+            }
+            target.addLiveMessage("[finished speaking] \(text)")
+        } else {
+            // As with one worker, a follow-up to a running task carries no context line.
+            target.add(text, context: target.phase == .running ? "" : context)
+        }
+        return true
+    }
+
+    @discardableResult
+    func answerRouteQuestion(questionID: String? = nil, slot: TaskSlot) -> Bool {
+        guard !isSingleWorker, let state = routeQuestionState else { return false }
+        let resolution = state.answer(questionID: questionID, slot: slot)
+        switch resolution {
+        case .sent(let chosen, let text, let pendingInterrupt):
+            routeNotice = nil
+            logTaskControl(code: chosen == .a ? "route_answered_a" : "route_answered_b", reason: "question")
+            if let target = worker(for: chosen) {
+                dispatch(
+                    text: text,
+                    to: target,
+                    context: "",
+                    isSpeech: pendingInterrupt,
+                    pendingSpeechInterrupt: pendingInterrupt
+                )
+            }
+            onTaskControlsChanged?()
+            return true
+        case .droppedExpired(let notice):
+            routeNotice = notice
+            logTaskControl(code: "route_dropped_expired", reason: "expired")
+            onTaskControlsChanged?()
+            return false
+        case .droppedEscape(let notice):
+            routeNotice = notice
+            logTaskControl(code: "route_dropped_escape", reason: "escape")
+            onTaskControlsChanged?()
+            return false
+        case .ignored:
+            return false
+        }
+    }
+
+    func dismissRouteQuestion(reason: String = "escape") {
+        guard !isSingleWorker, let state = routeQuestionState else { return }
+        if case .droppedEscape(let notice) = state.cancelForEscape() {
+            routeNotice = notice
+            logTaskControl(code: "route_dropped_escape", reason: reason)
+            onTaskControlsChanged?()
+        }
+    }
+
+    func expireControlsIfNeeded() {
+        guard !isSingleWorker else { return }
+        var changed = false
+        if approvalQueue?.expireIfNeeded() != nil {
+            changed = true
+        }
+        if case .droppedExpired(let notice) = routeQuestionState?.expireIfNeeded() ?? .ignored {
+            routeNotice = notice
+            logTaskControl(code: "route_dropped_expired", reason: "expired")
+            changed = true
+        } else if let until = routeNoticeUntil, clock() >= until {
+            routeNotice = nil
+            changed = true
+        }
+        if changed {
+            onTaskControlsChanged?()
+        }
+    }
+
+    func clearRouteNotice() {
+        guard routeNotice != nil else { return }
+        routeNotice = nil
+        onTaskControlsChanged?()
     }
 
     // MARK: - Owner takeover monitoring (two workers only)
@@ -1179,7 +1684,14 @@ final class TaskCoordinator {
         let stops = targets.map { $0.revokeForOwnerStop(reason: reason, forStopAll: true) }
         leases.revokeAll(outcome: .stopped, now: clock())
         ownerIsSpeaking = false
+        // Closes the guarded session's sheet, which answers for itself.
         onEmergencyStop?()
+        if !isSingleWorker {
+            approvalQueue?.stopAll()
+            if case .droppedEscape(let notice) = routeQuestionState?.cancelForEscape() ?? .ignored {
+                routeNotice = notice
+            }
+        }
         // Phase 2: at most one driver reset, then per-worker follow-up.
         if stops.contains(where: { $0.acting }) && !shuttingDown {
             requestDriverReset(from: nil)
@@ -1188,6 +1700,9 @@ final class TaskCoordinator {
             stop.worker.finishStop(stop, reason: reason, ownerStop: true)
         }
         splitRunner?.stopAll(reason: reason, stopChildren: false)
+        if !isSingleWorker {
+            onTaskControlsChanged?()
+        }
     }
 
     /// Shuts down all registered workers, discards the spare pool, removes
@@ -1213,6 +1728,12 @@ final class TaskCoordinator {
             }
         }
         leases.revokeAll(outcome: .stopped, now: clock())
+        if !isSingleWorker {
+            approvalQueue?.stopAll()
+            routeQuestionState?.clear()
+            routeNotice = nil
+            workerSlots.removeAll()
+        }
         workers.removeAll()
         focusedWorker = nil
         ownerIsSpeaking = false

@@ -2612,6 +2612,93 @@ enum Harness {
             return events
         }
 
+        func cu28LogEvents() -> [[String: Any]] {
+            var events: [[String: Any]] = []
+            for key in ["A", "B"] {
+                guard let dir = cu20LogDirs[key],
+                      let files = try? FileManager.default.contentsOfDirectory(
+                        at: dir, includingPropertiesForKeys: nil
+                      ) else { continue }
+                for file in files where file.pathExtension == "jsonl" {
+                    guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+                    for line in text.split(separator: "\n") {
+                        guard let data = line.data(using: .utf8),
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              (obj["event"] as? String) == "task_control" else { continue }
+                        events.append(obj)
+                    }
+                }
+            }
+            return events
+        }
+
+        func cu28DecisionString(_ decision: TaskRouteDecision) -> String {
+            switch decision {
+            case .task(let slot, _, _): return "task_\(slot.rawValue.lowercased())"
+            case .stopTask(let slot): return "stop_\(slot.rawValue.lowercased())"
+            case .stopAll: return "stop_all"
+            case .ask: return "ask"
+            case .focused: return "focused"
+            }
+        }
+
+        func cu28StateSnapshot() -> [String: Any] {
+            guard let coord = cu20Coordinator else { return ["ok": false] }
+            let inputs = coord.taskRowInputs()
+            let rows = TaskControlsBuilder.buildRows(inputs).map { row -> [String: Any] in
+                [
+                    "slot": row.slot.rawValue,
+                    "target": row.targetName,
+                    "activity": row.activity,
+                    "wait_reason": row.waitReason ?? NSNull(),
+                    "state": row.state.rawValue,
+                    "show_pause": row.showPause,
+                    "show_resume": row.showResume,
+                    "show_stop": row.showStop,
+                ]
+            }
+            let activeCard = coord.approvalQueue?.activeCard
+            let question = coord.routeQuestionState?.current
+            let workerA = cu20Workers["A"]
+            let workerB = cu20Workers["B"]
+            func workerSnap(_ w: PromptAgent?) -> [String: Any] {
+                guard let w else { return [:] }
+                return [
+                    "phase": "\(w.phase)",
+                    "paused": w.paused,
+                    "speech_generation": w.speechGeneration,
+                    "is_speaking": w.speakingGate.isSpeaking,
+                    "has_fg_prompt": w.foregroundPrompt != nil,
+                    "has_active_grant": w.backgroundWindowGate?.activeForegroundGrant != nil,
+                    "last_step": w.steps.last?.text ?? NSNull(),
+                    "target_name": w.currentTargetName ?? NSNull(),
+                ]
+            }
+            return [
+                "ok": true,
+                "is_single_worker": coord.isSingleWorker,
+                "has_queue": coord.approvalQueue != nil,
+                "has_question_state": coord.routeQuestionState != nil,
+                "active_card_id": activeCard?.id ?? NSNull(),
+                "active_card_slot": activeCard?.slot?.rawValue ?? NSNull(),
+                "active_card_worker_id": activeCard?.binding.workerID ?? NSNull(),
+                "active_card_recipient": activeCard?.recipient ?? NSNull(),
+                "queued_count": coord.approvalQueue?.queuedCount ?? 0,
+                "question_id": question?.id ?? NSNull(),
+                "question_text": question?.text ?? NSNull(),
+                "question_reason": question?.reason ?? NSNull(),
+                "question_candidates": question?.candidates.map(\.rawValue) ?? [],
+                "route_notice": coord.routeNotice ?? NSNull(),
+                "should_show_rows": TaskControlsBuilder.shouldShowRows(inputs: inputs),
+                "should_show_stop_all": TaskControlsBuilder.shouldShowStopAll(inputs: inputs, isPlanningSplit: coord.isPlanningSplit),
+                "rows": rows,
+                "control_log_events": cu28LogEvents(),
+                "A": workerSnap(workerA),
+                "B": workerSnap(workerB),
+                "clock": cu23Clock,
+            ]
+        }
+
         func cu27StateSnapshot() -> [String: Any] {
             let runner = cu20Coordinator?.activeSplitRunner
             let join = runner?.joinResult ?? cu20Coordinator?.lastSplitJoin ?? cu27LastJoin
@@ -8554,7 +8641,23 @@ enum Harness {
             case "cu23State":
                 return cu23StateSnapshot()
             case "cu23ApproveOnce":
-                let ok = cu20Workers["A"]?.approveForegroundOnce() ?? false
+                guard let coord = cu20Coordinator, let w = cu20Workers["A"] else {
+                    return ["ok": false, "approved": false]
+                }
+                let ok: Bool
+                if coord.isSingleWorker {
+                    ok = w.approveForegroundOnce()
+                } else if let card = coord.approvalQueue?.activeCard {
+                    if let shownAt = card.shownAt, cu23Clock - shownAt < 0.6 {
+                        cu23Clock = shownAt + 0.6
+                    }
+                    ok = w.approveForegroundOnce(
+                        cardID: card.id,
+                        source: .buttonClick(pointerDownAt: cu23Clock)
+                    )
+                } else {
+                    ok = false
+                }
                 var snap = cu23StateSnapshot()
                 snap["approved"] = ok
                 return snap
@@ -8834,6 +8937,99 @@ enum Harness {
                 }
             case "cu27State":
                 return cu27StateSnapshot()
+            case "cu28State":
+                return cu28StateSnapshot()
+            case "cu28Route":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                let fromKey = (command["from"] as? String) ?? "A"
+                guard let source = cu20Workers[fromKey] else { return ["ok": false] }
+                let text = (command["text"] as? String) ?? ""
+                let isSpeech = (command["isSpeech"] as? Bool) ?? false
+                let pendingInterrupt = (command["pendingInterrupt"] as? Bool) ?? false
+                let decision = coord.routeAndDispatch(
+                    text: text,
+                    from: source,
+                    isSpeech: isSpeech,
+                    pendingSpeechInterrupt: pendingInterrupt
+                )
+                var snap = cu28StateSnapshot()
+                snap["decision"] = cu28DecisionString(decision)
+                return snap
+            case "cu28VoiceStop":
+                guard let workerA = cu20Workers["A"] else { return ["ok": false] }
+                let isPartial = (command["partial"] as? Bool) ?? false
+                let text = (command["text"] as? String) ?? "stop"
+                workerA.liveRequestDriver.receive(.started)
+                if isPartial {
+                    workerA.liveRequestDriver.receive(.partial(text: text, start: 0.0, end: 0.4))
+                } else {
+                    workerA.liveRequestDriver.receive(.final(text: text, start: 0.0, end: 0.4))
+                }
+                return cu28StateSnapshot()
+            case "cu28VoiceFinished":
+                guard let workerA = cu20Workers["A"] else { return ["ok": false] }
+                let text = (command["text"] as? String) ?? ""
+                workerA.liveRequestDriver.receive(.started)
+                workerA.liveRequestDriver.receive(.final(text: text, start: 0.0, end: 0.8))
+                workerA.liveRequestDriver.receive(.ended(reason: .stopped))
+                return cu28StateSnapshot()
+            case "cu28AnswerQuestion":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                let rawSlot = ((command["slot"] as? String) ?? "").uppercased()
+                guard let slot = TaskSlot(rawValue: rawSlot) else { return ["ok": false, "sent": false] }
+                let qid = command["questionID"] as? String
+                let sent = coord.answerRouteQuestion(questionID: qid, slot: slot)
+                var snap = cu28StateSnapshot()
+                snap["sent"] = sent
+                return snap
+            case "cu28DismissQuestion":
+                cu20Coordinator?.dismissRouteQuestion(reason: "escape")
+                return cu28StateSnapshot()
+            case "cu28Expire":
+                cu20Coordinator?.expireControlsIfNeeded()
+                return cu28StateSnapshot()
+            case "cu28ApproveCard":
+                let key = (command["key"] as? String) ?? "A"
+                let cardID = (command["cardID"] as? String) ?? ""
+                let kind = (command["source"] as? String) ?? "click"
+                let source: ApprovalConfirmSource
+                if kind == "key" {
+                    let at = (command["pressedAt"] as? NSNumber)?.doubleValue ?? cu23Clock
+                    source = .buttonKeyPress(at: at)
+                } else {
+                    let down = (command["pointerDownAt"] as? NSNumber)?.doubleValue ?? cu23Clock
+                    source = .buttonClick(pointerDownAt: down)
+                }
+                let ok = cu20Workers[key]?.approveForegroundOnce(cardID: cardID, source: source) ?? false
+                var snap = cu28StateSnapshot()
+                snap["approved"] = ok
+                return snap
+            case "cu28DeclineCard":
+                let key = (command["key"] as? String) ?? "A"
+                let cardID = (command["cardID"] as? String) ?? ""
+                cu20Workers[key]?.stayPaused(cardID: cardID)
+                return cu28StateSnapshot()
+            case "cu28Resume":
+                let key = (command["key"] as? String) ?? "A"
+                cu20Workers[key]?.resume()
+                return cu28StateSnapshot()
+            case "cu28StopAll":
+                cu20Coordinator?.stopAll()
+                return cu28StateSnapshot()
+            case "cu28StopWorker":
+                let key = (command["key"] as? String) ?? "A"
+                cu20Workers[key]?.stop()
+                return cu28StateSnapshot()
+            case "cu28MicOffSubmit":
+                guard let coord = cu20Coordinator, let source = cu20Workers["A"] else {
+                    return ["ok": false]
+                }
+                let text = (command["text"] as? String) ?? ""
+                let decision = coord.routeAndDispatch(text: text, from: source, isSpeech: false)
+                var snap = cu28StateSnapshot()
+                snap["decision"] = cu28DecisionString(decision)
+                snap["typed_only_available"] = TypedOnlySpeechSource().providerDisplayName == nil
+                return snap
             default: fatalError("unknown command")
             }
             return state()

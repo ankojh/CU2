@@ -50,6 +50,32 @@ final class PromptAgent: ObservableObject {
     /// foreground mode so the ordinary panel never changes.
     @Published private(set) var foregroundPrompt: BackgroundForegroundRequest? = nil
 
+    /// Live target app name from state this worker already holds. No screen read.
+    var currentTargetName: String? {
+        if let label = foregroundPrompt?.appLabel, !label.isEmpty { return label }
+        if let app = ownerPauseContext?.appName, !app.isEmpty { return app }
+        if let leaseLabel = coordinator.leases.activeHandles(forWorker: workerID)
+            .compactMap({ $0.requirement.displayLabel })
+            .first(where: { !$0.isEmpty }) {
+            return leaseLabel
+        }
+        if let name = lastWindowTarget?.displayName, !name.isEmpty { return name }
+        if let goalApp = activeSplitGoal?.targets.compactMap(\.app).first(where: { !$0.isEmpty }) {
+            return goalApp
+        }
+        return nil
+    }
+
+    func logTaskControl(code: String, reason: String? = nil) {
+        log.taskControl(code: code, reason: reason)
+    }
+
+    func clearForegroundPromptFromQueue() {
+        backgroundWindowGate?.clearPendingRequest()
+        foregroundPrompt = nil
+        coordinator.notifyTaskControlsChanged()
+    }
+
     var onPhaseChanged: ((Phase) -> Void)?
     var onStep: ((String) -> Void)?
     /// Routes strict `"run skill ..."` prompt-bar commands into the existing
@@ -173,6 +199,10 @@ final class PromptAgent: ObservableObject {
         paused = false
         pauseReason = nil
         ownerPauseContext = nil
+        if !coordinator.isSingleWorker {
+            foregroundPrompt = nil
+            coordinator.approvalQueue?.cancelWorker(workerID: workerID, reason: .stopped)
+        }
         lastWindowTarget = nil
         inFlightActionTargets = [:]
         carriedSummary = ""
@@ -315,13 +345,16 @@ final class PromptAgent: ObservableObject {
             }
             bgGate.isPaused = { [weak self] in self?.paused ?? false }
             bgGate.onNeedsForeground = { [weak self] request in
-                // Record the prompt immediately; `runGates` finishes `pause()` right
-                // after releasing any unallowed lease as `.refused`.
+                // Record the prompt immediately; `runGates` calls `pause()` and then
+                // enqueues on the coordinator's serialized approval queue (two-worker mode).
                 self?.foregroundPrompt = request
             }
             bgGate.onForegroundGrantChanged = { [weak self] request in
                 guard let self, self.actionMode == .background else { return }
                 self.foregroundPrompt = request
+                if !self.coordinator.isSingleWorker {
+                    self.coordinator.notifyTaskControlsChanged()
+                }
             }
             bgGate.processStartNs = { [weak self] pid in
                 guard let self else { return 0 }
@@ -1269,6 +1302,9 @@ final class PromptAgent: ObservableObject {
         if let ownerPause {
             backgroundWindowGate?.revokeActiveState()
             foregroundPrompt = nil
+            if !coordinator.isSingleWorker {
+                coordinator.approvalQueue?.cancelWorker(workerID: workerID, reason: .pausedByOwner)
+            }
             gateRunner.cancelAll(reason: ownerPause.message)
         }
         let wasDirectRun = endDirectRun(reason: "paused")
@@ -1297,6 +1333,9 @@ final class PromptAgent: ObservableObject {
         if paused, let goal = activeSplitGoal {
             coordinator.notifySplitChildPaused(goalID: goal.id)
         }
+        if !coordinator.isSingleWorker {
+            coordinator.notifyTaskControlsChanged()
+        }
         if ownerPause != nil {
             if hasActingOnWindow && !wasDirectRun {
                 if !forPauseAll && !coordinator.isSingleWorker && !(coordinator.scopedCancel != nil && driverSessionID != nil) {
@@ -1314,6 +1353,8 @@ final class PromptAgent: ObservableObject {
     }
 
     /// Leaves the paused state and asks the model to carry on with the task.
+    /// With an open "Bring forward once" choice this goes on without it: the
+    /// request is dropped and nothing is allowed.
     func resume() {
         guard paused else { return }
         let ownerPause = ownerPauseContext
@@ -1325,6 +1366,9 @@ final class PromptAgent: ObservableObject {
         foregroundPrompt = nil
         if let goal = activeSplitGoal {
             coordinator.notifySplitChildResumed(goalID: goal.id)
+        }
+        if !coordinator.isSingleWorker {
+            coordinator.notifyTaskControlsChanged()
         }
         if let ownerPause {
             let note = buildOwnerResumeNote(ownerPause)
@@ -1339,12 +1383,45 @@ final class PromptAgent: ObservableObject {
         add("continue")
     }
 
-    /// Owner chose "Bring forward once" for a paused background worker.
+    /// Owner chose "Bring forward once" for a paused background worker (single-worker path).
     /// Grants one matching foreground action and sends a plain continue message
     /// to the same CLI process in the same run (never via `context`, which is
     /// filtered for instruction-like text).
     @discardableResult
     func approveForegroundOnce() -> Bool {
+        // Two-worker mode must go through the serialized approval queue with a card id
+        // and explicit button press after the visibility delay.
+        guard coordinator.isSingleWorker else { return false }
+        return performApproveForegroundOnce()
+    }
+
+    /// Two-worker serialized approval path: confirms only when `cardID` matches the
+    /// visible card, the button press happened after the minimum delay, and the
+    /// binding still matches this worker's pending request.
+    @discardableResult
+    func approveForegroundOnce(cardID: String, source: ApprovalConfirmSource) -> Bool {
+        guard !coordinator.isSingleWorker,
+              let queue = coordinator.approvalQueue,
+              actionMode == .background,
+              paused,
+              let bgGate = backgroundWindowGate else { return false }
+        let decision = queue.confirm(cardID: cardID, source: source)
+        guard case .approved(let card) = decision else { return false }
+        guard card.kind == .foregroundOnce,
+              card.binding.workerID == workerID,
+              let request = bgGate.pendingForegroundRequest,
+              request.runID == card.binding.runID,
+              request.pid == card.binding.pid,
+              request.processStartNs == card.binding.processStartNs,
+              request.windowID == card.binding.windowID,
+              request.bindingDigest == card.binding.argumentsDigest else {
+            clearForegroundPromptFromQueue()
+            return false
+        }
+        return performApproveForegroundOnce()
+    }
+
+    private func performApproveForegroundOnce() -> Bool {
         guard actionMode == .background, paused, let bgGate = backgroundWindowGate else { return false }
         guard let grant = bgGate.approveForegroundOnce() else {
             foregroundPrompt = bgGate.pendingForegroundRequest
@@ -1353,6 +1430,9 @@ final class PromptAgent: ObservableObject {
         foregroundPrompt = nil
         paused = false
         backgroundTurnIdleWhilePaused = false
+        if !coordinator.isSingleWorker {
+            coordinator.notifyTaskControlsChanged()
+        }
         let actionPhrase = BackgroundWindowGate.plainActionPhrase(for: grant.tool)
         let continueText = "[Owner approved one foreground action: \(actionPhrase) in \(grant.appLabel) (pid \(grant.pid), window \(grant.windowID)). Repeat that exact call once with the same arguments; after that one action, continue in background mode.]"
         enqueue(continueText, context: "", ownNote: true)
@@ -1363,8 +1443,42 @@ final class PromptAgent: ObservableObject {
     /// Removes the choice line and leaves the ordinary paused panel with Continue.
     func stayPaused() {
         guard actionMode == .background else { return }
+        if !coordinator.isSingleWorker {
+            coordinator.declineForegroundApproval(for: self)
+        }
         backgroundWindowGate?.stayPaused()
         foregroundPrompt = nil
+        if !coordinator.isSingleWorker {
+            coordinator.notifyTaskControlsChanged()
+        }
+    }
+
+    /// Two-worker serialized decline for a specific card id.
+    func stayPaused(cardID: String) {
+        guard actionMode == .background, !coordinator.isSingleWorker else { return }
+        let decision = coordinator.approvalQueue?.decline(cardID: cardID)
+        if case .declined(let card) = decision, card.binding.workerID == workerID {
+            backgroundWindowGate?.stayPaused()
+            foregroundPrompt = nil
+            coordinator.notifyTaskControlsChanged()
+        }
+    }
+
+    /// What a new message from the owner, typed or spoken, ends in this worker only:
+    /// its open approval card, a plan being made, and facts verified for a split.
+    func noteOwnerRedirect(_ clean: String) {
+        guard !coordinator.isSingleWorker else { return }
+        coordinator.approvalQueue?.cancelWorker(workerID: workerID, reason: .redirected)
+        // The owner went on while a plan was being made: run the earlier
+        // request as one ordinary task first, then this one as usual.
+        coordinator.abandonSplitPlanning(for: self)
+        if let goalID = activeSplitGoal?.id ?? lastSplitGoalID, clean.lowercased() != "continue" {
+            // A new request from the owner to this child goes to this child only
+            // and invalidates facts verified earlier unless verified again.
+            splitVerifiedFacts.removeAll()
+            splitIndependentlyVerifiedInRun = false
+            coordinator.notifySplitChildOwnerMessage(goalID: goalID)
+        }
     }
 
     /// Adds a message to the current turn while running, or starts a new run
@@ -1373,18 +1487,7 @@ final class PromptAgent: ObservableObject {
         let acceptedAt = log.now()
         cancelNoteLearning()
         let clean = LiveRequest.sanitize(text)
-        if !coordinator.isSingleWorker {
-            // The owner went on while a plan was being made: run the earlier
-            // request as one ordinary task first, then this one as usual.
-            coordinator.abandonSplitPlanning(for: self)
-            if let goalID = activeSplitGoal?.id ?? lastSplitGoalID, clean.lowercased() != "continue" {
-                // A new request from the owner to this child goes to this child only
-                // and invalidates facts verified earlier unless verified again.
-                splitVerifiedFacts.removeAll()
-                splitIndependentlyVerifiedInRun = false
-                coordinator.notifySplitChildOwnerMessage(goalID: goalID)
-            }
-        }
+        noteOwnerRedirect(clean)
         let skillCommand = SkillCommandParser.parse(clean)
         if skillCommand != .notSkillCommand {
             // A running or paused task keeps the desktop; never start a second one.
@@ -1584,6 +1687,9 @@ final class PromptAgent: ObservableObject {
             if actionMode == .background {
                 backgroundWindowGate?.clearPendingRequest()
                 foregroundPrompt = nil
+                if !coordinator.isSingleWorker {
+                    coordinator.approvalQueue?.cancelWorker(workerID: workerID, reason: .redirected)
+                }
             }
         }
         let ownerWords = LiveRequest.ownerText(text)
@@ -1979,6 +2085,9 @@ final class PromptAgent: ObservableObject {
         backgroundTurnIdleWhilePaused = false
         backgroundWindowGate?.revokeActiveState()
         foregroundPrompt = nil
+        if !coordinator.isSingleWorker {
+            coordinator.approvalQueue?.cancelWorker(workerID: workerID, reason: .stopped)
+        }
         let interruptedAt = log.now()
         instantOpening = false
         instantDispatchInFlight = false
@@ -2125,6 +2234,9 @@ final class PromptAgent: ObservableObject {
         paused = false
         pauseReason = nil
         ownerPauseContext = nil
+        if !coordinator.isSingleWorker {
+            coordinator.approvalQueue?.cancelWorker(workerID: workerID, reason: .stopped)
+        }
         lastWindowTarget = nil
         inFlightActionTargets = [:]
         waitNotice = nil
@@ -2612,6 +2724,9 @@ final class PromptAgent: ObservableObject {
         for gate in windowGates { gate.driverDidReset() }
         backgroundWindowGate?.driverDidReset()
         foregroundPrompt = nil
+        if !coordinator.isSingleWorker {
+            coordinator.approvalQueue?.cancelWorker(workerID: workerID, reason: .invalidBinding)
+        }
         if requester === self, !coordinator.isSingleWorker {
             cancelPendingLeaseWaits(reason: Self.driverNotReadyReason, code: "driver_not_ready")
             releaseAllWorkerLeases(outcome: .driverReset)
@@ -4990,6 +5105,11 @@ final class PromptAgent: ObservableObject {
                            !self.paused,
                            self.phase == .running {
                             self.pause()
+                            if !self.coordinator.isSingleWorker,
+                               self.paused,
+                               let request = bgGate.pendingForegroundRequest {
+                                self.coordinator.enqueueForegroundApproval(request, for: self)
+                            }
                         }
                     }
                     self.log.hookDenied(tool: tool, duration: duration,
@@ -5110,6 +5230,9 @@ final class PromptAgent: ObservableObject {
         stepCounter += 1
         steps.append(Step(id: stepCounter, text: text))
         onStep?(text)
+        if !coordinator.isSingleWorker {
+            coordinator.notifyTaskControlsChanged()
+        }
         return stepCounter
     }
 
@@ -5467,6 +5590,10 @@ final class PromptAgent: ObservableObject {
         if !coordinator.isSingleWorker {
             coordinator.updateOwnerTakeoverState()
             splitChildPhaseChanged(to: next)
+            // Only the focused worker hears when the owner stops speaking. Words sent
+            // to this one are settled at the latest when its run ends.
+            if next != .running, !coordinator.isFocusedWorker(self) { speakingGate.isSpeaking = false }
+            coordinator.notifyTaskControlsChanged()
         }
         onPhaseChanged?(next)
     }

@@ -11,6 +11,10 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     let agent: PromptAgent
     let voice: PanelVoice
     let ui = PanelUI()
+    /// Only created when `!agent.coordinator.isSingleWorker`.
+    private let controlsUI: TaskControlsUI?
+    private var controlsTimer: Timer?
+    private var wasAsking = false
     private let panel: SidePanelWindow
     private var liveSpeechListener: UUID?
     private var keyMonitor: Any?
@@ -46,6 +50,8 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
             )
         }
         self.voice = PanelVoice(speechSource: initial)
+        let singleWorker = agent.coordinator.isSingleWorker
+        self.controlsUI = singleWorker ? nil : TaskControlsUI()
         panel = SidePanelWindow(
             contentRect: NSRect(x: 0, y: 0, width: PanelMetrics.width,
                                 height: PanelMetrics.collapsedSize.height),
@@ -78,8 +84,75 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
             openDrawAccessSettings: { [weak self] in self?.agent.openDrawAccessSettings() },
             focusInput: { [weak self] in self?.requestInput() },
             sizeChanged: { [weak self] in self?.contentSizeChanged($0) })
-        let root = PanelRootView(agent: agent, voice: voice, ui: ui, actions: actions)
+        let controlsActions: TaskControlsActions
+        if singleWorker {
+            controlsActions = .noop
+        } else {
+            controlsActions = TaskControlsActions(
+                stopAll: { [weak self] in
+                    guard let self else { return }
+                    self.agent.coordinator.logTaskControl(code: "stop_all", reason: "typed", on: self.agent)
+                    self.agent.coordinator.stopAll()
+                },
+                pauseTask: { [weak self] slot in
+                    self?.agent.coordinator.worker(for: slot)?.pause()
+                },
+                resumeTask: { [weak self] slot in
+                    self?.agent.coordinator.worker(for: slot)?.resume()
+                },
+                stopTask: { [weak self] slot in
+                    guard let self else { return }
+                    let code = slot == .a ? "stop_task_a" : "stop_task_b"
+                    self.agent.coordinator.logTaskControl(code: code, reason: "typed", on: self.agent)
+                    self.agent.coordinator.worker(for: slot)?.stop()
+                },
+                approveCard: { [weak self] cardID, source in
+                    guard let self,
+                          let card = self.agent.coordinator.approvalQueue?.activeCard,
+                          card.id == cardID,
+                          card.kind == .foregroundOnce,
+                          let worker = self.agent.coordinator.activeWorkers().first(where: { $0.workerID == card.binding.workerID }) else {
+                        return
+                    }
+                    _ = worker.approveForegroundOnce(cardID: cardID, source: source)
+                },
+                declineCard: { [weak self] cardID in
+                    guard let self,
+                          let card = self.agent.coordinator.approvalQueue?.activeCard,
+                          card.id == cardID,
+                          card.kind == .foregroundOnce,
+                          let worker = self.agent.coordinator.activeWorkers().first(where: { $0.workerID == card.binding.workerID }) else {
+                        return
+                    }
+                    worker.stayPaused(cardID: cardID)
+                },
+                answerQuestion: { [weak self] questionID, slot in
+                    _ = self?.agent.coordinator.answerRouteQuestion(questionID: questionID, slot: slot)
+                },
+                dismissQuestion: { [weak self] in
+                    self?.agent.coordinator.dismissRouteQuestion(reason: "escape")
+                }
+            )
+        }
+        let root = PanelRootView(
+            agent: agent,
+            voice: voice,
+            ui: ui,
+            actions: actions,
+            controlsUI: controlsUI,
+            controlsActions: controlsActions,
+            controlsClock: { [weak agent] in
+                agent?.coordinator.clock() ?? ProcessInfo.processInfo.systemUptime
+            }
+        )
         panel.contentView = NSHostingView(rootView: root)
+
+        if !singleWorker {
+            agent.coordinator.onTaskControlsChanged = { [weak self] in
+                self?.refreshControlsUI()
+            }
+            refreshControlsUI()
+        }
 
         // Ticket 07: PanelVoice (ticket 06) owns recognition; the live driver owns submission.
         agent.coordinator.setFocusedWorker(agent)
@@ -113,6 +186,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
     deinit {
         timer?.invalidate()
+        controlsTimer?.invalidate()
         doneTimer?.cancel()
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
@@ -252,6 +326,20 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     }
 
     private func escape() {
+        if !agent.coordinator.isSingleWorker {
+            let hadQuestion = agent.coordinator.routeQuestionState?.current != nil
+            if hadQuestion {
+                agent.coordinator.dismissRouteQuestion(reason: "escape")
+            }
+            if agent.coordinator.hasAnyActiveWorker
+                || agent.coordinator.isPlanningSplit
+                || agent.coordinator.approvalQueue?.activeCard != nil {
+                agent.coordinator.stopAll()
+            } else if !hadQuestion {
+                hide()
+            }
+            return
+        }
         if agent.phase == .running || agent.coordinator.isPlanningSplit {
             agent.coordinator.stopAll()
         } else {
@@ -274,6 +362,31 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     private func submit(_ text: String) {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
+        if !agent.coordinator.isSingleWorker {
+            var context = ""
+            let front = NSWorkspace.shared.frontmostApplication
+            if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                context = "The owner is currently in \(front.localizedName ?? "an app"), pid \(front.processIdentifier)."
+            }
+            let decision = agent.coordinator.routeAndDispatch(
+                text: value,
+                from: agent,
+                context: context,
+                isSpeech: false
+            )
+            // Keep the panel open when asking a routing question or displaying a notice.
+            if case .ask = decision {
+                refreshControlsUI()
+                return
+            }
+            if agent.coordinator.routeNotice != nil {
+                refreshControlsUI()
+                return
+            }
+            ui.blurTick += 1
+            giveBackKeyboard()
+            return
+        }
         if agent.phase == .running {
             // Follow-up text joins the running turn.
             agent.add(value)
@@ -288,6 +401,43 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         }
         ui.blurTick += 1
         giveBackKeyboard()
+    }
+
+    private func refreshControlsUI() {
+        guard !agent.coordinator.isSingleWorker, let controlsUI else { return }
+        controlsUI.refresh(from: agent.coordinator, clock: { [weak agent] in
+            agent?.coordinator.clock() ?? ProcessInfo.processInfo.systemUptime
+        })
+        revealIfAsking()
+        let needsTimer = controlsUI.needsClock
+        if needsTimer && controlsTimer == nil {
+            let created = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.agent.coordinator.expireControlsIfNeeded()
+                self.controlsUI?.refresh(from: self.agent.coordinator, clock: { [weak agent = self.agent] in
+                    agent?.coordinator.clock() ?? ProcessInfo.processInfo.systemUptime
+                })
+                if self.controlsUI?.needsClock != true {
+                    self.controlsTimer?.invalidate()
+                    self.controlsTimer = nil
+                }
+            }
+            RunLoop.main.add(created, forMode: .common)
+            controlsTimer = created
+        } else if !needsTimer {
+            controlsTimer?.invalidate()
+            controlsTimer = nil
+        }
+    }
+
+    /// A card or question counts down, so it must be on screen. Shows and unfolds
+    /// the panel without taking the keyboard.
+    private func revealIfAsking() {
+        let asking = controlsUI?.isAsking ?? false
+        guard asking != wasAsking else { return }
+        wasAsking = asking
+        if asking && !panel.isVisible { panel.orderFrontRegardless() }
+        scheduleTick()
     }
 
     /// Gives the keyboard back to the user's app; the panel stays visible and may
@@ -484,7 +634,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
             lastMoveAt: lastAutoMoveAt,
             now: clock(),
             dragOverride: dragOverride,
-            holdExpanded: ui.ownerExpanded)
+            holdExpanded: ui.ownerExpanded || (controlsUI?.isAsking ?? false))
         let plan = PanelPlacement.plan(input)
         let collapsedBefore = ui.isCollapsed
         let hoverBefore = hoverExpanded

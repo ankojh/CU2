@@ -253,11 +253,118 @@ struct PanelSizeKey: PreferenceKey {
 
 // MARK: - Live root
 
+/// View-only state for the two-worker task controls, question, and approval card.
+/// Never allocated when `TaskCoordinator.isSingleWorker` is true.
+final class TaskControlsUI: ObservableObject {
+    @Published var showStopAll = false
+    @Published var showRows = false
+    @Published var rows: [TaskRowModel] = []
+    @Published var activeCard: ApprovalCard?
+    @Published var pendingQuestion: TaskRouteQuestion?
+    @Published var routeNotice: String?
+    @Published var now: TimeInterval = 0
+    @Published var isPlanningSplit = false
+
+    private var lastAnnouncedCardID: String?
+    private var lastAnnouncedQuestionID: String?
+    var announce: ((String) -> Void)?
+
+    var showsAny: Bool {
+        showStopAll || showRows || activeCard != nil || pendingQuestion != nil || routeNotice != nil
+    }
+
+    /// Something on screen waits for the owner.
+    var isAsking: Bool {
+        pendingQuestion != nil || activeCard?.kind == .foregroundOnce
+    }
+
+    /// Something on screen counts down or disappears by itself.
+    var needsClock: Bool {
+        activeCard != nil || pendingQuestion != nil || routeNotice != nil
+    }
+
+    func refresh(from coordinator: TaskCoordinator, clock: () -> TimeInterval) {
+        guard !coordinator.isSingleWorker else { return }
+        let currentNow = clock()
+        let inputs = coordinator.taskRowInputs()
+        let nextRows = TaskControlsBuilder.buildRows(inputs)
+        let nextShowRows = TaskControlsBuilder.shouldShowRows(inputs: inputs)
+        let nextShowStopAll = TaskControlsBuilder.shouldShowStopAll(
+            inputs: inputs,
+            isPlanningSplit: coordinator.isPlanningSplit
+        )
+        let nextCard = coordinator.approvalQueue?.activeCard
+        let nextQuestion = coordinator.routeQuestionState?.current
+        let nextNotice = coordinator.routeNotice
+
+        now = currentNow
+        rows = nextRows
+        showRows = nextShowRows
+        showStopAll = nextShowStopAll
+        isPlanningSplit = coordinator.isPlanningSplit
+        activeCard = nextCard
+        pendingQuestion = nextQuestion
+        routeNotice = nextNotice
+
+        if let card = nextCard {
+            if lastAnnouncedCardID != card.id {
+                lastAnnouncedCardID = card.id
+                let who = card.slot?.displayName ?? "Guarded session"
+                let text = "Approval needed for \(who), \(card.target). Recipient: \(card.recipient). \(card.preview)"
+                postAnnouncement(text)
+            }
+        } else {
+            lastAnnouncedCardID = nil
+        }
+
+        if let question = nextQuestion {
+            if lastAnnouncedQuestionID != question.id {
+                lastAnnouncedQuestionID = question.id
+                postAnnouncement(question.reason)
+            }
+        } else {
+            lastAnnouncedQuestionID = nil
+        }
+    }
+
+    private func postAnnouncement(_ message: String) {
+        if let announce {
+            announce(message)
+            return
+        }
+        guard let app = NSApp else { return }
+        NSAccessibility.post(
+            element: app,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
+    }
+}
+
+struct TaskControlsActions {
+    var stopAll: () -> Void = {}
+    var pauseTask: (TaskSlot) -> Void = { _ in }
+    var resumeTask: (TaskSlot) -> Void = { _ in }
+    var stopTask: (TaskSlot) -> Void = { _ in }
+    var approveCard: (_ cardID: String, _ source: ApprovalConfirmSource) -> Void = { _, _ in }
+    var declineCard: (_ cardID: String) -> Void = { _ in }
+    var answerQuestion: (_ questionID: String, _ slot: TaskSlot) -> Void = { _, _ in }
+    var dismissQuestion: () -> Void = {}
+
+    static let noop = TaskControlsActions()
+}
+
 struct PanelRootView: View {
     @ObservedObject var agent: PromptAgent
     @ObservedObject var voice: PanelVoice
     @ObservedObject var ui: PanelUI
     let actions: PanelActions
+    var controlsUI: TaskControlsUI? = nil
+    var controlsActions: TaskControlsActions = .noop
+    var controlsClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     @State private var draft = ""
     @FocusState private var focused: Bool
 
@@ -282,14 +389,32 @@ struct PanelRootView: View {
         let state = self.state
         let presentation = PanelPresentation.live(
             agent: agent, voice: voice, ui: ui, state: state, inputActive: inputActive)
-        PanelCardView(
-            presentation: presentation,
-            actions: actions,
-            draft: $draft,
-            isFocused: focused && ui.panelIsKey,
-            focusBinding: $focused,
-            snapshot: false,
-            onSubmit: submitDraft)
+        Group {
+            if let controlsUI {
+                MultiTaskPanelContainer(
+                    controlsUI: controlsUI,
+                    controlsActions: controlsActions,
+                    controlsClock: controlsClock,
+                    reduceMotion: ui.reduceMotion,
+                    isCollapsed: state.isCollapsed,
+                    presentation: presentation,
+                    actions: actions,
+                    draft: $draft,
+                    isFocused: focused && ui.panelIsKey,
+                    focusBinding: $focused,
+                    onSubmit: submitDraft
+                )
+            } else {
+                PanelCardView(
+                    presentation: presentation,
+                    actions: actions,
+                    draft: $draft,
+                    isFocused: focused && ui.panelIsKey,
+                    focusBinding: $focused,
+                    snapshot: false,
+                    onSubmit: submitDraft)
+            }
+        }
         .frame(width: state.isCollapsed ? PanelMetrics.collapsedWidth : PanelMetrics.width)
         .fixedSize(horizontal: false, vertical: true)
         .animation(ui.reduceMotion ? nil : .easeInOut(duration: 0.15), value: presentation)
@@ -352,6 +477,8 @@ struct PanelCardView: View {
     let focusBinding: FocusState<Bool>.Binding?
     let snapshot: Bool
     let onSubmit: () -> Void
+    var suppressInlineForegroundPrompt: Bool = false
+    var alwaysShowInputWhenMulti: Bool = false
     @FocusState private var stepFocused: Bool
     @State private var messageExpanded = false
     @Environment(\.colorScheme) private var colorScheme
@@ -428,7 +555,7 @@ struct PanelCardView: View {
                         .onTapGesture { actions.focusInput() }
                 }
             } else if state != .ready && state != .listening && !state.isCollapsed
-                        && presentation.inputActive {
+                        && (presentation.inputActive || alwaysShowInputWhenMulti) {
                 inputField(presentation.placeholder)
             }
             if (state == .ready || state == .listening) && presentation.inputActive, let transcript = presentation.transcript,
@@ -471,7 +598,7 @@ struct PanelCardView: View {
             if presentation.accessMissing || presentation.drawAccessMissing {
                 accessRow
             }
-            if presentation.foregroundPromptLine != nil {
+            if !suppressInlineForegroundPrompt && presentation.foregroundPromptLine != nil {
                 HStack(spacing: 8) {
                     PanelButton(
                         title: "Bring forward once",
@@ -713,6 +840,520 @@ struct PanelCardView: View {
                 action: actions.requestAccess,
                 help: "Open the one-time setup for Screen Recording and Accessibility")
         }
+    }
+}
+
+// MARK: - Two-worker controls (never rendered in single-worker mode)
+
+struct MultiTaskPanelContainer: View {
+    @ObservedObject var controlsUI: TaskControlsUI
+    let controlsActions: TaskControlsActions
+    let controlsClock: () -> TimeInterval
+    let reduceMotion: Bool
+    let isCollapsed: Bool
+    let presentation: PanelPresentation
+    let actions: PanelActions
+    @Binding var draft: String
+    let isFocused: Bool
+    let focusBinding: FocusState<Bool>.Binding?
+    let onSubmit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !isCollapsed && controlsUI.showsAny {
+                TaskMultiControlsView(
+                    controlsUI: controlsUI,
+                    actions: controlsActions,
+                    clock: controlsClock,
+                    reduceMotion: reduceMotion
+                )
+            }
+            PanelCardView(
+                presentation: presentation,
+                actions: actions,
+                draft: $draft,
+                isFocused: isFocused,
+                focusBinding: focusBinding,
+                snapshot: false,
+                onSubmit: onSubmit,
+                suppressInlineForegroundPrompt: true,
+                alwaysShowInputWhenMulti: controlsUI.showsAny
+            )
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: controlsUI.showsAny)
+    }
+}
+
+struct TaskMultiControlsView: View {
+    @ObservedObject var controlsUI: TaskControlsUI
+    let actions: TaskControlsActions
+    let clock: () -> TimeInterval
+    let reduceMotion: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            // Fixed Tab order 1: Stop All (largest and first control).
+            if controlsUI.showStopAll {
+                Button(action: actions.stopAll) {
+                    Text("Stop All")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(red: 0.72, green: 0.14, blue: 0.14))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Stop All tasks")
+                .accessibilityValue(controlsUI.isPlanningSplit ? "Planning" : "Active")
+                .accessibilityIdentifier("deskagent.controls.stop_all")
+            }
+
+            // Fixed Tab order 2: Serialized approval card (at most one visible).
+            // Guarded session approvals present their own AppKit sheet while holding the queue slot.
+            if let card = controlsUI.activeCard, card.kind == .foregroundOnce {
+                ApprovalCardPanelView(
+                    card: card,
+                    now: controlsUI.now,
+                    clock: clock,
+                    onApprove: { source in actions.approveCard(card.id, source) },
+                    onDecline: { actions.declineCard(card.id) }
+                )
+            }
+
+            // Fixed Tab order 3: Ambiguous route question (holds words unsent).
+            if let question = controlsUI.pendingQuestion {
+                RouteQuestionPanelView(
+                    question: question,
+                    rows: controlsUI.rows,
+                    onAnswer: { slot in actions.answerQuestion(question.id, slot) },
+                    onCancel: actions.dismissQuestion
+                )
+            }
+
+            // Fixed Tab order 4: Task rows A then B.
+            if controlsUI.showRows {
+                ForEach(controlsUI.rows.sorted(by: { $0.slot < $1.slot })) { row in
+                    TaskRowPanelView(
+                        row: row,
+                        onPause: { actions.pauseTask(row.slot) },
+                        onResume: { actions.resumeTask(row.slot) },
+                        onStop: { actions.stopTask(row.slot) }
+                    )
+                }
+            }
+
+            if let notice = controlsUI.routeNotice, !notice.isEmpty {
+                Text(notice)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(notice)
+                    .accessibilityIdentifier("deskagent.controls.route_notice")
+            }
+        }
+        .padding(.horizontal, PanelMetrics.horizontalPadding)
+        .padding(.vertical, PanelMetrics.verticalPadding)
+        .background(PanelCardBackground(snapshot: false))
+        .clipShape(RoundedRectangle(cornerRadius: PanelMetrics.cornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: PanelMetrics.cornerRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
+        )
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: controlsUI.activeCard?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: controlsUI.pendingQuestion?.id)
+    }
+}
+
+struct TaskSlotBadge: View {
+    let slot: TaskSlot
+
+    private var fill: Color {
+        switch slot {
+        case .a: return Color(red: 0.05, green: 0.45, blue: 0.56)
+        case .b: return Color(red: 0.71, green: 0.33, blue: 0.04)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            if slot == .a {
+                Circle()
+                    .fill(fill)
+                    .frame(width: 20, height: 20)
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.85), lineWidth: 1.5))
+            } else {
+                DiamondShape()
+                    .fill(fill)
+                    .frame(width: 22, height: 22)
+                    .overlay(DiamondShape().stroke(Color.white.opacity(0.85), lineWidth: 1.5))
+            }
+            Text(slot.rawValue)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 22, height: 22)
+        .accessibilityHidden(true)
+    }
+}
+
+struct DiamondShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let cx = rect.midX
+        let cy = rect.midY
+        path.move(to: CGPoint(x: cx, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: cy))
+        path.addLine(to: CGPoint(x: cx, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: cy))
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct TaskRowPanelView: View {
+    let row: TaskRowModel
+    let onPause: () -> Void
+    let onResume: () -> Void
+    let onStop: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 6) {
+                TaskSlotBadge(slot: row.slot)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(row.targetName.isEmpty ? row.slot.displayName : "\(row.slot.displayName) · \(row.targetName)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(row.state.displayLabel)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(row.rowAccessibilityLabel)
+            .accessibilityValue(row.state.displayLabel)
+            .accessibilityIdentifier("deskagent.controls.row.\(row.slot.rawValue.lowercased())")
+
+            if !row.activity.isEmpty {
+                Text(row.activity)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .accessibilityHidden(true)
+            }
+            if let waitReason = row.waitReason, !waitReason.isEmpty {
+                Text(waitReason)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .accessibilityHidden(true)
+            }
+            if row.hasButtons {
+                HStack(spacing: 6) {
+                    if row.showPause {
+                        Button("Pause", action: onPause)
+                            .buttonStyle(PanelButtonStyle())
+                            .accessibilityLabel(row.pauseAccessibilityLabel)
+                            .accessibilityValue(row.state.displayLabel)
+                            .accessibilityIdentifier("deskagent.controls.row.\(row.slot.rawValue.lowercased()).pause")
+                    }
+                    if row.showResume {
+                        Button("Resume", action: onResume)
+                            .buttonStyle(PanelButtonStyle())
+                            .accessibilityLabel(row.resumeAccessibilityLabel)
+                            .accessibilityValue(row.state.displayLabel)
+                            .accessibilityIdentifier("deskagent.controls.row.\(row.slot.rawValue.lowercased()).resume")
+                    }
+                    if row.showStop {
+                        Button("Stop", action: onStop)
+                            .buttonStyle(PanelButtonStyle())
+                            .accessibilityLabel(row.stopAccessibilityLabel)
+                            .accessibilityValue(row.state.displayLabel)
+                            .accessibilityIdentifier("deskagent.controls.row.\(row.slot.rawValue.lowercased()).stop")
+                    }
+                }
+            }
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+    }
+}
+
+struct RouteQuestionPanelView: View {
+    let question: TaskRouteQuestion
+    let rows: [TaskRowModel]
+    let onAnswer: (TaskSlot) -> Void
+    let onCancel: () -> Void
+
+    private func buttonTitle(for slot: TaskSlot) -> String {
+        if let target = rows.first(where: { $0.slot == slot })?.targetName, !target.isEmpty {
+            return "\(slot.displayName) (\(target))"
+        }
+        return slot.displayName
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(question.reason)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(question.reason)
+                .accessibilityIdentifier("deskagent.controls.question")
+            HStack(spacing: 6) {
+                ForEach(question.candidates, id: \.self) { slot in
+                    Button(buttonTitle(for: slot)) {
+                        onAnswer(slot)
+                    }
+                    .buttonStyle(PanelButtonStyle())
+                    .accessibilityLabel("Send to \(buttonTitle(for: slot))")
+                    .accessibilityIdentifier("deskagent.controls.question.\(slot.rawValue.lowercased())")
+                }
+                Button("Drop", action: onCancel)
+                    .buttonStyle(PanelButtonStyle())
+                    .accessibilityLabel("Drop unsent message")
+                    .accessibilityIdentifier("deskagent.controls.question.drop")
+            }
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.07))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.25), lineWidth: 1)
+        )
+    }
+}
+
+struct ApprovalCardPanelView: View {
+    let card: ApprovalCard
+    let now: TimeInterval
+    let clock: () -> TimeInterval
+    let onApprove: (ApprovalConfirmSource) -> Void
+    let onDecline: () -> Void
+
+    private var remaining: TimeInterval {
+        card.remainingSeconds(now: now)
+    }
+
+    private var readyToConfirm: Bool {
+        card.isConfirmDelayElapsed(now: now)
+    }
+
+    private var slotTitle: String {
+        card.slot?.displayName ?? "Guarded session"
+    }
+
+    private var confirmA11yLabel: String {
+        "\(card.confirmTitle) for \(card.slot?.lowerLabel ?? "guarded session"), \(card.target)"
+    }
+
+    private var declineA11yLabel: String {
+        "\(card.declineTitle) for \(card.slot?.lowerLabel ?? "guarded session"), \(card.target)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if let slot = card.slot {
+                    TaskSlotBadge(slot: slot)
+                }
+                Text("\(slotTitle) · \(card.target)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            Text("Recipient: \(card.recipient)")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(card.preview)
+                .font(.system(size: 11))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(String(format: "Expires in %.0f s", ceil(remaining)))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                ApprovalActionButton(
+                    cardID: card.id,
+                    title: card.declineTitle,
+                    accessibilityLabelText: declineA11yLabel,
+                    accessibilityValueText: "Available",
+                    accessibilityIdentifierText: "deskagent.controls.approval.decline",
+                    clock: clock,
+                    onConfirm: nil,
+                    onSimpleAction: onDecline
+                )
+                .fixedSize(horizontal: true, vertical: false)
+                ApprovalActionButton(
+                    cardID: card.id,
+                    title: card.confirmTitle,
+                    accessibilityLabelText: confirmA11yLabel,
+                    accessibilityValueText: readyToConfirm ? "Ready" : "Available shortly",
+                    accessibilityIdentifierText: "deskagent.controls.approval.confirm",
+                    clock: clock,
+                    onConfirm: onApprove,
+                    onSimpleAction: nil
+                )
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.5)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Approval card for \(slotTitle), \(card.target)")
+        .accessibilityIdentifier("deskagent.controls.approval")
+    }
+}
+
+/// AppKit button tracking its own `mouseDown` timestamp and ignoring Return/Enter.
+/// Guarantees a click that started before a card appeared (or a Return key press
+/// in the text field) can never confirm an approval card.
+final class CardActionNSButton: NSButton {
+    var cardID: String = ""
+    var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var onConfirm: ((ApprovalConfirmSource) -> Void)?
+    var onSimpleAction: (() -> Void)?
+    private var lastMouseDownAt: TimeInterval?
+    private var mouseTracking = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        bezelStyle = .rounded
+        keyEquivalent = ""
+        target = self
+        action = #selector(handleClick)
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func resetMouseDown() {
+        lastMouseDownAt = nil
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        lastMouseDownAt = clock()
+        mouseTracking = true
+        // Returns when the button is released; the action is sent before that.
+        super.mouseDown(with: event)
+        mouseTracking = false
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 76:
+            // Return/Enter never confirms an approval card.
+            NSSound.beep()
+            return
+        case 49:
+            // Spacebar directly on this focused button confirms with its press time.
+            if let onConfirm {
+                onConfirm(.buttonKeyPress(at: clock()))
+            } else {
+                onSimpleAction?()
+            }
+            return
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    @objc private func handleClick() {
+        guard mouseTracking else {
+            // VoiceOver's press on this very button: there is no mouse-down.
+            if let onConfirm { onConfirm(.buttonKeyPress(at: clock())) } else { onSimpleAction?() }
+            return
+        }
+        // Nil when the card changed while the button was held down.
+        let down = lastMouseDownAt ?? -1
+        lastMouseDownAt = nil
+        if let onConfirm {
+            onConfirm(.buttonClick(pointerDownAt: down))
+        } else {
+            onSimpleAction?()
+        }
+    }
+}
+
+struct ApprovalActionButton: NSViewRepresentable {
+    let cardID: String
+    let title: String
+    let accessibilityLabelText: String
+    let accessibilityValueText: String
+    let accessibilityIdentifierText: String
+    let clock: () -> TimeInterval
+    let onConfirm: ((ApprovalConfirmSource) -> Void)?
+    let onSimpleAction: (() -> Void)?
+
+    func makeNSView(context: Context) -> CardActionNSButton {
+        _ = context
+        let button = CardActionNSButton(frame: .zero)
+        button.cardID = cardID
+        button.title = title
+        button.clock = clock
+        button.onConfirm = onConfirm
+        button.onSimpleAction = onSimpleAction
+        describe(button)
+        return button
+    }
+
+    func updateNSView(_ nsView: CardActionNSButton, context: Context) {
+        _ = context
+        if nsView.cardID != cardID {
+            nsView.cardID = cardID
+            nsView.resetMouseDown()
+        }
+        nsView.title = title
+        nsView.clock = clock
+        nsView.onConfirm = onConfirm
+        nsView.onSimpleAction = onSimpleAction
+        describe(nsView)
+    }
+
+    /// VoiceOver reads a button's cell, not the view around it.
+    private func describe(_ button: CardActionNSButton) {
+        guard let cell = button.cell else { return }
+        cell.setAccessibilityRole(.button)
+        cell.setAccessibilityLabel(accessibilityLabelText)
+        cell.setAccessibilityValue(accessibilityValueText)
+        cell.setAccessibilityIdentifier(accessibilityIdentifierText)
     }
 }
 
