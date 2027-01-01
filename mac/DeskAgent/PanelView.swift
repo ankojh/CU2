@@ -109,6 +109,8 @@ struct PanelActions {
     var toggleListening: () -> Void = {}
     var stop: () -> Void = {}
     var resume: () -> Void = {}
+    var approveForegroundOnce: () -> Void = {}
+    var stayPaused: () -> Void = {}
     var submit: (String) -> Void = { _ in }
     var toggleSteps: () -> Void = {}
     var requestAccess: () -> Void = {}
@@ -124,6 +126,7 @@ struct PanelPresentation: Equatable {
     var state: PanelState = .ready
     var step: String?
     var waitNotice: String? = nil
+    var foregroundPromptLine: String? = nil
     var transcript: SpeechTranscript?
     var transcriptIsSecondary = false
     var message: String?
@@ -221,9 +224,16 @@ extension PanelPresentation {
             }
             p.placeholder = "Ask for something else…"
         case .paused:
-            p.message = "Paused. Say or press continue."
-            p.showContinue = true
-            p.placeholder = "Say or type continue…"
+            if agent.actionMode == .background, let request = agent.foregroundPrompt {
+                p.message = request.promptLine
+                p.foregroundPromptLine = request.promptLine
+                p.showContinue = false
+                p.placeholder = "Waiting for your choice…"
+            } else {
+                p.message = "Paused. Say or press continue."
+                p.showContinue = true
+                p.placeholder = "Say or type continue…"
+            }
         case .collapsed:
             break
         }
@@ -460,6 +470,20 @@ struct PanelCardView: View {
             }
             if presentation.accessMissing || presentation.drawAccessMissing {
                 accessRow
+            }
+            if presentation.foregroundPromptLine != nil {
+                HStack(spacing: 8) {
+                    PanelButton(
+                        title: "Bring forward once",
+                        action: actions.approveForegroundOnce,
+                        help: "Bring this app to the front once for this action"
+                    )
+                    PanelButton(
+                        title: "Stay paused",
+                        action: actions.stayPaused,
+                        help: "Keep this task paused"
+                    )
+                }
             }
         }
         .padding(.horizontal, PanelMetrics.horizontalPadding)

@@ -328,7 +328,34 @@ final class RunLog {
         "bad_token", "multi_app", "multi_window", "bad_batch", "bad_tool", "desktop_scope",
         "own_panel", "owner_typing", "panel_keyboard", "not_front", "background_tab",
         "driver_not_ready", "lease_busy", "lease_revoked", "lease_needs_look", "lease_expired",
+        "bg_tool_unsupported", "bg_tool_needs_fg", "bg_tool_blocked", "bg_click_bad_arg",
+        "bg_missing_target", "bg_read_bad_target", "bg_process_changed", "bg_window_missing",
+        "bg_window_pid_mismatch", "bg_window_not_normal", "bg_window_offscreen",
+        "bg_overlay_or_modal", "bg_overlay_unknown", "bg_stale_token", "bg_token_mismatch",
+        "bg_element_disabled", "bg_element_secure", "bg_no_axpress", "bg_app_unknown",
+        "bg_app_unsupported", "bg_app_demoted", "bg_role_unsupported", "bg_doc_changed",
+        "bg_target_frontmost",
     ]
+
+    static let backgroundEventCodes: Set<String> = [
+        "target_came_front", "front_changed", "clipboard_changed",
+        "fg_grant_created", "fg_grant_used", "fg_grant_expired",
+        "fg_grant_declined", "fg_grant_revoked",
+    ]
+
+    /// Content-free CU-23 background-mode event: fixed code only, never app
+    /// names, window titles, element labels, or clipboard contents.
+    func backgroundEvent(code: String) {
+        let at = clock()
+        let fixed = Self.backgroundEventCodes.contains(code) ? code : "unknown"
+        emit { run in
+            run.timed([
+                "event": "background_check",
+                "at": at,
+                "code": fixed,
+            ])
+        }
+    }
 
     /// Content-free CU-21 action lease event: resource kind, waiting time,
     /// outcome code and epoch only. Never titles, text or app/user names.

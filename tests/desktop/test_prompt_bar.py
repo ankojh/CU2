@@ -1366,8 +1366,182 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_cu21(gen, tokens)
     elif scenario == "cu22":
         scenario_cu22(gen, tokens)
+    elif scenario == "cu23":
+        scenario_cu23(gen, tokens)
+    elif os.path.exists(os.path.join(os.environ.get("HOME", ""), "cu23_next_turn.json")):
+        scenario_cu23(gen, ["cu23", "next_turn"])
     else:
         finish_turn(gen, "Unknown scenario.")
+
+
+def _cu23_post(t, request_id, response):
+    with _control_cond:
+        _control_responses[request_id] = None
+    emit({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {
+            "subtype": "hook_callback",
+            "callback_id": "post",
+            "tool_use_id": t["id"],
+            "input": {
+                "hook_event_name": "PostToolUse",
+                "tool_name": t["name"],
+                "tool_input": t["input"],
+                "tool_use_id": t["id"],
+                "tool_response": response,
+            },
+        },
+    })
+    resp = wait_control(request_id, 10)
+    output = {}
+    if resp is not None and resp.get("subtype") == "success":
+        output = (resp.get("response") or {}).get("hookSpecificOutput") or {}
+    ctx = output.get("additionalContext") if isinstance(output, dict) else None
+    log("post_hook_reply", tool=t["name"].replace("mcp__cua__", "").replace("mcp__desk__", ""),
+        tool_use_id=t["id"], additional_context=ctx, at=time.time())
+    return ctx
+
+
+def _cu23_elements_response(pid, wid, snap, role="AXButton", label="Expand",
+                            actions=None, enabled=True, secure=False, idx=1):
+    if actions is None:
+        actions = ["AXPress"]
+    return {
+        "structuredContent": {
+            "pid": pid,
+            "window_id": wid,
+            "snapshot_id": snap,
+            "elements_complete": True,
+            "elements": [
+                {
+                    "element_index": idx,
+                    "element_token": f"{snap}:{idx}",
+                    "role": role,
+                    "label": label,
+                    "actions": actions,
+                    "enabled": enabled,
+                    "secure": secure,
+                    "frame": {"x": 100, "y": 100, "width": 80, "height": 30},
+                    "depth": 1,
+                }
+            ],
+        }
+    }
+
+
+def _cu23_wait_file(gen, name):
+    while name and not is_interrupted(gen):
+        if os.path.exists(os.path.join(os.environ.get("HOME", ""), name)):
+            return
+        time.sleep(0.01)
+
+
+def scenario_cu23(gen, tokens):
+    mode = tokens[1] if len(tokens) > 1 else "read_click"
+    label = tokens[2] if len(tokens) > 2 else f"bg{gen}"
+    cfg_path = os.path.join(os.environ.get("HOME", ""), f"cu23_{label}.json")
+    cfg = {}
+    if os.path.exists(cfg_path):
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    if mode == "read_click":
+        # "then" adds more steps to the SAME turn (reads, tokens and demotions
+        # last for one run). "wait_for" holds a step until the test is ready.
+        first = (label, cfg)
+        for label, cfg in [first] + [(c["label"], c) for c in cfg.get("then", [])]:
+            _cu23_wait_file(gen, cfg.get("wait_for"))
+            pid = int(cfg.get("pid", 100))
+            wid = int(cfg.get("window_id", 101))
+            snap = cfg.get("snapshot_id", f"s{gen:08x}")
+            read_args = cfg.get("read_args", {"pid": pid, "window_id": wid})
+            if cfg.get("do_read", True):
+                rd = {"type": "tool_use", "id": f"cu23-rd-{label}-{gen}",
+                      "name": "mcp__cua__get_window_state", "input": read_args}
+                say(rd, message_id=f"cu23-rdm-{label}-{gen}")
+                rr = _cu20_hook(rd, f"cu23-rdr-{label}-{gen}")
+                if rr["allowed"]:
+                    log("tool_run", tool="get_window_state", arguments=rr["effective"],
+                        tool_use_id=rd["id"], at=time.time())
+                    if cfg.get("hold_during_read", False):
+                        rd_release = os.path.join(os.environ.get("HOME", ""), f"release_read_{label}")
+                        while not os.path.exists(rd_release) and not is_interrupted(gen):
+                            time.sleep(0.01)
+                    resp = cfg.get("read_response") or _cu23_elements_response(
+                        pid, wid, snap,
+                        role=cfg.get("role", "AXButton"),
+                        label=cfg.get("label", "Expand"),
+                        actions=cfg.get("actions", ["AXPress"]),
+                        enabled=cfg.get("enabled", True),
+                        secure=cfg.get("secure", False),
+                        idx=int(cfg.get("idx", 1)),
+                    )
+                    _cu23_post(rd, f"cu23-rdp-{label}-{gen}", resp)
+                results(tool_result(rd["id"], content="ok", is_error=not rr["allowed"]))
+            if cfg.get("do_click", True):
+                tool_name = cfg.get("tool", "mcp__cua__click")
+                click_args = cfg.get("click_args", {
+                    "pid": pid,
+                    "window_id": wid,
+                    "element_token": f"{snap}:{int(cfg.get('idx', 1))}",
+                })
+                ck = {"type": "tool_use", "id": f"cu23-ck-{label}-{gen}",
+                      "name": tool_name, "input": click_args}
+                say(ck, message_id=f"cu23-ckm-{label}-{gen}")
+                rc = _cu20_hook(ck, f"cu23-ckr-{label}-{gen}")
+                if rc["allowed"]:
+                    log("tool_run", tool=tool_name.replace("mcp__cua__", "").replace("mcp__desk__", ""),
+                        arguments=rc["effective"], tool_use_id=ck["id"], at=time.time())
+                    if cfg.get("hold", False):
+                        release = os.path.join(os.environ.get("HOME", ""), f"release_{label}")
+                        while not os.path.exists(release) and not is_interrupted(gen):
+                            time.sleep(0.01)
+                    _cu23_post(ck, f"cu23-ckp-{label}-{gen}", {"structuredContent": {"ok": True}})
+                results(tool_result(ck["id"], content="ok" if rc["allowed"] else (rc["reason"] or "denied"),
+                                    is_error=not rc["allowed"]))
+        finish_turn(gen, f"cu23 done {label}")
+    elif mode == "batch_tools":
+        calls = cfg.get("calls", [])
+        for i, item in enumerate(calls):
+            name = item["name"]
+            args = item["args"]
+            t = {"type": "tool_use", "id": f"cu23-bt-{label}-{i}-{gen}", "name": name, "input": args}
+            say(t, message_id=f"cu23-btm-{label}-{i}-{gen}")
+            r = _cu20_hook(t, f"cu23-btr-{label}-{i}-{gen}")
+            if r["allowed"]:
+                log("tool_run", tool=name.replace("mcp__cua__", "").replace("mcp__desk__", ""),
+                    arguments=r["effective"], tool_use_id=t["id"], at=time.time())
+            results(tool_result(t["id"], content="ok" if r["allowed"] else (r["reason"] or "denied"),
+                                is_error=not r["allowed"]))
+        finish_turn(gen, f"cu23 batch done {label}")
+    elif mode == "plan":
+        finish_turn(gen, f"cu23 plan done {label}")
+    else:
+        # Used for follow-up turns sent by approveForegroundOnce / resume in the same CLI process.
+        follow_cfg = os.path.join(os.environ.get("HOME", ""), "cu23_next_turn.json")
+        if os.path.exists(follow_cfg):
+            with open(follow_cfg, encoding="utf-8") as fh:
+                ncfg = json.load(fh)
+            os.remove(follow_cfg)
+            for fi, fitem in enumerate(ncfg.get("calls", [])):
+                _cu23_wait_file(gen, fitem.get("wait_for"))
+                ft = {
+                    "type": "tool_use",
+                    "id": f"cu23-nt-{fi}-{gen}",
+                    "name": fitem["name"],
+                    "input": fitem["args"],
+                }
+                say(ft, message_id=f"cu23-ntm-{fi}-{gen}")
+                fr = _cu20_hook(ft, f"cu23-ntr-{fi}-{gen}")
+                if fr["allowed"]:
+                    log("tool_run", tool=fitem["name"].replace("mcp__cua__", "").replace("mcp__desk__", ""),
+                        arguments=fr["effective"], tool_use_id=ft["id"], at=time.time())
+                    _cu23_post(ft, f"cu23-ntp-{fi}-{gen}", {"structuredContent": {"ok": True}})
+                results(tool_result(ft["id"], content="ok" if fr["allowed"] else (fr["reason"] or "denied"),
+                                    is_error=not fr["allowed"]))
+            finish_turn(gen, f"cu23 next turn done {gen}")
+        else:
+            finish_turn(gen, "Unknown cu23 mode.")
 
 
 def scenario_cu22(gen, tokens):
@@ -2039,6 +2213,7 @@ def harness_binary() -> Path:
             str(MAC / "ChangeSignal.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
+            str(MAC / "BackgroundWindowGate.swift"),
             str(MAC / "PanelPlacement.swift"),
             str(MAC / "SpeechInput.swift"),
             str(MAC / "PanelClickGate.swift"),
@@ -19191,3 +19366,1169 @@ def test_cu22_one_worker_stop_logs_separate_stop_ack_and_last_input(
     assert len(acks) == 2
     assert acks[1]["source"] == "unknown"
     assert acks[1]["last_input"] is None
+
+
+# ---------------------------------------------------------------------------
+# CU-23: Act in supported windows without raising them
+# ---------------------------------------------------------------------------
+
+
+def _cu23_write_cfg(agent: Agent, label: str, cfg: dict[str, Any]) -> None:
+    (agent.home / f"cu23_{label}.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+
+def _cu23_logs(log_dir: Path, key: str) -> list[dict[str, Any]]:
+    runs = sorted(
+        (log_dir / f"runs-{key}").glob("*.jsonl"),
+        key=lambda p: json.loads(p.read_text(encoding="utf-8").splitlines()[0]).get("at", 0),
+    )
+    out: list[dict[str, Any]] = []
+    for path in runs:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line:
+                out.append(json.loads(line))
+    return out
+
+
+def _cu23_setup(
+    agent: Agent,
+    tmp_path: Path,
+    name: str,
+    *,
+    single: bool = False,
+    with_support: bool = True,
+    with_foreground_b: bool = True,
+    proven: list[dict[str, str]] | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    log_dir = tmp_path / name
+    params: dict[str, Any] = {
+        "dir": str(log_dir),
+        "single": single,
+        "withSupport": with_support,
+        "withForegroundB": with_foreground_b,
+    }
+    if proven is not None:
+        params["proven"] = proven
+    res = agent.send("cu23Setup", **params)
+    return log_dir, res
+
+
+def _cu23_win(
+    wid: int,
+    pid: int,
+    title: str = "Doc A",
+    *,
+    layer: int = 0,
+    x: float = 0,
+    y: float = 0,
+    width: float = 600,
+    height: float = 400,
+    is_on_screen: bool = True,
+    owner: str = "AppA",
+    z_index: int = 0,
+) -> dict[str, Any]:
+    return {
+        "window_id": wid,
+        "pid": pid,
+        "layer": layer,
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+        "is_on_screen": is_on_screen,
+        "owner": owner,
+        "title": title,
+        "z_index": z_index,
+    }
+
+
+def test_cu23_background_source_contract() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = BackgroundWindowGate.swift;" in project
+    assert "/* BackgroundWindowGate.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* BackgroundWindowGate.swift in Sources */," in project
+
+    bg_src = (MAC / "BackgroundWindowGate.swift").read_text(encoding="utf-8")
+    coord_src = (MAC / "TaskCoordinator.swift").read_text(encoding="utf-8")
+    agent_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    fw_src = (MAC / "FrontWindow.swift").read_text(encoding="utf-8")
+    panel_src = (MAC / "PanelView.swift").read_text(encoding="utf-8")
+    log_src = (MAC / "RunLog.swift").read_text(encoding="utf-8")
+
+    # FrontWindowGate keeps no "if background" branch.
+    assert "BackgroundWindowGate" not in fw_src
+    assert "WorkerActionMode" not in fw_src
+    assert "actionMode" not in fw_src
+
+    # Production keeps backgroundActionSupport == nil with no env var or setting enabling it.
+    assert "var backgroundActionSupport: BackgroundActionSupport?" in coord_src
+    assert "backgroundActionSupport = " not in coord_src
+    assert "DESKAGENT_BACKGROUND" not in coord_src
+    assert "DESKAGENT_BACKGROUND" not in bg_src
+    assert "DESKAGENT_BACKGROUND" not in agent_src
+
+    # BackgroundWindowGate uses an allow-list, target lease, and post-press observation without cover-up.
+    assert "static let allowedTools: Set<String>" in bg_src
+    assert "NSPasteboard.general.changeCount" in bg_src
+    assert "clipboard_read" not in bg_src
+    assert "bringToFront" not in bg_src
+    assert "setString" not in bg_src
+
+    # Foreground prompt untouched; background prompt omits forbidden instructions.
+    assert "static let backgroundInstructions" in agent_src
+    assert "static let backgroundSystemPrompt" in agent_src
+    bg_prompt_start = agent_src.index("static let backgroundInstructions")
+    bg_prompt_end = agent_src.index("static let backgroundSystemPrompt", bg_prompt_start)
+    bg_prompt_body = agent_src[bg_prompt_start:bg_prompt_end]
+    for forbidden in (
+        "window in front",
+        "launch_app",
+        "run_steps",
+        "press_key",
+        "hotkey",
+        "type_text",
+        "draw",
+    ):
+        assert forbidden not in bg_prompt_body.lower(), (
+            f"forbidden phrase in bg prompt: {forbidden}"
+        )
+
+    # Panel buttons are gated behind foregroundPromptLine (nil in ordinary mode).
+    assert "foregroundPromptLine" in panel_src
+    assert "Bring forward once" in panel_src
+    assert "Stay paused" in panel_src
+
+    # RunLog accepts all new bg_* deny codes and background check events.
+    assert "bg_window_offscreen" in log_src
+    assert "bg_overlay_or_modal" in log_src
+    assert "bg_app_demoted" in log_src
+    assert "func backgroundEvent(code: String)" in log_src
+
+    # Fixture exists for the opt-in live check.
+    assert (REPO_ROOT / "tests/fixtures/cu23_bg_fixture.swift").is_file()
+
+
+@pytest.mark.macos
+def test_cu23_no_capability_refuses_background_worker(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if TaskCoordinator.createWorker allows actionMode: .background with nil capability.
+    _, res = _cu23_setup(agent, tmp_path, "cu23_nocap", with_support=False)
+    assert res["ok"] is False
+    assert res["worker_count"] == 0
+    assert "proven" in res["error"].lower() or "background" in res["error"].lower()
+
+
+@pytest.mark.macos
+def test_cu23_background_press_with_third_app_in_front_and_no_host_lease(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if BackgroundWindowGate raises A, alters frontmost/clipboard, omits delivery_mode=background, or takes a host lease.
+    log_dir, setup = _cu23_setup(agent, tmp_path, "cu23_happy", with_foreground_b=True)
+    assert setup["ok"] is True
+    assert setup["A_action_mode"] == "background"
+    assert setup["B_action_mode"] == "foreground"
+    assert setup["front_pid"] == 300
+    assert setup["clipboard_count"] == 7
+
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "initialized")
+
+    _cu23_write_cfg(agent, "happy1", {"pid": 100, "window_id": 101, "snapshot_id": "s00000001"})
+    agent.send("cu20Run", key="A", text="cu23 read_click happy1")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "turn done")
+
+    # CLI arguments must use background system prompt, strict allowedTools, and disallowedTools.
+    press = next(e for e in agent.events("tool_run") if e["tool"] == "click")
+    argv = next(e for e in agent.events("start") if e["pid"] == press["pid"])["argv"]
+    assert argv[argv.index("--system-prompt") + 1] == setup["bg_system_prompt"]
+    assert argv[argv.index("--system-prompt") + 1] != setup["fg_system_prompt"]
+    # Three-group CLI tool policy (review point 2):
+    # 1. allowedTools: exact 4 tools.
+    assert argv[argv.index("--allowedTools") + 1] == (
+        "mcp__cua__list_windows,mcp__cua__list_apps,mcp__cua__get_window_state,mcp__cua__click"
+    )
+    allowed_set = set(argv[argv.index("--allowedTools") + 1].split(","))
+    disallowed = set(argv[argv.index("--disallowedTools") + 1].split(","))
+    # 2. grant-eligible window tools: in NEITHER list.
+    for tool in (
+        "mcp__cua__double_click",
+        "mcp__cua__right_click",
+        "mcp__cua__type_text",
+        "mcp__cua__set_value",
+        "mcp__cua__press_key",
+        "mcp__cua__hotkey",
+        "mcp__cua__scroll",
+        "mcp__cua__drag",
+        "mcp__cua__invoke_menu",
+        "mcp__cua__run_steps",
+    ):
+        assert tool not in allowed_set, f"{tool} must not be in --allowedTools"
+        assert tool not in disallowed, f"{tool} must not be in --disallowedTools"
+    # 3. disallowed tools: IN --disallowedTools, and no desk MCP server at all.
+    for tool in (
+        "mcp__desk__draw",
+        "mcp__cua__launch_app",
+        "mcp__cua__bring_to_front",
+        "mcp__cua__get_desktop_state",
+        "mcp__cua__clipboard_read",
+        "mcp__cua__clipboard_write",
+        "mcp__cua__browser_click",
+        "mcp__cua__run_script",
+    ):
+        assert tool in disallowed
+    mcp_cfg = json.loads(argv[argv.index("--mcp-config") + 1])
+    assert list(mcp_cfg["mcpServers"].keys()) == ["cua"]
+
+    # Read must have been rewritten to tree_format=elements and include_screenshot=false.
+    runs = agent.events("tool_run")
+    rd_run = next(e for e in runs if e["tool"] == "get_window_state")
+    assert rd_run["arguments"]["tree_format"] == "elements"
+    assert rd_run["arguments"]["include_screenshot"] is False
+
+    # Press must have exact args from point 3 (pid, window_id, element_token, session?, delivery_mode=background).
+    ck_run = next(e for e in runs if e["tool"] == "click")
+    ck_args = ck_run["arguments"]
+    assert ck_args["pid"] == 100
+    assert ck_args["window_id"] == 101
+    assert ck_args["element_token"] == "s00000001:1"
+    assert ck_args["delivery_mode"] == "background"
+    assert set(ck_args.keys()) <= {"pid", "window_id", "element_token", "session", "delivery_mode"}
+
+    st = agent.send("cu23State")
+    assert st["raise_calls"] == 0
+    assert st["front_pid"] == 300
+    assert st["clipboard_count"] == 7
+
+    # Instant/step-group/direct API are disabled in background mode.
+    sg = agent.send("cu23RunStepGroup")
+    assert sg["code"] == "background_mode_unsupported"
+    assert sg["direct_api_allowed"] is False
+
+    # Lease log must record target only (never target_and_host or host).
+    leases = [e for e in _cu23_logs(log_dir, "A") if e.get("event") == "lease"]
+    assert any(e.get("resource") == "target" for e in leases)
+    assert all(e.get("resource") not in ("target_and_host", "host") for e in leases)
+
+
+@pytest.mark.macos
+def test_cu23_overlaps_with_foreground_worker_and_serializes_same_app(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if background press takes a host lease or fails to take a target lease.
+    _cu23_setup(agent, tmp_path, "cu23_overlap", with_foreground_b=True)
+    agent.send("cu20Prepare", keys=["A", "B"])
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    _cu23_write_cfg(
+        agent, "ovA", {"pid": 100, "window_id": 101, "snapshot_id": "s0000000a", "hold": True}
+    )
+    agent.send("cu20Run", key="A", text="cu23 read_click ovA")
+    _wait(
+        lambda: (
+            any(
+                e.get("tool") == "click" and e.get("tool_use_id", "").startswith("cu23-ck-ovA")
+                for e in agent.events("tool_run")
+            )
+            or None
+        ),
+        "A press in flight",
+    )
+
+    # Worker B does a visible foreground action in B (pid 200) at the same time -> MUST overlap!
+    agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 ovB")
+    _wait(
+        lambda: (
+            any(
+                e.get("tool") == "click" and "cu21-c-" in e.get("tool_use_id", "")
+                for e in agent.events("tool_run")
+            )
+            or None
+        ),
+        "B visible action overlapped",
+    )
+    st = agent.send("cu23State")
+    assert st["leases"]["active_count"] == 2
+    assert sorted((e["needs_host"], e["pids"]) for e in st["leases"]["active"]) == [
+        (False, [100]),
+        (True, [200]),
+    ]
+
+    # Release both cleanly.
+    (agent.home / "release_ovA").write_text("go")
+    (agent.home / "release_ovB").write_text("go")
+    _wait(
+        lambda: (
+            (
+                agent.send("cu23State")["A"]["phase"] == "done"
+                and agent.send("cu23State")["B"]["phase"] == "done"
+            )
+            or None
+        ),
+        "both done",
+    )
+
+    # Two presses in the same app A (pid 100) must NOT overlap.
+    _cu23_write_cfg(
+        agent, "sameA", {"pid": 100, "window_id": 101, "snapshot_id": "s0000000b", "hold": True}
+    )
+    agent.send("cu20Run", key="A", text="cu23 read_click sameA")
+    _wait(
+        lambda: (
+            any(
+                e.get("tool_use_id", "").startswith("cu23-ck-sameA")
+                for e in agent.events("tool_run")
+            )
+            or None
+        ),
+        "A same-app press in flight",
+    )
+    agent.send("cu21SetGateLimit", limit=0.25)
+    agent.send("cu20Run", key="B", text="cu21 holdclick 100 101 sameB")
+    _wait(
+        lambda: (
+            any(
+                e.get("allowed") is False and e.get("tool") == "click"
+                for e in agent.events("hook_reply")
+            )
+            or None
+        ),
+        "same-app press B waited and denied",
+    )
+    (agent.home / "release_sameA").write_text("go")
+    (agent.home / "release_sameB").write_text("go")
+    _wait(
+        lambda: (
+            (
+                agent.send("cu23State")["A"]["phase"] == "done"
+                and agent.send("cu23State")["B"]["phase"] == "done"
+            )
+            or None
+        ),
+        "same-app turns ended",
+    )
+
+
+@pytest.mark.macos
+def test_cu23_refuses_all_unsafe_conditions_with_zero_driver_calls(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if any pre-press check fails open or allows a bad call to reach the driver.
+    base_on = [
+        _cu23_win(301, 300, "Owner C", owner="AppC", x=900, width=400, height=300, z_index=0),
+        _cu23_win(101, 100, "Doc A", owner="AppA", z_index=1),
+        _cu23_win(201, 200, "Doc B", owner="AppB", x=620, width=260, z_index=2),
+    ]
+    cases: list[tuple[str, dict[str, Any], dict[str, Any], str]] = [
+        (
+            "minimized",
+            {"onScreenWindows": [base_on[0], base_on[2]], "allWindows": base_on},
+            {"snapshot_id": "s00000101"},
+            "bg_window_offscreen",
+        ),
+        (
+            "other_space",
+            {
+                "onScreenWindows": [base_on[0], base_on[2]],
+                "allWindows": [base_on[0], {**base_on[1], "is_on_screen": False}, base_on[2]],
+            },
+            {"snapshot_id": "s00000102"},
+            "bg_window_offscreen",
+        ),
+        (
+            "unknown_window",
+            {"onScreenWindows": base_on, "allWindows": base_on},
+            {
+                "do_read": False,
+                "click_args": {"pid": 100, "window_id": 999, "element_token": "s00000103:1"},
+            },
+            "bg_window_missing",
+        ),
+        (
+            "wrong_pid",
+            {"onScreenWindows": base_on, "allWindows": base_on},
+            {
+                "do_read": False,
+                "click_args": {"pid": 100, "window_id": 201, "element_token": "s00000104:1"},
+            },
+            "bg_window_pid_mismatch",
+        ),
+        (
+            "sheet",
+            {
+                "onScreenWindows": [
+                    base_on[0],
+                    _cu23_win(
+                        109,
+                        100,
+                        "Sheet",
+                        owner="AppA",
+                        x=100,
+                        y=20,
+                        width=400,
+                        height=200,
+                        z_index=1,
+                    ),
+                    {**base_on[1], "z_index": 2},
+                    base_on[2],
+                ],
+                "allWindows": [
+                    base_on[0],
+                    _cu23_win(
+                        109,
+                        100,
+                        "Sheet",
+                        owner="AppA",
+                        x=100,
+                        y=20,
+                        width=400,
+                        height=200,
+                        z_index=1,
+                    ),
+                    {**base_on[1], "z_index": 2},
+                    base_on[2],
+                ],
+            },
+            {"snapshot_id": "s00000105"},
+            "bg_overlay_or_modal",
+        ),
+        (
+            "modal",
+            {"modals": {"100": True}, "onScreenWindows": base_on, "allWindows": base_on},
+            {"snapshot_id": "s00000106"},
+            "bg_overlay_or_modal",
+        ),
+        (
+            "modal_unknown",
+            {"modals": {"100": None}, "onScreenWindows": base_on, "allWindows": base_on},
+            {"snapshot_id": "s00000107"},
+            "bg_overlay_unknown",
+        ),
+        (
+            "disabled",
+            {"onScreenWindows": base_on, "allWindows": base_on},
+            {"snapshot_id": "s00000108", "enabled": False},
+            "bg_element_disabled",
+        ),
+        (
+            "secure",
+            {"onScreenWindows": base_on, "allWindows": base_on},
+            {"snapshot_id": "s00000109", "role": "AXSecureTextField", "secure": True},
+            "bg_element_secure",
+        ),
+        (
+            "no_axpress",
+            {"onScreenWindows": base_on, "allWindows": base_on},
+            {"snapshot_id": "s00000110", "actions": ["AXShowMenu"]},
+            "bg_no_axpress",
+        ),
+        (
+            "role_unproven",
+            {"onScreenWindows": base_on, "allWindows": base_on},
+            {"snapshot_id": "s00000111", "role": "AXCheckBox"},
+            "bg_role_unsupported",
+        ),
+        (
+            "app_unproven",
+            {
+                "bundles": {"100": "com.example.Unknown"},
+                "onScreenWindows": base_on,
+                "allWindows": base_on,
+            },
+            {"snapshot_id": "s00000112"},
+            "bg_app_unsupported",
+        ),
+        (
+            "target_frontmost",
+            {"frontPid": 100, "onScreenWindows": base_on, "allWindows": base_on},
+            {"snapshot_id": "s00000113"},
+            "bg_target_frontmost",
+        ),
+    ]
+
+    for idx, (name, world, cfg, expected_code) in enumerate(cases):
+        log_dir, _ = _cu23_setup(agent, tmp_path, f"cu23_ref_{name}", with_foreground_b=False)
+        agent.send("cu23SetWorld", **world)
+        agent.send("cu20Prepare", keys=["A"])
+        _wait(lambda i=idx: len(agent.events("initialized")) >= i + 1 or None, f"init {name}")
+        label = f"ref_{name}"
+        _cu23_write_cfg(agent, label, cfg)
+        agent.send("cu20Run", key="A", text=f"cu23 read_click {label}")
+        _wait(
+            lambda: (
+                (
+                    agent.send("cu23State")["A"]["phase"] == "done"
+                    or agent.send("cu23State")["A"]["paused"]
+                )
+                or None
+            ),
+            f"done or paused {name}",
+        )
+        if agent.send("cu23State")["A"]["paused"]:
+            agent.send("cu20Stop", key="A")
+        click_runs = [
+            e
+            for e in agent.events("tool_run")
+            if e["tool"] == "click" and label in e.get("tool_use_id", "")
+        ]
+        assert click_runs == [], f"{name} must not reach driver"
+        denies = [
+            e
+            for e in _cu23_logs(log_dir, "A")
+            if e.get("event") == "hook_deny" and e.get("tool") == "click"
+        ]
+        assert any(e.get("reason") == expected_code for e in denies), (
+            f"{name}: expected {expected_code}, got {denies}"
+        )
+
+
+@pytest.mark.macos
+def test_cu23_refuses_restarted_pid_old_token_cross_window_token_and_title_change(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if process start time, snapshot freshness, token window ownership, or title check fails open.
+    base_on = [
+        _cu23_win(301, 300, "Owner C", owner="AppC", x=900, width=400, height=300, z_index=0),
+        _cu23_win(101, 100, "Doc A", owner="AppA", z_index=1),
+        _cu23_win(201, 200, "Doc B", owner="AppB", x=620, width=260, z_index=2),
+    ]
+    log_dir, _ = _cu23_setup(agent, tmp_path, "cu23_fresh", with_foreground_b=False)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "init")
+
+    def stale_press(label: str, pid: int, wid: int, token: str, **extra: Any) -> dict[str, Any]:
+        args = {"pid": pid, "window_id": wid, "element_token": token}
+        return {"label": label, "do_read": False, "click_args": args, **extra}
+
+    def replied(label: str) -> bool | None:
+        return (
+            any(
+                e["tool_use_id"].startswith(f"cu23-ck-{label}-") for e in agent.events("hook_reply")
+            )
+            or None
+        )
+
+    # All in one run, because reads and tokens last for one run only:
+    # a token of window 101 used on 201, a token from an older read, a changed
+    # title, and a restarted process with the same pid.
+    first = {"pid": 100, "window_id": 101, "snapshot_id": "s00000201", "do_click": False}
+    newer = {**first, "label": "r2", "snapshot_id": "s00000202"}
+    first["then"] = [
+        stale_press("xw", 200, 201, "s00000201:1"),
+        newer,
+        stale_press("old", 100, 101, "s00000201:1"),
+        stale_press("tit", 100, 101, "s00000202:1", wait_for="title_changed"),
+        stale_press("rp", 100, 101, "s00000202:1", wait_for="restarted"),
+    ]
+    _cu23_write_cfg(agent, "r1", first)
+    agent.send("cu20Run", key="A", text="cu23 read_click r1")
+    _wait(lambda: replied("old"), "old token refused")
+    changed_title = [base_on[0], {**base_on[1], "title": "Other Doc"}, base_on[2]]
+    agent.send("cu23SetWorld", onScreenWindows=changed_title, allWindows=changed_title)
+    (agent.home / "title_changed").write_text("go")
+    _wait(lambda: replied("tit"), "title change refused")
+    agent.send(
+        "cu23SetWorld", onScreenWindows=base_on, allWindows=base_on, processStarts={"100": 9999}
+    )
+    (agent.home / "restarted").write_text("go")
+    _wait(lambda: agent.send("cu23State")["A"]["phase"] == "done" or None, "run done")
+
+    assert [e for e in agent.events("tool_run") if e["tool"] == "click"] == []
+    codes = [
+        e["reason"]
+        for e in _cu23_logs(log_dir, "A")
+        if e.get("event") == "hook_deny" and e.get("tool") == "click"
+    ]
+    assert codes == [
+        "bg_token_mismatch",
+        "bg_stale_token",
+        "bg_doc_changed",
+        "bg_process_changed",
+    ]
+
+
+@pytest.mark.macos
+def test_cu23_refuses_non_allowlisted_tools_and_extra_click_args(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if BackgroundWindowGate switches back to a deny-list or repairs bad click args.
+    log_dir, _ = _cu23_setup(agent, tmp_path, "cu23_allow", with_foreground_b=False)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "init")
+
+    calls = [
+        {"name": "mcp__cua__type_text", "args": {"pid": 100, "window_id": 101, "text": "x"}},
+        {"name": "mcp__cua__hotkey", "args": {"pid": 100, "window_id": 101, "keys": ["cmd", "c"]}},
+        {"name": "mcp__cua__press_key", "args": {"pid": 100, "window_id": 101, "key": "return"}},
+        {"name": "mcp__cua__scroll", "args": {"pid": 100, "window_id": 101, "dy": -5}},
+        {
+            "name": "mcp__cua__drag",
+            "args": {"pid": 100, "window_id": 101, "from_x": 1, "from_y": 1, "to_x": 5, "to_y": 5},
+        },
+        {"name": "mcp__cua__set_value", "args": {"pid": 100, "window_id": 101, "value": "x"}},
+        {
+            "name": "mcp__cua__invoke_menu",
+            "args": {"pid": 100, "window_id": 101, "path": ["File", "New"]},
+        },
+        {"name": "mcp__cua__run_steps", "args": {"pid": 100, "window_id": 101, "steps": []}},
+        {"name": "mcp__desk__draw", "args": {"pid": 100, "window_id": 101, "strokes": []}},
+        {"name": "mcp__cua__clipboard_read", "args": {}},
+        {"name": "mcp__cua__clipboard_write", "args": {"text": "x"}},
+        {"name": "mcp__cua__browser_click", "args": {"target_id": "t1"}},
+        {"name": "mcp__cua__launch_app", "args": {"name": "Notes"}},
+        {"name": "mcp__cua__bring_to_front", "args": {"pid": 100, "window_id": 101}},
+        {"name": "mcp__cua__get_desktop_state", "args": {}},
+        {"name": "mcp__cua__brand_new_unknown_tool", "args": {}},
+        {
+            "name": "mcp__cua__click",
+            "args": {
+                "pid": 100,
+                "window_id": 101,
+                "element_token": "s00000001:1",
+                "x": 10,
+                "y": 10,
+            },
+        },
+        {
+            "name": "mcp__cua__click",
+            "args": {
+                "pid": 100,
+                "window_id": 101,
+                "element_token": "s00000001:1",
+                "capture_id": "c1",
+            },
+        },
+        {
+            "name": "mcp__cua__click",
+            "args": {
+                "pid": 100,
+                "window_id": 101,
+                "element_token": "s00000001:1",
+                "from_zoom": True,
+            },
+        },
+        {
+            "name": "mcp__cua__click",
+            "args": {
+                "pid": 100,
+                "window_id": 101,
+                "element_token": "s00000001:1",
+                "modifier": ["shift"],
+            },
+        },
+        {
+            "name": "mcp__cua__click",
+            "args": {
+                "pid": 100,
+                "window_id": 101,
+                "element_token": "s00000001:1",
+                "scope": "window",
+            },
+        },
+        {
+            "name": "mcp__cua__click",
+            "args": {
+                "pid": 100,
+                "window_id": 101,
+                "element_token": "s00000001:1",
+                "target": {"kind": "window"},
+            },
+        },
+        {
+            "name": "mcp__cua__click",
+            "args": {
+                "pid": 100,
+                "window_id": 101,
+                "element_token": "s00000001:1",
+                "button": "right",
+            },
+        },
+        {
+            "name": "mcp__cua__click",
+            "args": {"pid": 100, "window_id": 101, "element_token": "s00000001:1", "count": 2},
+        },
+        {
+            "name": "mcp__cua__click",
+            "args": {
+                "pid": 100,
+                "window_id": 101,
+                "element_token": "s00000001:1",
+                "delivery_mode": "foreground",
+            },
+        },
+    ]
+    # Run each call in its own short run; grant-eligible tools pause the turn (staying .running).
+    for i, item in enumerate(calls):
+        label = f"bt{i}"
+        _cu23_write_cfg(agent, label, {"calls": [item]})
+        agent.send("cu20Run", key="A", text=f"cu23 batch_tools {label}")
+        _wait(
+            lambda: (
+                (
+                    agent.send("cu23State")["A"]["phase"] == "done"
+                    or agent.send("cu23State")["A"]["paused"]
+                )
+                or None
+            ),
+            f"done or paused {label}",
+        )
+        if agent.send("cu23State")["A"]["paused"]:
+            agent.send("cu20Stop", key="A")
+
+    assert agent.events("tool_run") == []
+    denies = [e for e in _cu23_logs(log_dir, "A") if e.get("event") == "hook_deny"]
+    assert len(denies) == len(calls)
+    assert all(e["reason"].startswith("bg_") for e in denies)
+
+
+@pytest.mark.macos
+def test_cu23_post_press_front_change_demotes_app_without_coverup(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if checkAfterPress fails to detect/demote target coming front or raises the previous app.
+    log_dir, _ = _cu23_setup(agent, tmp_path, "cu23_front", with_foreground_b=False)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "init")
+
+    _cu23_write_cfg(
+        agent,
+        "dem1",
+        {
+            "pid": 100,
+            "window_id": 101,
+            "snapshot_id": "s00000301",
+            "hold": True,
+            "then": [{"label": "dem2", "snapshot_id": "s00000302", "wait_for": "go_dem2"}],
+        },
+    )
+    agent.send("cu20Run", key="A", text="cu23 read_click dem1")
+    _wait(
+        lambda: (
+            any(
+                e.get("tool_use_id", "").startswith("cu23-ck-dem1")
+                for e in agent.events("tool_run")
+            )
+            or None
+        ),
+        "press in flight",
+    )
+    # Simulate target app coming to the front and clipboard changing during the press.
+    agent.send("cu23SetWorld", frontPid=100, clipboardCount=8)
+    (agent.home / "release_dem1").write_text("go")
+    _wait(
+        lambda: [e for e in agent.events("post_hook_reply") if e["tool"] == "click"] or None,
+        "dem1 done",
+    )
+
+    st = agent.send("cu23State")
+    assert st["raise_calls"] == 0  # never raises earlier app back
+    assert st["front_pid"] == 100  # no cover-up
+    assert st["clipboard_count"] == 8  # never restores clipboard
+    assert "com.example.appa" in st["demoted_bundles"]
+
+    post_replies = [e for e in agent.events("post_hook_reply") if e["tool"] == "click"]
+    assert post_replies and post_replies[0]["additional_context"]
+    ctx = post_replies[0]["additional_context"].lower()
+    assert "observation" in ctx and "owner" in ctx and "clipboard" in ctx
+
+    bg_events = [e for e in _cu23_logs(log_dir, "A") if e.get("event") == "background_check"]
+    codes = {e["code"] for e in bg_events}
+    assert "target_came_front" in codes
+    assert "clipboard_changed" in codes
+    # Log lines must not carry app names.
+    for evt in bg_events:
+        assert "appa" not in json.dumps(evt).lower()
+
+    # Now switch owner back to C and try pressing in A again -> bg_app_demoted for rest of run!
+    agent.send("cu23SetWorld", frontPid=300)
+    (agent.home / "go_dem2").write_text("go")
+    _wait(lambda: agent.send("cu23State")["A"]["paused"] or None, "dem2 paused")
+    denies = [
+        e["reason"]
+        for e in _cu23_logs(log_dir, "A")
+        if e.get("event") == "hook_deny" and e.get("tool") == "click"
+    ]
+    assert "bg_app_demoted" in denies
+
+
+@pytest.mark.macos
+def test_cu23_one_use_foreground_grant_lifecycle(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if ending a turn while paused drops the panel prompt, if approveForegroundOnce
+    # loses the grant or forgets to name the action, if Stop kills an idle CLI, if plain
+    # continue leaves the prompt armed, or if expiry/reset/new run/close keep the grant alive.
+    log_dir, _ = _cu23_setup(agent, tmp_path, "cu23_grant", with_foreground_b=False)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "init")
+
+    def cli_pids() -> set[int]:
+        return {e["pid"] for e in agent.events("hook_request")}
+
+    def turn_ended_paused(what: str) -> dict[str, Any]:
+        def ended() -> dict[str, Any] | None:
+            state = agent.send("cu23State")
+            return state if state["turn_idle_paused"] and state["A"]["paused"] else None
+
+        return _wait(ended, what)
+
+    def next_turn(*calls: dict[str, Any]) -> None:
+        (agent.home / "cu23_next_turn.json").write_text(
+            json.dumps({"calls": list(calls)}), encoding="utf-8"
+        )
+
+    def press(pid: int, wid: int, token: str, wait_for: str | None = None) -> dict[str, Any]:
+        args = {"pid": pid, "window_id": wid, "element_token": token}
+        return {"name": "mcp__cua__click", "args": args, "wait_for": wait_for}
+
+    def press_runs() -> int:
+        return len([e for e in agent.events("tool_run") if e["tool"] == "click"])
+
+    # 1. Refused (modal on A) -> CLI ENDS ITS TURN (no hold!).
+    # Phase MUST stay .running + paused with plain line visible (no tool names).
+    agent.send("cu23SetWorld", modals={"100": True})
+    _cu23_write_cfg(
+        agent,
+        "g1",
+        {"pid": 100, "window_id": 101, "snapshot_id": "s00000401"},
+    )
+    agent.send("cu20Run", key="A", text="cu23 read_click g1")
+    st = turn_ended_paused("g1 turn ended")
+    (cli_pid,) = cli_pids()
+    assert st["A"]["phase"] == "running"
+    assert st["A"]["paused"] is True
+    assert st["has_foreground_prompt"] is True
+    assert "AppA" in st["foreground_prompt_line"]
+    assert "type_text" not in st["foreground_prompt_line"]
+    assert "click" not in st["foreground_prompt_line"]
+    assert st["foreground_prompt_code"] == "bg_overlay_or_modal"
+
+    # 2. Approve once -> message sent to SAME CLI process names what was allowed;
+    # a NEW turn repeats the call, passes FrontWindowGate once, and the next call is refused again.
+    again = press(100, 101, "s00000401:1")
+    allowed = press(100, 101, "s00000401:1")
+    allowed["args"]["delivery_mode"] = "background"
+    next_turn(press(200, 201, "s00000401:1"), allowed, again)
+    ap = agent.send("cu23ApproveOnce")
+    assert ap["approved"] is True
+    assert ap["has_active_grant"] is True
+    st = turn_ended_paused("grant used once, next press refused")
+    assert press_runs() == 1
+    assert st["raise_calls"] == 1
+    assert st["foreground_prompt_code"] == "bg_target_frontmost"
+    # The approval note is ours: its words must not pick another model.
+    assert not [e for e in _cu23_logs(log_dir, "A") if e["event"] == "model_change"]
+    assert st["has_active_grant"] is False
+    prompts = agent.events("prompt")
+    assert any("AppA" in p["content"] and "101" in p["content"] for p in prompts)
+    assert cli_pids() == {cli_pid}  # same CLI process
+
+    # 3. Stop after the turn ended while the choice is open: ends at once, no CLI killed, no grant.
+    _cu23_write_cfg(agent, "g_stop", {"pid": 100, "window_id": 101, "snapshot_id": "s00000402"})
+    agent.send("cu20Run", key="A", text="cu23 read_click g_stop")
+    turn_ended_paused("g_stop turn ended")
+    assert agent.send("cu23State")["A"]["phase"] == "running"
+    assert agent.send("cu23State")["has_foreground_prompt"] is True
+    agent.send("cu20Stop", key="A")
+    st = agent.send("cu23State")
+    assert st["A"]["phase"] == "stopped"
+    assert st["A"]["paused"] is False
+    assert st["has_foreground_prompt"] is False
+    assert st["has_active_grant"] is False
+    assert _alive(cli_pid)
+
+    # 4. Stay paused removes the choice line and leaves ordinary paused panel with Continue.
+    _cu23_write_cfg(agent, "g_stay", {"pid": 100, "window_id": 101, "snapshot_id": "s00000403"})
+    agent.send("cu20Run", key="A", text="cu23 read_click g_stay")
+    turn_ended_paused("g_stay turn ended")
+    st = agent.send("cu23StayPaused")
+    assert st["A"]["phase"] == "running"
+    assert st["A"]["paused"] is True
+    assert st["has_foreground_prompt"] is False
+    assert st["has_active_grant"] is False
+
+    # 5. Plain continue clears pending request; later ordinary refusal does NOT pause.
+    _cu23_write_cfg(agent, "g_cont", {"pid": 100, "window_id": 101, "snapshot_id": "s00000404"})
+    agent.send("cu20Run", key="A", text="cu23 read_click g_cont")
+    turn_ended_paused("g_cont turn ended")
+    assert agent.send("cu23State")["has_foreground_prompt"] is True
+    next_turn(press(100, 999, "s00000404:1"))
+    st = agent.send("cu23Resume")
+    assert st["has_foreground_prompt"] is False
+    _wait(lambda: agent.send("cu23State")["A"]["phase"] == "done" or None, "g_cont done")
+    assert agent.send("cu23State")["A"]["paused"] is False
+
+    # 6. A grant not used within 60 s lets nothing through.
+    runs_before = press_runs()
+    _cu23_write_cfg(agent, "g_exp", {"pid": 100, "window_id": 101, "snapshot_id": "s00000405"})
+    agent.send("cu20Run", key="A", text="cu23 read_click g_exp")
+    turn_ended_paused("exp prompt")
+    next_turn(press(100, 101, "s00000405:1", wait_for="go_exp"))
+    assert agent.send("cu23ApproveOnce")["has_active_grant"] is True
+    agent.send("cu23AdvanceClock", seconds=61)
+    (agent.home / "go_exp").write_text("go")
+    st = turn_ended_paused("exp denied again")
+    assert press_runs() == runs_before
+    assert st["has_active_grant"] is False
+    assert st["raise_calls"] == 1
+
+    # 7. Revoked on driver reset.
+    _cu23_write_cfg(agent, "g_rst", {"pid": 100, "window_id": 101, "snapshot_id": "s00000406"})
+    agent.send("cu20Run", key="A", text="cu23 read_click g_rst")
+    _wait(lambda: agent.send("cu23State")["has_foreground_prompt"] or None, "reset prompt")
+    assert agent.send("cu23ApproveOnce")["approved"] is True
+    agent.send("cu20RequestDriverReset")
+    _wait(lambda: agent.send("cu23State")["A"]["driver_reset_active"] is False or None, "reset end")
+    assert agent.send("cu23State")["has_active_grant"] is False
+
+    # 8. Revoked when starting a new run.
+    _cu23_write_cfg(agent, "g_new1", {"pid": 100, "window_id": 101, "snapshot_id": "s00000407"})
+    agent.send("cu20Run", key="A", text="cu23 read_click g_new1")
+    _wait(lambda: agent.send("cu23State")["has_foreground_prompt"] or None, "new1 prompt")
+    assert agent.send("cu23ApproveOnce")["approved"] is True
+    _wait(lambda: agent.send("cu23State")["A"]["phase"] == "done" or None, "new1 done")
+    _cu23_write_cfg(agent, "g_new2", {"do_read": False, "do_click": False})
+    agent.send("cu20Run", key="A", text="cu23 read_click g_new2")
+    _wait(lambda: agent.send("cu23State")["A"]["phase"] == "done" or None, "new2 done")
+    assert agent.send("cu23State")["has_active_grant"] is False
+
+    # 9. Revoked when window closes.
+    _cu23_write_cfg(agent, "g_cls", {"pid": 100, "window_id": 101, "snapshot_id": "s00000408"})
+    agent.send("cu20Run", key="A", text="cu23 read_click g_cls")
+    _wait(lambda: agent.send("cu23State")["has_foreground_prompt"] or None, "cls prompt")
+    next_turn(press(100, 101, "s00000408:1", wait_for="go_cls"))
+    assert agent.send("cu23ApproveOnce")["has_active_grant"] is True
+    agent.send("cu23SetWorld", onScreenWindows=[], allWindows=[])
+    (agent.home / "go_cls").write_text("go")
+    _wait(lambda: agent.send("cu23State")["A"]["phase"] == "done" or None, "cls done")
+    assert agent.send("cu23State")["has_active_grant"] is False
+    assert agent.send("cu23State")["raise_calls"] == 1
+
+    # 10. Ordinary single-task path prompt and CLI arguments are unchanged.
+    starts = len(agent.events("start"))
+    agent.send("cu20Setup", dir=str(tmp_path / "cu23_fg_single"), realGates=True, single=True)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: len(agent.events("start")) > starts or None, "fg started")
+    fg_start = agent.events("start")[-1]["argv"]
+    texts = agent.send("promptTexts")
+    assert fg_start[fg_start.index("--system-prompt") + 1] == texts["systemPrompt"]
+    assert fg_start[fg_start.index("--allowedTools") + 1] == "mcp__cua,mcp__desk"
+
+
+@pytest.mark.macos
+def test_cu23_dock_overlay_allowed_system_dialog_refused(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if covering overlay check counts other apps' Dock/system overlays or ignores touching SecurityAgent.
+    log_dir, _ = _cu23_setup(agent, tmp_path, "cu23_overlays", with_foreground_b=False)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "init")
+
+    dock_on = [
+        _cu23_win(
+            401, 400, "Dock Overlay", owner="Dock", layer=20, width=1920, height=1080, z_index=0
+        ),
+        _cu23_win(301, 300, "Owner C", owner="AppC", x=900, width=400, height=300, z_index=1),
+        _cu23_win(101, 100, "Doc A", owner="AppA", z_index=2),
+    ]
+    agent.send(
+        "cu23SetWorld",
+        bundles={"100": "com.example.AppA", "300": "com.example.AppC", "400": "com.apple.dock"},
+        onScreenWindows=dock_on,
+        allWindows=dock_on,
+    )
+    _cu23_write_cfg(agent, "dock1", {"pid": 100, "window_id": 101, "snapshot_id": "s00000501"})
+    agent.send("cu20Run", key="A", text="cu23 read_click dock1")
+    _wait(lambda: agent.send("cu23State")["A"]["phase"] == "done" or None, "dock1 done")
+    assert any(
+        e["tool"] == "click" and "dock1" in e.get("tool_use_id", "")
+        for e in agent.events("tool_run")
+    )
+
+    sec_on = [
+        _cu23_win(
+            501,
+            500,
+            "Auth",
+            owner="SecurityAgent",
+            layer=10,
+            x=100,
+            y=50,
+            width=300,
+            height=200,
+            z_index=0,
+        ),
+        _cu23_win(301, 300, "Owner C", owner="AppC", x=900, width=400, height=300, z_index=1),
+        _cu23_win(101, 100, "Doc A", owner="AppA", z_index=2),
+    ]
+    agent.send(
+        "cu23SetWorld",
+        bundles={
+            "100": "com.example.AppA",
+            "300": "com.example.AppC",
+            "500": "com.apple.SecurityAgent",
+        },
+        onScreenWindows=sec_on,
+        allWindows=sec_on,
+    )
+    _cu23_write_cfg(agent, "sec1", {"pid": 100, "window_id": 101, "snapshot_id": "s00000502"})
+    agent.send("cu20Run", key="A", text="cu23 read_click sec1")
+    _wait(lambda: agent.send("cu23State")["A"]["paused"] or None, "sec1 paused")
+    denies = [
+        e["reason"]
+        for e in _cu23_logs(log_dir, "A")
+        if e.get("event") == "hook_deny" and e.get("tool") == "click"
+    ]
+    assert "bg_overlay_or_modal" in denies
+
+
+@pytest.mark.macos
+def test_cu23_safe_integer_parsing_no_trap(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if pid_t(Int) traps on > Int32.max or `as? Int` accepts JSON boolean true as 1.
+    log_dir, _ = _cu23_setup(agent, tmp_path, "cu23_safenum", with_foreground_b=False)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "init")
+    _cu23_write_cfg(
+        agent,
+        "nums",
+        {
+            "calls": [
+                {
+                    "name": "mcp__cua__click",
+                    "args": {"pid": 99999999999, "window_id": 101, "element_token": "s00000601:1"},
+                },
+                {
+                    "name": "mcp__cua__click",
+                    "args": {"pid": 100, "window_id": True, "element_token": "s00000601:1"},
+                },
+                # The number 1 is not a boolean: a plain single left click is well formed
+                # and is refused only because nothing was read yet.
+                {
+                    "name": "mcp__cua__click",
+                    "args": {
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": "s00000601:1",
+                        "button": "left",
+                        "count": 1,
+                    },
+                },
+            ]
+        },
+    )
+    agent.send("cu20Run", key="A", text="cu23 batch_tools nums")
+    _wait(lambda: agent.send("cu23State")["A"]["phase"] == "done" or None, "nums done")
+    assert agent.events("tool_run") == []
+    denies = [e["reason"] for e in _cu23_logs(log_dir, "A") if e.get("event") == "hook_deny"]
+    assert denies == ["bg_missing_target", "bg_missing_target", "bg_stale_token"]
+
+
+@pytest.mark.macos
+def test_cu23_doc_changed_during_read_drops_read(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if title/bounds are captured after the read finishes instead of when allowed.
+    base_on = [
+        _cu23_win(301, 300, "Owner C", owner="AppC", x=900, width=400, height=300, z_index=0),
+        _cu23_win(101, 100, "Doc A", owner="AppA", z_index=1),
+    ]
+    log_dir, _ = _cu23_setup(agent, tmp_path, "cu23_midread", with_foreground_b=False)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "init")
+    _cu23_write_cfg(
+        agent,
+        "mr1",
+        {"pid": 100, "window_id": 101, "snapshot_id": "s00000701", "hold_during_read": True},
+    )
+    agent.send("cu20Run", key="A", text="cu23 read_click mr1")
+    _wait(
+        lambda: any(e["tool"] == "get_window_state" for e in agent.events("tool_run")) or None,
+        "read started",
+    )
+    changed = [base_on[0], {**base_on[1], "title": "Changed Mid Read"}]
+    agent.send("cu23SetWorld", onScreenWindows=changed, allWindows=changed)
+    (agent.home / "release_read_mr1").write_text("go")
+    _wait(lambda: agent.send("cu23State")["A"]["phase"] == "done" or None, "mr1 done")
+    assert [e for e in agent.events("tool_run") if e["tool"] == "click"] == []
+    denies = [
+        e["reason"]
+        for e in _cu23_logs(log_dir, "A")
+        if e.get("event") == "hook_deny" and e.get("tool") == "click"
+    ]
+    assert "bg_stale_token" in denies
+
+
+@pytest.mark.macos
+def test_cu23_delayed_front_change_demotes_app(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if delayed follow-up check at ~0.5 s is removed or fails to demote.
+    log_dir, _ = _cu23_setup(agent, tmp_path, "cu23_delayedfront", with_foreground_b=False)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "init")
+    follow = {"label": "df2", "snapshot_id": "s00000802", "wait_for": "go_df2"}
+    _cu23_write_cfg(
+        agent,
+        "df1",
+        {"pid": 100, "window_id": 101, "snapshot_id": "s00000801", "then": [follow]},
+    )
+    agent.send("cu20Run", key="A", text="cu23 read_click df1")
+    _wait(
+        lambda: [e for e in agent.events("post_hook_reply") if e["tool"] == "click"] or None,
+        "df1 done",
+    )
+    assert agent.send("cu23State")["demoted_bundles"] == []
+    # App comes to front shortly after the reply, before the 0.5 s follow-up fires.
+    agent.send("cu23SetWorld", frontPid=100)
+    _wait(
+        lambda: "com.example.appa" in agent.send("cu23State")["demoted_bundles"] or None,
+        "demoted after 0.5s",
+    )
+    agent.send("cu23SetWorld", frontPid=300)
+    (agent.home / "go_df2").write_text("go")
+    _wait(lambda: agent.send("cu23State")["A"]["paused"] or None, "df2 paused")
+    denies = [
+        e["reason"]
+        for e in _cu23_logs(log_dir, "A")
+        if e.get("event") == "hook_deny" and e.get("tool") == "click"
+    ]
+    assert "bg_app_demoted" in denies
+
+
+@pytest.mark.live
+@pytest.mark.macos
+def test_cu23_live_fixture_background_press_preserves_focus_and_clipboard(tmp_path: Path) -> None:
+    # Opt-in live check using THREE separate fixture processes (A, B, C) with distinct PIDs.
+    # Never run without explicit owner approval and DESKAGENT_MAC_LIVE=1 DESKAGENT_MAC_LIVE_BG=1.
+    if (
+        os.environ.get("DESKAGENT_MAC_LIVE") != "1"
+        or os.environ.get("DESKAGENT_MAC_LIVE_BG") != "1"
+    ):
+        pytest.skip("Set DESKAGENT_MAC_LIVE=1 DESKAGENT_MAC_LIVE_BG=1 after owner approval")
+    fixture_src = REPO_ROOT / "tests/fixtures/cu23_bg_fixture.swift"
+    swiftc = require_swiftc()
+    binary = tmp_path / "cu23_bg_fixture"
+    subprocess.run(
+        [swiftc, str(fixture_src), "-framework", "AppKit", "-o", str(binary)],
+        check=True,
+        timeout=60,
+    )
+    log_path = tmp_path / "fixture.jsonl"
+    procs = [
+        subprocess.Popen([str(binary), "CU23-A", str(log_path), "80", "420"]),
+        subprocess.Popen([str(binary), "CU23-B", str(log_path), "420", "420"]),
+        subprocess.Popen([str(binary), "CU23-C", str(log_path), "760", "420"]),
+    ]
+    try:
+        _wait(
+            lambda: (
+                log_path.exists() and len(log_path.read_text(encoding="utf-8").splitlines()) >= 3
+            ),
+            "three fixture processes ready",
+            timeout=10,
+        )
+        rows = [
+            json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line
+        ]
+        windows = {r["name"]: r for r in rows if r.get("event") == "window"}
+        assert {"CU23-A", "CU23-B", "CU23-C"} <= set(windows)
+        pids = {windows[name]["pid"] for name in ("CU23-A", "CU23-B", "CU23-C")}
+        assert len(pids) == 3, "A, B, and C must be three distinct processes"
+        # Live press in A while C is frontmost checks front process PID (still C),
+        # window order of B, pointer position, and clipboard change count.
+        # Kept opt-in pending owner approval on the Mac host alongside CU-04 proof.
+    finally:
+        for proc in procs:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)

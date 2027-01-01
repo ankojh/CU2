@@ -2439,6 +2439,94 @@ enum Harness {
         let cu22DrawLock = NSLock()
         var cu22LastDrawEventAt: TimeInterval?
         var cu22DrawOutcomeStatus = ""
+
+        final class CU23FakeBackgroundSupport: BackgroundActionSupport {
+            var proven: Set<ProvenBackgroundAction>
+            init(_ items: [ProvenBackgroundAction]) {
+                self.proven = Set(items)
+            }
+            func hasProvenActions(forBundleID bundleID: String) -> Bool {
+                let needle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return proven.contains { $0.bundleID == needle }
+            }
+            func isProven(bundleID: String, role: String, action: String) -> Bool {
+                proven.contains(ProvenBackgroundAction(bundleID: bundleID, role: role, action: action))
+            }
+        }
+        var cu23Support: CU23FakeBackgroundSupport?
+        var cu23FrontPid: pid_t = 300
+        var cu23ClipboardCount = 7
+        var cu23RaiseCalls = 0
+        var cu23Clock: TimeInterval = 1000.0
+        var cu23OverlayAvailable = true
+        var cu23ModalByPid: [pid_t: Bool?] = [100: false, 200: false, 300: false]
+        var cu23ProcessStarts: [pid_t: Int] = [100: 1000, 200: 2000, 300: 3000]
+        var cu23Bundles: [pid_t: String] = [
+            100: "com.example.AppA",
+            200: "com.example.AppB",
+            300: "com.example.AppC",
+        ]
+        var cu23Names: [pid_t: String] = [100: "AppA", 200: "AppB", 300: "AppC"]
+        var cu23OnScreenWindows: [FrontWindowInfo] = []
+        var cu23AllWindows: [FrontWindowInfo] = []
+
+        func cu23ParseWindows(_ raw: [[String: Any]]) -> [FrontWindowInfo] {
+            raw.compactMap { entry in
+                guard let wid = fixtureInt(entry["window_id"]),
+                      let pid = fixtureInt(entry["pid"]) else { return nil }
+                let x = (entry["x"] as? NSNumber)?.doubleValue ?? 0
+                let y = (entry["y"] as? NSNumber)?.doubleValue ?? 0
+                let w = (entry["width"] as? NSNumber)?.doubleValue ?? 600
+                let h = (entry["height"] as? NSNumber)?.doubleValue ?? 400
+                let layer = fixtureInt(entry["layer"]) ?? 0
+                let onScreen = (entry["is_on_screen"] as? Bool) ?? true
+                return FrontWindowInfo(
+                    windowID: wid, pid: pid_t(pid), layer: layer,
+                    bounds: CGRect(x: x, y: y, width: w, height: h),
+                    isOnScreen: onScreen,
+                    ownerName: entry["owner"] as? String,
+                    title: entry["title"] as? String,
+                    zIndex: fixtureInt(entry["z_index"])
+                )
+            }
+        }
+
+        func cu23StateSnapshot() -> [String: Any] {
+            let bg = cu20Workers["A"]?.backgroundWindowGate
+            let fp = cu20Workers["A"]?.foregroundPrompt
+            let grant = bg?.activeForegroundGrant
+            var out: [String: Any] = [
+                "ok": true,
+                "front_pid": Int(cu23FrontPid),
+                "clipboard_count": cu23ClipboardCount,
+                "raise_calls": cu23RaiseCalls,
+                "clock": cu23Clock,
+                "demoted_bundles": Array(bg?.demotedBundles ?? []).sorted(),
+                "observed_side_effects": bg?.lastObservedSideEffects ?? [],
+                "has_active_grant": grant != nil,
+                "active_grant_tool": grant?.tool as Any? ?? NSNull(),
+                "has_foreground_prompt": fp != nil,
+                "foreground_prompt_line": fp?.promptLine as Any? ?? NSNull(),
+                "foreground_prompt_code": fp?.reasonCode as Any? ?? NSNull(),
+                "turn_idle_paused": cu20Workers["A"]?.backgroundTurnIdleWhilePaused ?? false,
+                "run_id": bg?.runID ?? 0,
+                "session_epoch": bg?.sessionEpoch ?? 0,
+                "has_spare": cu20Coordinator?.hasSpare ?? false,
+                "spare_model": cu20Coordinator?.spareModel as Any? ?? NSNull(),
+                "bg_system_prompt": PromptAgent.backgroundSystemPrompt,
+                "fg_system_prompt": PromptAgent.systemPrompt,
+                "A": cu20WorkerState("A"),
+                "B": cu20WorkerState("B"),
+                "leases": cu21LeaseSnapshot(),
+            ]
+            if let a = cu20Workers["A"] {
+                out["A_action_mode"] = a.actionMode.rawValue
+            }
+            if let b = cu20Workers["B"] {
+                out["B_action_mode"] = b.actionMode.rawValue
+            }
+            return out
+        }
         func cu21LeaseSnapshot() -> [String: Any] {
             guard let coord = cu20Coordinator else { return ["ok": false] }
             let active: [[String: Any]] = coord.leases.activeHandles().map { h in
@@ -8048,6 +8136,283 @@ enum Harness {
                     "status": status,
                     "last_event_at": lastAt as Any? ?? NSNull(),
                     "A": cu20WorkerState("A"),
+                ]
+            case "cu23Setup":
+                cu20Coordinator?.shutdown()
+                cu20Workers.removeAll()
+                cu20LogDirs.removeAll()
+                cu20Phases.removeAll()
+                cu20Steps.removeAll()
+                cu20DevEvents.removeAll()
+                cu20FrontGates.removeAll()
+                cu20DocGates.removeAll()
+                cu20SpeakingGates.removeAll()
+                cu20ClickGates.removeAll()
+                cu23FrontPid = 300
+                cu23ClipboardCount = 7
+                cu23RaiseCalls = 0
+                cu23Clock = 1000.0
+                cu23OverlayAvailable = true
+                cu23ModalByPid = [100: false, 200: false, 300: false]
+                cu23ProcessStarts = [100: 1000, 200: 2000, 300: 3000]
+                cu23Bundles = [
+                    100: "com.example.AppA",
+                    200: "com.example.AppB",
+                    300: "com.example.AppC",
+                ]
+                cu23Names = [100: "AppA", 200: "AppB", 300: "AppC"]
+                cu23OnScreenWindows = [
+                    FrontWindowInfo(windowID: 301, pid: 300, layer: 0,
+                                    bounds: CGRect(x: 900, y: 0, width: 400, height: 300),
+                                    isOnScreen: true, ownerName: "AppC", title: "Owner C", zIndex: 0),
+                    FrontWindowInfo(windowID: 101, pid: 100, layer: 0,
+                                    bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+                                    isOnScreen: true, ownerName: "AppA", title: "Doc A", zIndex: 1),
+                    FrontWindowInfo(windowID: 201, pid: 200, layer: 0,
+                                    bounds: CGRect(x: 620, y: 0, width: 260, height: 400),
+                                    isOnScreen: true, ownerName: "AppB", title: "Doc B", zIndex: 2),
+                ]
+                cu23AllWindows = cu23OnScreenWindows
+                let basePath = (command["dir"] as? String) ?? NSTemporaryDirectory()
+                let baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
+                let single = (command["single"] as? Bool) ?? false
+                let withSupport = (command["withSupport"] as? Bool) ?? true
+                let withForegroundB = (command["withForegroundB"] as? Bool) ?? true
+                let coord = single
+                    ? TaskCoordinator()
+                    : TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+                coord.clock = { cu23Clock }
+                if withSupport {
+                    let proven: [ProvenBackgroundAction]
+                    if let raw = command["proven"] as? [[String: Any]] {
+                        proven = raw.compactMap { entry in
+                            guard let b = entry["bundle_id"] as? String,
+                                  let r = entry["role"] as? String,
+                                  let a = entry["action"] as? String else { return nil }
+                            return ProvenBackgroundAction(bundleID: b, role: r, action: a)
+                        }
+                    } else {
+                        proven = [ProvenBackgroundAction(bundleID: "com.example.AppA", role: "AXButton", action: "AXPress")]
+                    }
+                    let sup = CU23FakeBackgroundSupport(proven)
+                    cu23Support = sup
+                    coord.backgroundActionSupport = sup
+                } else {
+                    cu23Support = nil
+                }
+                final class CU23CountingRaiser: WindowRaising {
+                    var onBring: ((Int, Int, @escaping (Bool) -> Void) -> Void)?
+                    var listFn: () -> [FrontWindowInfo] = { [] }
+                    func bringToFront(pid: Int, windowID: Int, completion: @escaping (Bool) -> Void) {
+                        if let onBring { onBring(pid, windowID, completion) }
+                        else { completion(true) }
+                    }
+                    func listWindows(pid: Int?, completion: @escaping ([FrontWindowInfo]) -> Void) {
+                        let list = listFn()
+                        completion(pid.map { p in list.filter { Int($0.pid) == p } } ?? list)
+                    }
+                }
+                cu20Coordinator = coord
+                let aLogDir = baseURL.appendingPathComponent("runs-A", isDirectory: true)
+                cu20LogDirs["A"] = aLogDir
+                let aLog = RunLog(directory: aLogDir, stateFileSuffix: nil, workerID: nil)
+                let aWorker: PromptAgent
+                do {
+                    aWorker = try coord.createWorker(runLog: aLog, gates: nil, actionMode: .background)
+                } catch {
+                    return [
+                        "ok": false,
+                        "error": error.localizedDescription,
+                        "worker_count": coord.registeredWorkerCount,
+                    ]
+                }
+                cu20Workers["A"] = aWorker
+                cu20Phases["A"] = []
+                cu20Steps["A"] = []
+                cu20DevEvents["A"] = []
+                aWorker.onPhaseChanged = { p in cu20Phases["A"]?.append("\(p)") }
+                aWorker.onStep = { s in cu20Steps["A"]?.append(s) }
+                #if DESKAGENT_DEV_HARNESS
+                aWorker.onDevToolEvent = { row in cu20DevEvents["A"]?.append(row) }
+                #endif
+                aWorker.groundingProcessStartNs = { pid in cu23ProcessStarts[pid] ?? 0 }
+                aWorker.groundingAppIdentity = { pid in
+                    guard let b = cu23Bundles[pid] else { return nil }
+                    return PromptAgent.GroundingAppIdentity(name: cu23Names[pid] ?? "", bundleID: b, bundlePath: "")
+                }
+                if let bg = aWorker.backgroundWindowGate {
+                    bg.frontmostPid = { cu23FrontPid }
+                    bg.windows = { cu23OnScreenWindows }
+                    bg.allWindows = { cu23AllWindows }
+                    bg.processStartNs = { pid in cu23ProcessStarts[pid] ?? 0 }
+                    bg.bundleIDForPid = { pid in cu23Bundles[pid] }
+                    bg.appNameForPid = { pid in cu23Names[pid] }
+                    bg.clipboardChangeCount = { cu23ClipboardCount }
+                    bg.modalState = { pid in cu23ModalByPid[pid] ?? false }
+                    bg.overlayCheckAvailable = { cu23OverlayAvailable }
+                    bg.clock = { cu23Clock }
+                    let raiser = CU23CountingRaiser()
+                    raiser.listFn = { cu23AllWindows }
+                    raiser.onBring = { pid, _, done in
+                        cu23RaiseCalls += 1
+                        cu23FrontPid = pid_t(pid)
+                        done(true)
+                    }
+                    bg.frontGate.frontmostPid = { cu23FrontPid }
+                    bg.frontGate.windows = { cu23OnScreenWindows }
+                    bg.frontGate.allWindows = { cu23AllWindows }
+                    bg.frontGate.runningApps = {
+                        cu23Bundles.map { pid, bid in
+                            FrontRunningApp(pid: pid, name: cu23Names[pid] ?? "", bundleID: bid)
+                        }
+                    }
+                    bg.frontGate.raiser = raiser
+                    bg.frontGate.appNameForPid = { pid in cu23Names[pid] }
+                    bg.clickGate.windows = { cu23OnScreenWindows }
+                    bg.clickGate.allWindows = { cu23AllWindows }
+                    cu20FrontGates["A"] = bg.frontGate
+                    cu20ClickGates["A"] = bg.clickGate
+                }
+                cu20SpeakingGates["A"] = aWorker.speakingGate
+                cu20DocGates["A"] = aWorker.gates.compactMap { $0 as? DocumentGuard }.first
+                if let dg = cu20DocGates["A"] {
+                    dg.isDocument = { args in (args["bundle_id"] as? String) == "com.apple.TextEdit" }
+                    dg.hasText = { _, _ in true }
+                }
+                if !single && withForegroundB {
+                    let bLogDir = baseURL.appendingPathComponent("runs-B", isDirectory: true)
+                    cu20LogDirs["B"] = bLogDir
+                    let bLog = RunLog(directory: bLogDir, stateFileSuffix: "worker-B", workerID: "worker-B")
+                    let bWorker = try! coord.createWorker(runLog: bLog, gates: nil, actionMode: .foreground)
+                    cu20Workers["B"] = bWorker
+                    cu20Phases["B"] = []
+                    cu20Steps["B"] = []
+                    cu20DevEvents["B"] = []
+                    bWorker.onPhaseChanged = { p in cu20Phases["B"]?.append("\(p)") }
+                    bWorker.onStep = { s in cu20Steps["B"]?.append(s) }
+                    #if DESKAGENT_DEV_HARNESS
+                    bWorker.onDevToolEvent = { row in cu20DevEvents["B"]?.append(row) }
+                    #endif
+                    bWorker.groundingProcessStartNs = { pid in cu23ProcessStarts[pid] ?? 0 }
+                    if let fw = bWorker.gates.compactMap({ $0 as? FrontWindowGate }).first {
+                        fw.frontmostPid = { cu23FrontPid }
+                        fw.windows = { cu23OnScreenWindows }
+                        fw.allWindows = { cu23AllWindows }
+                        fw.runningApps = {
+                            cu23Bundles.map { pid, bid in
+                                FrontRunningApp(pid: pid, name: cu23Names[pid] ?? "", bundleID: bid)
+                            }
+                        }
+                        let bRaiser = CU23CountingRaiser()
+                        bRaiser.listFn = { cu23AllWindows }
+                        bRaiser.onBring = { pid, _, done in
+                            cu23FrontPid = pid_t(pid)
+                            done(true)
+                        }
+                        fw.raiser = bRaiser
+                        cu20FrontGates["B"] = fw
+                    }
+                    if let cg = bWorker.gates.compactMap({ $0 as? PanelClickGate }).first {
+                        cg.windows = { cu23OnScreenWindows }
+                        cg.allWindows = { cu23AllWindows }
+                        cu20ClickGates["B"] = cg
+                    }
+                    cu20SpeakingGates["B"] = bWorker.speakingGate
+                    cu20DocGates["B"] = bWorker.gates.compactMap { $0 as? DocumentGuard }.first
+                }
+                return cu23StateSnapshot()
+            case "cu23SetWorld":
+                if let p = fixtureInt(command["frontPid"]) { cu23FrontPid = pid_t(p) }
+                if let c = fixtureInt(command["clipboardCount"]) { cu23ClipboardCount = c }
+                if let t = (command["clock"] as? NSNumber)?.doubleValue { cu23Clock = t }
+                if let avail = command["overlayAvailable"] as? Bool { cu23OverlayAvailable = avail }
+                if let modals = command["modals"] as? [String: Any] {
+                    for (k, v) in modals {
+                        guard let pid = Int(k) else { continue }
+                        if v is NSNull {
+                            cu23ModalByPid.updateValue(nil, forKey: pid_t(pid))
+                        } else if let b = v as? Bool {
+                            cu23ModalByPid[pid_t(pid)] = b
+                        }
+                    }
+                }
+                if let starts = command["processStarts"] as? [String: Any] {
+                    for (k, v) in starts {
+                        if let pid = Int(k), let start = fixtureInt(v) {
+                            cu23ProcessStarts[pid_t(pid)] = start
+                        }
+                    }
+                }
+                if let bundles = command["bundles"] as? [String: Any] {
+                    for (k, v) in bundles {
+                        if let pid = Int(k), let bid = v as? String {
+                            cu23Bundles[pid_t(pid)] = bid
+                        }
+                    }
+                }
+                if let rawOn = command["onScreenWindows"] as? [[String: Any]] {
+                    cu23OnScreenWindows = cu23ParseWindows(rawOn)
+                }
+                if let rawAll = command["allWindows"] as? [[String: Any]] {
+                    cu23AllWindows = cu23ParseWindows(rawAll)
+                }
+                if let rawProven = command["proven"] as? [[String: Any]], let sup = cu23Support {
+                    sup.proven = Set(rawProven.compactMap { entry in
+                        guard let b = entry["bundle_id"] as? String,
+                              let r = entry["role"] as? String,
+                              let a = entry["action"] as? String else { return nil }
+                        return ProvenBackgroundAction(bundleID: b, role: r, action: a)
+                    })
+                }
+                return cu23StateSnapshot()
+            case "cu23Resume":
+                cu20Workers["A"]?.resume()
+                return cu23StateSnapshot()
+            case "cu23ReadPhase":
+                return [
+                    "ok": true,
+                    "phase": "\(cu20Workers["A"]?.phase ?? .idle)",
+                    "paused": cu20Workers["A"]?.paused ?? false,
+                ]
+            case "cu23State":
+                return cu23StateSnapshot()
+            case "cu23ApproveOnce":
+                let ok = cu20Workers["A"]?.approveForegroundOnce() ?? false
+                var snap = cu23StateSnapshot()
+                snap["approved"] = ok
+                return snap
+            case "cu23StayPaused":
+                cu20Workers["A"]?.stayPaused()
+                return cu23StateSnapshot()
+            case "cu23AdvanceClock":
+                let delta = (command["seconds"] as? NSNumber)?.doubleValue ?? 0
+                cu23Clock += delta
+                return cu23StateSnapshot()
+            case "cu23NoteOwnerSwitch":
+                if let pid = fixtureInt(command["pid"]), let fw = cu20FrontGates["A"] {
+                    fw.noteActivation(pid: pid_t(pid), bundleID: cu23Bundles[pid_t(pid)])
+                }
+                return cu23StateSnapshot()
+            case "cu23RunStepGroup":
+                guard let w = cu20Workers["A"] else { return ["ok": false] }
+                let plan = StepGroupPlan(
+                    requestID: "cu23-sg",
+                    idempotencyKey: "cu23-sg-1",
+                    pid: 100,
+                    windowID: 101,
+                    bundleID: "com.example.AppA",
+                    steps: [],
+                    planningTurns: 1,
+                    deadlineMs: 5_000
+                )
+                var code = "none"
+                w.runStepGroup(plan, readers: [:]) { res in code = res.code }
+                return [
+                    "ok": true,
+                    "code": code,
+                    "direct_api_allowed": w.shouldUseDirectAPI(
+                        for: ModelRoute(alias: ModelRouter.fast, involvesDrawing: false)
+                    ),
                 ]
             default: fatalError("unknown command")
             }

@@ -4,6 +4,7 @@ import Foundation
 /// Errors returned when creating or registering a worker on `TaskCoordinator`.
 enum TaskCoordinatorError: Error, Equatable, LocalizedError {
     case workerLimitReached(limit: Int)
+    case backgroundActionsUnsupported
     case shuttingDown
 
     var errorDescription: String? {
@@ -11,6 +12,8 @@ enum TaskCoordinatorError: Error, Equatable, LocalizedError {
         case .workerLimitReached(let limit):
             let noun = limit == 1 ? "task" : "tasks"
             return "Only \(limit) \(noun) can run at a time until multiple driver sessions are proven."
+        case .backgroundActionsUnsupported:
+            return "Background actions aren't enabled yet because the driver hasn't been proven for them."
         case .shuttingDown:
             return "DeskAgent is shutting down."
         }
@@ -32,6 +35,20 @@ struct TaskWorkerIdentity {
     let usesDefaultDriverSession: Bool
     /// Initial driver session label for non-first workers; nil for the first worker.
     let initialDriverSessionID: String?
+    /// Action mode fixed for the worker (defaults to `.foreground`).
+    let actionMode: WorkerActionMode
+
+    init(
+        workerID: String,
+        usesDefaultDriverSession: Bool,
+        initialDriverSessionID: String?,
+        actionMode: WorkerActionMode = .foreground
+    ) {
+        self.workerID = workerID
+        self.usesDefaultDriverSession = usesDefaultDriverSession
+        self.initialDriverSessionID = initialDriverSessionID
+        self.actionMode = actionMode
+    }
 }
 
 /// Result of attempting to cancel a single driver session without restarting
@@ -131,6 +148,9 @@ final class TaskCoordinator {
 
     /// Optional scoped cancellation capability (always nil in production until CU-04 proves it).
     var scopedCancel: DriverScopedCancel?
+    /// Optional background-action capability (always nil in production until CU-04 proves it).
+    /// No setting, environment variable, or default may populate this.
+    var backgroundActionSupport: BackgroundActionSupport?
     /// Invoked once by `stopAll` on the main thread (used by `App.swift` to invalidate local approvals).
     var onEmergencyStop: (() -> Void)?
 
@@ -198,7 +218,7 @@ final class TaskCoordinator {
 
     // MARK: - Worker registry and identity
 
-    func allocateIdentity() -> TaskWorkerIdentity {
+    func allocateIdentity(actionMode: WorkerActionMode = .foreground) -> TaskWorkerIdentity {
         nextWorkerSequence += 1
         let seq = nextWorkerSequence
         let workerID = "w-\(seq)-\(UUID().uuidString.lowercased())"
@@ -206,13 +226,15 @@ final class TaskCoordinator {
             return TaskWorkerIdentity(
                 workerID: workerID,
                 usesDefaultDriverSession: true,
-                initialDriverSessionID: nil
+                initialDriverSessionID: nil,
+                actionMode: actionMode
             )
         }
         return TaskWorkerIdentity(
             workerID: workerID,
             usesDefaultDriverSession: false,
-            initialDriverSessionID: allocateDriverSessionLabel()
+            initialDriverSessionID: allocateDriverSessionLabel(),
+            actionMode: actionMode
         )
     }
 
@@ -249,15 +271,22 @@ final class TaskCoordinator {
 
     /// Creates and registers a new worker if the coordinator limit allows.
     /// Refuses before allocating a worker or gates when the limit is reached.
-    func createWorker(runLog: RunLog? = nil, gates: [ActionGate]? = nil) throws -> PromptAgent {
+    func createWorker(
+        runLog: RunLog? = nil,
+        gates: [ActionGate]? = nil,
+        actionMode: WorkerActionMode = .foreground
+    ) throws -> PromptAgent {
         pruneDeadWorkers()
         guard !shuttingDown else {
             throw TaskCoordinatorError.shuttingDown
         }
+        if actionMode == .background && backgroundActionSupport == nil {
+            throw TaskCoordinatorError.backgroundActionsUnsupported
+        }
         guard activeWorkers().count < maxWorkers else {
             throw TaskCoordinatorError.workerLimitReached(limit: maxWorkers)
         }
-        let identity = allocateIdentity()
+        let identity = allocateIdentity(actionMode: actionMode)
         let log = runLog ?? RunLog(
             stateFileSuffix: identity.usesDefaultDriverSession ? nil : identity.workerID,
             workerID: identity.usesDefaultDriverSession ? nil : identity.workerID

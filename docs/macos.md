@@ -47,6 +47,13 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   brings that window to the front (or denies the action with a plain reason if
   it cannot). While a pointer action runs under the panel, the panel lets the
   mouse through. Desktop-wide actions without a window are refused.
+  A separate **background** action mode (`BackgroundWindowGate.swift`) also
+  exists for future non-activating `AXPress` clicks on proven apps, roles, and
+  actions, using a target-only lease, an allow-list of tools, and a one-use
+  foreground grant prompt (**Bring forward once** / **Stay paused**). It is
+  **off in production** (`TaskCoordinator.backgroundActionSupport == nil`) until
+  CU-04 proves background driver behavior; no setting or environment variable
+  enables it.
 - **Drawing:** requests for pictures, sketches or handwriting use the `desk`
   `draw` tool (smooth SVG paths, smoothed points and ellipses, posted as tagged
   mouse events; see `Draw*.swift`). The instructions choose the freehand pen

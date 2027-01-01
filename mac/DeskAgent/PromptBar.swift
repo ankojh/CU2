@@ -70,6 +70,8 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
             toggleListening: { [weak self] in self?.toggleListening() },
             stop: { [weak self] in self?.agent.coordinator.stopAll() },
             resume: { [weak self] in self?.resume() },
+            approveForegroundOnce: { [weak self] in _ = self?.agent.approveForegroundOnce() },
+            stayPaused: { [weak self] in self?.agent.stayPaused() },
             submit: { [weak self] in self?.submit($0) },
             toggleSteps: { [weak self] in self?.ui.showSteps.toggle() },
             requestAccess: { [weak self] in self?.agent.requestAccess() },
