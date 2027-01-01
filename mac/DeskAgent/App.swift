@@ -285,6 +285,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         promptAgent.cancelDrawing = { [weak self] in self?.drawService?.cancelAll() }
         promptAgent.cancelDrawingForOwner = { [weak self] owner in self?.drawService?.cancelAll(owner: owner) }
         promptAgent.cancelDrawingForEpoch = { [weak self] epoch in self?.drawService?.cancelAll(epoch: epoch) }
+        promptAgent.lastDrawEventAt = { [weak self] owner in self?.drawService?.lastEventTime(owner: owner) }
+        promptAgent.coordinator.onEmergencyStop = { [weak self] in
+            self?.approvalController.invalidate(reason: "operator_stop")
+        }
         promptAgent.drawPermits = permits
         #if DESKAGENT_DEV_HARNESS
         // Dev-harness seam for the recorded drawing checks: draw a JSON request

@@ -1364,8 +1364,139 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_cu20(gen, tokens)
     elif scenario == "cu21":
         scenario_cu21(gen, tokens)
+    elif scenario == "cu22":
+        scenario_cu22(gen, tokens)
     else:
         finish_turn(gen, "Unknown scenario.")
+
+
+def scenario_cu22(gen, tokens):
+    mode = tokens[1] if len(tokens) > 1 else "plan"
+    pid = int(tokens[2]) if len(tokens) > 2 else 100
+    wid = int(tokens[3]) if len(tokens) > 3 else 101
+    label = tokens[4] if len(tokens) > 4 else "x"
+    if mode == "holdplan":
+        while not is_interrupted(gen):
+            if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                break
+            time.sleep(0.02)
+        if not is_interrupted(gen):
+            finish_turn(gen, f"cu22 plan done {label}")
+    elif mode == "holdread":
+        t = {"type": "tool_use", "id": f"cu22-rd-{gen}", "name": "mcp__cua__get_window_state",
+             "input": {"pid": pid, "window_id": wid}}
+        say(t, message_id=f"cu22-rdm-{gen}")
+        r = _cu20_hook(t, f"cu22-rdr-{gen}")
+        if r["allowed"]:
+            log("tool_run", tool="get_window_state", arguments=r["effective"], tool_use_id=t["id"], at=time.time())
+            while not is_interrupted(gen):
+                if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                    break
+                time.sleep(0.02)
+            if not is_interrupted(gen):
+                post = f"cu22-rdp-{gen}"
+                with _control_cond:
+                    _control_responses[post] = None
+                emit({"type": "control_request", "request_id": post,
+                      "request": {"subtype": "hook_callback", "callback_id": "post", "tool_use_id": t["id"],
+                                  "input": {"hook_event_name": "PostToolUse", "tool_name": t["name"],
+                                            "tool_input": t["input"], "tool_use_id": t["id"],
+                                            "tool_response": [{"type": "text", "text": "ok"}]}}})
+                wait_control(post, 10)
+        if not is_interrupted(gen):
+            results(tool_result(t["id"], content="ok", is_error=not r["allowed"]))
+            finish_turn(gen, f"cu22 read {'ok' if r['allowed'] else 'denied'} {label}")
+    elif mode == "holdact_then_read_act":
+        t1 = {"type": "tool_use", "id": f"cu22-a1-{gen}", "name": "mcp__cua__click",
+              "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(t1, message_id=f"cu22-a1m-{gen}")
+        r1 = _cu20_hook(t1, f"cu22-a1r-{gen}")
+        if r1["allowed"]:
+            log("tool_run", tool="click", arguments=r1["effective"], tool_use_id=t1["id"], at=time.time())
+        results(tool_result(t1["id"], content="ok", is_error=not r1["allowed"]))
+        while not is_interrupted(gen):
+            if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                break
+            time.sleep(0.02)
+        if not is_interrupted(gen):
+            finish_turn(gen, f"cu22 act {'ok' if r1['allowed'] else 'denied'} {label} {r1['reason'] or ''}")
+    elif mode == "look_then_act":
+        rd = {"type": "tool_use", "id": f"cu22-l-{gen}", "name": "mcp__cua__get_window_state",
+              "input": {"pid": pid, "window_id": wid}}
+        say(rd, message_id=f"cu22-lm-{gen}")
+        rr = _cu20_hook(rd, f"cu22-lr-{gen}")
+        if rr["allowed"]:
+            post = f"cu22-lp-{gen}"
+            with _control_cond:
+                _control_responses[post] = None
+            emit({"type": "control_request", "request_id": post,
+                  "request": {"subtype": "hook_callback", "callback_id": "post", "tool_use_id": rd["id"],
+                              "input": {"hook_event_name": "PostToolUse", "tool_name": rd["name"],
+                                        "tool_input": rd["input"], "tool_use_id": rd["id"],
+                                        "tool_response": [{"type": "text", "text": "ok"}]}}})
+            wait_control(post, 10)
+        results(tool_result(rd["id"], content="ok", is_error=not rr["allowed"]))
+        act = {"type": "tool_use", "id": f"cu22-lc-{gen}", "name": "mcp__cua__click",
+               "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(act, message_id=f"cu22-lcm-{gen}")
+        ra = _cu20_hook(act, f"cu22-lcr-{gen}")
+        if ra["allowed"]:
+            log("tool_run", tool="click", arguments=ra["effective"], tool_use_id=act["id"], at=time.time())
+        results(tool_result(act["id"], content="ok", is_error=not ra["allowed"]))
+        finish_turn(gen, f"cu22 lookact {'ok' if ra['allowed'] else 'denied'} {label} {ra['reason'] or ''}")
+    elif mode == "plan_look_hold":
+        while not is_interrupted(gen) and not os.path.exists(os.path.join(HOME, f"release_{label}")):
+            time.sleep(0.02)
+        if is_interrupted(gen):
+            return
+        rd = {"type": "tool_use", "id": f"cu22-pl-{gen}", "name": "mcp__cua__get_window_state",
+              "input": {"pid": pid, "window_id": wid}}
+        say(rd, message_id=f"cu22-plm-{gen}")
+        rr = _cu20_hook(rd, f"cu22-plr-{gen}")
+        post = f"cu22-plp-{gen}"
+        with _control_cond:
+            _control_responses[post] = None
+        emit({"type": "control_request", "request_id": post,
+              "request": {"subtype": "hook_callback", "callback_id": "post", "tool_use_id": rd["id"],
+                          "input": {"hook_event_name": "PostToolUse", "tool_name": rd["name"],
+                                    "tool_input": rd["input"], "tool_use_id": rd["id"],
+                                    "tool_response": [{"type": "text", "text": "ok"}]}}})
+        wait_control(post, 10)
+        results(tool_result(rd["id"], content="ok", is_error=not rr["allowed"]))
+        while not is_interrupted(gen) and not os.path.exists(os.path.join(HOME, f"release_{label}2")):
+            time.sleep(0.02)
+        if not is_interrupted(gen):
+            finish_turn(gen, f"cu22 planlook {'ok' if rr['allowed'] else 'denied'} {label}")
+    elif mode == "click_then_hold":
+        t1 = {"type": "tool_use", "id": f"cu22-ch1-{gen}", "name": "mcp__cua__click",
+              "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(t1, message_id=f"cu22-ch1m-{gen}")
+        r1 = _cu20_hook(t1, f"cu22-ch1r-{gen}")
+        if r1["allowed"]:
+            log("tool_run", tool="click", arguments=r1["effective"], tool_use_id=t1["id"], at=time.time())
+        results(tool_result(t1["id"], content="ok", is_error=not r1["allowed"]))
+        t2 = {"type": "tool_use", "id": f"cu22-ch2-{gen}", "name": "mcp__cua__click",
+              "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(t2, message_id=f"cu22-ch2m-{gen}")
+        r2 = _cu20_hook(t2, f"cu22-ch2r-{gen}")
+        if r2["allowed"]:
+            log("tool_run", tool="click", arguments=r2["effective"], tool_use_id=t2["id"], at=time.time())
+            while not is_interrupted(gen):
+                if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                    break
+                time.sleep(0.02)
+        if not is_interrupted(gen):
+            results(tool_result(t2["id"], content="ok", is_error=not r2["allowed"]))
+            finish_turn(gen, f"cu22 clickhold {'ok' if r2['allowed'] else 'denied'} {label}")
+    elif mode == "ignoreinterrupt_hold":
+        t = {"type": "tool_use", "id": f"cu22-ig-{gen}", "name": "mcp__cua__click",
+             "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(t, message_id=f"cu22-igm-{gen}")
+        _cu20_hook(t, f"cu22-igr-{gen}")
+        while True:
+            time.sleep(0.1)
+    else:
+        finish_turn(gen, "Unknown cu22 mode.")
 
 
 def scenario_cu21(gen, tokens):
@@ -1704,13 +1835,19 @@ if args == ["stop"]:
         os.remove(ready_path)
     except OSError:
         pass
-    if os.path.exists(os.path.join(home, "slow_stop")):
+    if os.path.exists(os.path.join(home, "hang_stop")):
+        time.sleep(read_float("hang_stop", 60.0))
+        record(["stop finished", time.time()])
+    elif os.path.exists(os.path.join(home, "slow_stop")):
         time.sleep(read_float("slow_stop", 1.0))
         record(["stop finished", time.time()])
     sys.exit(0)
 
 if args == ["serve"]:
     record(args)
+    if os.path.exists(os.path.join(home, "fail_serve")):
+        record(["serve_failed", time.time()])
+        sys.exit(2)
     never = os.path.exists(os.path.join(home, "driver_never_ready"))
     delay = read_float("serve_delay", 0.0)
     ready_at = time.time() + (1e9 if never else delay)
@@ -1719,14 +1856,18 @@ if args == ["serve"]:
     sys.exit(0)
 
 if args == ["status"]:
-    deadline = time.time() + 2.0
+    if os.path.exists(os.path.join(home, "hang_status")):
+        record(["status_hung", time.time()])
+        time.sleep(read_float("hang_status", 60.0))
+        sys.exit(1)
+    deadline = time.time() + (0.05 if os.path.exists(os.path.join(home, "fail_serve")) else 2.0)
     while not os.path.exists(ready_path) and time.time() < deadline:
         time.sleep(0.002)
     try:
         with open(ready_path) as handle:
             ready_at = float(handle.read().strip())
     except Exception:
-        ready_at = 0.0
+        ready_at = 1e12 if os.path.exists(os.path.join(home, "fail_serve")) else 0.0
     ready = time.time() >= ready_at
     record(["status", ready, time.time()])
     sys.exit(0 if ready else 1)
@@ -18189,6 +18330,7 @@ def test_cu20_stop_new_conversation_and_driver_reset_isolation(
     agent.send("cu21NoteLook", key="A")  # B was stopped in this app while acting
     agent.send("cu20Run", key="A", text="cu20 holdact a3")
     _wait(lambda: agent.send("cu20State")["A"]["has_acting_in_flight"] or None, "A3 acting")
+    agent.send("cu21NoteLook", key="B")  # the driver restarted for A (CU-22)
     agent.send("cu20Run", key="B", text="cu20 holdact b3")
     _wait(lambda: agent.send("cu21State")["waiter_count"] >= 1 or None, "B3 waiting on lease")
     stopped = agent.send("cu20StopAll", reason="Global stop.")
@@ -18494,6 +18636,7 @@ def test_cu21_stop_engine_loss_drop_and_app_quit(agent: Agent, tmp_path: Path) -
     assert agent.send("cu21State")["active_count"] == 0
 
     # App quits / pid reused while A holds -> validate detects changed processStartNs.
+    agent.send("cu21NoteLook", key="B")  # the driver restarted when A was stopped (CU-22)
     agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 qB")
     _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "B holding 200")
     before = agent.send("cu21ValidateActiveDrawPermit", key="B", pid=200, window_id=201)
@@ -18589,3 +18732,462 @@ def test_cu21_one_worker_behaves_exactly_as_before(agent: Agent, tmp_path: Path)
     assert state["process_start_calls"] == 0, "no extra system calls"
     logged = "".join(p.read_text() for p in (tmp_path / "cu21_one" / "runs-A").glob("*.jsonl"))
     assert '"hook_deny"' not in logged and '"lease"' not in logged
+
+
+# CU-22: safe single-task stop, scoped cancel, sibling freeze/restart/look-again,
+# bounded driver commands, emergency stopAll, and separate stop_ack/last_input logs.
+
+
+def test_cu22_interrupt_source_contract() -> None:
+    coord_src = (MAC / "TaskCoordinator.swift").read_text(encoding="utf-8")
+    coord_code = "\n".join(
+        line for line in coord_src.splitlines() if not line.lstrip().startswith("//")
+    )
+    # No unbounded waitUntilExit in TaskCoordinator; every driver command is bounded.
+    assert "waitUntilExit()" not in coord_code
+    for name in (
+        "defaultDriverStopTimeout",
+        "defaultDriverStatusTimeout",
+        "defaultDriverReadyTimeout",
+        "defaultDriverQuitStopTimeout",
+        "defaultScopedCancelTimeout",
+        "driverKillGrace",
+        "terminateByPID",
+        "runDriverCommand",
+        "freezeSiblingsForPendingDriverReset",
+        "attemptScopedCancelOrReset",
+        "onEmergencyStop",
+    ):
+        assert name in coord_code, f"missing {name} in TaskCoordinator.swift"
+
+    # Production never enables DriverScopedCancel (no env var, menu, or toggle).
+    for swift_file in sorted(MAC.glob("*.swift")):
+        code = "\n".join(
+            line
+            for line in swift_file.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("//")
+        )
+        if swift_file.name != "TaskCoordinator.swift":
+            assert "scopedCancel =" not in code, swift_file.name
+        assert "DESKAGENT_SCOPED_CANCEL" not in code, swift_file.name
+
+    # ActionLeases supports shared driver restart fresh-look marks.
+    lease_src = (MAC / "ActionLeases.swift").read_text(encoding="utf-8")
+    assert "func markDriverRestart(excludingWorkerID: String?)" in lease_src
+    assert "func needsRestartLook(workerID: String) -> Bool" in lease_src
+    assert "static let driverRestartLookReason" in lease_src
+
+    # RunLog writes separate stop_ack and last_input timings with fixed sources.
+    runlog_src = (MAC / "RunLog.swift").read_text(encoding="utf-8")
+    assert (
+        'static let stopInputSources: Set<String> = ["draw_engine", "driver", "unknown"]'
+        in runlog_src
+    )
+    assert "func stopAck(at stopAckAt: Double, lastInputAt: Double?, source: String)" in runlog_src
+
+    # PromptAgent keeps waitNotice beside phase and binds HeldHook and lease wait timer to turnID.
+    agent_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    assert "@Published private(set) var waitNotice: String? = nil" in agent_src
+    assert (
+        "static let driverRestartWaitNotice = "
+        '"Waiting: the other task was stopped in the middle of an action, '
+        'so computer control is restarting."'
+    ) in agent_src
+    held_block = agent_src.split("private struct HeldHook {", 1)[1].split("}", 1)[0]
+    assert "let expectedTurnID: Int" in held_block
+    assert "pending.expectedTurnID == self.turnID" in agent_src
+    assert "log.stopAck(" in agent_src
+
+    # PanelView shows waitNotice beside the step button without touching PanelState/phase.
+    panel_src = (MAC / "PanelView.swift").read_text(encoding="utf-8")
+    assert "var waitNotice: String? = nil" in panel_src
+    assert "p.waitNotice = agent.waitNotice" in panel_src
+    assert "if let notice = presentation.waitNotice" in panel_src
+
+    # DrawEngine/DrawService track last posted event and App wires emergency stop & draw timing.
+    assert "var onEventPosted: ((TimeInterval) -> Void)? = nil" in (
+        MAC / "DrawEngine.swift"
+    ).read_text(encoding="utf-8")
+    assert "func lastEventTime(owner: String? = nil) -> TimeInterval?" in (
+        MAC / "DrawService.swift"
+    ).read_text(encoding="utf-8")
+    app_src = (MAC / "App.swift").read_text(encoding="utf-8")
+    assert "promptAgent.lastDrawEventAt" in app_src
+    assert "promptAgent.coordinator.onEmergencyStop" in app_src
+
+
+def _cu22_logs(dir_path: Path, key: str) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    runs = [_read_log(path) for path in (dir_path / f"runs-{key}").glob("*.jsonl")]
+    for run in sorted(runs, key=lambda run: run[0]["at"]):  # file names are random
+        events.extend(run)
+    return events
+
+
+@pytest.mark.macos
+def test_cu22_non_acting_stop_leaves_sibling_running_with_zero_driver_stops(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if revokeForOwnerStop freezes siblings or resets driver when hasActingToolInFlight is false.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu22_safe"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    # 1) A stopped while planning; B acts cleanly.
+    stops_before = agent.driver_calls().count(["stop"])
+    agent.send("cu20Run", key="A", text="cu22 holdplan 100 101 pA")
+    agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 pB")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "B acting")
+    agent.send("cu20Stop", key="A")
+    assert agent.send("cu20State")["B"]["wait_notice"] is None
+    (agent.home / "release_pB").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B finished")
+    assert agent.send("cu20State")["B"]["message"].startswith("cu21 click ok pB")
+    assert agent.driver_calls().count(["stop"]) == stops_before
+
+    # 2) A stopped while waiting on B's lease; B goes on with zero driver stops.
+    agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 wB")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "B holds")
+    agent.send("cu20Run", key="A", text="cu21 holdclick 200 201 wA")
+    _wait(lambda: agent.send("cu21State")["waiter_count"] == 1 or None, "A waiting")
+    agent.send("cu20Stop", key="A")
+    assert agent.send("cu20State")["B"]["wait_notice"] is None
+    assert agent.send("cu21State")["waiter_count"] == 0
+    (agent.home / "release_wB").write_text("go")
+    _wait(
+        lambda: agent.send("cu20State")["B"]["phase"] == "done" or None,
+        "B finished after waiter stop",
+    )
+    assert agent.send("cu20State")["B"]["message"].startswith("cu21 click ok wB")
+    assert agent.driver_calls().count(["stop"]) == stops_before
+
+    # 3) A stopped while reading (allowed, non-acting); B acts with zero driver stops.
+    agent.send("cu20Run", key="A", text="cu22 holdread 100 101 rA")
+    _wait(
+        lambda: any(e["tool"] == "get_window_state" for e in agent.events("tool_run")) or None,
+        "A reading",
+    )
+    agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 rB")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "B acting during A read")
+    agent.send("cu20Stop", key="A")
+    assert agent.send("cu20State")["B"]["wait_notice"] is None
+    (agent.home / "release_rB").write_text("go")
+    _wait(
+        lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B done after A read stop"
+    )
+    assert agent.driver_calls().count(["stop"]) == stops_before
+
+
+@pytest.mark.macos
+def test_cu22_acting_stop_freezes_sibling_restarts_once_and_requires_fresh_look(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if freezeSiblingsForPendingDriverReset, markDriverRestart, or waitNotice clearing regresses.
+    log_dir = tmp_path / "cu22_freeze"
+    agent.send("cu20Setup", dir=str(log_dir), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    (agent.home / "slow_stop").write_text("0.25", encoding="utf-8")
+
+    # Pre-restart read starts on B before A is stopped; completing it later must NOT clear look requirement.
+    agent.send("cu20Run", key="B", text="cu22 holdread 200 201 preB")
+    _wait(
+        lambda: any(e["tool"] == "get_window_state" for e in agent.events("tool_run")) or None,
+        "B pre-read started",
+    )
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 actA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A holding AppA")
+
+    stops_before = agent.driver_calls().count(["stop"])
+    agent.send("cu20Stop", key="A")
+    state_now = agent.send("cu20State")
+    assert state_now["B"]["phase"] == "running"
+    assert (
+        state_now["B"]["wait_notice"]
+        == "Waiting: the other task was stopped in the middle of an action, so computer control is restarting."
+    )
+    assert state_now["B"]["driver_ready"] is False
+    # Wait for the single reset to finish.
+    _wait(
+        lambda: agent.send("cu20State")["A"]["driver_reset_active"] is False or None, "reset ended"
+    )
+    assert agent.send("cu20State")["A"]["driver_ready"] is True
+    assert agent.driver_calls().count(["stop"]) - stops_before == 1
+
+    # Finishing the read that started BEFORE the restart must NOT clear the notice or allow action.
+    (agent.home / "release_preB").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "pre-read finished")
+    agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 blockedB")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B denied after restart")
+    b_msg = agent.send("cu20State")["B"]["message"]
+    assert "denied" in b_msg
+    assert (
+        "Computer control restarted after the other task stopped. Look again before you try this."
+        in b_msg
+    )
+
+    # A fresh read started AFTER the restart goes through and clears wait_notice, then action succeeds.
+    (agent.home / "release_blockedB").write_text("go")
+    agent.send("cu20Run", key="B", text="cu22 look_then_act 200 201 okB")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B looked and acted")
+    assert agent.send("cu20State")["B"]["wait_notice"] is None
+    assert agent.send("cu20State")["B"]["message"].startswith("cu22 lookact ok okB")
+
+    # The notice stays on a running task until it has looked, then goes away.
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 actA2")
+    _wait(lambda: agent.send("cu20State")["A"]["has_acting_in_flight"] or None, "A acting again")
+    agent.send("cu20Run", key="B", text="cu22 plan_look_hold 200 201 noteB")
+    agent.send("cu20Stop", key="A")
+    _wait(
+        lambda: agent.send("cu20State")["A"]["driver_reset_active"] is False or None, "second reset"
+    )
+    assert agent.send("cu20State")["B"]["wait_notice"]
+    (agent.home / "release_noteB").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["wait_notice"] is None or None, "notice gone")
+    assert agent.send("cu20State")["B"]["phase"] == "running"
+    (agent.home / "release_noteB2").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B finished")
+    b_logs = _cu22_logs(log_dir, "B")
+    assert any(e.get("event") == "lease" and e.get("code") == "denied_needs_look" for e in b_logs)
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("mode", ["confirm", "refuse", "slow"])
+def test_cu22_scoped_cancel_confirm_refuse_and_timeout(
+    agent: Agent, tmp_path: Path, mode: str
+) -> None:
+    # Breaks if attemptScopedCancelOrReset ignores DriverScopedCancel result or forgets fallback reset.
+    agent.send("cu20Setup", dir=str(tmp_path / f"cu22_sc_{mode}"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu22SetDriverTimeouts", scopedCancel=0.2)
+    agent.send("cu22SetScopedCancel", mode=mode)
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    # Stop B (non-default worker with its own driver_session_id) while acting in AppB.
+    agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 scB")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "B acting")
+    stops_before = agent.driver_calls().count(["stop"])
+    agent.send("cu20Run", key="A", text="cu22 holdplan 100 101 scA")
+    agent.send("cu20Stop", key="B")
+
+    calls = _wait(
+        lambda: agent.send("cu22ScopedCancelCalls")["calls"] or None, "scoped cancel called"
+    )
+    assert calls[0]["session_id"] == agent.send("cu20State")["B"]["driver_session_id"]
+
+    if mode == "confirm":
+        time.sleep(0.15)
+        assert agent.driver_calls().count(["stop"]) == stops_before
+        assert agent.send("cu20State")["A"]["wait_notice"] is None
+        # B's app is marked unknown result in ActionLeases; A cannot act in AppB without looking.
+        (agent.home / "release_scA").write_text("go")
+        _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "A finished plan")
+        agent.send("cu20Run", key="A", text="cu21 holdclick 200 201 scA2")
+        _wait(
+            lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "A denied in B's app"
+        )
+        assert "Look again before you try this." in agent.send("cu20State")["A"]["message"]
+    else:
+        _wait(
+            lambda: (agent.driver_calls().count(["stop"]) - stops_before) >= 1 or None,
+            f"fallback reset after {mode}",
+        )
+        _wait(
+            lambda: agent.send("cu20State")["A"]["driver_reset_active"] is False or None,
+            "reset ended",
+        )
+        assert agent.driver_calls().count(["stop"]) - stops_before == 1
+        (agent.home / "release_scA").write_text("go")
+        _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "A finished")
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("fault", ["hang_stop", "fail_serve", "driver_never_ready"])
+def test_cu22_hung_or_failed_driver_reset_ends_plainly_and_allows_retry(
+    agent: Agent, tmp_path: Path, fault: str
+) -> None:
+    # Breaks if runDriverCommand lacks timeout/pid kill or driverDidFailToRecover is missing.
+    agent.send("cu20Setup", dir=str(tmp_path / f"cu22_{fault}"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu22SetDriverTimeouts", stop=0.25, status=0.15, ready=0.35)
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    if fault == "hang_stop":
+        (agent.home / "hang_stop").write_text("10.0", encoding="utf-8")
+    elif fault == "fail_serve":
+        (agent.home / "fail_serve").write_text("1", encoding="utf-8")
+    else:
+        (agent.home / "driver_never_ready").write_text("1", encoding="utf-8")
+
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 fA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A acting")
+    agent.send("cu20Run", key="B", text="cu22 holdplan 200 201 fB")
+    agent.send("cu20Stop", key="A")
+
+    _wait(
+        lambda: agent.send("cu20State")["A"]["driver_reset_active"] is False or None,
+        "reset ended",
+        timeout=4,
+    )
+    _wait(
+        lambda: agent.send("cu20State")["B"]["phase"] == "stopped" or None,
+        "B stopped plainly",
+        timeout=4,
+    )
+    b_state = agent.send("cu20State")["B"]
+    assert b_state["driver_ready"] is False
+    assert b_state["wait_notice"] is None
+    assert "didn't come back in time" in b_state["message"]
+    if fault == "hang_stop":
+        assert not any(c[:1] == ["stop finished"] for c in agent.driver_calls()), (
+            "hung stop must be killed"
+        )
+    elif fault == "fail_serve":
+        assert any(c[:1] == ["serve_failed"] for c in agent.driver_calls())
+
+    # Clear fault: next request starts a fresh reset and succeeds.
+    for name in ("hang_stop", "fail_serve", "driver_never_ready"):
+        (agent.home / name).unlink(missing_ok=True)
+    gen_before = agent.send("cu20State")["A"]["driver_reset_generation"]
+    agent.send("cu20Run", key="B", text="cu22 holdread 200 201 recoverB")
+    _wait(
+        lambda: agent.send("cu20State")["A"]["driver_reset_generation"] > gen_before or None,
+        "fresh reset started",
+    )
+    _wait(lambda: agent.send("cu20State")["B"]["driver_ready"] is True or None, "driver recovered")
+    (agent.home / "release_recoverB").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B recovered")
+
+    # stopAll still returns immediately even when driver would hang.
+    (agent.home / "hang_stop").write_text("10.0", encoding="utf-8")
+    agent.send("cu21NoteLook", key="A")  # the driver restarted for B
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 emA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "emA acting")
+    t0 = time.monotonic()
+    stopped = agent.send("cu20StopAll", reason="Emergency now.")
+    assert (time.monotonic() - t0) < 0.5
+    assert stopped["A"]["phase"] == "stopped"
+
+
+@pytest.mark.macos
+def test_cu22_stopall_coalesces_preserves_first_reason_and_handles_hung_cli(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if TaskCoordinator.stopAll loses first reason, restarts driver twice, or skips onEmergencyStop.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu22_stopall"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu22InstallEmergencyHook")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    (agent.home / "slow_stop").write_text("0.25", encoding="utf-8")
+
+    # Double stopAll at once: single driver stop, first reason stays visible, emergency hook fires.
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 dA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "dA acting")
+    agent.send("cu20Run", key="B", text="cu22 holdplan 200 201 dB")
+    stops_before = agent.driver_calls().count(["stop"])
+    res = agent.send("cu22StopAllTwice", first="First emergency.", second="Second emergency.")
+    assert res["A"]["phase"] == "stopped" and res["B"]["phase"] == "stopped"
+    assert res["A"]["message"] == "First emergency."
+    assert res["B"]["message"] == "First emergency."
+    assert res["emergency_stop_count"] >= 1
+    _wait(
+        lambda: agent.send("cu20State")["A"]["driver_reset_active"] is False or None, "reset ended"
+    )
+    assert agent.driver_calls().count(["stop"]) - stops_before == 1
+
+    # stopAll with a CLI that ignores interrupt and never answers returns immediately.
+    agent.send("cu21NoteLook", key="A")  # the driver restarted after the first Stop
+    agent.send("cu20Run", key="A", text="cu22 ignoreinterrupt_hold 100 101 igA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "igA acting")
+    agent.send("cu20Run", key="B", text="cu22 holdplan 200 201 igB")
+    measured = agent.send("cu22MeasureStopAll", reason="Hung CLI stop.")
+    print(f"CU-22 measured stopAll main-thread revocation: {measured['elapsed_ms']:.2f} ms")
+    assert measured["elapsed_ms"] < 100.0
+    assert measured["A"]["phase"] == "stopped"
+    assert measured["B"]["phase"] == "stopped"
+
+
+@pytest.mark.macos
+def test_cu22_stopall_during_drawing_releases_button(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if cancelOwnDrawing is skipped in revokeTurn or DrawExecutor misses release on cancel.
+    recorder = tmp_path / "draw-events.jsonl"
+    agent.send("cu20Setup", dir=str(tmp_path / "cu22_draw"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    agent.send("cu20Run", key="A", text="cu22 holdplan 100 101 drA")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "running" or None, "A running")
+
+    res = agent.send(
+        "cu22DrawAndStopAll",
+        arguments=_draw_args(
+            [{"points": [[20, 20], [500, 300]]}],
+            image_size=(600, 400),
+            speed="slow",
+        ),
+        windowFrame=_rect(0, 0, 600, 400),
+        recorderPath=str(recorder),
+    )
+    assert res["ok"] is True
+    assert res["status"] == "cancelled", res
+    assert res["A"]["phase"] == "stopped"
+    assert isinstance(res["last_event_at"], (int, float))
+    events = [
+        json.loads(line) for line in recorder.read_text(encoding="utf-8").splitlines() if line
+    ]
+    kinds = [e["kind"] for e in events]
+    assert "down" in kinds and kinds[-1] == "up"
+    a_acks = [e for e in _cu22_logs(tmp_path / "cu22_draw", "A") if e.get("event") == "stop_ack"]
+    assert len(a_acks) == 1
+    assert a_acks[0]["source"] == "draw_engine"
+    assert isinstance(a_acks[0]["last_input"], (int, float))
+    assert a_acks[0]["last_input"] <= a_acks[0]["stop_ack"]
+
+
+@pytest.mark.macos
+def test_cu22_one_worker_stop_logs_separate_stop_ack_and_last_input(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if revokeTurn omits stop_ack, conflates stop_ack with last_input, or sets waitNotice for 1 worker.
+    log_dir = tmp_path / "cu22_one"
+    agent.send("cu20Setup", dir=str(log_dir), realGates=True, single=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "initialized")
+
+    # First click replies before Stop -> source == "driver", last_input <= stop_ack.
+    agent.send("cu20Run", key="A", text="cu22 click_then_hold 100 101 one1")
+    _wait(lambda: len(agent.events("tool_run")) >= 2 or None, "second click dispatched")
+    stopped = agent.send("cu20Stop", key="A")
+    assert stopped["phase"] == "stopped"
+    assert stopped["wait_notice"] is None
+    _wait(
+        lambda: agent.send("cu20State")["A"]["driver_reset_active"] is False or None, "reset ended"
+    )
+
+    events = _cu22_logs(log_dir, "A")
+    acks = [e for e in events if e.get("event") == "stop_ack"]
+    assert len(acks) == 1
+    ack = acks[0]
+    assert ack["source"] == "driver"
+    assert isinstance(ack["last_input"], (int, float))
+    assert ack["last_input"] <= ack["stop_ack"]
+    assert "title" not in json.dumps(ack).lower()
+    assert "expand" not in json.dumps(ack).lower()
+
+    # Second run stops before any driver reply -> source == "unknown", last_input is None (never stop_ack!).
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 one2")
+    _wait(lambda: agent.send("cu20State")["A"]["has_acting_in_flight"] or None, "acting one2")
+    agent.send("cu20Stop", key="A")
+    _wait(
+        lambda: agent.send("cu20State")["A"]["driver_reset_active"] is False or None, "reset ended"
+    )
+    acks = [e for e in _cu22_logs(log_dir, "A") if e.get("event") == "stop_ack"]
+    assert len(acks) == 2
+    assert acks[1]["source"] == "unknown"
+    assert acks[1]["last_input"] is None

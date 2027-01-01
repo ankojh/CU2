@@ -200,7 +200,15 @@ appear as you speak; Stop always works).
   fresh-look enforcement after abnormal ends); `PanelShieldReservations` in
   `PanelClickGate.swift` keeps one shared click-through count across workers.
   `RunLog.swift` writes the local run log (per-worker state files for any
-  non-first worker, plus content-free `lease` events in multi-worker mode).
+  non-first worker, content-free `lease` events in multi-worker mode, and
+  separate `stop_ack` and `last_input` timings with source `draw_engine`,
+  `driver`, or `unknown` on Stop).
+  `TaskCoordinator` also owns bounded timeouts for `cua-driver stop`, `serve`,
+  and `status` (ending hung children by pid), coalesced emergency `stopAll`
+  that preserves the first reason and invalidates local approvals, a nil-in-
+  production `DriverScopedCancel` hook (pending CU-04 proof), and sibling
+  freeze/restart-notice handling (`PromptAgent.waitNotice`, rendered beside
+  `phase`) with fresh-look enforcement after a shared driver restart.
 - Drawing lives in `DrawGeometry.swift` (SVG paths, Catmull-Rom points,
   ellipses, flattening under 0.35 pt, resampling at most 4 pt apart),
   `DrawTool.swift`, `DrawEngine.swift`, `DrawService.swift`, `DrawMCP.swift`

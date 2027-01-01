@@ -2391,6 +2391,54 @@ enum Harness {
         var cu21FrontPid: pid_t = 100
         var cu21PendingBrings: [() -> Void] = []
         var cu21DrawCancelledEpochs: [UInt64] = []
+        final class CU22FakeScopedCancel: DriverScopedCancel {
+            var mode: String = "confirm"
+            var delay: TimeInterval = 0.0
+            private let lock = NSLock()
+            private var recordedCalls: [[String: Any]] = []
+
+            var calls: [[String: Any]] {
+                lock.lock()
+                defer { lock.unlock() }
+                return recordedCalls
+            }
+
+            func cancelSession(
+                sessionID: String,
+                timeout: TimeInterval,
+                completion: @escaping (DriverScopedCancelResult) -> Void
+            ) {
+                lock.lock()
+                recordedCalls.append(["session_id": sessionID, "timeout": timeout, "mode": mode])
+                lock.unlock()
+                let currentMode = mode
+                let currentDelay = delay
+                switch currentMode {
+                case "confirm":
+                    if currentDelay > 0 {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + currentDelay) {
+                            completion(.confirmed)
+                        }
+                    } else {
+                        completion(.confirmed)
+                    }
+                case "refuse":
+                    completion(.refused)
+                case "slow":
+                    let wait = max(currentDelay, timeout + 0.3)
+                    DispatchQueue.global().asyncAfter(deadline: .now() + wait) {
+                        completion(.confirmed)
+                    }
+                default:
+                    completion(.refused)
+                }
+            }
+        }
+        var cu22ScopedCancel: CU22FakeScopedCancel?
+        var cu22EmergencyStopCount = 0
+        let cu22DrawLock = NSLock()
+        var cu22LastDrawEventAt: TimeInterval?
+        var cu22DrawOutcomeStatus = ""
         func cu21LeaseSnapshot() -> [String: Any] {
             guard let coord = cu20Coordinator else { return ["ok": false] }
             let active: [[String: Any]] = coord.leases.activeHandles().map { h in
@@ -2435,6 +2483,7 @@ enum Harness {
                 "uses_default_session": w.usesDefaultDriverSession,
                 "driver_session_id": w.driverSessionID as Any? ?? NSNull(),
                 "phase": "\(w.phase)",
+                "wait_notice": w.waitNotice as Any? ?? NSNull(),
                 "phases": cu20Phases[key] ?? [],
                 "steps": w.steps.map(\.text),
                 "on_steps": cu20Steps[key] ?? [],
@@ -7877,6 +7926,129 @@ enum Harness {
                     coord.leases.revokeAll(outcome: outcome, now: coord.clock())
                 }
                 return cu21LeaseSnapshot()
+            case "cu22SetDriverTimeouts":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                if let v = (command["stop"] as? NSNumber)?.doubleValue { coord.driverStopTimeout = v }
+                if let v = (command["status"] as? NSNumber)?.doubleValue { coord.driverStatusTimeout = v }
+                if let v = (command["ready"] as? NSNumber)?.doubleValue { coord.driverReadyTimeout = v }
+                if let v = (command["quitStop"] as? NSNumber)?.doubleValue { coord.driverQuitStopTimeout = v }
+                if let v = (command["scopedCancel"] as? NSNumber)?.doubleValue { coord.scopedCancelTimeout = v }
+                return ["ok": true]
+            case "cu22SetScopedCancel":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                let mode = command["mode"] as? String ?? "none"
+                if mode == "none" {
+                    cu22ScopedCancel = nil
+                    coord.scopedCancel = nil
+                } else {
+                    let cap = CU22FakeScopedCancel()
+                    cap.mode = mode
+                    cap.delay = (command["delay"] as? NSNumber)?.doubleValue ?? 0.0
+                    cu22ScopedCancel = cap
+                    coord.scopedCancel = cap
+                }
+                return ["ok": true, "mode": mode]
+            case "cu22ScopedCancelCalls":
+                return ["ok": true, "calls": cu22ScopedCancel?.calls ?? []]
+            case "cu22InstallEmergencyHook":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                cu22EmergencyStopCount = 0
+                coord.onEmergencyStop = {
+                    cu22EmergencyStopCount += 1
+                }
+                return ["ok": true, "emergency_stop_count": cu22EmergencyStopCount]
+            case "cu22EmergencyCount":
+                return ["ok": true, "emergency_stop_count": cu22EmergencyStopCount]
+            case "cu22StopAllTwice":
+                let first = command["first"] as? String ?? "First stop."
+                let second = command["second"] as? String ?? "Second stop."
+                cu20Coordinator?.stopAll(reason: first)
+                cu20Coordinator?.stopAll(reason: second)
+                return [
+                    "ok": true,
+                    "emergency_stop_count": cu22EmergencyStopCount,
+                    "A": cu20WorkerState("A"),
+                    "B": cu20WorkerState("B"),
+                ]
+            case "cu22MeasureStopAll":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                let reason = command["reason"] as? String ?? "Emergency stop."
+                let start = ProcessInfo.processInfo.systemUptime
+                coord.stopAll(reason: reason)
+                let elapsedMs = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
+                return [
+                    "ok": true,
+                    "elapsed_ms": elapsedMs,
+                    "emergency_stop_count": cu22EmergencyStopCount,
+                    "A": cu20WorkerState("A"),
+                    "B": cu20WorkerState("B"),
+                ]
+            case "cu22DrawAndStopAll":
+                let call = DrawCall()
+                let plan: DrawPlan
+                let baseRuntime: DrawRuntime
+                do {
+                    (plan, baseRuntime) = try buildDrawJob(command, call: call)
+                } catch let error as DrawError {
+                    return fixtureDrawErrorJSON(error)
+                } catch {
+                    return ["ok": false, "code": "draw_failed", "message": "\(error)"]
+                }
+                var runtime = baseRuntime
+                cu22DrawLock.lock()
+                cu22LastDrawEventAt = nil
+                cu22DrawOutcomeStatus = ""
+                cu22DrawLock.unlock()
+                let prevPosted = runtime.onEventPosted
+                runtime.onEventPosted = { at in
+                    prevPosted?(at)
+                    cu22DrawLock.lock()
+                    cu22LastDrawEventAt = at
+                    cu22DrawLock.unlock()
+                }
+                if let w = cu20Workers["A"] {
+                    w.cancelDrawing = { call.cancel() }
+                    w.cancelDrawingForOwner = { _ in call.cancel() }
+                    w.cancelDrawingForEpoch = { _ in call.cancel() }
+                    w.lastDrawEventAt = { _ in
+                        cu22DrawLock.lock()
+                        defer { cu22DrawLock.unlock() }
+                        return cu22LastDrawEventAt
+                    }
+                }
+                let recorder = runtime.recorderPath
+                let done = DispatchSemaphore(value: 0)
+                let runRuntime = runtime
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let outcome = DrawExecutor(runtime: runRuntime).execute(plan: plan, call: call)
+                    cu22DrawLock.lock()
+                    cu22DrawOutcomeStatus = outcome.status.rawValue
+                    cu22DrawLock.unlock()
+                    done.signal()
+                }
+                if let recorder {
+                    _ = fixtureWaitRecorderKind(recorder, kind: "down", timeout: 3.0)
+                    let eventDeadline = Date().addingTimeInterval(0.5)
+                    while Date() < eventDeadline {
+                        cu22DrawLock.lock()
+                        let hasEvent = cu22LastDrawEventAt != nil
+                        cu22DrawLock.unlock()
+                        if hasEvent { break }
+                        usleep(2_000)
+                    }
+                }
+                cu20Coordinator?.stopAll(reason: "Stop draw.")
+                let waited = done.wait(timeout: .now() + 3.0)
+                cu22DrawLock.lock()
+                let status = cu22DrawOutcomeStatus
+                let lastAt = cu22LastDrawEventAt
+                cu22DrawLock.unlock()
+                return [
+                    "ok": waited == .success,
+                    "status": status,
+                    "last_event_at": lastAt as Any? ?? NSNull(),
+                    "A": cu20WorkerState("A"),
+                ]
             default: fatalError("unknown command")
             }
             return state()

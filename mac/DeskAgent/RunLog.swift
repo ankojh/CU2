@@ -415,6 +415,26 @@ final class RunLog {
         emit { $0.timed(["event": "interrupt", "at": time]) }
     }
 
+    static let stopInputSources: Set<String> = ["draw_engine", "driver", "unknown"]
+
+    /// Content-free CU-22 stop timing event. Records when local revocation
+    /// finished (`stop_ack`) separately from the last observed input
+    /// (`last_input`) and its source (`draw_engine`, `driver`, or `unknown`).
+    /// Never presents `stop_ack` as `last_input` and never logs titles, text, or names.
+    func stopAck(at stopAckAt: Double, lastInputAt: Double?, source: String) {
+        let safeSource = Self.stopInputSources.contains(source) ? source : "unknown"
+        let lastInputValue: Any = lastInputAt ?? NSNull()
+        emit { run in
+            run.timed([
+                "event": "stop_ack",
+                "at": stopAckAt,
+                "stop_ack": stopAckAt,
+                "last_input": lastInputValue,
+                "source": safeSource,
+            ])
+        }
+    }
+
     /// Content-free CU-11 grounding log entry. Never accepts labels, values, or titles.
     func grounding(
         outcome: String,

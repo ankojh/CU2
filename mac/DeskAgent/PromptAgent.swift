@@ -27,6 +27,9 @@ final class PromptAgent: ObservableObject {
     /// True after the owner switched away twice within 10 s. Acting tools are denied
     /// with a plain reason until the owner says or presses continue.
     @Published private(set) var paused = false
+    /// Plain notice shown beside `phase` while waiting on a shared driver restart
+    /// or owed fresh look in multi-worker mode. Always nil with one worker.
+    @Published private(set) var waitNotice: String? = nil
 
     var onPhaseChanged: ((Phase) -> Void)?
     var onStep: ((String) -> Void)?
@@ -61,6 +64,8 @@ final class PromptAgent: ObservableObject {
     var cancelDrawingForOwner: ((String) -> Void)?
     /// Cancels only the active drawing bound to a revoked lease epoch.
     var cancelDrawingForEpoch: ((UInt64) -> Void)?
+    /// Timestamp of the last pointer event posted by the drawing engine for `owner`.
+    var lastDrawEventAt: ((String) -> TimeInterval?)?
     /// One-use draw permits issued when the gates allow a `draw` call in the
     /// live turn; the draw service consumes a matching one before drawing.
     var drawPermits: DrawPermitStore?
@@ -455,7 +460,14 @@ final class PromptAgent: ObservableObject {
                 budget: remaining,
                 acquiredLease: handle
             )
-        case .denied(let reason, let code), .needsFreshLook(let reason, let code):
+        case .denied(let reason, let code):
+            current.replyHook(requestId: pending.hook.requestId, decision: "deny", reason: reason)
+            log.hookDenied(tool: pending.tool, duration: log.now() - pending.startedAt, reason: code)
+        case .needsFreshLook(let reason, let code):
+            if !coordinator.driverReady {
+                holdHook(pending.hook, tool: pending.tool, session: current, startedAt: pending.startedAt)
+                return
+            }
             current.replyHook(requestId: pending.hook.requestId, decision: "deny", reason: reason)
             log.hookDenied(tool: pending.tool, duration: log.now() - pending.startedAt, reason: code)
         case .cancelled(let reason, let code):
@@ -657,6 +669,9 @@ final class PromptAgent: ObservableObject {
     /// Plain reason when an action is denied because the driver did not come
     /// back from a restart in time.
     static let driverNotReadyReason = "The computer control helper didn't come back in time, so the action was not run. Try again."
+    /// Plain notice shown beside `phase` on a sibling worker frozen while another
+    /// task's stop restarts the shared driver.
+    static let driverRestartWaitNotice = "Waiting: the other task was stopped in the middle of an action, so computer control is restarting."
 
     private struct Outgoing {
         let uuid: String
@@ -675,6 +690,7 @@ final class PromptAgent: ObservableObject {
         let tool: String
         let session: ClaudeSession
         let startedAt: TimeInterval
+        let expectedTurnID: Int
         var timer: DispatchWorkItem?
     }
 
@@ -1357,6 +1373,28 @@ final class PromptAgent: ObservableObject {
         return ModelRouter.route(combined, preference: ModelRouter.auto).alias == ModelRouter.smart
     }
 
+    private var currentRunStartedAt: TimeInterval?
+    private var lastDriverReplyAt: TimeInterval?
+
+    /// Returns the newest observed input timestamp (`draw_engine` or `driver`),
+    /// or `(nil, "unknown")` when none was observed in this run.
+    private func latestObservedInput() -> (at: TimeInterval?, source: String) {
+        let rawDraw = lastDrawEventAt?(drawOwner)
+        let drawAt: TimeInterval?
+        if let rawDraw, rawDraw >= (currentRunStartedAt ?? -.infinity) {
+            drawAt = rawDraw
+        } else {
+            drawAt = nil
+        }
+        let driverAt = lastDriverReplyAt
+        if let drawAt, let driverAt {
+            return drawAt >= driverAt ? (drawAt, "draw_engine") : (driverAt, "driver")
+        }
+        if let drawAt { return (drawAt, "draw_engine") }
+        if let driverAt { return (driverAt, "driver") }
+        return (nil, "unknown")
+    }
+
     /// What `revokeTurn` found, needed to finish the stop.
     struct TurnStop {
         let worker: PromptAgent
@@ -1364,6 +1402,9 @@ final class PromptAgent: ObservableObject {
         let acting: Bool
         let wasDirectRun: Bool
         let interruptedAt: Double?
+        let stopAckAt: Double?
+        let lastInputAt: Double?
+        let lastInputSource: String
     }
 
     /// Stops this worker without killing the process or forgetting the
@@ -1372,15 +1413,27 @@ final class PromptAgent: ObservableObject {
     func stop(reason: String = "Stopped.") {
         let stopped = revokeForOwnerStop(reason: reason)
         // Stop an action still running in the driver, whatever tool it is.
-        if stopped.acting { beginDriverReset() }
+        if stopped.acting {
+            if !coordinator.isSingleWorker,
+               let cap = coordinator.scopedCancel,
+               let sid = driverSessionID {
+                coordinator.attemptScopedCancelOrReset(sessionID: sid, from: self, cap: cap)
+            } else {
+                beginDriverReset()
+            }
+        }
         finishStop(stopped, reason: reason, ownerStop: true)
     }
 
     /// The part of an owner Stop that takes every right to act away, without
     /// touching the driver or waiting for anything. `TaskCoordinator.stopAll`
     /// does this for every worker before it stops the driver.
-    func revokeForOwnerStop(reason: String) -> TurnStop {
+    func revokeForOwnerStop(reason: String, forStopAll: Bool = false) -> TurnStop {
         continuingAfterStepUp = false
+        waitNotice = nil
+        // An instant command or a step group still running in the driver would
+        // otherwise overlap with the other worker's next action.
+        let actingBeforeStop = coordinator.isSingleWorker ? hasActingToolInFlight : hasDriverWriteInFlight
         fastPathGrants.revokeAll()
         groundingEvidenceStore.clear()
         visualCropStore.clear()
@@ -1403,10 +1456,17 @@ final class PromptAgent: ObservableObject {
         pendingInstantOpenSucceeded = false
         guard phase == .running else {
             return TurnStop(worker: self, wasRunning: false, acting: false,
-                            wasDirectRun: wasDirectRun, interruptedAt: nil)
+                            wasDirectRun: wasDirectRun, interruptedAt: nil,
+                            stopAckAt: nil, lastInputAt: nil, lastInputSource: "unknown")
+        }
+        if !forStopAll,
+           !coordinator.isSingleWorker,
+           actingBeforeStop,
+           !(coordinator.scopedCancel != nil && driverSessionID != nil) {
+            coordinator.freezeSiblingsForPendingDriverReset(excluding: self)
         }
         interrupted = prompt
-        return revokeTurn(ownerStop: true, wasDirectRun: wasDirectRun)
+        return revokeTurn(ownerStop: true, wasDirectRun: wasDirectRun, acting: actingBeforeStop)
     }
 
     /// Interrupts the current model turn from inside (stuck step-up or giving
@@ -1416,7 +1476,7 @@ final class PromptAgent: ObservableObject {
     private func interruptTurn(reason: String) -> [Outgoing] {
         guard phase == .running else { return [] }
         let queuedOwner = sceneOutbox + outbox
-        let stopped = revokeTurn(ownerStop: false, wasDirectRun: false)
+        let stopped = revokeTurn(ownerStop: false, wasDirectRun: false, acting: hasActingToolInFlight)
         if stopped.acting { beginDriverReset() }
         finishStop(stopped, reason: reason, ownerStop: false)
         return queuedOwner
@@ -1425,8 +1485,9 @@ final class PromptAgent: ObservableObject {
     /// Ends the live turn: its generation, queues, grants, permits, pending gate
     /// checks and held hooks. The denies go to the CLI before it has answered
     /// anything.
-    private func revokeTurn(ownerStop: Bool, wasDirectRun: Bool) -> TurnStop {
+    private func revokeTurn(ownerStop: Bool, wasDirectRun: Bool, acting: Bool) -> TurnStop {
         paused = false
+        waitNotice = nil
         for gate in windowGates {
             gate.cancelWatchers()
             if ownerStop { gate.resetOwnerTracking() }
@@ -1460,7 +1521,6 @@ final class PromptAgent: ObservableObject {
         }
         sceneReader.invalidate(reason: ownerStop ? .stop : .takeover)
         cancelPanelActions()
-        let acting = hasActingToolInFlight
         inFlightActions = [:]
         readLookMarks = [:]
         inFlightApps = [:]
@@ -1468,8 +1528,11 @@ final class PromptAgent: ObservableObject {
         denyHeldHooks(reason: "Stopped.")
         cancelPendingLeaseWaits(reason: "Stopped.", code: "stopped")
         releaseAllWorkerLeases(outcome: .stopped)
+        let stopAckAt = log.now()
+        let observed = latestObservedInput()
         return TurnStop(worker: self, wasRunning: true, acting: acting, wasDirectRun: wasDirectRun,
-                        interruptedAt: interruptedAt)
+                        interruptedAt: interruptedAt, stopAckAt: stopAckAt,
+                        lastInputAt: observed.at, lastInputSource: observed.source)
     }
 
     /// Runs after the turn is revoked and any driver reset has been started.
@@ -1495,6 +1558,9 @@ final class PromptAgent: ObservableObject {
             })
         }
         log.interrupt(at: stopped.interruptedAt)
+        if let stopAckAt = stopped.stopAckAt {
+            log.stopAck(at: stopAckAt, lastInputAt: stopped.lastInputAt, source: stopped.lastInputSource)
+        }
         if cliPlannerAdapter.active {
             cliPlannerAdapter.cancel(reason: reason)
             cliPlannerAdapter.recordToLog(log, outcome: "cancelled")
@@ -1551,6 +1617,7 @@ final class PromptAgent: ObservableObject {
         guard phase != .running else { return }
         for documents in gates.compactMap({ $0 as? DocumentGuard }) { documents.newConversation() }
         paused = false
+        waitNotice = nil
         cancelPanelActions()
         denyHeldHooks(reason: "Stopped.")
         if let current = session { endSession(current) }
@@ -1593,6 +1660,7 @@ final class PromptAgent: ObservableObject {
     func shutdownForCoordinator() -> Bool {
         shuttingDown = true
         continuingAfterStepUp = false
+        waitNotice = nil
         heardNotSentTimer?.cancel()
         heardNotSentTimer = nil
         accessTimer?.invalidate()
@@ -1978,10 +2046,19 @@ final class PromptAgent: ObservableObject {
         coordinator.requestDriverReset(from: self)
     }
 
+    /// Freezes a sibling worker before the shared driver is stopped, setting a
+    /// plain notice beside `phase` (never changing `phase`). No-op with one worker.
+    func freezeForDriverRestart() {
+        guard !coordinator.isSingleWorker, phase == .running, !hasDriverWriteInFlight else { return }
+        if waitNotice == nil {
+            waitNotice = Self.driverRestartWaitNotice
+        }
+    }
+
     /// Called by `TaskCoordinator` when a shared driver reset begins.
     /// A sibling worker that did not ask for the reset is stopped if it has an
-    /// action in flight (unknown outcome, never repeated); an idle sibling
-    /// waits in its existing hook hold and continues.
+    /// action in flight (unknown outcome, never repeated); otherwise it is
+    /// frozen with a plain notice and its waiting checks are held.
     func driverResetDidStart(initiatedBy requester: PromptAgent?) {
         sceneReader.invalidate(reason: .takeover)
         groundingEvidenceStore.clear()
@@ -1992,9 +2069,16 @@ final class PromptAgent: ObservableObject {
             cancelPendingLeaseWaits(reason: Self.driverNotReadyReason, code: "driver_not_ready")
             releaseAllWorkerLeases(outcome: .driverReset)
         }
-        guard requester !== self, phase == .running, hasDriverWriteInFlight else { return }
-        let reason = "Stopped because computer control had to restart while an action was running. Check what happened before trying again."
-        finishStop(revokeForOwnerStop(reason: reason), reason: reason, ownerStop: true)
+        guard requester !== self, phase == .running else { return }
+        if hasDriverWriteInFlight {
+            waitNotice = nil
+            let reason = "Stopped because computer control had to restart while an action was running. Check what happened before trying again."
+            finishStop(revokeForOwnerStop(reason: reason, forStopAll: true), reason: reason, ownerStop: true)
+            return
+        }
+        if !coordinator.isSingleWorker && waitNotice == nil {
+            waitNotice = Self.driverRestartWaitNotice
+        }
     }
 
     /// Called by `TaskCoordinator` when the shared driver reports ready again.
@@ -2003,7 +2087,10 @@ final class PromptAgent: ObservableObject {
         heldHooks.removeAll()
         for held in hooks {
             held.timer?.cancel()
-            guard session === held.session else {
+            guard session === held.session,
+                  turnID == held.expectedTurnID,
+                  turnLive,
+                  phase == .running else {
                 held.session.replyHook(requestId: held.hook.requestId, decision: "deny", reason: "Stopped.")
                 log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt, reason: "stopped")
                 continue
@@ -2012,6 +2099,22 @@ final class PromptAgent: ObservableObject {
             if waited > 0 { log.hookWait(tool: held.tool, duration: waited) }
             runGates(for: held.hook, tool: held.tool, session: held.session,
                      startedAt: held.startedAt, budget: gateLimit - waited)
+        }
+    }
+
+    /// Called by `TaskCoordinator` when a shared driver reset ends as not ready.
+    /// Denies held hooks immediately so a later request can start a fresh reset;
+    /// a sibling frozen with a wait notice stops with a plain message.
+    func driverDidFailToRecover() {
+        let wasFrozen = waitNotice != nil
+        waitNotice = nil
+        denyHeldHooks(reason: Self.driverNotReadyReason, code: "driver_not_ready")
+        if wasFrozen && phase == .running {
+            finishStop(
+                revokeForOwnerStop(reason: Self.driverNotReadyReason, forStopAll: true),
+                reason: Self.driverNotReadyReason,
+                ownerStop: true
+            )
         }
     }
 
@@ -2114,6 +2217,8 @@ final class PromptAgent: ObservableObject {
     private func beginLog(_ text: String, input: String = "typed", acceptedAt: Double? = nil,
                           path: String? = nil, driverWarm: Bool? = nil) {
         guard !runLogged else { return }
+        currentRunStartedAt = log.now()
+        lastDriverReplyAt = nil
         log.startRun(input: input, chars: text.count, model: desiredModel,
                      text: CloudPrivacy.logSafeText(text),
                      generation: speechGeneration, acceptedAt: acceptedAt,
@@ -2181,6 +2286,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func resetTurn() {
+        waitNotice = nil
         instantOpening = false
         instantDispatchInFlight = false
         cancelWatchdog()
@@ -2293,6 +2399,10 @@ final class PromptAgent: ObservableObject {
                     }
                     let length = isError ? Self.contentLength(block["content"]) : 0
                     let errorCode = (isError && tool == "draw") ? Self.drawErrorCode(block["content"]) : nil
+                    // Empty when the call was denied; drawing reports its own events.
+                    if !tool.isEmpty, tool != "draw", !Self.readOnlyTools.contains(tool) {
+                        lastDriverReplyAt = log.now()
+                    }
                     readLookMarks.removeValue(forKey: id)
                     // A failed action may still have done part of its work.
                     releaseHookLease(key: id, outcome: isError ? .unknown : .normal)
@@ -3899,7 +4009,10 @@ final class PromptAgent: ObservableObject {
             return
         }
         let generation = turnID
-        if !Self.readOnlyTools.contains(tool) { sceneReader.invalidate(reason: .mutation) }
+        if !Self.readOnlyTools.contains(tool) {
+            sceneReader.invalidate(reason: .mutation)
+            if tool != "draw" { lastDriverReplyAt = log.now() }
+        }
         if !coordinator.isSingleWorker {
             let leases = coordinator.leases
             let mark = hook.toolUseID.flatMap { readLookMarks.removeValue(forKey: $0) }
@@ -3912,6 +4025,9 @@ final class PromptAgent: ObservableObject {
                     tool: tool, arguments: hook.input, lookup: leaseLookup()
                 )
                 leases.noteFreshLook(workerID: workerID, app: target?.app, mark: mark)
+            }
+            if waitNotice != nil && coordinator.driverReady && !leases.needsRestartLook(workerID: workerID) {
+                waitNotice = nil
             }
         }
         speakingGate.observe(tool: tool, input: hook.input, response: hook.toolResponse)
@@ -3948,11 +4064,16 @@ final class PromptAgent: ObservableObject {
     private func holdHook(_ hook: ClaudeSession.HookCallback, tool: String,
                           session current: ClaudeSession, startedAt: TimeInterval) {
         // If the last reset gave up, try bringing the driver up again.
-        if !coordinator.driverResetActive { beginDriverReset() }
+        // Skip while a sibling's stop is mid-freeze; that caller starts the reset.
+        if !coordinator.driverResetActive && !coordinator.freezingForPendingReset {
+            beginDriverReset()
+        }
+        let expectedTurnID = turnID
         let limit = min(Self.driverHoldLimit, max(0, gateLimit))
         let timer = DispatchWorkItem { [weak self, weak current] in
             guard let self, let held = self.heldHooks[hook.requestId],
-                  let current, held.session === current, held.startedAt == startedAt else { return }
+                  let current, held.session === current, held.startedAt == startedAt,
+                  held.expectedTurnID == expectedTurnID else { return }
             self.heldHooks.removeValue(forKey: hook.requestId)
             self.panelActionEnded(toolUseID: hook.toolUseID)
             let duration = self.log.now() - startedAt
@@ -3960,7 +4081,8 @@ final class PromptAgent: ObservableObject {
             self.log.hookDenied(tool: tool, duration: duration, reason: "driver_not_ready")
         }
         heldHooks[hook.requestId] = HeldHook(hook: hook, tool: tool, session: current,
-                                             startedAt: startedAt, timer: timer)
+                                             startedAt: startedAt, expectedTurnID: expectedTurnID,
+                                             timer: timer)
         DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: timer)
     }
 
@@ -4046,7 +4168,11 @@ final class PromptAgent: ObservableObject {
                 case .wait(let delay, _, let reason):
                     log.hookWait(tool: tool, duration: delay)
                     let timer = DispatchWorkItem { [weak self, weak current] in
-                        guard let self, self.pendingLeaseWaits[holderID] != nil else { return }
+                        guard let self, let pending = self.pendingLeaseWaits[holderID],
+                              pending.expectedTurnID == self.turnID,
+                              pending.expectedTurnID == expectedTurnID,
+                              pending.startedAt == startedAt,
+                              pending.session === current else { return }
                         self.pendingLeaseWaits.removeValue(forKey: holderID)
                         _ = self.coordinator.leases.cancelWaiter(
                             holderID: holderID, reason: reason, code: "lease_busy", now: self.leaseNow()
@@ -4204,7 +4330,7 @@ final class PromptAgent: ObservableObject {
             })
     }
 
-    private func denyHeldHooks(reason: String) {
+    private func denyHeldHooks(reason: String, code: String = "stopped") {
         guard !heldHooks.isEmpty else { return }
         let hooks = heldHooks.values.sorted { $0.startedAt < $1.startedAt }
         heldHooks.removeAll()
@@ -4212,7 +4338,7 @@ final class PromptAgent: ObservableObject {
             held.timer?.cancel()
             held.session.replyHook(requestId: held.hook.requestId, decision: "deny", reason: reason)
             if session === held.session {
-                log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt, reason: "stopped")
+                log.hookDenied(tool: held.tool, duration: log.now() - held.startedAt, reason: code)
             }
         }
     }

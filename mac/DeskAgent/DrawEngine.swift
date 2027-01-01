@@ -801,6 +801,8 @@ struct DrawRuntime {
     }
     /// Extra environment for the guard child (dev-harness fault injection).
     var guardEnvironment: [String: String] = [:]
+    /// Called immediately after a pointer event is posted (button down, move, up, or release).
+    var onEventPosted: ((TimeInterval) -> Void)? = nil
     var recordsEvents: Bool { recorderPath != nil && !(recorderPath ?? "").isEmpty }
 }
 
@@ -881,6 +883,7 @@ final class DrawExecutor {
             let point = livePointer() ?? fallback
             emergency.release(at: point)
             buttonDown = false
+            runtime.onEventPosted?(runtime.now())
         }
 
         func windowFailure() -> DrawStatus? {
@@ -929,6 +932,7 @@ final class DrawExecutor {
             if guardProcess.send("U", timeout: 0.4) {
                 buttonDown = false
                 eventsSent += 1
+                runtime.onEventPosted?(runtime.now())
                 return true
             }
             emergencyRelease(fallback: lastPosted)
@@ -953,6 +957,7 @@ final class DrawExecutor {
                 finishedMessage = DrawEngineText.helperMessage
                 break
             }
+            runtime.onEventPosted?(runtime.now())
             if call.isCancelled { finished = .cancelled; finishedMessage = DrawEngineText.cancelledMessage; break }
             if !guardProcess.send("D \(first.x) \(first.y)", timeout: 0.4) {
                 // The guard may have posted the press before dying or timing
@@ -961,6 +966,7 @@ final class DrawExecutor {
                 guardProcess.close()
                 if runtime.systemLeftButtonDown() && !monitor.ownerPressSeen() {
                     emergency.release(at: livePointer() ?? first)
+                    runtime.onEventPosted?(runtime.now())
                 }
                 finished = .helperFailed
                 finishedMessage = DrawEngineText.helperMessage
@@ -969,6 +975,7 @@ final class DrawExecutor {
             buttonDown = true
             lastPosted = first
             eventsSent += 1
+            runtime.onEventPosted?(runtime.now())
             monitor.beginStroke(at: first)
 
             let interval = plan.speed.interval
@@ -1022,6 +1029,7 @@ final class DrawExecutor {
                     lastPosted = point
                     lastSentAt = runtime.now()
                     eventsSent += 1
+                    runtime.onEventPosted?(lastSentAt)
                     monitor.updateExpected(point)
                 }
             }

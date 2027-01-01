@@ -34,6 +34,27 @@ struct TaskWorkerIdentity {
     let initialDriverSessionID: String?
 }
 
+/// Result of attempting to cancel a single driver session without restarting
+/// the shared driver daemon. Closing a session does not guarantee that native
+/// effects already dispatched have stopped.
+enum DriverScopedCancelResult: Equatable {
+    case confirmed
+    case refused
+    case timedOut
+}
+
+/// Optional capability for cancelling one worker's driver session without
+/// stopping the shared daemon. Production keeps `coordinator.scopedCancel == nil`
+/// because CU-04 has not proven scoped cancellation on Cua Driver 0.55.0.
+/// Nothing in production may switch this on by configuration, env var, or UI.
+protocol DriverScopedCancel: AnyObject {
+    func cancelSession(
+        sessionID: String,
+        timeout: TimeInterval,
+        completion: @escaping (DriverScopedCancelResult) -> Void
+    )
+}
+
 /// Owns state shared across tasks in this DeskAgent process: the worker registry
 /// (capped at 1 unless explicitly enabled after driver proof), driver lifecycle
 /// and resets, the model-keyed spare CLI pool, global Stop, shared environment
@@ -85,8 +106,37 @@ final class TaskCoordinator {
     private(set) var driverReady = true
     private(set) var driverResetActive = false
     private(set) var driverResetGeneration = 0
+    private(set) var freezingForPendingReset = false
     private(set) var shuttingDown = false
     private var driverStoppedForShutdown = false
+
+    /// Only ends a hung `cua-driver stop`; a slow one must still be allowed to finish.
+    static let defaultDriverStopTimeout: TimeInterval = 10.0
+    /// Only ends a hung `cua-driver status`; a busy Mac may need seconds to start it.
+    static let defaultDriverStatusTimeout: TimeInterval = 5.0
+    /// Time for `status` to report ready after `serve`.
+    static let defaultDriverReadyTimeout: TimeInterval = 10.0
+    /// Quit waits on the main thread, so it waits less.
+    static let defaultDriverQuitStopTimeout: TimeInterval = 3.0
+    /// Short limit for one scoped session cancel before falling back to a shared driver reset.
+    static let defaultScopedCancelTimeout: TimeInterval = 0.5
+    /// Grace window between SIGTERM and SIGKILL when ending a hung driver child by pid.
+    static let driverKillGrace: TimeInterval = 0.2
+
+    var driverStopTimeout: TimeInterval = TaskCoordinator.defaultDriverStopTimeout
+    var driverStatusTimeout: TimeInterval = TaskCoordinator.defaultDriverStatusTimeout
+    var driverReadyTimeout: TimeInterval = TaskCoordinator.defaultDriverReadyTimeout
+    var driverQuitStopTimeout: TimeInterval = TaskCoordinator.defaultDriverQuitStopTimeout
+    var scopedCancelTimeout: TimeInterval = TaskCoordinator.defaultScopedCancelTimeout
+
+    /// Optional scoped cancellation capability (always nil in production until CU-04 proves it).
+    var scopedCancel: DriverScopedCancel?
+    /// Invoked once by `stopAll` on the main thread (used by `App.swift` to invalidate local approvals).
+    var onEmergencyStop: (() -> Void)?
+
+    private var scopedCancelGeneration = 0
+    private var scopedCancelTimeoutItem: DispatchWorkItem?
+    private var stopAllInProgress = false
 
     /// One warm CLI spare process keyed by model alias. Belongs to nobody until
     /// a worker atomically takes it with `takeSpare(model:)`.
@@ -413,11 +463,128 @@ final class TaskCoordinator {
 
     // MARK: - Driver lifecycle
 
+    /// Freezes every worker other than `requester` before `requester`'s leases
+    /// are released or the driver is touched, so waiting checks are held rather
+    /// than denied and no new dispatch can start. No-op with one worker.
+    func freezeSiblingsForPendingDriverReset(excluding requester: PromptAgent) {
+        guard !isSingleWorker, !shuttingDown, !driverResetActive else { return }
+        freezingForPendingReset = true
+        driverReady = false
+        for worker in activeWorkers() where worker !== requester {
+            worker.freezeForDriverRestart()
+        }
+    }
+
+    private func cancelPendingScopedCancel() {
+        scopedCancelGeneration += 1
+        scopedCancelTimeoutItem?.cancel()
+        scopedCancelTimeoutItem = nil
+    }
+
+    /// Attempts to cancel one worker's driver session with a short time limit.
+    /// If confirmed, siblings continue and the worker's app stays marked as
+    /// unknown result in the lease table. If refused or timed out, falls back
+    /// to a shared driver reset.
+    func attemptScopedCancelOrReset(
+        sessionID: String,
+        from requester: PromptAgent,
+        cap: DriverScopedCancel
+    ) {
+        guard !shuttingDown, !driverResetActive else { return }
+        cancelPendingScopedCancel()
+        let generation = scopedCancelGeneration
+        let timeout = max(0.01, scopedCancelTimeout)
+        var settled = false
+
+        let fallback: (PromptAgent?) -> Void = { [weak self] worker in
+            guard let self, self.scopedCancelGeneration == generation, !settled else { return }
+            settled = true
+            self.scopedCancelTimeoutItem?.cancel()
+            self.scopedCancelTimeoutItem = nil
+            guard !self.shuttingDown else { return }
+            self.requestDriverReset(from: worker)
+        }
+
+        let timer = DispatchWorkItem { [weak requester] in
+            fallback(requester)
+        }
+        scopedCancelTimeoutItem = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timer)
+
+        cap.cancelSession(sessionID: sessionID, timeout: timeout) { [weak self, weak requester] result in
+            let finish = { [weak self, weak requester] in
+                guard let self, self.scopedCancelGeneration == generation, !settled else { return }
+                switch result {
+                case .confirmed:
+                    settled = true
+                    self.scopedCancelTimeoutItem?.cancel()
+                    self.scopedCancelTimeoutItem = nil
+                case .refused, .timedOut:
+                    fallback(requester)
+                }
+            }
+            if Thread.isMainThread {
+                finish()
+            } else {
+                DispatchQueue.main.async(execute: finish)
+            }
+        }
+    }
+
+    private static func terminateByPID(_ child: Process, grace: TimeInterval) {
+        let pid = child.processIdentifier
+        guard pid > 0, child.isRunning else { return }
+        child.terminate()
+        let graceDeadline = Date().addingTimeInterval(max(0.01, grace))
+        while child.isRunning && Date() < graceDeadline {
+            usleep(10_000)
+        }
+        if child.isRunning {
+            kill(pid, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(0.2)
+            while child.isRunning && Date() < killDeadline {
+                usleep(10_000)
+            }
+        }
+    }
+
+    private static func runDriverCommand(
+        _ arguments: [String],
+        executable: String,
+        timeout: TimeInterval
+    ) -> (ran: Bool, timedOut: Bool, exitCode: Int32) {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: executable)
+        child.arguments = arguments
+        child.standardInput = FileHandle.nullDevice
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        child.terminationHandler = { _ in done.signal() }
+        do {
+            try child.run()
+        } catch {
+            child.terminationHandler = nil
+            return (false, false, -1)
+        }
+        let waited = done.wait(timeout: .now() + max(0.01, timeout))
+        if waited == .timedOut {
+            terminateByPID(child, grace: driverKillGrace)
+            child.terminationHandler = nil
+            return (true, true, -1)
+        }
+        child.terminationHandler = nil
+        return (true, false, child.terminationStatus)
+    }
+
     /// Stops and restarts the shared driver daemon once. Concurrent requests
     /// while a reset is already in progress coalesce into the running reset.
+    /// Every child command (`stop`, `serve`, `status`) is bounded and ended by
+    /// pid (`terminate`, then `SIGKILL`) on timeout.
     func requestDriverReset(from requester: PromptAgent?) {
         guard !shuttingDown else { return }
         if driverResetActive { return }
+        freezingForPendingReset = false
         driverReady = false
         driverResetActive = true
         driverResetGeneration += 1
@@ -428,46 +595,57 @@ final class TaskCoordinator {
         }
 
         let driver = Self.driverPath
+        let stopLimit = max(0.05, driverStopTimeout)
+        let statusLimit = max(0.05, driverStatusTimeout)
+        let readyLimit = max(0.05, driverReadyTimeout)
+        let requesterWorkerID = requester?.workerID
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let stop = Process()
-            stop.executableURL = URL(fileURLWithPath: driver)
-            stop.arguments = ["stop"]
-            stop.standardInput = FileHandle.nullDevice
-            stop.standardOutput = FileHandle.nullDevice
-            stop.standardError = FileHandle.nullDevice
-            if (try? stop.run()) != nil { stop.waitUntilExit() }
-
-            let serve = Process()
-            serve.executableURL = URL(fileURLWithPath: driver)
-            serve.arguments = ["serve"]
-            serve.standardInput = FileHandle.nullDevice
-            serve.standardOutput = FileHandle.nullDevice
-            serve.standardError = FileHandle.nullDevice
-            try? serve.run()
-
-            let deadline = Date().addingTimeInterval(10.0)
             var ready = false
-            while Date() < deadline {
-                let status = Process()
-                status.executableURL = URL(fileURLWithPath: driver)
-                status.arguments = ["status"]
-                status.standardInput = FileHandle.nullDevice
-                status.standardOutput = FileHandle.nullDevice
-                status.standardError = FileHandle.nullDevice
-                if (try? status.run()) != nil {
-                    status.waitUntilExit()
-                    if status.terminationStatus == 0 {
-                        ready = true
-                        break
+            let stopResult = Self.runDriverCommand(["stop"], executable: driver, timeout: stopLimit)
+            if !stopResult.timedOut {
+                let serve = Process()
+                serve.executableURL = URL(fileURLWithPath: driver)
+                serve.arguments = ["serve"]
+                serve.standardInput = FileHandle.nullDevice
+                serve.standardOutput = FileHandle.nullDevice
+                serve.standardError = FileHandle.nullDevice
+                if (try? serve.run()) != nil {
+                    let overallDeadline = Date().addingTimeInterval(readyLimit)
+                    // `serve` may fail because a daemon already runs, so only
+                    // `status` decides.
+                    while Date() < overallDeadline {
+                        let remaining = overallDeadline.timeIntervalSinceNow
+                        if remaining <= 0 { break }
+                        let probe = Self.runDriverCommand(
+                            ["status"],
+                            executable: driver,
+                            timeout: min(statusLimit, remaining)
+                        )
+                        if probe.ran && !probe.timedOut && probe.exitCode == 0 {
+                            ready = true
+                            break
+                        }
+                        let sleepRemaining = overallDeadline.timeIntervalSinceNow
+                        if sleepRemaining > 0 {
+                            Thread.sleep(forTimeInterval: min(0.04, sleepRemaining))
+                        }
+                    }
+                    if !ready && serve.isRunning {
+                        Self.terminateByPID(serve, grace: Self.driverKillGrace)
                     }
                 }
-                Thread.sleep(forTimeInterval: 0.04)
             }
             DispatchQueue.main.async {
                 guard let self, self.driverResetGeneration == generation else { return }
                 self.driverResetActive = false
-                if ready && !self.shuttingDown {
+                self.freezingForPendingReset = false
+                guard !self.shuttingDown else { return }
+                if ready {
+                    self.leases.markDriverRestart(excludingWorkerID: requesterWorkerID)
                     self.driverBecameReady()
+                } else {
+                    self.driverFailedToRecover()
                 }
             }
         }
@@ -480,27 +658,36 @@ final class TaskCoordinator {
         }
     }
 
-    static func runStopDriverSynchronously() {
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: driverPath)
-        child.arguments = ["stop"]
-        child.standardInput = FileHandle.nullDevice
-        child.standardOutput = FileHandle.nullDevice
-        child.standardError = FileHandle.nullDevice
-        if (try? child.run()) != nil { child.waitUntilExit() }
+    private func driverFailedToRecover() {
+        driverReady = false
+        for worker in activeWorkers() {
+            worker.driverDidFailToRecover()
+        }
+    }
+
+    static func runStopDriverSynchronously(timeout: TimeInterval = defaultDriverQuitStopTimeout) {
+        _ = runDriverCommand(["stop"], executable: driverPath, timeout: timeout)
     }
 
     // MARK: - Global Stop and shutdown
 
     /// Revokes every worker synchronously in one main-thread pass BEFORE any
     /// driver stop or process wait, then resets the driver at most once and
-    /// finishes each worker's stop handling.
+    /// finishes each worker's stop handling. A second Stop finds nothing running,
+    /// so the first reason stays visible.
     func stopAll(reason: String = "Stopped.") {
+        guard !stopAllInProgress else { return }
+        stopAllInProgress = true
+        defer { stopAllInProgress = false }
+
+        cancelPendingScopedCancel()
+
         let targets = activeWorkers()
         // Phase 1: synchronous revocation across all workers.
-        let stops = targets.map { $0.revokeForOwnerStop(reason: reason) }
+        let stops = targets.map { $0.revokeForOwnerStop(reason: reason, forStopAll: true) }
         leases.revokeAll(outcome: .stopped, now: clock())
         ownerIsSpeaking = false
+        onEmergencyStop?()
         // Phase 2: at most one driver reset, then per-worker follow-up.
         if stops.contains(where: { $0.acting }) && !shuttingDown {
             requestDriverReset(from: nil)
@@ -515,6 +702,7 @@ final class TaskCoordinator {
     /// was running an acting tool.
     func shutdown() {
         shuttingDown = true
+        cancelPendingScopedCancel()
         removeEnvironmentObservers()
         discardSpare()
         let targets = activeWorkers()
@@ -531,7 +719,7 @@ final class TaskCoordinator {
         ownerLastWordsChangedAt = nil
         guard anyActing, !driverStoppedForShutdown else { return }
         driverStoppedForShutdown = true
-        Self.runStopDriverSynchronously()
+        Self.runStopDriverSynchronously(timeout: driverQuitStopTimeout)
     }
 
     func workerDidShutdown(_ worker: PromptAgent, wasRunning: Bool, wasActing: Bool) {
@@ -539,11 +727,12 @@ final class TaskCoordinator {
         let remaining = activeWorkers().filter { !$0.isShuttingDown }
         if remaining.isEmpty {
             shuttingDown = true
+            cancelPendingScopedCancel()
             removeEnvironmentObservers()
             discardSpare()
             guard wasRunning && wasActing && !driverStoppedForShutdown else { return }
             driverStoppedForShutdown = true
-            Self.runStopDriverSynchronously()
+            Self.runStopDriverSynchronously(timeout: driverQuitStopTimeout)
         } else if wasRunning && wasActing && !shuttingDown {
             // Another worker is still live; restart the driver instead of leaving
             // it permanently stopped. Any acting sibling will be stopped cleanly.

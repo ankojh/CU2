@@ -33,6 +33,25 @@ final class DrawService {
     private var activeCallLeaseEpoch: UInt64?
     private var activeFD: Int32 = -1
     private var reportedMissing = false
+    private var lastPostedEventAt: TimeInterval?
+    private var lastPostedEventAtByOwner: [String: TimeInterval] = [:]
+
+    /// Timestamp of the last pointer event posted by `DrawExecutor` (overall or for one owner).
+    func lastEventTime(owner: String? = nil) -> TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let owner { return lastPostedEventAtByOwner[owner] }
+        return lastPostedEventAt
+    }
+
+    private func recordEventPosted(at time: TimeInterval, owner: String?) {
+        lock.lock()
+        lastPostedEventAt = max(lastPostedEventAt ?? time, time)
+        if let owner {
+            lastPostedEventAtByOwner[owner] = max(lastPostedEventAtByOwner[owner] ?? time, time)
+        }
+        lock.unlock()
+    }
 
     init(runtime: DrawRuntime, permits: DrawPermitStore, directory: URL? = nil) throws {
         self.runtime = runtime
@@ -95,7 +114,10 @@ final class DrawService {
 
     /// A process has ended: its credentials stop working.
     func forget(owner: String) {
-        lock.withLock { processTokens = processTokens.filter { $0.value != owner } }
+        lock.withLock {
+            processTokens = processTokens.filter { $0.value != owner }
+            lastPostedEventAtByOwner[owner] = nil
+        }
     }
 
     var isListening: Bool { listenFD >= 0 }
@@ -378,7 +400,13 @@ final class DrawService {
                 }
             }
             let plan = try DrawTool.buildPlan(request, windowFrame: snapshot.bounds)
-            let executor = DrawExecutor(runtime: runtime)
+            var trackedRuntime = runtime
+            let previousPosted = trackedRuntime.onEventPosted
+            trackedRuntime.onEventPosted = { [weak self] at in
+                previousPosted?(at)
+                self?.recordEventPosted(at: at, owner: owner)
+            }
+            let executor = DrawExecutor(runtime: trackedRuntime)
             let outcome = executor.execute(plan: plan, call: call)
             var response: [String: Any]
             if outcome.status == .completed {

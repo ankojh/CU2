@@ -649,6 +649,7 @@ final class ActionLeases {
         let seq: UInt64
         let causingWorkerID: String
         let displayLabel: String?
+        let isDriverRestart: Bool
     }
 
     private var activeByEpoch: [UInt64: ActiveLease] = [:]
@@ -726,6 +727,9 @@ final class ActionLeases {
         return "Another task stopped or had an unknown result in \(name). Look again before you try this."
     }
 
+    static let driverRestartLookReason =
+        "Computer control restarted after the other task stopped. Look again before you try this."
+
     static func lostLeaseReason() -> String {
         "The window lease changed before this action could run. Look again before you try this."
     }
@@ -776,12 +780,12 @@ final class ActionLeases {
             result = .noLeaseNeeded
         } else if let dirty = needsFreshLook(workerID: workerID, requirement: requirement) {
             removeWaiterLocked(holderID: holderID)
-            let reason = Self.freshLookReason(for: dirty)
+            let reason = dirty.reason
             logs.append(LeaseLogEvent(
                 workerID: workerID, resource: requirement.kind,
                 waitMs: 0, code: "denied_needs_look", epoch: 0
             ))
-            result = .needsFreshLook(reason: reason, code: "lease_needs_look", busyLabel: dirty)
+            result = .needsFreshLook(reason: reason, code: "lease_needs_look", busyLabel: dirty.label)
         } else if let existing = activeByEpoch.values.first(where: {
             $0.handle.workerID == workerID && $0.handle.holderID == holderID
         }) {
@@ -1219,6 +1223,31 @@ final class ActionLeases {
         workerObservedAny.removeAll()
     }
 
+    /// Records that the shared driver restarted so every worker other than
+    /// `excludingWorkerID` must take a fresh look before its next acting call,
+    /// whatever application it is in. No-op with one worker.
+    func markDriverRestart(excludingWorkerID: String?) {
+        guard tracksUnknownOutcomes else { return }
+        dirtySequence += 1
+        dirtyAll = DirtyMark(
+            seq: dirtySequence,
+            causingWorkerID: excludingWorkerID ?? "",
+            displayLabel: nil,
+            isDriverRestart: true
+        )
+    }
+
+    /// True while `workerID` still owes a fresh look after a shared driver restart.
+    func needsRestartLook(workerID: String) -> Bool {
+        guard let allDirty = dirtyAll,
+              allDirty.isDriverRestart,
+              allDirty.causingWorkerID != workerID else {
+            return false
+        }
+        return (workerObservedAll[workerID] ?? 0) < allDirty.seq
+            && (workerObservedAny[workerID] ?? 0) < allDirty.seq
+    }
+
     // MARK: - Internal helpers
 
     private func mintLeaseLocked(
@@ -1282,7 +1311,8 @@ final class ActionLeases {
         let mark = DirtyMark(
             seq: seq,
             causingWorkerID: handle.workerID,
-            displayLabel: handle.requirement.displayLabel
+            displayLabel: handle.requirement.displayLabel,
+            isDriverRestart: false
         )
         if handle.requirement.conflictsWithAll || (handle.requirement.needsHost && handle.requirement.targets.isEmpty) {
             dirtyAll = mark
@@ -1291,12 +1321,13 @@ final class ActionLeases {
             dirtyApps[spec.app] = DirtyMark(
                 seq: seq,
                 causingWorkerID: handle.workerID,
-                displayLabel: spec.displayName ?? handle.requirement.displayLabel
+                displayLabel: spec.displayName ?? handle.requirement.displayLabel,
+                isDriverRestart: false
             )
         }
     }
 
-    private func needsFreshLook(workerID: String, requirement: LeaseRequirement) -> String? {
+    private func needsFreshLook(workerID: String, requirement: LeaseRequirement) -> (label: String, reason: String)? {
         guard requirement.requiresLease, dirtyAll != nil || !dirtyApps.isEmpty else { return nil }
         let observedAll = workerObservedAll[workerID] ?? 0
         let observed = workerObservedApps[workerID] ?? [:]
@@ -1305,20 +1336,27 @@ final class ActionLeases {
             let seen = requirement.targets.isEmpty
                 ? (workerObservedAny[workerID] ?? 0) >= allDirty.seq
                 : requirement.targets.allSatisfy { (observed[$0.app] ?? 0) >= allDirty.seq }
-            if !seen { return allDirty.displayLabel ?? "" }
+            if !seen {
+                let reason = allDirty.isDriverRestart
+                    ? Self.driverRestartLookReason
+                    : Self.freshLookReason(for: allDirty.displayLabel)
+                return (allDirty.displayLabel ?? "", reason)
+            }
         }
         for target in requirement.targets {
             if let mark = dirtyApps[target.app],
                mark.causingWorkerID != workerID,
                observedAll < mark.seq,
                (observed[target.app] ?? 0) < mark.seq {
-                return mark.displayLabel ?? target.displayName ?? ""
+                let label = mark.displayLabel ?? target.displayName ?? ""
+                return (label, Self.freshLookReason(for: label))
             }
         }
         if requirement.conflictsWithAll {
             for (app, mark) in dirtyApps where mark.causingWorkerID != workerID {
                 if observedAll < mark.seq && (observed[app] ?? 0) < mark.seq {
-                    return mark.displayLabel ?? ""
+                    let label = mark.displayLabel ?? ""
+                    return (label, Self.freshLookReason(for: label))
                 }
             }
         }
@@ -1383,7 +1421,7 @@ final class ActionLeases {
                     waitMs: waited * 1000.0, code: "denied_needs_look", epoch: 0
                 ))
                 waitNotifications.append((entry.holderID, entry.workerID, .needsFreshLook(
-                    reason: Self.freshLookReason(for: dirty),
+                    reason: dirty.reason,
                     code: "lease_needs_look"
                 )))
                 continue

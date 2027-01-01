@@ -123,6 +123,7 @@ struct PanelActions {
 struct PanelPresentation: Equatable {
     var state: PanelState = .ready
     var step: String?
+    var waitNotice: String? = nil
     var transcript: SpeechTranscript?
     var transcriptIsSecondary = false
     var message: String?
@@ -181,12 +182,14 @@ extension PanelPresentation {
             p.placeholder = "Speak or type"
         case .working:
             p.step = agent.steps.last?.text ?? "Working…"
+            p.waitNotice = agent.waitNotice
             p.steps = Array(agent.steps.suffix(4)).map(\.text)
             p.showSteps = ui.showSteps
             p.showStop = true
             p.placeholder = "Add to this task…"
         case .workingWhileListening:
             p.step = agent.steps.last?.text ?? "Working…"
+            p.waitNotice = agent.waitNotice
             p.steps = Array(agent.steps.suffix(4)).map(\.text)
             p.showSteps = ui.showSteps
             p.showStop = true
@@ -517,7 +520,16 @@ struct PanelCardView: View {
                     .onTapGesture { actions.focusInput() }
             }
         case .working, .workingWhileListening:
-            stepButton
+            VStack(alignment: .leading, spacing: 3) {
+                stepButton
+                if let notice = presentation.waitNotice, !notice.isEmpty {
+                    Text(notice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(notice)
+                }
+            }
         case .needsAnswer, .holdingRiskyStep, .done, .problem, .paused:
             messageArea
         case .collapsed:
