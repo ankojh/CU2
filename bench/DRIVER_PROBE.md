@@ -1,6 +1,6 @@
 # CU-04 · Cua Driver session evidence
 
-Observed on BMBP (macOS 27.3.1, arm64) on 2027-01-01 at `f6c6dd5` plus the shared-daemon probe (`exit 0`, `observations collected`). Reading only: no clicks, typing or screenshots.
+Observed on BMBP (macOS 27.3.1, arm64) on 2027-01-01 at `f6c6dd5` plus the shared-daemon probe (`exit 0`, `observations collected`). This table is from the reading-only run: no clicks, typing or screenshots. The clicking and typing run has its own section below.
 
 | Check | Result on macOS 0.55.0 |
 | --- | --- |
@@ -14,7 +14,8 @@ Observed on BMBP (macOS 27.3.1, arm64) on 2027-01-01 at `f6c6dd5` plus the share
 | Session IDs | BLOCKED. Replies carry no `session_id`, so only labels and transports were distinct. |
 | Focus and pointer | Unchanged at the samples. |
 | Cursor visibility | BLOCKED. Not observed. |
-| Writes, native batch, scoped cancellation of input | BLOCKED. Not tried. |
+| Writes, scoped cancellation of input | Not tried in this run. See the clicking and typing check. |
+| Native batch | BLOCKED. Not tried. |
 
 Reply shape: `elements` rows carry `label`, `title`, `description`, `role`, `actions`, `enabled`, `frame` and `element_token`; static text is in `observations`. Without a screenshot the reply has no `window_bounds`, `coordinate_frame` or `frame_scale`.
 
@@ -22,11 +23,28 @@ The first run that day stopped with `KeyError`: the probe expected `window_bound
 
 In the default macOS temporary folder the private socket path of `CuaClient` was 118 characters, over the system's 104-character limit. One definitions-only start there ended with `CUA MCP session ended`, most likely for this reason. `CuaClient` now uses `/tmp` on macOS; that start has not been repeated live. It matters for **DA > Advanced > Verify Setup**, whose one driver call is a window read.
 
-These results do not enable a second task. Input from two sessions remains unproven.
+These results do not enable a second task.
 
-## Clicking and typing check (prepared, not run live)
+## Clicking and typing check
 
-`--input` replaces the reading phases. It accepts the macOS definitions of `click` and `type_text` by their exact hashes, inside this check only. `profiles/desktop.json` still refuses input on macOS. The client refuses to send anything except background clicks and typing by element token into the two fixture windows: no coordinates, keys, scrolling, foreground delivery or new options.
+Observed once on BMBP on 2027-01-01 at `0a8e4b9` (`exit 0`, 22 s, `each window changed once`). The owner approved this run and the use of the two definitions inside it.
+
+| Check | Result on macOS 0.55.0 |
+| --- | --- |
+| Click or type in both windows at once | PASS. Both requests were pending together, and each window got its own input exactly once |
+| A closes while both are pending | PASS. B's click and text landed once. A's click and text, already sent, also landed once: closing a connection does not take back input |
+| Stale token | PASS. After a newer read of the same window the driver refuses it with `stale_element_token` and nothing changes |
+| A's token used by B after A closed | PASS. Refused with `stale_element_token`. A's own input came first, so either that or the close made it stale |
+| A's current token used for B's window | PASS. Refused with `stale_element_token`, nothing changed |
+| A's current token used by B for A's window | **Accepted.** The driver clicked A's window. It does not tie tokens to a connection, so CU2 has to |
+| Driver's word on the effect | Typing `confirmed`, clicking `unverifiable`. A click needs its own check afterwards |
+| Focus, front app and pointer | Unchanged at the samples, without bringing either window to the front |
+| Daemon | One shared daemon survived every close |
+
+Limits: one run, native AppKit controls only, no web or Electron fields, keys, scrolling, coordinates or agent cursor. Overlap is measured at the clients, so the driver may still handle the two requests one after the other. The system idle time was reset about 6 s before the end, and the run does not tell whether the owner or the driver caused that. That matters for owner takeover.
+
+
+`--input` replaces the reading phases. It accepts the macOS definitions of `click` and `type_text` by their exact hashes, inside this check only. `profiles/desktop.json` still refuses input on macOS. How it works: the client refuses to send anything except background clicks and typing by element token into the two fixture windows: no coordinates, keys, scrolling, foreground delivery or new options.
 
 | Phase | What happens | What must hold |
 | --- | --- | --- |
