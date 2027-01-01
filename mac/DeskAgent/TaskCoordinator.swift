@@ -156,6 +156,36 @@ final class TaskCoordinator {
     /// Invoked once by `stopAll` on the main thread (used by `App.swift` to invalidate local approvals).
     var onEmergencyStop: (() -> Void)?
 
+    // MARK: - CU-27 Task split (two workers only; never instantiated with one worker)
+
+    /// Optional injected split planner (tests and single-shot overrides).
+    var splitPlanner: TaskSplitPlanner?
+    /// Optional factory creating a direct split planner on the shared spend ledger.
+    var splitPlannerFactory: ((_ ledger: CloudSpendLedger, _ runID: String) -> TaskSplitPlanner)?
+    /// Optional target resolver override; default resolves running apps and known origins.
+    var splitTargetResolver: ((TaskSplitTarget) -> TaskSplitTargetResolution)?
+    /// Observations from DeskAgent itself used to scope split goals.
+    var splitObservedTextsProvider: () -> [String] = { [] }
+    /// Shared spend ledger used to reserve non-overlapping budgets for split children.
+    var splitSpendLedger: CloudSpendLedger?
+    /// Lazy provider for the shared spend ledger (only called when `!isSingleWorker`).
+    var splitSpendLedgerProvider: (() -> CloudSpendLedger?)?
+    /// Optional override for obtaining/creating the second split worker.
+    var makeSplitSecondWorker: (() -> PromptAgent?)?
+    /// Fallback per-request budget when no ledger is attached.
+    var splitDefaultBudget = TaskSplitBudget(
+        remainingMicroUSD: CloudSpendLimits.defaultRunCapMicroUSD,
+        remainingRequests: CloudSpendLimits.defaultMaxRequestsPerRun,
+        remainingRetries: CloudSpendLimits.defaultMaxRetriesPerRun,
+        remainingTokens: CloudSpendLimits.defaultMaxTokensPerRun
+    )
+    /// Coordinator-owned active split runner (one at a time; always nil with one worker).
+    private(set) var activeSplitRunner: TaskSplitRunner?
+    private(set) var lastSplitJoin: TaskSplitJoinResult?
+    private(set) var lastSplitDecision: TaskSplitDecision?
+    private var activeSplitParentRunID: String?
+    private weak var activeSplitFocusedWorker: PromptAgent?
+
     /// Multi-worker owner takeover dependencies (never instantiated with one worker).
     var makeOwnerTakeoverSource: () -> OwnerTakeoverEventSource = { LiveOwnerTakeoverEventSource() }
     var readOwnerTakeoverWindows: () -> [OwnerTakeoverWindow]? = OwnerTakeoverSystem.copyOnScreenWindows
@@ -854,6 +884,278 @@ final class TaskCoordinator {
         _ = runDriverCommand(["stop"], executable: driverPath, timeout: timeout)
     }
 
+    // MARK: - CU-27 Task split orchestration (complete no-op with one worker)
+
+    private final class PromptAgentSplitChild: TaskSplitChild {
+        weak var agent: PromptAgent?
+        let childID: String
+        /// What the owner had in front when asking; both parts get it, like one task would.
+        let context: String
+
+        init(_ agent: PromptAgent, context: String) {
+            self.agent = agent
+            self.context = context
+            self.childID = agent.workerID
+        }
+
+        var isPaused: Bool {
+            agent?.paused ?? false
+        }
+
+        func start(
+            goal: TaskSplitGoal,
+            requestText: String,
+            budget: TaskSplitChildBudget?,
+            onFinished: @escaping (TaskSplitChildOutcome) -> Void
+        ) {
+            guard let agent else {
+                onFinished(TaskSplitChildOutcome(state: .failed(code: "worker_unavailable")))
+                return
+            }
+            // A worker that is already busy with a newer request keeps to it.
+            guard agent.phase != .running, !agent.paused, !agent.isShuttingDown else {
+                onFinished(TaskSplitChildOutcome(state: .notStarted(reason: "the worker is busy with a newer request")))
+                return
+            }
+            agent.startAsSplitChild(
+                goal: goal,
+                requestText: requestText,
+                context: context,
+                budget: budget,
+                onFinished: onFinished
+            )
+        }
+
+        func stop(reason: String) {
+            agent?.stop(reason: reason)
+        }
+
+        func pause() {
+            agent?.pause()
+        }
+
+        func resume() {
+            agent?.resume()
+        }
+    }
+
+    func notifySplitChildPaused(goalID: String) {
+        guard !isSingleWorker else { return }
+        activeSplitRunner?.notifyChildPaused(goalID: goalID)
+    }
+
+    func notifySplitChildResumed(goalID: String) {
+        guard !isSingleWorker else { return }
+        activeSplitRunner?.notifyChildResumed(goalID: goalID)
+    }
+
+    func notifySplitChildOwnerMessage(goalID: String) {
+        guard !isSingleWorker else { return }
+        activeSplitRunner?.notifyOwnerMessageToChild(goalID: goalID)
+    }
+
+    /// True while a plan is being made and neither part has started.
+    var isPlanningSplit: Bool { activeSplitRunner?.state == .planning }
+
+    /// The owner sent something else before the plan came: the earlier request
+    /// runs now as one ordinary task and the plan is ignored.
+    func abandonSplitPlanning(for worker: PromptAgent) {
+        guard isPlanningSplit, activeSplitFocusedWorker === worker else { return }
+        activeSplitRunner?.abandonPlanning()
+    }
+
+    func stopSplitPlanning(for worker: PromptAgent, reason: String) {
+        guard isPlanningSplit, activeSplitFocusedWorker === worker else { return }
+        activeSplitRunner?.stopAll(reason: reason)
+    }
+
+    /// Returns true if a split attempt took ownership of this request.
+    /// Complete no-op returning false in single-worker mode.
+    func tryStartSplit(
+        ownerRequest: String,
+        context: String,
+        focusedWorker: PromptAgent,
+        runOriginal: @escaping () -> Void
+    ) -> Bool {
+        guard !isSingleWorker else { return false }
+        guard !shuttingDown, !stopAllInProgress else { return false }
+        guard activeSplitRunner?.isActive != true else { return false }
+        guard !focusedWorker.isSplitChild else { return false }
+        guard TaskSplitDetector.looksMultiGoal(ownerRequest) else { return false }
+
+        let parentRunID = "split-\(UUID().uuidString.lowercased())"
+        let activeLedger = splitSpendLedger ?? splitSpendLedgerProvider?()
+        let planner: TaskSplitPlanner?
+        if let injected = splitPlanner {
+            planner = injected
+        } else if let factory = splitPlannerFactory,
+                  let ledger = activeLedger {
+            ledger.ensureRun(runID: parentRunID)
+            planner = factory(ledger, parentRunID)
+        } else {
+            planner = nil
+        }
+        guard let planner else { return false }
+
+        let runner = TaskSplitRunner()
+        activeSplitRunner = runner
+        lastSplitJoin = nil
+        lastSplitDecision = nil
+        activeSplitParentRunID = parentRunID
+        activeSplitFocusedWorker = focusedWorker
+
+        let observed = splitObservedTextsProvider()
+        let focusedChild = PromptAgentSplitChild(focusedWorker, context: context)
+        let resolver: (TaskSplitTarget) -> TaskSplitTargetResolution = splitTargetResolver ?? { [weak self] target in
+            self?.defaultResolveSplitTarget(target) ?? TaskSplitTargetResolution(processKey: nil, isKnown: false)
+        }
+
+        runner.start(
+            ownerRequest: ownerRequest,
+            observedTexts: observed,
+            planner: planner,
+            focusedChild: focusedChild,
+            makeSecondChild: { [weak self, weak focusedWorker] in
+                guard let self, !self.shuttingDown, !self.isSingleWorker else { return nil }
+                if let override = self.makeSplitSecondWorker {
+                    guard let second = override(), second !== focusedWorker else { return nil }
+                    return PromptAgentSplitChild(second, context: context)
+                }
+                if let existing = self.activeWorkers().first(where: {
+                    $0 !== focusedWorker && $0.phase != .running && !$0.paused && !$0.isShuttingDown
+                }) {
+                    return PromptAgentSplitChild(existing, context: context)
+                }
+                guard let created = try? self.createWorker() else { return nil }
+                return PromptAgentSplitChild(created, context: context)
+            },
+            budgetProvider: { [weak self] in
+                guard let self else { return nil }
+                if let ledger = activeLedger {
+                    let snap = ledger.snapshot(runID: parentRunID)
+                    let remainingCap = min(snap.runRemainingMicroUSD, snap.dayRemainingMicroUSD)
+                    let remainingReq = max(0, ledger.limits.maxRequestsPerRun - snap.runRequestCount)
+                    let remainingRet = max(0, ledger.limits.maxRetriesPerRun - snap.runRetryCount)
+                    let remainingTok = max(0, ledger.limits.maxTokensPerRun - snap.runTokensReserved)
+                    return (
+                        parentRunID: parentRunID,
+                        budget: TaskSplitBudget(
+                            remainingMicroUSD: remainingCap,
+                            remainingRequests: remainingReq,
+                            remainingRetries: remainingRet,
+                            remainingTokens: remainingTok,
+                            minPerGoalMicroUSD: self.splitDefaultBudget.minPerGoalMicroUSD,
+                            minPerGoalRequests: self.splitDefaultBudget.minPerGoalRequests
+                        )
+                    )
+                }
+                return (parentRunID: parentRunID, budget: self.splitDefaultBudget)
+            },
+            reserveBudgets: { [weak self] budgetA, budgetB in
+                guard self != nil else { return false }
+                guard let ledger = activeLedger else { return true }
+                let parentSnap = ledger.snapshot(runID: parentRunID)
+                let parentRemaining = min(parentSnap.runRemainingMicroUSD, parentSnap.dayRemainingMicroUSD)
+                guard budgetA.capMicroUSD + budgetB.capMicroUSD <= parentRemaining else { return false }
+                let deadline = ledger.runDeadline()
+                ledger.ensureRun(
+                    runID: budgetA.childRunID,
+                    capMicroUSD: budgetA.capMicroUSD,
+                    deadlineAt: deadline,
+                    maxRequests: budgetA.maxRequests,
+                    maxRetries: budgetA.maxRetries,
+                    maxTokens: budgetA.maxTokens
+                )
+                ledger.ensureRun(
+                    runID: budgetB.childRunID,
+                    capMicroUSD: budgetB.capMicroUSD,
+                    deadlineAt: deadline,
+                    maxRequests: budgetB.maxRequests,
+                    maxRetries: budgetB.maxRetries,
+                    maxTokens: budgetB.maxTokens
+                )
+                return true
+            },
+            resolveTarget: resolver,
+            fallbackSingle: { [weak self] in
+                guard let self, self.activeSplitRunner === runner else { return }
+                self.lastSplitDecision = runner.decision
+                self.activeSplitRunner = nil
+                self.activeSplitParentRunID = nil
+                self.activeSplitFocusedWorker = nil
+                runOriginal()
+            },
+            onJoined: { [weak self, weak focusedWorker] join, decision in
+                guard let self else { return }
+                self.lastSplitJoin = join
+                self.lastSplitDecision = decision
+                if self.activeSplitRunner === runner {
+                    self.activeSplitRunner = nil
+                    self.activeSplitParentRunID = nil
+                    self.activeSplitFocusedWorker = nil
+                }
+                let nextPhase: PromptAgent.Phase
+                if runner.stopped || join.outcomeCode == "stopped" {
+                    nextPhase = .stopped
+                } else if join.allEnded {
+                    nextPhase = .done
+                } else {
+                    nextPhase = .failed
+                }
+                focusedWorker?.applySplitJoin(message: join.text, phase: nextPhase)
+            },
+            onLog: { [weak focusedWorker] decision, join in
+                let outcomeA = join.goalResults.first(where: { $0.goalID == "a" })?.state.statusCode
+                let outcomeB = join.goalResults.first(where: { $0.goalID == "b" })?.state.statusCode
+                let goalCount = join.goalResults.count
+                focusedWorker?.logTaskSplit(
+                    decision: decision.code,
+                    reason: decision.reason.rawValue,
+                    goalCount: goalCount,
+                    outcomeA: outcomeA,
+                    outcomeB: outcomeB,
+                    verifiedFacts: join.verifiedFactCount,
+                    contradictions: join.contradictions.count,
+                    joinOutcome: join.outcomeCode
+                )
+            }
+        )
+        return true
+    }
+
+    private func defaultResolveSplitTarget(_ target: TaskSplitTarget) -> TaskSplitTargetResolution {
+        if let origin = target.origin, !origin.isEmpty {
+            return TaskSplitTargetResolution(
+                processKey: "origin:\(origin.lowercased())",
+                isKnown: true,
+                writeKey: target.canonicalKey
+            )
+        }
+        guard let appName = target.app?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !appName.isEmpty else {
+            return TaskSplitTargetResolution(processKey: nil, isKnown: false)
+        }
+        let lower = appName.lowercased()
+        let matches = NSWorkspace.shared.runningApplications.filter {
+            $0.localizedName?.lowercased() == lower || $0.bundleIdentifier?.lowercased() == lower
+        }
+        guard matches.count == 1 else {
+            return TaskSplitTargetResolution(processKey: nil, isKnown: false)
+        }
+        let pid = matches[0].processIdentifier
+        let startNs = SceneReader.processLaunchTimeNs(pid: pid)
+        let procKey = "pid:\(pid):start:\(startNs)"
+        let writeKey: String
+        if let win = target.window {
+            writeKey = "\(procKey):win:\(win)"
+        } else if let doc = target.document?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !doc.isEmpty {
+            writeKey = "\(procKey):doc:\(doc)"
+        } else {
+            writeKey = procKey
+        }
+        return TaskSplitTargetResolution(processKey: procKey, isKnown: true, writeKey: writeKey)
+    }
+
     // MARK: - Global Stop and shutdown
 
     /// Revokes every worker synchronously in one main-thread pass BEFORE any
@@ -867,6 +1169,10 @@ final class TaskCoordinator {
 
         stopOwnerTakeoverMonitor()
         cancelPendingScopedCancel()
+        // Nothing of a split may start from here on. Its parts are ordinary
+        // workers and are stopped with all others below.
+        let splitRunner = isSingleWorker ? nil : activeSplitRunner
+        splitRunner?.latchStop()
 
         let targets = activeWorkers()
         // Phase 1: synchronous revocation across all workers.
@@ -881,6 +1187,7 @@ final class TaskCoordinator {
         for stop in stops {
             stop.worker.finishStop(stop, reason: reason, ownerStop: true)
         }
+        splitRunner?.stopAll(reason: reason, stopChildren: false)
     }
 
     /// Shuts down all registered workers, discards the spare pool, removes
@@ -890,6 +1197,12 @@ final class TaskCoordinator {
         shuttingDown = true
         stopOwnerTakeoverMonitor()
         cancelPendingScopedCancel()
+        if !isSingleWorker, let runner = activeSplitRunner {
+            activeSplitRunner = nil
+            activeSplitParentRunID = nil
+            activeSplitFocusedWorker = nil
+            runner.latchStop()
+        }
         removeEnvironmentObservers()
         discardSpare()
         let targets = activeWorkers()

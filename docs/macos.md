@@ -111,6 +111,66 @@ model choices, **Speech Language** (on macOS 26 and later), the older
     `system`, `secure_input`) and fixed reason code — never app names, window
     titles, typed characters, or key codes.
 
+## Splitting two-goal requests
+
+- **Single task (default):** when only one worker is enabled, DeskAgent never
+  checks for split plans, makes no extra call, creates no split runner, and
+  leaves the single-task path unchanged.
+- **Two workers (`TaskSplit.swift`, off in production today):** when a request
+  shows cheap local signs of two goals, at most one separate planning call is
+  made over the existing direct API route and spend ledger (`DirectTaskSplitPlanner`,
+  keeping the existing step-group prompt prefix, tools, and cache keys
+  byte-for-byte unchanged). If direct API mode is off, has no key, has no
+  budget, times out, or returns an invalid plan, the request runs unchanged as
+  one ordinary task.
+- **What splits together:** only two goals with no dependency between them,
+  effects `read` or `draft`, known targets in different app processes (or
+  origins), no duplicate write target, every target/origin/recipient present in
+  the owner's request or a DeskAgent observation, and enough remaining budget
+  reserved upfront for both children (neither can borrow the other's share).
+- **What runs in order:** when one goal needs a verified fact from the other
+  (for example, "Find the address, then draft directions there"), when one has
+  effect `commit`, or when both target the same app process. The second goal
+  starts only after the first finishes with the needed fact independently
+  verified; verified facts are appended after the second goal's request as
+  quoted data marked as data, never as instructions. Otherwise the parts keep
+  the order of the owner's request.
+- **What stays single:** plans with a cycle, a missing fact producer, a
+  duplicate write, an unknown or unrequested target/recipient, a third goal,
+  unknown keys or version, a `commit` declared as `read` or `draft`, or any
+  invalid JSON/field. No child can split again.
+- **Effect enforcement:** a `read` child is limited to reading tools only. A
+  `draft` child cannot submit, send, buy, delete, or confirm (enforced as the
+  last check in both the hook path and the direct route; anything recognition
+  cannot classify is refused).
+- **Joined result:** assembled locally with no model call. Each part is listed
+  as verified, done but not verified, failed, stopped, paused, or not started
+  (and why). A part that ended also shows its own closing words, marked as what
+  it said and never used as a fact. A failed or stopped part never erases the verified result of the
+  other. Contradictory verified values for the same fact are both shown and
+  neither is chosen. Only when every part is verified with no contradictions
+  does DeskAgent say the request is done. The run log records only codes and
+  counts — never request text or fact values.
+- **Stop and pause:** Stop All cancels any in-flight plan call and stops both
+  children; nothing starts afterwards. Stopping or pausing one child leaves the
+  other running, a waiting second child becomes "not started", and a paused
+  child holds the join until it finishes. A new owner message to one child
+  goes to that child only and invalidates facts it verified earlier unless
+  verified again.
+- **Where the evidence comes from:** a result counts as verified only after a
+  passing `verify_state` of that part, for its own target, with no change after
+  it. Facts are read from the fields `state`, `check_id`, `evidence_ref`,
+  `target` and `facts` of that answer. This shape is an assumption until it is
+  compared with the pinned driver; if the real answer differs, nothing counts
+  as verified and a part that needs a fact does not start.
+- **While the plan is made:** the panel shows "Planning…". Another message
+  drops the plan and runs the first request as one task; Escape or Stop ends it.
+- **Direct API route:** a part uses it only when the front window belongs to
+  the app of that part.
+- **Browser children (Python):** `TaskSplitChild` is defined independently of
+  `PromptAgent` and AppKit so Python's `BrowserPair` / `BrowserSearchWorker`
+  can plug in later; it is **not connected** yet.
+
 ## What leaves the Mac
 
 - DeskAgent does not call Anthropic itself and holds no Anthropic API key for

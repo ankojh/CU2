@@ -1041,6 +1041,23 @@ final class PromptAgent: ObservableObject {
     private(set) var activeDirectPlanner: AnthropicDirectPlanner? = nil
     private(set) var directRunActive = false
     private(set) var lastPlannerOutcome: CloudPlannerOutcome? = nil
+
+    // MARK: - CU-27 Split child state (always nil/empty with one worker)
+    private var activeSplitGoal: TaskSplitGoal? = nil
+    private(set) var activeSplitEffect: TaskSplitEffect? = nil
+    private(set) var activeSplitChildBudget: TaskSplitChildBudget? = nil
+    private var splitChildCompletion: ((TaskSplitChildOutcome) -> Void)? = nil
+    private var splitVerifiedFacts: [TaskSplitFact] = []
+    private var splitIndependentlyVerifiedInRun = false
+    private var splitLastChangeNs: UInt64 = 0
+    /// Stays set after this worker's part ended, so a new request of the owner
+    /// can still take its verified facts out of the join.
+    private var lastSplitGoalID: String? = nil
+    /// A change of model interrupts the turn and starts it again: not an end.
+    private var splitChildIsSteppingUp = false
+    /// A joined result that arrived while this worker was busy with something else.
+    private var pendingSplitJoin: String? = nil
+    var isSplitChild: Bool { activeSplitGoal != nil }
     private(set) var lastPlannerCostTotals = CloudPlannerCostTotals()
     private(set) var lastDirectRunError: CloudPlannerFailure? = nil
     private var directPlanningTurnCount = 0
@@ -1277,6 +1294,9 @@ final class PromptAgent: ObservableObject {
             ?? "DeskAgent is paused by the owner. Stop working now and wait: tell the owner you are paused and do not call more tools until they say continue."
         cancelPendingLeaseWaits(reason: waitReason, code: "paused")
         releaseAllWorkerLeases(outcome: .paused)
+        if paused, let goal = activeSplitGoal {
+            coordinator.notifySplitChildPaused(goalID: goal.id)
+        }
         if ownerPause != nil {
             if hasActingOnWindow && !wasDirectRun {
                 if !forPauseAll && !coordinator.isSingleWorker && !(coordinator.scopedCancel != nil && driverSessionID != nil) {
@@ -1303,12 +1323,19 @@ final class PromptAgent: ObservableObject {
         backgroundTurnIdleWhilePaused = false
         backgroundWindowGate?.clearPendingRequest()
         foregroundPrompt = nil
+        if let goal = activeSplitGoal {
+            coordinator.notifySplitChildResumed(goalID: goal.id)
+        }
         if let ownerPause {
             let note = buildOwnerResumeNote(ownerPause)
             enqueue(note, context: "", ownNote: true)
             return
         }
         guard !prompt.isEmpty else { return }
+        if isSplitChild {
+            enqueue("continue", context: "", ownNote: true, skipSplit: true)
+            return
+        }
         add("continue")
     }
 
@@ -1346,6 +1373,18 @@ final class PromptAgent: ObservableObject {
         let acceptedAt = log.now()
         cancelNoteLearning()
         let clean = LiveRequest.sanitize(text)
+        if !coordinator.isSingleWorker {
+            // The owner went on while a plan was being made: run the earlier
+            // request as one ordinary task first, then this one as usual.
+            coordinator.abandonSplitPlanning(for: self)
+            if let goalID = activeSplitGoal?.id ?? lastSplitGoalID, clean.lowercased() != "continue" {
+                // A new request from the owner to this child goes to this child only
+                // and invalidates facts verified earlier unless verified again.
+                splitVerifiedFacts.removeAll()
+                splitIndependentlyVerifiedInRun = false
+                coordinator.notifySplitChildOwnerMessage(goalID: goalID)
+            }
+        }
         let skillCommand = SkillCommandParser.parse(clean)
         if skillCommand != .notSkillCommand {
             // A running or paused task keeps the desktop; never start a second one.
@@ -1489,7 +1528,7 @@ final class PromptAgent: ObservableObject {
 
     /// `ownNote` marks a message written by DeskAgent: its words never pick the model.
     private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil,
-                         acceptedAt: Double? = nil, ownNote: Bool = false) {
+                         acceptedAt: Double? = nil, ownNote: Bool = false, skipSplit: Bool = false) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let rawContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1501,7 +1540,41 @@ final class PromptAgent: ObservableObject {
         } else {
             context = ""
         }
+        if !coordinator.isSingleWorker, !skipSplit { coordinator.abandonSplitPlanning(for: self) }
         let resuming = paused
+        let speechMessageForSplit = text.hasPrefix("[still speaking]") || text.hasPrefix("[finished speaking]") || text.hasPrefix("[correction]")
+        if phase != .running,
+           !skipSplit,
+           !coordinator.isSingleWorker,
+           !isSplitChild,
+           !resuming,
+           !continuingAfterStepUp,
+           !ownNote,
+           !(speechMessageForSplit || finishSpeechGeneration != nil),
+           coordinator.isFocusedWorker(self) {
+            let ownerWordsForSplit = LiveRequest.ownerText(text)
+            if coordinator.tryStartSplit(
+                ownerRequest: ownerWordsForSplit,
+                context: context,
+                focusedWorker: self,
+                runOriginal: { [weak self] in
+                    self?.enqueue(
+                        text,
+                        context: context,
+                        finishSpeechGeneration: finishSpeechGeneration,
+                        acceptedAt: acceptedAt,
+                        ownNote: ownNote,
+                        skipSplit: true
+                    )
+                }
+            ) {
+                if coordinator.isPlanningSplit {
+                    prompt = ownerWordsForSplit
+                    message = "Planning…"
+                }
+                return
+            }
+        }
         let resumedOwnerPause = paused ? ownerPauseContext : nil
         if paused {
             paused = false
@@ -1652,7 +1725,7 @@ final class PromptAgent: ObservableObject {
             isContinuing: continuing,
             involvesDrawing: ModelRouter.involvesDrawing(ownerWords) || ModelRouter.involvesDrawing(text),
             hasCarriedMessages: !carriedOwnerMessages.isEmpty
-        )
+        ) && splitChildMayUseDirectRoute
         if eligibleForDirect {
             startDirectPlanningRun(
                 userText: content,
@@ -1818,6 +1891,7 @@ final class PromptAgent: ObservableObject {
     /// conversation. Pending gate checks and later actions from this turn are
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
+        if !coordinator.isSingleWorker { coordinator.stopSplitPlanning(for: self, reason: reason) }
         let stopped = revokeForOwnerStop(reason: reason)
         // Stop an action still running in the driver, whatever tool it is.
         if stopped.acting {
@@ -1954,6 +2028,14 @@ final class PromptAgent: ObservableObject {
     func finishStop(_ stopped: TurnStop, reason: String, ownerStop: Bool) {
         guard stopped.wasRunning else {
             finishLog(outcome: "stopped", ok: false)
+            // A paused part whose turn already ended is not running either.
+            if isSplitChild {
+                paused = false
+                pauseReason = nil
+                ownerPauseContext = nil
+                message = reason
+                setPhase(.stopped)
+            }
             return
         }
         // Interrupt the turn. If no acknowledgement arrives in time, kill.
@@ -2030,6 +2112,12 @@ final class PromptAgent: ObservableObject {
 
     func newConversation() {
         guard phase != .running else { return }
+        if !coordinator.isSingleWorker {
+            coordinator.stopSplitPlanning(for: self, reason: "Stopped.")
+            finishSplitChild(TaskSplitChildOutcome(state: .stopped(reason: "Stopped.")))
+            lastSplitGoalID = nil
+            pendingSplitJoin = nil
+        }
         for documents in gates.compactMap({ $0 as? DocumentGuard }) { documents.newConversation() }
         backgroundWindowGate?.newConversation()
         foregroundPrompt = nil
@@ -2088,6 +2176,10 @@ final class PromptAgent: ObservableObject {
         accessTimer?.invalidate()
         drawAccessTimer?.invalidate()
         drawAccessTimer = nil
+        if !coordinator.isSingleWorker {
+            coordinator.stopSplitPlanning(for: self, reason: "Stopped.")
+            finishSplitChild(TaskSplitChildOutcome(state: .stopped(reason: "Stopped.")))
+        }
         let running = phase == .running
         let interruptedAt = runLogged ? log.now() : nil
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
@@ -4527,6 +4619,15 @@ final class PromptAgent: ObservableObject {
                 waitNotice = nil
             }
         }
+        if isSplitChild {
+            if tool == "verify_state" {
+                recordSplitFactsFromVerifyState(response: hook.toolResponse)
+            } else if !TaskSplitEffectPolicy.isReadTool(
+                tool: tool, arguments: hook.input, readOnlyTools: Self.readOnlyTools
+            ) {
+                recordSplitChange()
+            }
+        }
         speakingGate.observe(tool: tool, input: hook.input, response: hook.toolResponse)
         for documents in gates.compactMap({ $0 as? DocumentGuard }) {
             documents.observe(tool: tool, input: hook.input, response: hook.toolResponse)
@@ -4639,6 +4740,13 @@ final class PromptAgent: ObservableObject {
             giveBack(acquiredLease)
             current.replyHook(requestId: hook.requestId, decision: "deny", reason: Self.driverNotReadyReason)
             log.hookDenied(tool: tool, duration: log.now() - startedAt, reason: "driver_not_ready")
+            return
+        }
+        // Refuse at once, before a lease, a raised window or a question to the owner.
+        if let denyReason = splitEffectDenial(tool: tool, arguments: hook.input) {
+            giveBack(acquiredLease)
+            current.replyHook(requestId: hook.requestId, decision: "deny", reason: denyReason)
+            log.hookDenied(tool: tool, duration: log.now() - startedAt, reason: "split_effect_denied")
             return
         }
         let toolUseID = hook.toolUseID
@@ -4770,6 +4878,20 @@ final class PromptAgent: ObservableObject {
                         current.replyHook(requestId: hook.requestId, decision: "deny", reason: denyReason)
                         self.log.hookDenied(tool: tool, duration: duration, reason: denyCode)
                         return
+                    }
+                    // Last check for split children: enforce declared effect (read / draft)
+                    // before granting any action or writing to any target.
+                    if let denyReason = self.splitEffectDenial(tool: tool, arguments: result.arguments) {
+                        giveBack(leaseForCheck)
+                        self.panelActionEnded(toolUseID: toolUseID)
+                        current.replyHook(requestId: hook.requestId, decision: "deny", reason: denyReason)
+                        self.log.hookDenied(tool: tool, duration: duration, reason: "split_effect_denied")
+                        return
+                    }
+                    if self.isSplitChild && !TaskSplitEffectPolicy.isReadTool(
+                        tool: tool, arguments: result.arguments, readOnlyTools: Self.readOnlyTools
+                    ) {
+                        self.recordSplitChange()
                     }
                     if let leaseForCheck {
                         self.activeHookLeases[toolUseID ?? "hook:\(hook.requestId)"] = leaseForCheck
@@ -5055,7 +5177,9 @@ final class PromptAgent: ObservableObject {
                 verifiedSteps: taskEscalation.verifiedSteps,
                 tried: [stuckDetector.triedSummary()]
             )
+            splitChildIsSteppingUp = true
             let queuedOwner = interruptTurn(reason: "Stopped.")
+            splitChildIsSteppingUp = false
             carriedOwnerMessages.append(contentsOf: queuedOwner)
             continuingAfterStepUp = true
             enqueue(handoff, context: "")
@@ -5110,7 +5234,228 @@ final class PromptAgent: ObservableObject {
         setPhase(.failed)
     }
 
+    // MARK: - CU-27 Split child lifecycle & fact tracking (inactive with one worker)
+
+    func startAsSplitChild(
+        goal: TaskSplitGoal,
+        requestText: String,
+        context: String,
+        budget: TaskSplitChildBudget?,
+        onFinished: @escaping (TaskSplitChildOutcome) -> Void
+    ) {
+        activeSplitGoal = goal
+        activeSplitEffect = goal.effect
+        activeSplitChildBudget = budget
+        lastSplitGoalID = goal.id
+        splitChildCompletion = onFinished
+        splitVerifiedFacts.removeAll()
+        splitIndependentlyVerifiedInRun = false
+        splitLastChangeNs = 0
+        enqueue(requestText, context: context, skipSplit: true)
+    }
+
+    /// Shows the joined result. A worker that is busy with a newer request of
+    /// the owner keeps its state and shows the result when that request ends.
+    func applySplitJoin(message text: String, phase nextPhase: Phase) {
+        guard phase != .running else {
+            pendingSplitJoin = text
+            return
+        }
+        message = text
+        if phase != nextPhase {
+            phase = nextPhase
+            onPhaseChanged?(nextPhase)
+        }
+    }
+
+    func logTaskSplit(
+        decision: String,
+        reason: String,
+        goalCount: Int,
+        outcomeA: String?,
+        outcomeB: String?,
+        verifiedFacts: Int,
+        contradictions: Int,
+        joinOutcome: String
+    ) {
+        log.taskSplit(
+            decision: decision,
+            reason: reason,
+            goalCount: goalCount,
+            outcomeA: outcomeA,
+            outcomeB: outcomeB,
+            verifiedFacts: verifiedFacts,
+            contradictions: contradictions,
+            joinOutcome: joinOutcome
+        )
+    }
+
+    /// Every end of a run goes through `setPhase`, so this is the one place
+    /// where a part of a split ends.
+    private func splitChildPhaseChanged(to next: Phase) {
+        guard isSplitChild, !splitChildIsSteppingUp else { return }
+        switch next {
+        case .running:
+            return
+        case .done, .idle:
+            // The model says it is waiting for the owner: it keeps its place.
+            if paused { return }
+            finishSplitChild(buildCompletedSplitOutcome())
+        case .stopped:
+            finishSplitChild(TaskSplitChildOutcome(
+                state: .stopped(reason: message), verifiedFacts: splitVerifiedFacts
+            ))
+        case .failed:
+            finishSplitChild(TaskSplitChildOutcome(
+                state: .failed(code: "failed"), verifiedFacts: splitVerifiedFacts, reply: message
+            ))
+        }
+    }
+
+    private func finishSplitChild(_ outcome: TaskSplitChildOutcome) {
+        guard let completion = splitChildCompletion else { return }
+        splitChildCompletion = nil
+        activeSplitGoal = nil
+        activeSplitEffect = nil
+        activeSplitChildBudget = nil
+        splitVerifiedFacts.removeAll()
+        splitIndependentlyVerifiedInRun = false
+        splitLastChangeNs = 0
+        // The ending run still has clean-up to do, and the next part may start
+        // in this same worker.
+        DispatchQueue.main.async { completion(outcome) }
+    }
+
+    /// The direct route works in the front window only, so a part may use it
+    /// only when that window belongs to its own app.
+    private var splitChildMayUseDirectRoute: Bool {
+        guard let goal = activeSplitGoal else { return true }
+        guard goal.targets.count == 1, let app = goal.targets[0].app?.lowercased(),
+              let gate = windowGates.first,
+              let front = gate.windows().first(where: {
+                  $0.layer == 0 && $0.isOnScreen && $0.pid != getpid()
+              }) else { return false }
+        return [front.ownerName, gate.bundleID(forPid: front.pid)].contains { $0?.lowercased() == app }
+    }
+
+    /// Nil when this worker may use the tool; otherwise the plain refusal for a
+    /// part that may only read or only draft.
+    private func splitEffectDenial(tool: String, arguments: [String: Any]) -> String? {
+        guard let effect = activeSplitEffect else { return nil }
+        return TaskSplitEffectPolicy.checkToolCall(
+            effect: effect,
+            tool: tool,
+            arguments: arguments,
+            readOnlyTools: Self.readOnlyTools,
+            tokenLabel: { [speakingGate] token in
+                let info = speakingGate.tokenInfo(token)
+                return (info.known, info.label, info.isSecure)
+            },
+            hasSafeLabel: { SpeakingGate.hasSafeActionLabel($0) }
+        )
+    }
+
+    private func buildCompletedSplitOutcome() -> TaskSplitChildOutcome {
+        guard let goal = activeSplitGoal else {
+            return TaskSplitChildOutcome(state: .doneUnverified)
+        }
+        let facts = splitVerifiedFacts
+        let producedNames = Set(facts.map(\.name))
+        let requiredNames = Set(goal.produces.map(\.name))
+        let verified: Bool
+        if !requiredNames.isEmpty {
+            verified = requiredNames.isSubset(of: producedNames)
+        } else {
+            verified = splitIndependentlyVerifiedInRun
+        }
+        return TaskSplitChildOutcome(
+            state: verified ? .verified : .doneUnverified,
+            verifiedFacts: facts,
+            independentlyVerified: verified,
+            reply: message
+        )
+    }
+
+    private var splitAllowedTargets: [String] {
+        guard let goal = activeSplitGoal else { return [] }
+        var out: [String] = []
+        for target in goal.targets {
+            if let app = target.app, !app.isEmpty { out.append(app) }
+            if let origin = target.origin, !origin.isEmpty { out.append(origin) }
+            if let doc = target.document, !doc.isEmpty { out.append(doc) }
+            if let win = target.window { out.append("window:\(win)") }
+        }
+        return out
+    }
+
+    /// A change can name its target differently from the check that came before
+    /// it (window number, app name), so any change makes all earlier checks old.
+    private func recordSplitChange() {
+        splitLastChangeNs = instantClockNs()
+        splitVerifiedFacts.removeAll()
+        splitIndependentlyVerifiedInRun = false
+    }
+
+    private func recordSplitFactsFromVerifyState(response: Any?) {
+        guard let goal = activeSplitGoal, let response else { return }
+        // A check that ran beside a change says nothing about the state after it.
+        guard !inFlightActions.values.contains(where: { !ActionLeaseClassifier.readTools.contains($0) }) else { return }
+        let jsonText: String?
+        if let str = response as? String {
+            jsonText = str
+        } else if let blocks = response as? [[String: Any]] {
+            jsonText = blocks.compactMap { $0["text"] as? String }.first
+        } else if let block = response as? [String: Any], let text = block["text"] as? String {
+            jsonText = text
+        } else {
+            jsonText = nil
+        }
+        guard let jsonText, let data = jsonText.data(using: .utf8) else { return }
+        let allowed = splitAllowedTargets
+        let parsed = TaskSplitFactValidator.parseVerifiedFacts(
+            fromJSONData: data,
+            expectedRunID: activeTaskID,
+            expectedChildID: goal.id,
+            allowedTargets: allowed,
+            lastChangeNsForTarget: { [splitLastChangeNs] _ in splitLastChangeNs },
+            fallbackObservedNs: instantClockNs()
+        ).filter { fact in
+            goal.produces.contains { $0.name == fact.name && $0.type == fact.type }
+        }
+        if !parsed.isEmpty {
+            for fact in parsed {
+                splitVerifiedFacts.removeAll { $0.name == fact.name && $0.evidence.targetID == fact.evidence.targetID }
+                splitVerifiedFacts.append(fact)
+            }
+            splitIndependentlyVerifiedInRun = true
+            return
+        }
+        // Check if this was a passing verification with no declared facts (for goals with empty `produces`).
+        if let val = try? StrictJSON.parse(data, maxBytes: 16_384, maxDepth: 8, maxStringBytes: 1_024),
+           case .object(let obj) = val,
+           case .string("pass")? = obj["state"],
+           case .string(let checkID)? = obj["check_id"], !checkID.isEmpty,
+           case .string(let ref)? = obj["evidence_ref"], !ref.isEmpty,
+           case .string(let targetID)? = obj["target"] {
+            let lower = targetID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let allowedLower = Set(allowed.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let observedNs: UInt64
+            if case .int(let rawNs)? = obj["observed_ns"], rawNs >= 0 {
+                observedNs = min(UInt64(rawNs), instantClockNs())
+            } else {
+                observedNs = instantClockNs()
+            }
+            if allowedLower.contains(lower) && observedNs >= splitLastChangeNs {
+                splitIndependentlyVerifiedInRun = true
+            }
+        }
+    }
+
     private func setPhase(_ next: Phase) {
+        if next != .running, let joined = pendingSplitJoin, !splitChildIsSteppingUp {
+            pendingSplitJoin = nil
+            message = message.isEmpty ? joined : message + "\n\n" + joined
+        }
         phase = next
         if next == .running, activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(
@@ -5121,6 +5466,7 @@ final class PromptAgent: ObservableObject {
         }
         if !coordinator.isSingleWorker {
             coordinator.updateOwnerTakeoverState()
+            splitChildPhaseChanged(to: next)
         }
         onPhaseChanged?(next)
     }
@@ -5529,12 +5875,28 @@ final class PromptAgent: ObservableObject {
         }
         activeDirectPlanner = planner
         // Start a fresh run ID on the shared ledger while reusing the planner and its URLSession.
-        let runIDPrefix = usesDefaultDriverSession ? "run-\(generation)" : "run-\(workerID)-\(generation)"
-        planner.startNewRun(
-            runID: "\(runIDPrefix)-\(UUID().uuidString.lowercased())",
-            capMicroUSD: directAPIRunCapMicroUSD,
-            deadlineAt: planner.ledger.runDeadline()
-        )
+        if let childBudget = activeSplitChildBudget {
+            planner.ledger.ensureRun(
+                runID: childBudget.childRunID,
+                capMicroUSD: childBudget.capMicroUSD,
+                deadlineAt: planner.ledger.runDeadline(),
+                maxRequests: childBudget.maxRequests,
+                maxRetries: childBudget.maxRetries,
+                maxTokens: childBudget.maxTokens
+            )
+            planner.startNewRun(
+                runID: childBudget.childRunID,
+                capMicroUSD: childBudget.capMicroUSD,
+                deadlineAt: planner.ledger.runDeadline()
+            )
+        } else {
+            let runIDPrefix = usesDefaultDriverSession ? "run-\(generation)" : "run-\(workerID)-\(generation)"
+            planner.startNewRun(
+                runID: "\(runIDPrefix)-\(UUID().uuidString.lowercased())",
+                capMicroUSD: directAPIRunCapMicroUSD,
+                deadlineAt: planner.ledger.runDeadline()
+            )
+        }
         lastPlannerCostTotals = planner.costTotals
         directRunActive = true
         directRunRequest = userText
@@ -5684,7 +6046,13 @@ final class PromptAgent: ObservableObject {
         generation: Int
     ) {
         guard directRunActive, phase == .running, turnID == generation else { return }
-        if directPlanningTurnCount >= max(1, directAPIMaxPlanningTurns) {
+        let effectiveMaxTurns: Int
+        if let childBudget = activeSplitChildBudget {
+            effectiveMaxTurns = min(max(1, directAPIMaxPlanningTurns), max(1, childBudget.maxRequests))
+        } else {
+            effectiveMaxTurns = max(1, directAPIMaxPlanningTurns)
+        }
+        if directPlanningTurnCount >= effectiveMaxTurns {
             directRunActive = false
             turnLive = false
             let failure = CloudPlannerFailure(
@@ -5779,6 +6147,34 @@ final class PromptAgent: ObservableObject {
                     self.setPhase(unsupported ? .failed : .done)
 
                 case .proposeStepGroup(let toolUseID, let proposal, _):
+                    // Last check on the direct route for split children: enforce declared effect.
+                    if let effect = self.activeSplitEffect {
+                        for (idx, step) in proposal.steps.enumerated() {
+                            if TaskSplitEffectPolicy.checkDirectStep(
+                                effect: effect,
+                                verb: step.verb,
+                                targetName: step.target.name,
+                                text: step.text,
+                                submit: step.submit,
+                                hasSafeLabel: { SpeakingGate.hasSafeActionLabel($0) }
+                            ) != nil {
+                                self.sendDirectPreflightResult(
+                                    planner: planner,
+                                    toolUseID: toolUseID,
+                                    code: "split_effect_denied",
+                                    stoppedAtStep: idx,
+                                    planningTurn: turnNumber,
+                                    timings: outcome.timings,
+                                    usage: outcome.usage,
+                                    attempts: outcome.attempts,
+                                    targetWindow: targetWindow,
+                                    targetBundle: targetBundle,
+                                    generation: generation
+                                )
+                                return
+                            }
+                        }
+                    }
                     self.directAcceptedProposalCount += 1
                     let hostRequestID = "d-\(generation)-\(turnNumber)"
                     let hostIdemKey = "dk-\(generation)-\(turnNumber)-\(UUID().uuidString.lowercased().prefix(8))"
@@ -5890,6 +6286,9 @@ final class PromptAgent: ObservableObject {
                     }
 
                     self.showDirectStepLabels(for: proposal)
+                    if self.isSplitChild, proposal.steps.contains(where: { $0.verb != .observe }) {
+                        self.recordSplitChange()
+                    }
                     let dispatchAttemptedAt = self.log.now()
                     self.runStepGroup(
                         plan,
@@ -5966,6 +6365,9 @@ final class PromptAgent: ObservableObject {
                         }
                         if stepResult.ok {
                             self.taskEscalation.noteStepGroupSucceeded()
+                            if self.isSplitChild && stepResult.metrics.verifiedSteps == proposal.steps.count {
+                                self.splitIndependentlyVerifiedInRun = true
+                            }
                         } else {
                             let verifiedSet = Set(stepResult.verifiedPrefix)
                             let remaining = proposal.steps.enumerated().compactMap { idx, s -> RemainingStepRecord? in

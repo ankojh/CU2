@@ -2542,6 +2542,111 @@ enum Harness {
             ]
         }
 
+        final class CU27FakeSplitPlanner: TaskSplitPlanner, TaskSplitCancellable {
+            var calls = 0
+            var cancelled = false
+            var requests: [String] = []
+            var hold = false
+            var queuedPlanData: Data?
+            var queuedError: TaskSplitPlanError?
+            var pendingCompletion: ((Result<Data, TaskSplitPlanError>) -> Void)?
+
+            func plan(
+                for request: String,
+                completion: @escaping (Result<Data, TaskSplitPlanError>) -> Void
+            ) {
+                calls += 1
+                requests.append(request)
+                if hold {
+                    pendingCompletion = completion
+                    return
+                }
+                if let err = queuedError {
+                    completion(.failure(err))
+                } else if let data = queuedPlanData {
+                    completion(.success(data))
+                } else {
+                    completion(.failure(.failed("no_plan")))
+                }
+            }
+
+            func cancel() {
+                cancelled = true
+            }
+
+            func deliverHeld(planData: Data?, error: TaskSplitPlanError? = nil) {
+                let cb = pendingCompletion
+                pendingCompletion = nil
+                if let error {
+                    cb?(.failure(error))
+                } else if let planData {
+                    cb?(.success(planData))
+                }
+            }
+        }
+
+        var cu27Planner: CU27FakeSplitPlanner?
+        var cu27LastJoin: TaskSplitJoinResult?
+        var cu27LastDecision: TaskSplitDecision?
+        var cu27Ledger: CloudSpendLedger?
+
+        func cu27LogEvents() -> [[String: Any]] {
+            guard let dir = cu20LogDirs["A"],
+                  let files = try? FileManager.default.contentsOfDirectory(
+                      at: dir, includingPropertiesForKeys: nil
+                  ) else {
+                return []
+            }
+            var events: [[String: Any]] = []
+            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                where file.pathExtension == "jsonl" {
+                guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+                for line in text.split(separator: "\n") {
+                    if let data = line.data(using: .utf8),
+                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                       (obj["event"] as? String) == "task_split" {
+                        events.append(obj)
+                    }
+                }
+            }
+            return events
+        }
+
+        func cu27StateSnapshot() -> [String: Any] {
+            let runner = cu20Coordinator?.activeSplitRunner
+            let join = runner?.joinResult ?? cu20Coordinator?.lastSplitJoin ?? cu27LastJoin
+            let dec = runner?.decision ?? cu20Coordinator?.lastSplitDecision ?? cu27LastDecision
+            func budgetDict(_ b: TaskSplitChildBudget?) -> Any {
+                guard let b else { return NSNull() }
+                return [
+                    "parent_run_id": b.parentRunID,
+                    "child_run_id": b.childRunID,
+                    "cap_micro_usd": b.capMicroUSD,
+                    "max_requests": b.maxRequests,
+                    "max_retries": b.maxRetries,
+                    "max_tokens": b.maxTokens,
+                ]
+            }
+            return [
+                "ok": true,
+                "plan_calls": cu27Planner?.calls ?? 0,
+                "plan_cancelled": cu27Planner?.cancelled ?? false,
+                "plan_requests": cu27Planner?.requests ?? [],
+                "runner_active": runner?.isActive ?? false,
+                "runner_stopped": runner?.stopped ?? false,
+                "decision_code": dec?.code ?? NSNull(),
+                "decision_reason": dec?.reason.rawValue ?? NSNull(),
+                "join_outcome": join?.outcomeCode ?? NSNull(),
+                "join_all_verified": join?.allVerified ?? false,
+                "join_text": join?.text ?? NSNull(),
+                "child_budget_a": budgetDict(runner?.childBudgetA),
+                "child_budget_b": budgetDict(runner?.childBudgetB),
+                "split_log_events": cu27LogEvents(),
+                "A": cu20WorkerState("A"),
+                "B": cu20WorkerState("B"),
+            ]
+        }
+
         func cu23ParseWindows(_ raw: [[String: Any]]) -> [FrontWindowInfo] {
             raw.compactMap { entry in
                 guard let wid = fixtureInt(entry["window_id"]),
@@ -8643,6 +8748,92 @@ enum Harness {
                 return cu26StateSnapshot()
             case "cu26State":
                 return cu26StateSnapshot()
+            case "cu27Configure":
+                let planner = CU27FakeSplitPlanner()
+                planner.hold = (command["hold"] as? Bool) ?? false
+                if let planObj = command["plan"],
+                   let data = try? JSONSerialization.data(withJSONObject: planObj) {
+                    planner.queuedPlanData = data
+                }
+                if let errStr = command["error"] as? String {
+                    planner.queuedError = .failed(errStr)
+                }
+                cu27Planner = planner
+                cu27LastJoin = nil
+                cu27LastDecision = nil
+                cu20Coordinator?.splitPlanner = planner
+                if let obs = command["observedTexts"] as? [String] {
+                    cu20Coordinator?.splitObservedTextsProvider = { obs }
+                } else {
+                    cu20Coordinator?.splitObservedTextsProvider = { [] }
+                }
+                if let targetMap = command["targets"] as? [String: [String: Any]] {
+                    cu20Coordinator?.splitTargetResolver = { target in
+                        let key = target.app ?? target.origin ?? ""
+                        guard let spec = targetMap[key] else {
+                            return TaskSplitTargetResolution(processKey: nil, isKnown: false)
+                        }
+                        return TaskSplitTargetResolution(
+                            processKey: spec["processKey"] as? String,
+                            isKnown: (spec["isKnown"] as? Bool) ?? false,
+                            writeKey: spec["writeKey"] as? String
+                        )
+                    }
+                }
+                if (command["useLedger"] as? Bool) == true {
+                    let cap = fixtureInt(command["cap"]) ?? 10_000
+                    let reqs = fixtureInt(command["requests"]) ?? 4
+                    let rets = fixtureInt(command["retries"]) ?? 2
+                    let toks = fixtureInt(command["tokens"]) ?? 40_000
+                    let ledger = CloudSpendLedger(limits: CloudSpendLimits(
+                        runCapMicroUSD: cap,
+                        dailyCapMicroUSD: max(cap * 5, 50_000),
+                        maxConcurrentCalls: 2,
+                        maxRequestsPerRun: reqs,
+                        maxRetriesPerRun: rets,
+                        maxTokensPerRun: toks
+                    ))
+                    cu27Ledger = ledger
+                    cu20Coordinator?.splitSpendLedger = ledger
+                    cu20Coordinator?.splitDefaultBudget = TaskSplitBudget(
+                        remainingMicroUSD: cap,
+                        remainingRequests: reqs,
+                        remainingRetries: rets,
+                        remainingTokens: toks,
+                        minPerGoalMicroUSD: fixtureInt(command["minCap"]) ?? 1_000,
+                        minPerGoalRequests: fixtureInt(command["minRequests"]) ?? 1
+                    )
+                }
+                if let workerA = cu20Workers["A"] {
+                    cu20Coordinator?.setFocusedWorker(workerA)
+                }
+                return cu27StateSnapshot()
+            case "cu27DeliverPlan":
+                let data: Data?
+                if let planObj = command["plan"] {
+                    data = try? JSONSerialization.data(withJSONObject: planObj)
+                } else {
+                    data = cu27Planner?.queuedPlanData
+                }
+                let err: TaskSplitPlanError? = (command["error"] as? String).map { .failed($0) }
+                cu27Planner?.deliverHeld(planData: data, error: err)
+                return cu27StateSnapshot()
+            case "cu27ReserveBudgetCheck":
+                guard let ledger = cu27Ledger,
+                      let runID = command["run_id"] as? String,
+                      let reqID = command["request_id"] as? String,
+                      let bound = fixtureInt(command["bound"]) else {
+                    return ["ok": false]
+                }
+                let res = ledger.reserve(requestID: reqID, runID: runID, upperBoundMicroUSD: bound, estimatedTokens: 100)
+                switch res {
+                case .success:
+                    return ["ok": true, "allowed": true]
+                case .failure(let refusal):
+                    return ["ok": true, "allowed": false, "refusal": refusal.rawValue]
+                }
+            case "cu27State":
+                return cu27StateSnapshot()
             default: fatalError("unknown command")
             }
             return state()

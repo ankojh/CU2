@@ -272,6 +272,9 @@ final class CloudSpendLedger {
     private struct RunPolicy: Equatable {
         var capMicroUSD: Int
         var deadlineAt: Double?
+        var maxRequests: Int?
+        var maxRetries: Int?
+        var maxTokens: Int?
     }
 
     private struct PersistedState {
@@ -351,23 +354,51 @@ final class CloudSpendLedger {
 
     // MARK: - Run registration (branches share one run; never resets existing)
 
-    /// Registers a run's initial cap and optional deadline only if not already
+    /// Registers a run's initial cap and optional limits only if not already
     /// known. Calling this for an existing runID NEVER resets spent amounts,
-    /// request counts, or raises the cap.
-    func ensureRun(runID: String, capMicroUSD: Int? = nil, deadlineAt: Double? = nil) {
+    /// request counts, or raises any cap or limit.
+    func ensureRun(
+        runID: String,
+        capMicroUSD: Int? = nil,
+        deadlineAt: Double? = nil,
+        maxRequests: Int? = nil,
+        maxRetries: Int? = nil,
+        maxTokens: Int? = nil
+    ) {
         guard CommandEnvelope.isRefID(runID) else { return }
         lock.lock()
         defer { lock.unlock() }
         if var existing = runPolicies[runID] {
             if let deadlineAt {
                 existing.deadlineAt = existing.deadlineAt.map { min($0, deadlineAt) } ?? deadlineAt
-                runPolicies[runID] = existing
             }
+            if let maxRequests {
+                let clamped = max(0, min(maxRequests, limits.maxRequestsPerRun))
+                existing.maxRequests = existing.maxRequests.map { min($0, clamped) } ?? clamped
+            }
+            if let maxRetries {
+                let clamped = max(0, min(maxRetries, limits.maxRetriesPerRun))
+                existing.maxRetries = existing.maxRetries.map { min($0, clamped) } ?? clamped
+            }
+            if let maxTokens {
+                let clamped = max(0, min(maxTokens, limits.maxTokensPerRun))
+                existing.maxTokens = existing.maxTokens.map { min($0, clamped) } ?? clamped
+            }
+            runPolicies[runID] = existing
             return
         }
         let requested = capMicroUSD ?? limits.runCapMicroUSD
         let safeCap = min(max(0, requested), limits.dailyCapMicroUSD)
-        runPolicies[runID] = RunPolicy(capMicroUSD: safeCap, deadlineAt: deadlineAt)
+        let safeReq = maxRequests.map { max(0, min($0, limits.maxRequestsPerRun)) }
+        let safeRet = maxRetries.map { max(0, min($0, limits.maxRetriesPerRun)) }
+        let safeTok = maxTokens.map { max(0, min($0, limits.maxTokensPerRun)) }
+        runPolicies[runID] = RunPolicy(
+            capMicroUSD: safeCap,
+            deadlineAt: deadlineAt,
+            maxRequests: safeReq,
+            maxRetries: safeRet,
+            maxTokens: safeTok
+        )
     }
 
     /// Explicitly sets a tighter or initial deadline for a run. Never extends
@@ -571,28 +602,31 @@ final class CloudSpendLedger {
         }
 
         // Check per-run request count.
+        let reqLimit = policy.maxRequests ?? limits.maxRequestsPerRun
         guard let nextRequests = Self.checkedAdd(runTotals.requestCount, 1) else {
             return .failure(.arithmeticOverflow)
         }
-        if nextRequests > limits.maxRequestsPerRun {
+        if nextRequests > reqLimit {
             return .failure(.runRequestLimit)
         }
 
         // Check per-run retry count.
         if isRetry {
+            let retryLimit = policy.maxRetries ?? limits.maxRetriesPerRun
             guard let nextRetries = Self.checkedAdd(runTotals.retryCount, 1) else {
                 return .failure(.arithmeticOverflow)
             }
-            if nextRetries > limits.maxRetriesPerRun {
+            if nextRetries > retryLimit {
                 return .failure(.runRetryLimit)
             }
         }
 
         // Check per-run tokens (estimated input + max_tokens).
+        let tokenLimit = policy.maxTokens ?? limits.maxTokensPerRun
         guard let nextTokens = Self.checkedAdd(runTotals.tokensReserved, estimatedTokens) else {
             return .failure(.arithmeticOverflow)
         }
-        if nextTokens > limits.maxTokensPerRun {
+        if nextTokens > tokenLimit {
             return .failure(.runTokenLimit)
         }
 

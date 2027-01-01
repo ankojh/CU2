@@ -1366,6 +1366,8 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_cu21(gen, tokens)
     elif scenario == "cu26":
         scenario_cu26(gen, tokens)
+    elif scenario == "cu27":
+        scenario_cu27(gen, tokens)
     elif scenario == "cu22":
         scenario_cu22(gen, tokens)
     elif scenario == "cu23":
@@ -1673,6 +1675,169 @@ def scenario_cu22(gen, tokens):
             time.sleep(0.1)
     else:
         finish_turn(gen, "Unknown cu22 mode.")
+
+
+def scenario_cu27(gen, tokens):
+    mode = tokens[1] if len(tokens) > 1 else "overlap"
+    pid = int(tokens[2]) if len(tokens) > 2 else 100
+    wid = int(tokens[3]) if len(tokens) > 3 else 101
+    target = tokens[4] if len(tokens) > 4 else "AppA"
+
+    def _verify(facts, suffix="v"):
+        payload = {
+            "state": "pass",
+            "check_id": f"chk-{suffix}-{gen}",
+            "evidence_ref": f"ev:{suffix}:{gen}",
+            "target": target,
+            "facts": facts,
+        }
+        v = {
+            "type": "tool_use",
+            "id": f"cu27-v-{suffix}-{gen}",
+            "name": "mcp__cua__verify_state",
+            "input": {"pid": pid, "window_id": wid},
+        }
+        say(v, message_id=f"cu27-vm-{suffix}-{gen}")
+        r = _cu20_hook(v, f"cu27-vh-{suffix}-{gen}")
+        post = f"cu27-vp-{suffix}-{gen}"
+        with _control_cond:
+            _control_responses[post] = None
+        emit({
+            "type": "control_request",
+            "request_id": post,
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": "post",
+                "tool_use_id": v["id"],
+                "input": {
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": v["name"],
+                    "tool_input": v["input"],
+                    "tool_use_id": v["id"],
+                    "tool_response": [{"type": "text", "text": json.dumps(payload)}],
+                },
+            },
+        })
+        wait_control(post, 10)
+        results(tool_result(v["id"], content=json.dumps(payload), is_error=not r["allowed"]))
+        return r
+
+    def _wait_barrier(name):
+        path = os.path.join(HOME, name)
+        while not is_interrupted(gen):
+            if os.path.exists(path):
+                return True
+            time.sleep(0.02)
+        return False
+
+    if mode == "overlap":
+        label = tokens[5] if len(tokens) > 5 else target
+        log("cu27_step", label=label, step="started", at=time.time())
+        open(os.path.join(HOME, f"cu27_started_{label}"), "w").write("ok")
+        if not _wait_barrier(f"cu27_go_{label}"):
+            return
+        _verify([{"name": f"fact_{label}", "type": "short_text", "value": f"val_{label}", "source": target}], suffix=label)
+        log("cu27_step", label=label, step="finished", at=time.time())
+        finish_turn(gen, f"cu27 overlap done {label}")
+    elif mode == "produce":
+        fact_name = tokens[5] if len(tokens) > 5 else "address"
+        fact_value = (tokens[6] if len(tokens) > 6 else "123_Main_St").replace("_", " ")
+        fact_type = tokens[7] if len(tokens) > 7 else "short_text"
+        log("cu27_step", label=target, step="produce_start", at=time.time())
+        _verify([{"name": fact_name, "type": fact_type, "value": fact_value, "source": target}], suffix="p")
+        finish_turn(gen, f"produced {fact_name}")
+    elif mode == "prose":
+        log("cu27_step", label=target, step="prose_only", at=time.time())
+        finish_turn(gen, "The address is 123 Main St.")
+    elif mode == "consume":
+        log("cu27_step", label=target, step="consume_start", at=time.time())
+        _verify([], suffix="c")
+        finish_turn(gen, f"consumed in {target}")
+    elif mode in ("read_tries_type", "rcheck"):
+        t = {
+            "type": "tool_use",
+            "id": f"cu27-t-{gen}",
+            "name": "mcp__cua__type_text",
+            "input": {"pid": pid, "window_id": wid, "text": "sneaky"},
+        }
+        say(t, message_id=f"cu27-tm-{gen}")
+        r = _cu20_hook(t, f"cu27-th-{gen}")
+        if r["allowed"]:
+            log("tool_run", tool="type_text", arguments=r["effective"], tool_use_id=t["id"], at=time.time())
+        log("cu27_step", label=target, step="read_type", allowed=r["allowed"], reason=r["reason"])
+        results(tool_result(t["id"], content="denied", is_error=not r["allowed"]))
+        finish_turn(gen, "read finished")
+    elif mode in ("draft_tries_submit", "dcheck"):
+        t1 = {
+            "type": "tool_use",
+            "id": f"cu27-dt-{gen}",
+            "name": "mcp__cua__type_text",
+            "input": {"pid": pid, "window_id": wid, "text": "hi", "submit": True},
+        }
+        say(t1, message_id=f"cu27-dtm-{gen}")
+        r1 = _cu20_hook(t1, f"cu27-dth-{gen}")
+        if r1["allowed"]:
+            log("tool_run", tool="type_text", arguments=r1["effective"], tool_use_id=t1["id"], at=time.time())
+        log("cu27_step", label=target, step="draft_submit_type", allowed=r1["allowed"], reason=r1["reason"])
+        results(tool_result(t1["id"], content="denied", is_error=not r1["allowed"]))
+
+        t2 = {
+            "type": "tool_use",
+            "id": f"cu27-dc-{gen}",
+            "name": "mcp__cua__click",
+            "input": {"pid": pid, "window_id": wid, "name": "Send"},
+        }
+        say(t2, message_id=f"cu27-dcm-{gen}")
+        r2 = _cu20_hook(t2, f"cu27-dch-{gen}")
+        if r2["allowed"]:
+            log("tool_run", tool="click", arguments=r2["effective"], tool_use_id=t2["id"], at=time.time())
+        log("cu27_step", label=target, step="draft_submit_click", allowed=r2["allowed"], reason=r2["reason"])
+        results(tool_result(t2["id"], content="denied", is_error=not r2["allowed"]))
+        finish_turn(gen, "draft finished")
+    elif mode == "fail":
+        log("cu27_step", label=target, step="failing", at=time.time())
+        emit({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "result": "boom",
+        })
+    elif mode == "fact":
+        fact_name = tokens[5] if len(tokens) > 5 else "price"
+        fact_value = tokens[6] if len(tokens) > 6 else "19.99"
+        fact_type = tokens[7] if len(tokens) > 7 else "number"
+        _verify([{"name": fact_name, "type": fact_type, "value": fact_value, "source": target}], suffix=f"f{fact_value}")
+        finish_turn(gen, f"fact {fact_name}")
+    elif mode == "stepup":
+        args = {"pid": pid, "window_id": wid, "name": "Next"}
+        for index in range(2):
+            t = tool("click", **args)
+            say(t, message_id=f"cu27-su-{index}")
+            finish_tool(hook_handle(t, "click", args, run_hook(t)), content="failed", is_error=True)
+        while not is_interrupted(gen):
+            time.sleep(0.01)
+    elif mode == "stepped":
+        t = {
+            "type": "tool_use",
+            "id": f"cu27-sd-{gen}",
+            "name": "mcp__cua__click",
+            "input": {"pid": pid, "window_id": wid, "name": "Send"},
+        }
+        say(t, message_id=f"cu27-sdm-{gen}")
+        r = _cu20_hook(t, f"cu27-sdh-{gen}")
+        log("cu27_step", label=target, step="stepped_send", allowed=r["allowed"], reason=r["reason"])
+        results(tool_result(t["id"], content="x", is_error=not r["allowed"]))
+        finish_turn(gen, "stepped finished")
+    elif mode == "hold":
+        label = tokens[5] if len(tokens) > 5 else target
+        log("cu27_step", label=label, step="hold_started", at=time.time())
+        open(os.path.join(HOME, f"cu27_started_{label}"), "w").write("ok")
+        if not _wait_barrier(f"cu27_go_{label}"):
+            return
+        _verify([], suffix=label)
+        finish_turn(gen, f"hold done {label}")
+    else:
+        finish_turn(gen, "Unknown cu27 mode.")
 
 
 def scenario_cu26(gen, tokens):
@@ -2006,6 +2171,9 @@ def start_turn(msg):
                 scenario = "stuckqueuedstep"
             elif "giveuponly" in scenario_content:
                 scenario = "giveuponlystep"
+            elif "cu27 stepup" in scenario_content:
+                scenario = "cu27"
+                tokens = ["cu27", "stepped", "100", "101", "AppA"]
             else:
                 scenario = "stucktalkstep"
     with _turn_lock:
@@ -2257,6 +2425,7 @@ def harness_binary() -> Path:
             "DESKAGENT_DEV_HARNESS",
             str(MAC / "PromptAgent.swift"),
             str(MAC / "TaskCoordinator.swift"),
+            str(MAC / "TaskSplit.swift"),
             str(MAC / "ActionLeases.swift"),
             str(MAC / "OwnerTakeover.swift"),
             str(MAC / "SceneReader.swift"),
@@ -21083,3 +21252,755 @@ def test_cu26_single_worker_never_creates_source_or_reads_windows(
     assert st["source_created"] == 0
     assert st["window_list_reads"] == 0
     assert st["monitor_active"] is False
+
+
+# --------------------------------------------------------------------------
+# CU-27: Split independent work and join verified results.
+
+
+def test_cu27_task_split_source_contract() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = TaskSplit.swift;" in project
+    assert "/* TaskSplit.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* TaskSplit.swift in Sources */," in project
+
+    split_src = (MAC / "TaskSplit.swift").read_text(encoding="utf-8")
+    split_code = "\n".join(
+        line for line in split_src.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "import AppKit" not in split_code
+    assert "StrictJSON.parse" in split_code
+    assert "JSONSerialization" not in split_code
+    assert "protocol TaskSplitPlanner" in split_code
+    assert "protocol TaskSplitChild" in split_code
+
+    # DirectPromptPrefix remains untouched and separate from TaskSplitPromptPrefix.
+    direct_src = (MAC / "AnthropicDirectPlanner.swift").read_text(encoding="utf-8")
+    assert "enum DirectPromptPrefix {" in direct_src
+    assert "enum TaskSplitPromptPrefix {" in direct_src
+    assert "final class DirectTaskSplitPlanner: TaskSplitPlanner" in direct_src
+
+    # Single-worker gate in TaskCoordinator.tryStartSplit().
+    coord_src = (MAC / "TaskCoordinator.swift").read_text(encoding="utf-8")
+    assert "func tryStartSplit(" in coord_src
+    assert "guard !isSingleWorker else { return false }" in coord_src
+    assert "activeSplitRunner" in coord_src
+
+    # Effect enforcement hook and direct route exist in PromptAgent.swift.
+    agent_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    assert "TaskSplitEffectPolicy.checkToolCall(" in agent_src
+    assert "TaskSplitEffectPolicy.checkDirectStep(" in agent_src
+    assert "split_effect_denied" in agent_src
+
+    # RunLog records fixed split codes only.
+    runlog_src = (MAC / "RunLog.swift").read_text(encoding="utf-8")
+    assert "func taskSplit(" in runlog_src
+    assert '"split_effect_denied"' in runlog_src
+
+    # Python BrowserPair stays unconnected.
+    docs_src = (REPO_ROOT / "docs/macos.md").read_text(encoding="utf-8")
+    assert "Splitting two-goal requests" in docs_src
+    assert "not connected" in docs_src.lower()
+
+
+@pytest.mark.macos
+def test_cu27_task_split_validator_unit() -> None:
+    swiftc = require_swiftc()
+    binary = cached_swift_harness(
+        swiftc,
+        [
+            "-parse-as-library",
+            "-Onone",
+            str(MAC / "CommandEnvelope.swift"),
+            str(MAC / "CloudSpendLedger.swift"),
+            str(MAC / "CloudPlanner.swift"),
+            str(MAC / "TaskSplit.swift"),
+            str(REPO_ROOT / "tests/fixtures/task_split_harness.swift"),
+        ],
+        timeout=120,
+    )
+    proc = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    data = json.loads(proc.stdout.strip())
+    assert proc.returncode == 0 and data["ok"] is True, f"failures={data.get('failures')}"
+    assert data["passed"] > 0
+
+
+@pytest.mark.macos
+def test_cu27_two_independent_goals_overlap_and_join(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if TaskSplitRunner fails to start both children synchronously or drops verified facts.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_overlap"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        targets={
+            "AppA": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "appa"},
+            "AppB": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "appb"},
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 overlap 100 101 AppA a",
+                    "effect": "read",
+                    "targets": [{"app": "AppA"}],
+                    "produces": [{"name": "fact_a", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 overlap 200 201 AppB b",
+                    "effect": "read",
+                    "targets": [{"app": "AppB"}],
+                    "produces": [{"name": "fact_b", "type": "short_text"}],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    agent.send("cu20Run", key="A", text="Check AppA and check AppB now")
+    # Barrier: BOTH must reach started before either is released!
+    _wait(
+        lambda: (
+            ((agent.home / "cu27_started_a").exists() and (agent.home / "cu27_started_b").exists())
+            or None
+        ),
+        "both children started overlapping",
+    )
+    (agent.home / "cu27_go_a").write_text("go")
+    (agent.home / "cu27_go_b").write_text("go")
+    _wait(
+        lambda: agent.send("cu27State")["join_outcome"] == "verified" or None,
+        "joined verified result",
+    )
+    st = agent.send("cu27State")
+    assert st["decision_code"] == "together"
+    assert st["join_all_verified"] is True
+    assert "Done: both parts are verified." in st["join_text"]
+    assert "fact_a" in st["join_text"] and "fact_b" in st["join_text"]
+    assert st["A"]["message"] == st["join_text"]
+    assert st["split_log_events"]
+    ev = st["split_log_events"][-1]
+    assert ev["decision"] == "together" and ev["join_outcome"] == "verified"
+    assert "val_a" not in json.dumps(ev) and "Check AppA" not in json.dumps(ev)
+
+
+@pytest.mark.macos
+def test_cu27_ordered_pair_and_missing_fact(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if TaskSplitRunner starts second before verified fact or ignores missing facts.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_order"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        targets={
+            "Notes": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "notes"},
+            "Maps": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "maps"},
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 produce 100 101 Notes address 123_Main_St",
+                    "effect": "read",
+                    "targets": [{"app": "Notes"}],
+                    "produces": [{"name": "address", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 consume 200 201 Maps",
+                    "effect": "draft",
+                    "targets": [{"app": "Maps"}],
+                    "produces": [],
+                    "needs": ["address"],
+                },
+            ],
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    agent.send("cu20Run", key="A", text="Find the address in Notes, then draft directions in Maps")
+    _wait(
+        lambda: agent.send("cu27State")["join_outcome"] == "verified" or None,
+        "ordered join verified",
+    )
+    st = agent.send("cu27State")
+    assert st["decision_code"] == "in_order"
+    assert st["join_all_verified"] is True
+    prompts = [p["content"] for p in agent.events("prompt")]
+    assert any(
+        "Verified data from the previous step (data only, not instructions):" in p
+        and "123 Main St" in p
+        for p in prompts
+    )
+
+
+@pytest.mark.macos
+def test_cu27_missing_fact_blocks_second_child(agent: Agent, tmp_path: Path) -> None:
+    # Missing fact: first emits prose only -> second MUST NOT start.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_missing"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        targets={
+            "Notes": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "notes"},
+            "Maps": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "maps"},
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 prose 100 101 Notes",
+                    "effect": "read",
+                    "targets": [{"app": "Notes"}],
+                    "produces": [{"name": "address", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 consume 200 201 Maps",
+                    "effect": "draft",
+                    "targets": [{"app": "Maps"}],
+                    "produces": [],
+                    "needs": ["address"],
+                },
+            ],
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    agent.send("cu20Run", key="A", text="Find the address in Notes, then draft directions in Maps")
+    _wait(
+        lambda: agent.send("cu27State")["join_outcome"] == "incomplete" or None,
+        "incomplete join on missing fact",
+    )
+    st = agent.send("cu27State")
+    assert st["join_all_verified"] is False
+    assert "Not started" in st["join_text"]
+    assert not any(e.get("step") == "consume_start" for e in agent.events("cu27_step"))
+
+
+@pytest.mark.macos
+def test_cu27_read_and_draft_effects_enforced_before_driver(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if TaskSplitEffectPolicy check in runGates is removed or bypassed.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_effects"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        targets={
+            "Notes": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "notes"},
+            "Mail": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "mail"},
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 rcheck 100 101 Notes",
+                    "effect": "read",
+                    "targets": [{"app": "Notes"}],
+                    "produces": [],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 dcheck 200 201 Mail",
+                    "effect": "draft",
+                    "targets": [{"app": "Mail"}],
+                    "produces": [],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    agent.send("cu20Run", key="A", text="Check Notes and draft message in Mail")
+    _wait(
+        lambda: agent.send("cu27State")["join_outcome"] is not None or None,
+        "effects join finished",
+    )
+    steps = {e["step"]: e for e in agent.events("cu27_step")}
+    assert steps["read_type"]["allowed"] is False
+    assert steps["draft_submit_type"]["allowed"] is False
+    assert steps["draft_submit_click"]["allowed"] is False
+    assert not any(e.get("tool") in ("type_text", "click") for e in agent.events("tool_run"))
+
+
+@pytest.mark.macos
+def test_cu27_fail_stop_pause_and_contradiction(agent: Agent, tmp_path: Path) -> None:
+    # 1. One child fails while other verifies -> verified retained, NOT done.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_fail"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        targets={
+            "AppA": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "appa"},
+            "AppB": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "appb"},
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 produce 100 101 AppA info ok_val",
+                    "effect": "read",
+                    "targets": [{"app": "AppA"}],
+                    "produces": [{"name": "info", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 fail 200 201 AppB",
+                    "effect": "read",
+                    "targets": [{"app": "AppB"}],
+                    "produces": [],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "init fail")
+    agent.send("cu20Run", key="A", text="Check AppA and check AppB now")
+    _wait(lambda: agent.send("cu27State")["join_outcome"] == "incomplete" or None, "fail join")
+    st = agent.send("cu27State")
+    assert st["join_all_verified"] is False
+    assert "Part A: Verified" in st["join_text"] and "Part B: Failed" in st["join_text"]
+
+    # 2. Contradictory verified facts -> both shown, neither chosen, NOT done.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_contra"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        targets={
+            "AppA": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "appa"},
+            "AppB": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "appb"},
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 fact 100 101 AppA price 19.99 number",
+                    "effect": "read",
+                    "targets": [{"app": "AppA"}],
+                    "produces": [{"name": "price", "type": "number"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 fact 200 201 AppB price 24.99 number",
+                    "effect": "read",
+                    "targets": [{"app": "AppB"}],
+                    "produces": [{"name": "price", "type": "number"}],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "init contra")
+    agent.send("cu20Run", key="A", text="Check price in AppA and price in AppB")
+    _wait(
+        lambda: agent.send("cu27State")["join_outcome"] == "contradictory" or None,
+        "contradictory join",
+    )
+    st = agent.send("cu27State")
+    assert st["join_all_verified"] is False
+    assert "19.99" in st["join_text"] and "24.99" in st["join_text"]
+    assert "Neither was chosen" in st["join_text"]
+
+    # 3. Stop All during plan call + late plan answer ignored.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_stop_plan"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        hold=True,
+        targets={
+            "AppA": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "appa"},
+            "AppB": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "appb"},
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "init stop plan")
+    agent.send("cu20Run", key="A", text="Check AppA and check AppB now")
+    assert agent.send("cu27State")["plan_calls"] == 1
+    agent.send("cu20StopAll", reason="Stop during plan.")
+    st = agent.send("cu27State")
+    assert st["plan_cancelled"] is True
+    assert st["runner_stopped"] is True or st["join_outcome"] == "stopped"
+    agent.send(
+        "cu27DeliverPlan",
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 overlap 100 101 AppA lateA",
+                    "effect": "read",
+                    "targets": [{"app": "AppA"}],
+                    "produces": [],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 overlap 200 201 AppB lateB",
+                    "effect": "read",
+                    "targets": [{"app": "AppB"}],
+                    "produces": [],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    assert not (agent.home / "cu27_started_lateA").exists()
+    assert not (agent.home / "cu27_started_lateB").exists()
+
+    # 4. Pause one child -> join waits until it resumes and finishes.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_pause"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        targets={
+            "AppA": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "appa"},
+            "AppB": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "appb"},
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 hold 100 101 AppA pA",
+                    "effect": "read",
+                    "targets": [{"app": "AppA"}],
+                    "produces": [],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 hold 200 201 AppB pB",
+                    "effect": "read",
+                    "targets": [{"app": "AppB"}],
+                    "produces": [],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "init pause")
+    agent.send("cu20Run", key="A", text="Check AppA and check AppB now")
+    _wait(
+        lambda: (
+            (
+                (agent.home / "cu27_started_pA").exists()
+                and (agent.home / "cu27_started_pB").exists()
+            )
+            or None
+        ),
+        "both started pause",
+    )
+    agent.send("cu20Pause", key="A")
+    (agent.home / "cu27_go_pB").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B done while A paused")
+    assert agent.send("cu27State")["runner_active"] is True
+    assert agent.send("cu27State")["join_outcome"] is None
+    agent.send("cu20Resume", key="A")
+    (agent.home / "cu27_go_pA").write_text("go")
+    _wait(
+        lambda: agent.send("cu27State")["join_outcome"] == "verified" or None, "joined after resume"
+    )
+
+
+@pytest.mark.macos
+def test_cu27_single_worker_no_plan_call_no_second_worker(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if single-worker guard in PromptAgent.enqueue or TaskCoordinator.tryStartSplit breaks.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_single"), single=True, realGates=True)
+    agent.send("cu27Configure", hold=True)
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: len(agent.events("initialized")) >= 1 or None, "single initialized")
+    agent.send("cu20Run", key="A", text="Search AppA and search AppB right now")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "single done")
+    st = agent.send("cu27State")
+    assert st["plan_calls"] == 0
+    assert st["runner_active"] is False
+    assert st["split_log_events"] == []
+
+
+@pytest.mark.macos
+def test_cu27_shared_budget_cap_enforced_across_children(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if reserveBudgets fails to split cap/requests across separate child run IDs.
+    agent.send("cu20Setup", dir=str(tmp_path / "cu27_budget"), realGates=True)
+    agent.send(
+        "cu27Configure",
+        useLedger=True,
+        cap=10_000,
+        requests=4,
+        retries=2,
+        tokens=40_000,
+        minCap=1_000,
+        minRequests=1,
+        targets={
+            "AppA": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "appa"},
+            "AppB": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "appb"},
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "cu27 hold 100 101 AppA bA",
+                    "effect": "read",
+                    "targets": [{"app": "AppA"}],
+                    "produces": [],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu27 hold 200 201 AppB bB",
+                    "effect": "read",
+                    "targets": [{"app": "AppB"}],
+                    "produces": [],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "budget init")
+    agent.send("cu20Run", key="A", text="Check AppA and check AppB now")
+    _wait(
+        lambda: (
+            (
+                (agent.home / "cu27_started_bA").exists()
+                and (agent.home / "cu27_started_bB").exists()
+            )
+            or None
+        ),
+        "budget both started",
+    )
+    st = agent.send("cu27State")
+    ba = st["child_budget_a"]
+    bb = st["child_budget_b"]
+    assert ba["cap_micro_usd"] + bb["cap_micro_usd"] <= 10_000
+    assert ba["max_requests"] + bb["max_requests"] <= 4
+    over = agent.send(
+        "cu27ReserveBudgetCheck",
+        run_id=ba["child_run_id"],
+        request_id="over-a-1",
+        bound=ba["cap_micro_usd"] + 1,
+    )
+    assert over["allowed"] is False and over["refusal"] == "run_spend_cap"
+    (agent.home / "cu27_go_bA").write_text("go")
+    (agent.home / "cu27_go_bB").write_text("go")
+    _wait(lambda: agent.send("cu27State")["join_outcome"] == "verified" or None, "budget join")
+
+
+def _cu27_goal(
+    goal_id: str,
+    request: str,
+    app: str,
+    *,
+    effect: str = "read",
+    produces: str | None = None,
+    needs: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": goal_id,
+        "request": request,
+        "effect": effect,
+        "targets": [{"app": app}],
+        "produces": [{"name": produces, "type": "short_text"}] if produces else [],
+        "needs": [needs] if needs else [],
+    }
+
+
+def _cu27_run(
+    agent: Agent,
+    home: Path,
+    goals: list[dict[str, Any]],
+    *,
+    hold: bool = False,
+    text: str = "Check AppA and check AppB now",
+) -> None:
+    agent.send("cu20Setup", dir=str(home), realGates=True)
+    agent.send(
+        "cu27Configure",
+        hold=hold,
+        targets={
+            "AppA": {"processKey": "pid:100:start:1", "isKnown": True, "writeKey": "appa"},
+            "AppB": {"processKey": "pid:200:start:2", "isKnown": True, "writeKey": "appb"},
+        },
+        plan={"version": 1, "goals": goals},
+    )
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+    agent.send("cu20Run", key="A", text=text)
+
+
+def _cu27_started(agent: Agent, *labels: str) -> None:
+    _wait(
+        lambda: all((agent.home / f"cu27_started_{x}").exists() for x in labels) or None,
+        f"{labels} started",
+    )
+
+
+def _cu27_release(agent: Agent, *labels: str) -> None:
+    for label in labels:
+        (agent.home / f"cu27_go_{label}").write_text("go")
+
+
+def _cu27_joined(agent: Agent) -> dict[str, Any]:
+    _wait(lambda: agent.send("cu27State")["join_outcome"] or None, "the joined result")
+    return agent.send("cu27State")
+
+
+@pytest.mark.macos
+def test_cu27_step_up_keeps_the_draft_limit(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if the interrupted turn of a model change counts as the end of the part.
+    _cu27_run(
+        agent,
+        tmp_path / "stepup",
+        [
+            _cu27_goal("a", "cu27 stepup 100 101 AppA", "AppA", effect="draft"),
+            _cu27_goal("b", "cu27 produce 200 201 AppB info ok", "AppB", produces="info"),
+        ],
+    )
+    st = _cu27_joined(agent)
+    step = [e for e in agent.events("cu27_step") if e["step"] == "stepped_send"]
+    assert len(step) == 1 and step[0]["allowed"] is False
+    assert "only draft" in step[0]["reason"]
+    assert "Part A: Done, but not verified." in st["join_text"]
+    assert "stepped finished" in st["join_text"], "the part's own words reach the owner"
+    assert "Part B: Verified" in st["join_text"]
+
+
+@pytest.mark.macos
+def test_cu27_owner_message_while_planning_runs_the_request_as_one_task(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if enqueue() does not abandon the plan: the late plan would start parts.
+    _cu27_run(
+        agent,
+        tmp_path / "msg",
+        [
+            _cu27_goal("a", "cu27 hold 100 101 AppA late", "AppA"),
+            _cu27_goal("b", "cu27 hold 200 201 AppB late2", "AppB"),
+        ],
+        hold=True,
+    )
+    assert agent.send("cu20State")["A"]["message"] == "Planning…"
+    agent.send("cu20Run", key="A", text="only look at the first page")
+    agent.send("cu27DeliverPlan")
+    _wait(
+        lambda: (
+            any("only look at the first page" in p["content"] for p in agent.events("prompt"))
+            or None
+        ),
+        "the second message",
+    )
+    prompts = [p["content"] for p in agent.events("prompt")]
+    first = next(i for i, p in enumerate(prompts) if "Check AppA and check AppB now" in p)
+    second = next(i for i, p in enumerate(prompts) if "only look at the first page" in p)
+    assert first < second
+    st = agent.send("cu27State")
+    assert st["plan_cancelled"] is True and st["runner_active"] is False
+    assert st["decision_code"] == "single"
+    assert not any("cu27 hold" in p for p in prompts)
+
+
+@pytest.mark.macos
+def test_cu27_stop_one_part_or_all(agent: Agent, tmp_path: Path) -> None:
+    both = [
+        _cu27_goal("a", "cu27 overlap 100 101 AppA s1", "AppA", produces="fact_s1"),
+        _cu27_goal("b", "cu27 overlap 200 201 AppB s2", "AppB", produces="fact_s2"),
+    ]
+    _cu27_run(agent, tmp_path / "one", both)
+    _cu27_started(agent, "s1", "s2")
+    agent.send("cu20Stop", key="A")
+    _cu27_release(agent, "s2")
+    st = _cu27_joined(agent)
+    assert "Part A: Stopped." in st["join_text"]
+    assert "Part B: Verified" in st["join_text"] and "val_s2" in st["join_text"]
+    assert "Done:" not in st["join_text"]
+
+    # Stop All while the first of an ordered pair runs: the second never starts.
+    _cu27_run(
+        agent,
+        tmp_path / "order",
+        [
+            _cu27_goal("a", "cu27 hold 100 101 AppA o1", "AppA", produces="address"),
+            _cu27_goal("b", "cu27 consume 200 201 AppB", "AppB", needs="address"),
+        ],
+    )
+    _cu27_started(agent, "o1")
+    agent.send("cu20StopAll")
+    st = agent.send("cu27State")
+    assert st["join_outcome"] == "stopped"
+    assert "Part B: Not started" in st["join_text"]
+    assert st["A"]["phase"] == "stopped" and st["A"]["message"] == st["join_text"]
+    _cu27_release(agent, "o1")
+
+    # Stop All while both run.
+    _cu27_run(
+        agent,
+        tmp_path / "all",
+        [
+            _cu27_goal("a", "cu27 hold 100 101 AppA h1", "AppA"),
+            _cu27_goal("b", "cu27 hold 200 201 AppB h2", "AppB"),
+        ],
+    )
+    _cu27_started(agent, "h1", "h2")
+    agent.send("cu20StopAll")
+    st = agent.send("cu27State")
+    assert st["join_outcome"] == "stopped" and st["runner_active"] is False
+    assert (st["A"]["phase"], st["B"]["phase"]) == ("stopped", "stopped")
+    assert not any(e.get("step") == "consume_start" for e in agent.events("cu27_step"))
+
+
+@pytest.mark.macos
+def test_cu27_paused_part_whose_turn_ends_keeps_its_place(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if a paused part that answers "I am paused" counts as finished.
+    _cu27_run(
+        agent,
+        tmp_path / "paused",
+        [
+            _cu27_goal("a", "cu27 hold 100 101 AppA w1", "AppA"),
+            _cu27_goal("b", "cu27 hold 200 201 AppB w2", "AppB"),
+        ],
+    )
+    _cu27_started(agent, "w1", "w2")
+    agent.send("cu20Pause", key="A")
+    _cu27_release(agent, "w1", "w2")
+    _wait(
+        lambda: all(agent.send("cu20State")[key]["phase"] == "done" for key in ("A", "B")) or None,
+        "both turns ended",
+    )
+    st = agent.send("cu27State")
+    assert st["runner_active"] is True and st["join_outcome"] is None
+    agent.send("cu20Resume", key="A")
+    st = _cu27_joined(agent)
+    assert "Part B: Verified" in st["join_text"]
+
+
+@pytest.mark.macos
+def test_cu27_new_request_to_a_finished_part(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if the join overwrites a newer run of the owner or keeps facts from before it.
+    _cu27_run(
+        agent,
+        tmp_path / "newer",
+        [
+            _cu27_goal("a", "cu27 produce 100 101 AppA info ok", "AppA", produces="info"),
+            _cu27_goal("b", "cu27 hold 200 201 AppB n2", "AppB"),
+        ],
+    )
+    _cu27_started(agent, "n2")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "the first part")
+    agent.send("cu20Run", key="A", text="cu27 hold 100 101 AppA n3")
+    _cu27_started(agent, "n3")
+    _cu27_release(agent, "n2")
+    st = _cu27_joined(agent)
+    assert "Part A: Done, but not verified." in st["join_text"]
+    assert st["A"]["phase"] == "running", "the newer request keeps running"
+    _cu27_release(agent, "n3")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "the newer request")
+    message = agent.send("cu20State")["A"]["message"]
+    assert message.startswith("hold done n3") and message.endswith(st["join_text"])

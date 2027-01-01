@@ -49,6 +49,13 @@ final class SpeakingGate: ActionGate {
         completion(.wait(min(0.05, remaining)))
     }
     static let riskyActionWords: Set<String> = ["send", "post", "publish", "submit", "buy", "pay", "delete", "remove", "overwrite", "replace", "sign", "log", "out", "logout", "settings", "preferences", "confirm", "ok", "save", "continue", "apply", "order", "checkout", "unsubscribe", "discard", "erase", "trash", "clear", "empty", "reset", "accept", "agree", "allow", "yes", "done", "share", "upload", "transfer", "book", "reserve", "call", "reply", "archive"]
+    /// Shared label check used by both `SpeakingGate` and CU-27 draft enforcement.
+    static func hasSafeActionLabel(_ label: String) -> Bool {
+        let labelWithoutCapabilities = label.replacingOccurrences(of: #"(?i)\b(?:custom_actions|actions)\s*=\s*\[[^\]]*\]"#, with: "", options: .regularExpression)
+        let expanded = labelWithoutCapabilities.replacingOccurrences(of: #"([a-z])([A-Z])"#, with: "$1 $2", options: .regularExpression)
+        let words = Set(LiveRequest.words(expanded))
+        return !words.isEmpty && words.isDisjoint(with: riskyActionWords)
+    }
     func tokenInfo(_ token: String) -> (known: Bool, label: String?, role: String?, isSecure: Bool) {
         (knownTokens.contains(token), labels[token], roles[token], secureTokens.contains(token))
     }
@@ -104,13 +111,9 @@ final class SpeakingGate: ActionGate {
             let token = args["element_token"] as? String
             let label = token != nil ? labels[token!] : args["name"] as? String
             guard let label else { return false }
-            let labelWithoutCapabilities = label.replacingOccurrences(of: #"(?i)\b(?:custom_actions|actions)\s*=\s*\[[^\]]*\]"#, with: "", options: .regularExpression)
-            let expanded = labelWithoutCapabilities.replacingOccurrences(of: #"([a-z])([A-Z])"#, with: "$1 $2", options: .regularExpression)
-            let words = Set(LiveRequest.words(expanded))
-            guard words.isDisjoint(with: Self.riskyActionWords) else { return false }
             // Known labels without risky words permit reversible navigation.
             // Missing labels and unresolved/pixel targets remain uncertain.
-            return !words.isEmpty
+            return Self.hasSafeActionLabel(label)
         }
         return false
     }

@@ -252,7 +252,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     }
 
     private func escape() {
-        if agent.phase == .running {
+        if agent.phase == .running || agent.coordinator.isPlanningSplit {
             agent.coordinator.stopAll()
         } else {
             hide()

@@ -26,6 +26,7 @@
 		A1000000000000000000004A /* WorkerCursors.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000004A /* WorkerCursors.swift */; };
 		A1000000000000000000004B /* WorkerCursorController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000004B /* WorkerCursorController.swift */; };
 		A1000000000000000000004C /* OwnerTakeover.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000004C /* OwnerTakeover.swift */; };
+		A1000000000000000000004D /* TaskSplit.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000004D /* TaskSplit.swift */; };
 		A1000000000000000000000C /* PromptBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000C /* PromptBar.swift */; };
 		A1000000000000000000000D /* RunLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000D /* RunLog.swift */; };
 		A1000000000000000000000E /* ClaudeSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000E /* ClaudeSession.swift */; };
@@ -95,6 +96,7 @@
 		B1000000000000000000004A /* WorkerCursors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkerCursors.swift; sourceTree = "<group>"; };
 		B1000000000000000000004B /* WorkerCursorController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkerCursorController.swift; sourceTree = "<group>"; };
 		B1000000000000000000004C /* OwnerTakeover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OwnerTakeover.swift; sourceTree = "<group>"; };
+		B1000000000000000000004D /* TaskSplit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskSplit.swift; sourceTree = "<group>"; };
 		B1000000000000000000000C /* PromptBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptBar.swift; sourceTree = "<group>"; };
 		B1000000000000000000000D /* RunLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunLog.swift; sourceTree = "<group>"; };
 		B1000000000000000000000E /* ClaudeSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeSession.swift; sourceTree = "<group>"; };
@@ -184,6 +186,7 @@
 				B1000000000000000000004A /* WorkerCursors.swift */,
 				B1000000000000000000004B /* WorkerCursorController.swift */,
 				B1000000000000000000004C /* OwnerTakeover.swift */,
+				B1000000000000000000004D /* TaskSplit.swift */,
 080000000000000000000002 /* SceneReader.swift */,
 				B1000000000000000000000D /* RunLog.swift */,
 				B1000000000000000000000E /* ClaudeSession.swift */,
@@ -364,6 +367,7 @@
 				A1000000000000000000004A /* WorkerCursors.swift in Sources */,
 				A1000000000000000000004B /* WorkerCursorController.swift in Sources */,
 				A1000000000000000000004C /* OwnerTakeover.swift in Sources */,
+				A1000000000000000000004D /* TaskSplit.swift in Sources */,
 080000000000000000000001 /* SceneReader.swift in Sources */,
 				A1000000000000000000000D /* RunLog.swift in Sources */,
 				A1000000000000000000000E /* ClaudeSession.swift in Sources */,

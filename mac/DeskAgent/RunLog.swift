@@ -125,6 +125,8 @@ final class RunLog {
     private let lock = NSLock()
     private var active: ActiveRun?
     private var sink: FileSink?
+    /// The run that ended last: a split is joined after its focused run ended.
+    private var lastEnded: ActiveRun?
     private let stateDirURL: URL
 
     init(directory: URL? = nil, stateFileSuffix: String? = nil, workerID: String? = nil,
@@ -334,12 +336,67 @@ final class RunLog {
         "bg_overlay_or_modal", "bg_overlay_unknown", "bg_stale_token", "bg_token_mismatch",
         "bg_element_disabled", "bg_element_secure", "bg_no_axpress", "bg_app_unknown",
         "bg_app_unsupported", "bg_app_demoted", "bg_role_unsupported", "bg_doc_changed",
-        "bg_target_frontmost", "owner_changed",
+        "bg_target_frontmost", "owner_changed", "split_effect_denied",
     ]
 
     static let ownerTakeoverEventKinds: Set<String> = [
         "click", "scroll", "key", "system", "secure_input",
     ]
+
+    static let splitDecisionCodes: Set<String> = ["together", "in_order", "single"]
+    static let splitReasonCodes: Set<String> = Set(TaskSplitReason.allCases.map(\.rawValue))
+    static let splitOutcomeCodes: Set<String> = [
+        "verified", "done_unverified", "failed", "stopped", "paused",
+        "not_started", "contradictory", "incomplete",
+    ]
+
+    /// Content-free CU-27 split telemetry: fixed codes and counts only.
+    /// Never logs request text, fact values, app names, or targets.
+    func taskSplit(
+        decision: String,
+        reason: String,
+        goalCount: Int,
+        outcomeA: String?,
+        outcomeB: String?,
+        verifiedFacts: Int,
+        contradictions: Int,
+        joinOutcome: String
+    ) {
+        let at = clock()
+        let safeDecision = Self.splitDecisionCodes.contains(decision) ? decision : "single"
+        let safeReason = Self.splitReasonCodes.contains(reason) ? reason : "invalid_json"
+        let safeA = outcomeA.flatMap { Self.splitOutcomeCodes.contains($0) ? $0 : "unknown" }
+        let safeB = outcomeB.flatMap { Self.splitOutcomeCodes.contains($0) ? $0 : "unknown" }
+        let safeJoin = Self.splitOutcomeCodes.contains(joinOutcome) ? joinOutcome : "incomplete"
+        let build: (ActiveRun) -> [String: Any] = { run in
+            var entry: [String: Any] = [
+                "event": "task_split",
+                "at": at,
+                "decision": safeDecision,
+                "reason": safeReason,
+                "goals": max(0, goalCount),
+                "verified_facts": max(0, verifiedFacts),
+                "contradictions": max(0, contradictions),
+                "join_outcome": safeJoin,
+            ]
+            if let safeA { entry["outcome_a"] = safeA }
+            if let safeB { entry["outcome_b"] = safeB }
+            return run.timed(entry)
+        }
+        guard emit(build) == nil else { return }
+        // No run is open: add the line to the file of the run that just ended.
+        lock.lock()
+        let ended = lastEnded
+        lock.unlock()
+        guard let ended else { return }
+        let line = Self.encode(build(ended))
+        queue.async {
+            guard FileManager.default.fileExists(atPath: ended.file.path) else { return }
+            let file = FileSink(url: ended.file)
+            file.write(line)
+            file.close()
+        }
+    }
 
     static let ownerTakeoverReasonCodes: Set<String> = [
         "owner_window_hit", "owner_process_hit", "owner_browser_window_hit",
@@ -715,6 +772,7 @@ final class RunLog {
         lock.lock()
         guard let run = active else { lock.unlock(); return }
         active = nil
+        lastEnded = run
         let currentSink = sink
         sink = nil
         let runID = run.id

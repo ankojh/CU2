@@ -403,6 +403,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         promptAgent.directAPIEnabled = { CloudPlannerSettings.isDirectAPIEnabled() }
         promptAgent.directDailyCapProvider = { CloudPlannerSettings.dailyCapMicroUSD() }
+        promptAgent.coordinator.splitSpendLedgerProvider = { [weak self] in
+            guard let self else { return nil }
+            guard CloudPlannerSettings.isDirectAPIEnabled(),
+                  case .valid(let dailyCap) = CloudPlannerSettings.dailyCapMicroUSD() else {
+                return nil
+            }
+            return self.sharedDirectSpendLedger(dailyCapMicroUSD: dailyCap)
+        }
+        promptAgent.coordinator.splitPlannerFactory = { [weak self] ledger, runID in
+            guard let self else {
+                return DirectTaskSplitPlanner(isEnabled: { false }, ledger: ledger, runID: runID)
+            }
+            let keyStore = self.keyStore
+            return DirectTaskSplitPlanner(
+                credentialProvider: { try keyStore.retrieve(keyId: SessionController.apiKeyID) },
+                isEnabled: { CloudPlannerSettings.isDirectAPIEnabled() },
+                ledger: ledger,
+                runID: runID
+            )
+        }
         promptAgent.directPlannerFactory = { [weak self] in
             guard let self else {
                 return AnthropicDirectPlanner(isEnabled: { false })
