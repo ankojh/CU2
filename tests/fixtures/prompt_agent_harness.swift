@@ -536,6 +536,196 @@ private func fixtureStuckAction(_ command: [String: Any]) -> StuckAction {
         isActing: (command["isActing"] as? Bool) ?? true)
 }
 
+
+// MARK: - CU-09 Verification & Recovery fixture helpers
+
+private final class InMemoryReceiptKeyStore: ReceiptKeyStore {
+    private let lock = NSLock()
+    private var values: [String: Data]
+    var failGet: Bool
+    var failSet: Bool
+
+    init(values: [String: Data] = [:], failGet: Bool = false, failSet: Bool = false) {
+        self.values = values
+        self.failGet = failGet
+        self.failSet = failSet
+    }
+
+    func get(name: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        if failGet { throw ReceiptKeyStoreError.unavailable("keychain read failed") }
+        return values[name]
+    }
+
+    func set(name: String, value: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if failSet { throw ReceiptKeyStoreError.unavailable("keychain write failed") }
+        guard !value.isEmpty else { throw ReceiptKeyStoreError.unavailable("empty key") }
+        values[name] = value
+    }
+}
+
+private final class FixtureStateReader: IndependentStateReader {
+    let kind: VerificationReaderKind
+    let readerID: String
+    let supportedFields: Set<String>
+    private let entries: [[String: Any]]
+    private let lock = NSLock()
+    private var nextIndex = 0
+
+    init(kind: VerificationReaderKind, readerID: String, fields: [String], entries: [[String: Any]]) {
+        self.kind = kind
+        self.readerID = readerID
+        self.supportedFields = Set(fields)
+        self.entries = entries
+    }
+
+    func read(check: VerificationCheck, notBeforeNs: UInt64, deadlineNs: UInt64) -> VerificationVerdict? {
+        guard !entries.isEmpty else { return nil }
+        lock.lock()
+        let entry = entries[min(nextIndex, entries.count - 1)]
+        nextIndex += 1
+        lock.unlock()
+        if let sleepMs = fixtureInt(entry["sleepMs"]), sleepMs > 0 {
+            usleep(useconds_t(sleepMs * 1000))
+        }
+        if (entry["returnsNil"] as? Bool) == true { return nil }
+        let stateRaw = entry["state"] as? String ?? "unknown"
+        let state: VerificationVerdictState
+        switch stateRaw {
+        case "pass": state = .pass
+        case "fail": state = .fail
+        default: state = .unknown
+        }
+        let checkID = entry["wrongCheckID"] as? String ?? check.checkID
+        let evidenceRef: String? = entry["evidenceRef"] as? String
+        let observedNs: UInt64
+        if (entry["stale"] as? Bool) == true {
+            observedNs = notBeforeNs > 0 ? notBeforeNs - 1 : 0
+        } else if let offset = fixtureInt(entry["offsetNs"]) {
+            observedNs = UInt64(max(0, Int64(notBeforeNs) + Int64(offset)))
+        } else {
+            observedNs = notBeforeNs
+        }
+        let provenAbsent = (entry["provenAbsent"] as? Bool) ?? false
+        return VerificationVerdict(
+            state: state, checkID: checkID, evidenceRef: evidenceRef,
+            observedNs: observedNs, provenAbsent: provenAbsent
+        )
+    }
+}
+
+private func fixtureDataFromHex(_ hex: String) -> Data? {
+    let chars = Array(hex)
+    guard chars.count >= 16, chars.count % 2 == 0 else { return nil }
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(chars.count / 2)
+    var i = 0
+    while i < chars.count {
+        guard let byte = UInt8(String(chars[i...i + 1]), radix: 16) else { return nil }
+        bytes.append(byte)
+        i += 2
+    }
+    return Data(bytes)
+}
+
+private func fixtureDriverOutcome(mode: String, code: String) -> FastPathDriverOutcome {
+    switch mode {
+    case "ack", "acknowledged": return .acknowledged
+    case "rejected": return .rejected(code: code.isEmpty ? "driver_rejected" : code)
+    default: return .noReply(code: code.isEmpty ? "timeout" : code)
+    }
+}
+
+private func fixtureVerifyChecks(_ rawList: Any?) -> [VerificationCheck] {
+    guard let list = rawList as? [[String: Any]] else { return [] }
+    var out: [VerificationCheck] = []
+    for item in list {
+        guard let kindRaw = item["readerKind"] as? String,
+              let kind = VerificationReaderKind(rawValue: kindRaw),
+              let readerID = item["readerID"] as? String,
+              let subject = item["subject"] as? String,
+              let field = item["field"] as? String,
+              let opRaw = item["op"] as? String,
+              let op = VerificationCheckOp(rawValue: opRaw) else { continue }
+        out.append(VerificationCheck(readerKind: kind, readerID: readerID, subject: subject, field: field, op: op))
+    }
+    return out
+}
+
+private func fixtureVerifyReaders(_ rawList: Any?) -> [String: IndependentStateReader] {
+    guard let list = rawList as? [[String: Any]] else { return [:] }
+    var out: [String: IndependentStateReader] = [:]
+    for item in list {
+        guard let kindRaw = item["readerKind"] as? String,
+              let kind = VerificationReaderKind(rawValue: kindRaw),
+              let readerID = item["readerID"] as? String else { continue }
+        let fields = item["fields"] as? [String] ?? []
+        let entries = item["entries"] as? [[String: Any]] ?? []
+        out[readerID] = FixtureStateReader(kind: kind, readerID: readerID, fields: fields, entries: entries)
+    }
+    return out
+}
+
+private func fixtureReceiptDict(_ r: ReceiptRecord) -> [String: Any] {
+    [
+        "id": r.id,
+        "run_id": r.runID,
+        "seq": r.seq,
+        "batch_id": r.batchID.map { $0 as Any } ?? NSNull(),
+        "step_index": r.stepIndex.map { $0 as Any } ?? NSNull(),
+        "op": r.op,
+        "lane": r.lane.rawValue,
+        "effect_class": r.effectClass,
+        "target_ref": r.targetRef,
+        "request_digest": r.requestDigest.map { $0 as Any } ?? NSNull(),
+        "external_key_digest": r.externalKeyDigest.map { $0 as Any } ?? NSNull(),
+        "state": r.state.rawValue,
+        "check_ref": r.checkRef.map { $0 as Any } ?? NSNull(),
+        "reason": r.reason.map { $0.rawValue as Any } ?? NSNull(),
+        "code": r.code.map { $0 as Any } ?? NSNull(),
+        "effect": r.effect.map { $0.rawValue as Any } ?? NSNull(),
+        "outcome": r.outcome.map { $0.rawValue as Any } ?? NSNull(),
+        "read_back": r.readBack,
+        "operator_review": r.operatorReview,
+        "started_ns": r.startedNs,
+        "ended_ns": r.endedNs.map { $0 as Any } ?? NSNull(),
+    ]
+}
+
+private func fixtureReceiptRaw(_ store: FastPathReceiptStore) -> String {
+    guard let data = try? Data(contentsOf: store.fileURL) else { return "" }
+    return String(decoding: data, as: UTF8.self)
+}
+
+private func fixtureReceiptKeyStore(_ command: [String: Any]) -> InMemoryReceiptKeyStore {
+    if (command["keyAvailable"] as? Bool) == false {
+        return InMemoryReceiptKeyStore(failGet: true, failSet: true)
+    }
+    if let hex = command["keyHex"] as? String, let data = fixtureDataFromHex(hex) {
+        return InMemoryReceiptKeyStore(values: [ReceiptPrivacy.journalDigestKeyName: data])
+    }
+    return InMemoryReceiptKeyStore()
+}
+
+private func fixturePollDelays(_ command: [String: Any]) -> [UInt64] {
+    if let arr = command["pollDelaysMs"] as? [Any] {
+        let parsed = arr.compactMap { fixtureInt($0) }.filter { $0 >= 0 }.map { UInt64($0) }
+        if !parsed.isEmpty { return parsed }
+    }
+    return FastPathVerifier.pollDelaysMs
+}
+
+private func fixtureMakeClock(_ command: [String: Any]) -> () -> UInt64 {
+    if let fixed = fixtureInt(command["clockNs"]) {
+        let ns = UInt64(max(0, fixed))
+        return { ns }
+    }
+    return { UInt64(max(0, ProcessInfo.processInfo.systemUptime * 1_000_000_000.0)) }
+}
+
 /// Deterministic fake AX tree for a SceneProbe: records every attribute read.
 private final class SceneProbeFixture {
     let nodes: [Int: [String: Any]]
@@ -851,6 +1041,8 @@ enum Harness {
         var panelShield: FakePanelMouseShield?
         var clickGate: PanelClickGate?
         var liveDocGate: DocumentGuard?
+        var verifyJobs: [String: [String: Any]] = [:]
+        var verifyDispatched: [String: Int] = [:]
         var liveDocProbeCount = 0
         var gateCalls: [[String: Any]] = []
         let sceneReads = SceneReadFixture()
@@ -1148,9 +1340,9 @@ enum Harness {
                 },
                 grantStore: store,
                 drawPermits: drawStore,
-                dispatchDriver: { _ in
+                dispatchDriverOutcome: { _ in
                     dispatchCount += 1
-                    return true
+                    return .acknowledged
                 }
             )
 
@@ -2475,6 +2667,378 @@ enum Harness {
                     "doc_probe_calls": liveDocProbeCount,
                     "doc_check_result": docCheckResult,
                 ]
+            case "fastPathVerifyResult":
+                let jobID = command["job"] as? String ?? ""
+                guard let result = verifyJobs[jobID] else {
+                    return ["ok": true, "done": false, "dispatched_so_far": verifyDispatched[jobID] ?? 0]
+                }
+                verifyJobs.removeValue(forKey: jobID)
+                verifyDispatched.removeValue(forKey: jobID)
+                var out = result
+                out["done"] = true
+                return out
+            case "fastPathVerifyExec":
+                guard let dirPath = command["dir"] as? String,
+                      let raw = command["raw"] as? String,
+                      let env = try? CommandEnvelope.parse(Data(raw.utf8)) else {
+                    return ["ok": false, "error": "invalid_input"]
+                }
+                agent.speechGeneration = Int(env.generation)
+                let keyStore = fixtureReceiptKeyStore(command)
+                let clockNs = fixtureMakeClock(command)
+                let failSave = (command["failSave"] as? Bool) ?? false
+                let failSaveOnCall = fixtureInt(command["failSaveOnCall"]) ?? 1
+                let stopDuringSave = (command["stopDuringSave"] as? Bool) ?? false
+                let pauseDuringSave = (command["pauseDuringSave"] as? Bool) ?? false
+                let revokeDuringSave = (command["revokeDuringSave"] as? Bool) ?? false
+                let hookOnCall = fixtureInt(command["hookOnCall"]) ?? 2
+                let persistLock = NSLock()
+                var persistCalls = 0
+                let store: FastPathReceiptStore
+                do {
+                    store = try FastPathReceiptStore(
+                        directoryURL: URL(fileURLWithPath: dirPath, isDirectory: true),
+                        keyStore: keyStore,
+                        monoNs: clockNs
+                    )
+                } catch {
+                    return ["ok": false, "error": "store_init_failed", "detail": "\(error)"]
+                }
+                store.beforePersist = {
+                    persistLock.lock()
+                    persistCalls += 1
+                    let count = persistCalls
+                    persistLock.unlock()
+                    if failSave && count == failSaveOnCall {
+                        throw FastPathReceiptError.storageError("injected_save_failure")
+                    }
+                    if count == hookOnCall && (stopDuringSave || pauseDuringSave || revokeDuringSave) {
+                        DispatchQueue.main.sync {
+                            if stopDuringSave { agent.stop() }
+                            if pauseDuringSave { agent.pause() }
+                            if revokeDuringSave { agent.fastPathGrants.revokeAll() }
+                        }
+                    }
+                }
+                let world = frontWorld
+                var grant: FastPathGrant?
+                if (command["issueGrant"] as? Bool) == true {
+                    let st: CommandTarget
+                    if env.target.pid != nil && env.target.windowID != nil {
+                        st = env.target
+                    } else if let tok = env.target.elementToken,
+                              let mapped = world?.gate.snapshotTarget(for: tok) {
+                        st = CommandTarget(
+                            kind: env.target.kind, pid: Int64(mapped.pid), windowID: Int64(mapped.windowID),
+                            elementToken: env.target.elementToken, frameID: env.target.frameID,
+                            bundleID: env.target.bundleID, tabID: env.target.tabID
+                        )
+                    } else {
+                        st = env.target
+                    }
+                    let snap = world.flatMap { w in
+                        FastPathWindowSnapshot.capture(for: st, windows: w.windows, frontmostPid: w.frontPid)
+                    }
+                    grant = agent.fastPathGrants.issue(
+                        for: env, status: .typed, generation: Int64(agent.speechGeneration),
+                        revision: env.revision, expectedStopEpoch: agent.fastPathGrants.stopEpoch,
+                        stopped: false, windowSnapshot: snap,
+                        now: ProcessInfo.processInfo.systemUptime, ttl: 5.0
+                    )
+                }
+                var dispatched = 0
+                let useBoolDispatcher = (command["useBoolDispatcher"] as? Bool) ?? false
+                let driverOk = (command["driverOk"] as? Bool) ?? true
+                let driverMode = command["driverMode"] as? String ?? "ack"
+                let driverCode = command["driverCode"] as? String ?? ""
+                let dispatcher: FastPathDispatcher
+                if useBoolDispatcher {
+                    dispatcher = agent.makeFastPathDispatcher(
+                        revisionForTarget: { _ in env.revision },
+                        dispatch: { _ in
+                            dispatched += 1
+                            return driverOk
+                        }
+                    )
+                } else {
+                    dispatcher = agent.makeFastPathOutcomeDispatcher(
+                        revisionForTarget: { _ in env.revision },
+                        dispatch: { _ in
+                            dispatched += 1
+                            return fixtureDriverOutcome(mode: driverMode, code: driverCode)
+                        }
+                    )
+                }
+                let checks = fixtureVerifyChecks(command["checks"])
+                let readers = fixtureVerifyReaders(command["readers"])
+                let actionID = command["actionID"] as? String ?? UUID().uuidString.lowercased()
+                let waitNs = fixtureInt(command["waitNs"]).map { UInt64(max(0, $0)) } ?? FastPathVerifier.verifyWaitNs
+                let pollDelaysMs = fixturePollDelays(command)
+                let attemptOnce = (command["attemptOnce"] as? Bool) ?? true
+                let jobID = UUID().uuidString.lowercased()
+                FastPathExecutor.executeStep(
+                    envelope: env,
+                    dispatcher: dispatcher,
+                    receiptStore: store,
+                    checks: checks,
+                    readers: readers,
+                    grant: grant,
+                    actionID: actionID,
+                    runID: command["runID"] as? String,
+                    isStopped: { agent.phase != .running },
+                    isPaused: { agent.paused },
+                    clockNs: clockNs,
+                    waitNs: waitNs,
+                    pollDelaysMs: pollDelaysMs,
+                    attemptOnce: attemptOnce,
+                    operatorReport: { notice in agent.reportUnresolvedOutcome(notice) }
+                ) { outcome in
+                    persistLock.lock()
+                    let finalPersistCalls = persistCalls
+                    persistLock.unlock()
+                    verifyJobs[jobID] = [
+                        "ok": true,
+                        "outcome": outcome.summaryDictionary(),
+                        "dispatched": dispatched,
+                        "persist_calls": finalPersistCalls,
+                        "key_available": store.keyAvailable,
+                        "receipt_file": store.fileURL.path,
+                        "receipt_raw": fixtureReceiptRaw(store),
+                        "receipts": store.listReceipts().map(fixtureReceiptDict),
+                        "operator_message": agent.message,
+                        "operator_steps": agent.steps.map(\.text),
+                        "remaining_grants": agent.fastPathGrants.count,
+                    ]
+                }
+                return ["ok": true, "started": true, "job": jobID]
+            case "fastPathVerifyBatch":
+                guard let dirPath = command["dir"] as? String,
+                      let raw = command["raw"] as? String,
+                      let batchEnv = try? CommandEnvelope.parse(Data(raw.utf8)) else {
+                    return ["ok": false, "error": "invalid_input"]
+                }
+                agent.speechGeneration = Int(batchEnv.generation)
+                let keyStore = fixtureReceiptKeyStore(command)
+                let clockNs = fixtureMakeClock(command)
+                let store: FastPathReceiptStore
+                do {
+                    store = try FastPathReceiptStore(
+                        directoryURL: URL(fileURLWithPath: dirPath, isDirectory: true),
+                        keyStore: keyStore,
+                        monoNs: clockNs
+                    )
+                } catch {
+                    return ["ok": false, "error": "store_init_failed", "detail": "\(error)"]
+                }
+                let expandedSteps = batchEnv.expandedBatchSteps() ?? []
+                if let seedSteps = command["seedSteps"] as? [[String: Any]] {
+                    guard let batchID = store.batchID(for: batchEnv.idempotencyKey),
+                          let runID = store.runID(for: batchEnv.request) else {
+                        return ["ok": false, "error": "key_unavailable"]
+                    }
+                    for seed in seedSteps {
+                        guard let idx = fixtureInt(seed["index"]), idx >= 0, idx < expandedSteps.count else { continue }
+                        let stepEnv = expandedSteps[idx]
+                        let seedID = seed["actionID"] as? String ?? "seed-\(idx)"
+                        let seedState = seed["state"] as? String ?? "ISSUING"
+                        let seedProtected = (seed["protected"] as? Bool) ?? false
+                        guard let prep = try? store.begin(
+                            envelope: stepEnv, actionID: seedID, runID: runID,
+                            isProtected: seedProtected, batchID: batchID, stepIndex: idx
+                        ) else {
+                            return ["ok": false, "error": "seed_begin_failed", "step": idx]
+                        }
+                        if seedState == "PREPARED" { continue }
+                        guard let issuing = try? store.advance(id: prep.id, expected: .prepared, to: .issuing) else {
+                            return ["ok": false, "error": "seed_issuing_failed", "step": idx]
+                        }
+                        if seedState == "ACK" {
+                            _ = try? store.advance(id: issuing.id, expected: .issuing, to: .ack,
+                                                   evidence: ReceiptEvidence(reason: .acknowledged, code: "ack", outcome: .ack))
+                        } else if seedState == "UNCERTAIN" {
+                            _ = try? store.advance(id: issuing.id, expected: .issuing, to: .uncertain,
+                                                   evidence: ReceiptEvidence(reason: .timeout, code: "timeout", effect: .possible, outcome: .uncertain))
+                        } else if seedState == "BLOCKED" {
+                            _ = try? store.advance(id: issuing.id, expected: .issuing, to: .blocked,
+                                                   evidence: ReceiptEvidence(reason: .manualReconciliationRequired, code: "protected_action_uncertain", effect: .possible, outcome: .blocked))
+                        } else if seedState == "VERIFIED" {
+                            _ = try? store.advance(id: issuing.id, expected: .issuing, to: .verified,
+                                                   evidence: ReceiptEvidence(evidenceRef: "ax:seed-\(idx)", readBack: true, reason: .verified, code: "ok", effect: .confirmed, outcome: .verified))
+                        }
+                    }
+                }
+                if (command["seedOnly"] as? Bool) == true {
+                    return [
+                        "ok": true,
+                        "receipt_file": store.fileURL.path,
+                        "receipt_raw": fixtureReceiptRaw(store),
+                        "receipts": store.listReceipts().map(fixtureReceiptDict),
+                    ]
+                }
+                var checksByStep: [Int: [VerificationCheck]] = [:]
+                if let rawChecksMap = command["checksByStep"] as? [String: Any] {
+                    for (k, v) in rawChecksMap {
+                        if let idx = Int(k) { checksByStep[idx] = fixtureVerifyChecks(v) }
+                    }
+                }
+                var stepGrants: [Int: FastPathGrant] = [:]
+                if let grantIndices = command["grantSteps"] as? [Any], let world = frontWorld {
+                    for rawIdx in grantIndices {
+                        guard let idx = fixtureInt(rawIdx), idx >= 0, idx < expandedSteps.count else { continue }
+                        let stepEnv = expandedSteps[idx]
+                        let snap = FastPathWindowSnapshot.capture(for: stepEnv.target, windows: world.windows, frontmostPid: world.frontPid)
+                        stepGrants[idx] = agent.fastPathGrants.issue(
+                            for: stepEnv, status: .typed, generation: Int64(agent.speechGeneration),
+                            revision: stepEnv.revision, expectedStopEpoch: agent.fastPathGrants.stopEpoch,
+                            stopped: false, windowSnapshot: snap,
+                            now: ProcessInfo.processInfo.systemUptime, ttl: 5.0
+                        )
+                    }
+                }
+                let driverMode = command["driverMode"] as? String ?? "ack"
+                let driverCode = command["driverCode"] as? String ?? ""
+                var dispatchedKeys: [String] = []
+                let jobID = UUID().uuidString.lowercased()
+                verifyDispatched[jobID] = 0
+                let dispatcher = agent.makeFastPathOutcomeDispatcher(
+                    revisionForTarget: { _ in batchEnv.revision },
+                    dispatch: { env in
+                        dispatchedKeys.append(env.idempotencyKey)
+                        verifyDispatched[jobID] = dispatchedKeys.count
+                        return fixtureDriverOutcome(mode: driverMode, code: driverCode)
+                    }
+                )
+                let readers = fixtureVerifyReaders(command["readers"])
+                let waitNs = fixtureInt(command["waitNs"]).map { UInt64(max(0, $0)) } ?? FastPathVerifier.verifyWaitNs
+                let pollDelaysMs = fixturePollDelays(command)
+                let attemptOnce = (command["attemptOnce"] as? Bool) ?? true
+                FastPathExecutor.executeBatch(
+                    batchEnvelope: batchEnv,
+                    dispatcher: dispatcher,
+                    receiptStore: store,
+                    checksByStep: checksByStep,
+                    readers: readers,
+                    stepGrants: stepGrants,
+                    isStopped: { agent.phase != .running },
+                    isPaused: { agent.paused },
+                    clockNs: clockNs,
+                    waitNs: waitNs,
+                    pollDelaysMs: pollDelaysMs,
+                    attemptOnce: attemptOnce,
+                    operatorReport: { notice in agent.reportUnresolvedOutcome(notice) }
+                ) { batchResult in
+                    let noticeObj: Any
+                    if let n = batchResult.notice {
+                        noticeObj = [
+                            "code": n.code,
+                            "plain_message": n.plainMessage,
+                            "is_protected": n.isProtected,
+                            "step_index": n.stepIndex.map { $0 as Any } ?? NSNull(),
+                        ] as [String: Any]
+                    } else {
+                        noticeObj = NSNull()
+                    }
+                    verifyJobs[jobID] = [
+                        "ok": true,
+                        "batch_id": batchResult.batchID,
+                        "verified_prefix": batchResult.verifiedPrefix,
+                        "stopped_at_step": batchResult.stoppedAtStep.map { $0 as Any } ?? NSNull(),
+                        "outcomes": batchResult.outcomes.map { $0.summaryDictionary() },
+                        "notice": noticeObj,
+                        "dispatched_keys": dispatchedKeys,
+                        "dispatched": dispatchedKeys.count,
+                        "receipt_file": store.fileURL.path,
+                        "receipt_raw": fixtureReceiptRaw(store),
+                        "receipts": store.listReceipts().map(fixtureReceiptDict),
+                        "operator_message": agent.message,
+                        "operator_steps": agent.steps.map(\.text),
+                    ]
+                }
+                return ["ok": true, "started": true, "job": jobID]
+            case "fastPathVerifyRecover":
+                guard let dirPath = command["dir"] as? String else {
+                    return ["ok": false, "error": "invalid_input"]
+                }
+                let keyStore = fixtureReceiptKeyStore(command)
+                let clockNs = fixtureMakeClock(command)
+                let store: FastPathReceiptStore
+                do {
+                    store = try FastPathReceiptStore(
+                        directoryURL: URL(fileURLWithPath: dirPath, isDirectory: true),
+                        keyStore: keyStore,
+                        monoNs: clockNs
+                    )
+                } catch {
+                    return ["ok": false, "error": "store_init_failed", "detail": "\(error)"]
+                }
+                var checksByReceipt: [String: [VerificationCheck]] = [:]
+                if let rawMap = command["checksByReceipt"] as? [String: Any] {
+                    for (rid, list) in rawMap { checksByReceipt[rid] = fixtureVerifyChecks(list) }
+                }
+                let readers = fixtureVerifyReaders(command["readers"])
+                let operatorReview = (command["operatorReview"] as? Bool) ?? false
+                do {
+                    let rec = try FastPathRecovery.recover(
+                        store: store,
+                        runID: command["runID"] as? String,
+                        checksByReceipt: checksByReceipt,
+                        readers: readers,
+                        clockNs: clockNs,
+                        isStopped: { agent.phase != .running },
+                        operatorReview: operatorReview,
+                        operatorReport: { notice in agent.reportUnresolvedOutcome(notice) }
+                    )
+                    return [
+                        "ok": true,
+                        "abandoned": rec.abandoned,
+                        "resolved": rec.resolved.map { $0.summaryDictionary() },
+                        "issues": rec.issues.map { $0.summaryDictionary() },
+                        "notices": rec.notices.map { ["code": $0.code, "plain_message": $0.plainMessage, "is_protected": $0.isProtected] as [String: Any] },
+                        "skipped_due_to_stop": rec.skippedDueToStop,
+                        "receipt_raw": fixtureReceiptRaw(store),
+                        "receipts": store.listReceipts().map(fixtureReceiptDict),
+                        "operator_message": agent.message,
+                        "operator_steps": agent.steps.map(\.text),
+                    ]
+                } catch {
+                    return ["ok": false, "error": "recover_failed", "detail": "\(error)"]
+                }
+            case "fastPathVerifyCorruptTail":
+                guard let dirPath = command["dir"] as? String,
+                      let rawEnv = command["raw"] as? String,
+                      let env = try? CommandEnvelope.parse(Data(rawEnv.utf8)) else {
+                    return ["ok": false, "error": "invalid_input"]
+                }
+                let keyStore = fixtureReceiptKeyStore(command)
+                let clockNs = fixtureMakeClock(command)
+                let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+                do {
+                    let s1 = try FastPathReceiptStore(directoryURL: dirURL, keyStore: keyStore, monoNs: clockNs)
+                    let r1 = try s1.begin(envelope: env, actionID: "tail-1", isProtected: false)
+                    _ = try s1.advance(id: r1.id, expected: .prepared, to: .failed,
+                                       evidence: ReceiptEvidence(reason: .preDispatchFailure, code: "ok", effect: ReceiptEffect.none, outcome: .failed))
+                    // Simulate crash mid-write by appending a partial JSON line without LF.
+                    let partial = Data("{\"id\":\"torn-half".utf8)
+                    let handle = try FileHandle(forWritingTo: s1.fileURL)
+                    handle.seekToEndOfFile()
+                    handle.write(partial)
+                    try handle.close()
+                    // Reload truncates the partial fragment; append a second complete record; reload again.
+                    let s2 = try FastPathReceiptStore(directoryURL: dirURL, keyStore: keyStore, monoNs: clockNs)
+                    let rawEnv2 = command["raw2"] as? String ?? rawEnv
+                    let env2 = try CommandEnvelope.parse(Data(rawEnv2.utf8))
+                    let r2 = try s2.begin(envelope: env2, actionID: "tail-2", isProtected: false)
+                    _ = try s2.advance(id: r2.id, expected: .prepared, to: .failed,
+                                       evidence: ReceiptEvidence(reason: .preDispatchFailure, code: "ok", effect: ReceiptEffect.none, outcome: .failed))
+                    let s3 = try FastPathReceiptStore(directoryURL: dirURL, keyStore: keyStore, monoNs: clockNs)
+                    return [
+                        "ok": true,
+                        "receipt_raw": fixtureReceiptRaw(s3),
+                        "receipt_ids": s3.listReceipts().map(\.id),
+                    ]
+                } catch {
+                    return ["ok": false, "error": "corrupt_tail_failed", "detail": "\(error)"]
+                }
             default: fatalError("unknown command")
             }
             return state()

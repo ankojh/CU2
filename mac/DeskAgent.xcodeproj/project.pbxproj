@@ -48,6 +48,7 @@
 		A10000000000000000000036 /* DocumentGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000036 /* DocumentGuard.swift */; };
 		A10000000000000000000037 /* CommandEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000037 /* CommandEnvelope.swift */; };
 		A10000000000000000000038 /* FastPathAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000038 /* FastPathAuth.swift */; };
+		A10000000000000000000039 /* FastPathVerify.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000039 /* FastPathVerify.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -97,6 +98,7 @@
 		B10000000000000000000036 /* DocumentGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentGuard.swift; sourceTree = "<group>"; };
 		B10000000000000000000037 /* CommandEnvelope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandEnvelope.swift; sourceTree = "<group>"; };
 		B10000000000000000000038 /* FastPathAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FastPathAuth.swift; sourceTree = "<group>"; };
+		B10000000000000000000039 /* FastPathVerify.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FastPathVerify.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -152,6 +154,7 @@
 				B10000000000000000000036 /* DocumentGuard.swift */,
 				B10000000000000000000037 /* CommandEnvelope.swift */,
 				B10000000000000000000038 /* FastPathAuth.swift */,
+				B10000000000000000000039 /* FastPathVerify.swift */,
 				B10000000000000000000035 /* DevSpeechFile.swift */,
 				B10000000000000000000034 /* SpeechActivityGate.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
@@ -312,6 +315,7 @@
 				A10000000000000000000036 /* DocumentGuard.swift in Sources */,
 				A10000000000000000000037 /* CommandEnvelope.swift in Sources */,
 				A10000000000000000000038 /* FastPathAuth.swift in Sources */,
+				A10000000000000000000039 /* FastPathVerify.swift in Sources */,
 				A10000000000000000000035 /* DevSpeechFile.swift in Sources */,
 				A10000000000000000000034 /* SpeechActivityGate.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,

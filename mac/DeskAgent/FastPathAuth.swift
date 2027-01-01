@@ -905,6 +905,35 @@ enum FastPathDispatchResult: Equatable {
     }
 }
 
+/// Driver reply distinguishing acknowledgement, explicit pre-apply rejection,
+/// and no reply (timeout, disconnect, crash, lost reply).
+enum FastPathDriverOutcome: Equatable {
+    case acknowledged
+    case rejected(code: String)
+    case noReply(code: String)
+}
+
+/// Strictly content-free dispatch outcome preserving denied vs rejected vs noReply vs acknowledged.
+enum FastPathDispatchOutcome: Equatable {
+    case acknowledged(envelopeDigest: String, effect: FastPathEffectClass)
+    case denied(code: String, reason: String)
+    case rejected(code: String, reason: String, effect: FastPathEffectClass)
+    case noReply(code: String, effect: FastPathEffectClass)
+
+    func summaryDictionary() -> [String: Any] {
+        switch self {
+        case .acknowledged(let digest, let effect):
+            return ["ok": true, "status": "acknowledged", "envelope_sha256": digest, "effect": effect.rawValue]
+        case .denied(let code, let reason):
+            return ["ok": false, "status": "denied", "code": code, "reason": reason]
+        case .rejected(let code, let reason, let effect):
+            return ["ok": false, "status": "rejected", "code": code, "reason": reason, "effect": effect.rawValue]
+        case .noReply(let code, let effect):
+            return ["ok": false, "status": "no_reply", "code": code, "effect": effect.rawValue]
+        }
+    }
+}
+
 // MARK: - Single main-thread choke point
 
 /// Sole choke point for typed fast-path commands.
@@ -913,8 +942,16 @@ enum FastPathDispatchResult: Equatable {
 /// CU-10 will be its first production caller.
 final class FastPathDispatcher {
     typealias DriverDispatch = (CommandEnvelope) -> Bool
+    typealias OutcomeDriverDispatch = (CommandEnvelope) -> FastPathDriverOutcome
     typealias TargetResolver = (CommandTarget) -> CommandTarget?
     typealias EvidenceResolver = (CommandEnvelope) -> FastPathTargetEvidence?
+
+    private struct AuthorizedDispatch {
+        let envelopeDigest: String
+        let classification: FastPathClassification
+        let issuedDrawPermit: Bool
+        let panelKey: String
+    }
 
     private let stopState: () -> Bool
     private let isPaused: () -> Bool
@@ -930,7 +967,7 @@ final class FastPathDispatcher {
     private let drawPermits: DrawPermitStore?
     private let panelReserve: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget], String) -> Void)?
     private let panelRelease: ((String) -> Void)?
-    private let dispatchDriver: DriverDispatch
+    private let dispatchDriverOutcome: OutcomeDriverDispatch
 
     init(
         stopState: @escaping () -> Bool,
@@ -950,7 +987,7 @@ final class FastPathDispatcher {
         drawPermits: DrawPermitStore? = nil,
         panelReserve: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget], String) -> Void)? = nil,
         panelRelease: ((String) -> Void)? = nil,
-        dispatchDriver: @escaping DriverDispatch
+        dispatchDriverOutcome: @escaping OutcomeDriverDispatch
     ) {
         self.stopState = stopState; self.isPaused = isPaused; self.isSpeaking = isSpeaking
         self.currentGeneration = currentGeneration; self.currentRevision = currentRevision
@@ -958,7 +995,11 @@ final class FastPathDispatcher {
         self.evidenceResolver = evidenceResolver; self.frontWindowCheck = frontWindowCheck
         self.windowSnapshot = windowSnapshot; self.grantStore = grantStore
         self.drawPermits = drawPermits; self.panelReserve = panelReserve
-        self.panelRelease = panelRelease; self.dispatchDriver = dispatchDriver
+        self.panelRelease = panelRelease; self.dispatchDriverOutcome = dispatchDriverOutcome
+    }
+
+    func discardGrant(_ grant: FastPathGrant?) {
+        if let grant { grantStore.discard(grant) }
     }
 
     func dispatch(
@@ -969,6 +1010,105 @@ final class FastPathDispatcher {
         startedAt: TimeInterval? = nil,
         deadlineAt: TimeInterval? = nil
     ) -> FastPathDispatchResult {
+        switch dispatchWithOutcome(
+            envelope: envelope, status: status, grant: grant, stepGrants: stepGrants,
+            startedAt: startedAt, deadlineAt: deadlineAt
+        ) {
+        case .acknowledged(let digest, let effect):
+            return .dispatched(envelopeDigest: digest, effect: effect)
+        case .denied(let code, let reason):
+            return .denied(code: code, reason: reason)
+        case .rejected(let code, let reason, _):
+            return .denied(code: code, reason: reason)
+        case .noReply(let code, _):
+            return .denied(code: code, reason: "Driver returned no reply.")
+        }
+    }
+
+    private func verifyWindowState(
+        for envelope: CommandEnvelope,
+        resolvedTarget: CommandTarget?,
+        baseline: FastPathWindowSnapshot?
+    ) -> FastPathDispatchResult? {
+        guard FastPathClassifier.requiresWindowTarget(envelope.verb) else { return nil }
+        guard let target = resolvedTarget ?? targetResolver(envelope.target) else {
+            return .denied(code: "missing_target", reason: "Target window could not be resolved.")
+        }
+        if envelope.verb != .bringToFront && !frontWindowCheck(target) {
+            return .denied(code: "window_changed", reason: "Target window changed after authorization.")
+        }
+        guard let baseline else {
+            return .denied(code: "missing_window_snapshot", reason: "Window snapshot is required for authorization.")
+        }
+        guard let current = windowSnapshot(target) else {
+            return .denied(code: "window_changed", reason: "Target window is no longer visible.")
+        }
+        let checkBounds = FastPathClassifier.usesPixelCoordinates(envelope.args)
+        if let code = current.hasUnexpectedModalOrShift(comparedTo: baseline, checkBounds: checkBounds) {
+            return .denied(code: code, reason: "Window state or modal changed after authorization.")
+        }
+        return nil
+    }
+
+    /// Dispatches through the exact same CU-08 checks and single-use grant
+    /// consumption as `dispatch`, while keeping denied (never called), rejected
+    /// (driver explicitly refused), noReply (lost/timeout), and acknowledged distinct.
+    func dispatchWithOutcome(
+        envelope: CommandEnvelope,
+        status: FastPathEnvelopeStatus = .typed,
+        grant: FastPathGrant? = nil,
+        stepGrants: [Int: FastPathGrant] = [:],
+        startedAt: TimeInterval? = nil,
+        deadlineAt: TimeInterval? = nil
+    ) -> FastPathDispatchOutcome {
+        switch authorize(
+            envelope: envelope, status: status, grant: grant, stepGrants: stepGrants,
+            startedAt: startedAt, deadlineAt: deadlineAt
+        ) {
+        case .denied(let code, let reason):
+            return .denied(code: code, reason: reason)
+        case .authorized(let auth):
+            defer { panelRelease?(auth.panelKey) }
+            switch dispatchDriverOutcome(envelope) {
+            case .acknowledged:
+                return .acknowledged(
+                    envelopeDigest: auth.envelopeDigest,
+                    effect: auth.classification.effect
+                )
+            case .rejected(let code):
+                if auth.issuedDrawPermit { drawPermits?.removeAll() }
+                return .rejected(
+                    code: code,
+                    reason: "Driver rejected command before applying.",
+                    effect: auth.classification.effect
+                )
+            case .noReply(let code):
+                if auth.issuedDrawPermit { drawPermits?.removeAll() }
+                return .noReply(
+                    code: code,
+                    effect: auth.classification.effect
+                )
+            }
+        }
+    }
+
+    private enum AuthorizationOutcome {
+        case authorized(AuthorizedDispatch)
+        case denied(code: String, reason: String)
+    }
+
+    private func authorize(
+        envelope: CommandEnvelope,
+        status: FastPathEnvelopeStatus,
+        grant: FastPathGrant?,
+        stepGrants: [Int: FastPathGrant],
+        startedAt: TimeInterval?,
+        deadlineAt: TimeInterval?
+    ) -> AuthorizationOutcome {
+        func deny(_ r: FastPathDispatchResult) -> AuthorizationOutcome {
+            if case .denied(let code, let reason) = r { return .denied(code: code, reason: reason) }
+            return .denied(code: "denied", reason: "Action was denied before dispatch.")
+        }
         func discardSupplied() {
             if let grant { grantStore.discard(grant) }
             for g in stepGrants.values { grantStore.discard(g) }
@@ -1008,7 +1148,7 @@ final class FastPathDispatcher {
             return (currentGen, nil)
         }
         let (gen, initialDeny) = checkLiveState(discardOnFailure: true)
-        if let initialDeny { return initialDeny }
+        if let initialDeny { return deny(initialDeny) }
 
         // Resolve batch steps strictly before classification so no invalid step is dropped.
         var expandedSteps: [CommandEnvelope] = []
@@ -1039,7 +1179,7 @@ final class FastPathDispatcher {
         }
 
         // Re-check mutable state after evidence resolution (in case DocumentGuard.probe waited).
-        if let postProbeDeny = checkLiveState(discardOnFailure: true).1 { return postProbeDeny }
+        if let postProbeDeny = checkLiveState(discardOnFailure: true).1 { return deny(postProbeDeny) }
         if classification.effect != .read && isSpeaking() {
             discardSupplied()
             return .denied(code: "speaking", reason: "The owner is still speaking.")
@@ -1123,7 +1263,7 @@ final class FastPathDispatcher {
                 case .success(let baseline):
                     if let denied = verifyWindowState(for: step.envelope, resolvedTarget: resolvedStepTargets[step.index], baseline: baseline) {
                         for g in stepGrants.values { grantStore.discard(g) }
-                        return denied
+                        return deny(denied)
                     }
                 }
             }
@@ -1144,14 +1284,14 @@ final class FastPathDispatcher {
                     return .denied(code: deny.code, reason: deny.reason)
                 case .success(let baseline):
                     if let denied = verifyWindowState(for: envelope, resolvedTarget: resolvedOuter, baseline: baseline) {
-                        return denied
+                        return deny(denied)
                     }
                 }
             }
         }
 
         // Final uninterrupted re-check immediately before driver dispatch.
-        if let finalDeny = checkLiveState(discardOnFailure: false).1 { return finalDeny }
+        if let finalDeny = checkLiveState(discardOnFailure: false).1 { return deny(finalDeny) }
         if envelope.revision != currentRevision(outerRevTarget) {
             return .denied(code: "stale_revision", reason: "Target revision changed before dispatch.")
         }
@@ -1168,7 +1308,7 @@ final class FastPathDispatcher {
                   let resolvedOuter, !frontWindowCheck(resolvedOuter) {
             return .denied(code: "not_front", reason: "Target window changed before dispatch.")
         }
-        if let lastDeny = checkLiveState(discardOnFailure: false).1 { return lastDeny }
+        if let lastDeny = checkLiveState(discardOnFailure: false).1 { return deny(lastDeny) }
 
         var issuedDrawPermit = false
         if envelope.verb == .draw, let drawPermits {
@@ -1185,38 +1325,11 @@ final class FastPathDispatcher {
 
         let panelKey = "fastpath:\(UUID().uuidString.lowercased())"
         panelReserve?(envelope, resolvedOuter, resolvedStepTargets, panelKey)
-        defer { panelRelease?(panelKey) }
-
-        let ok = dispatchDriver(envelope)
-        if !ok {
-            if issuedDrawPermit { drawPermits?.removeAll() }
-            return .denied(code: "dispatch_failed", reason: "Driver rejected command dispatch.")
-        }
-        return .dispatched(envelopeDigest: envelopeDigest, effect: classification.effect)
-    }
-
-    private func verifyWindowState(
-        for envelope: CommandEnvelope,
-        resolvedTarget: CommandTarget?,
-        baseline: FastPathWindowSnapshot?
-    ) -> FastPathDispatchResult? {
-        guard FastPathClassifier.requiresWindowTarget(envelope.verb) else { return nil }
-        guard let target = resolvedTarget ?? targetResolver(envelope.target) else {
-            return .denied(code: "missing_target", reason: "Target window could not be resolved.")
-        }
-        if envelope.verb != .bringToFront && !frontWindowCheck(target) {
-            return .denied(code: "window_changed", reason: "Target window changed after authorization.")
-        }
-        guard let baseline else {
-            return .denied(code: "missing_window_snapshot", reason: "Window snapshot is required for authorization.")
-        }
-        guard let current = windowSnapshot(target) else {
-            return .denied(code: "window_changed", reason: "Target window is no longer visible.")
-        }
-        let checkBounds = FastPathClassifier.usesPixelCoordinates(envelope.args)
-        if let code = current.hasUnexpectedModalOrShift(comparedTo: baseline, checkBounds: checkBounds) {
-            return .denied(code: code, reason: "Window state or modal changed after authorization.")
-        }
-        return nil
+        return .authorized(AuthorizedDispatch(
+            envelopeDigest: envelopeDigest,
+            classification: classification,
+            issuedDrawPermit: issuedDrawPermit,
+            panelKey: panelKey
+        ))
     }
 }

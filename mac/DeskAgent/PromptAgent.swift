@@ -2020,6 +2020,18 @@ final class PromptAgent: ObservableObject {
         revisionForTarget: ((CommandTarget) -> Int64)? = nil,
         dispatch: @escaping FastPathDispatcher.DriverDispatch
     ) -> FastPathDispatcher {
+        // Plain Bool `false` does not prove an action was not applied; map it to `noReply`.
+        makeFastPathOutcomeDispatcher(revisionForTarget: revisionForTarget) { env in
+            dispatch(env) ? .acknowledged : .noReply(code: "dispatch_failed")
+        }
+    }
+
+    /// Variant of `makeFastPathDispatcher` for CU-09 callers that distinguish
+    /// driver acknowledgement, explicit pre-apply rejection, and lost replies.
+    func makeFastPathOutcomeDispatcher(
+        revisionForTarget: ((CommandTarget) -> Int64)? = nil,
+        dispatch: @escaping FastPathDispatcher.OutcomeDriverDispatch
+    ) -> FastPathDispatcher {
         FastPathDispatcher(
             stopState: { [weak self] in
                 guard let self else { return true }
@@ -2032,12 +2044,8 @@ final class PromptAgent: ObservableObject {
                 if let revisionForTarget { return revisionForTarget(target) }
                 return Int64(self?.turnID ?? 0)
             },
-            targetResolver: { [weak self] target in
-                self?.resolveFastPathTarget(target)
-            },
-            evidenceResolver: { [weak self] envelope in
-                self?.resolveFastPathEvidence(for: envelope)
-            },
+            targetResolver: { [weak self] target in self?.resolveFastPathTarget(target) },
+            evidenceResolver: { [weak self] envelope in self?.resolveFastPathEvidence(for: envelope) },
             frontWindowCheck: { [weak self] target in
                 guard let self, let pid = target.pid, let wid = target.windowID,
                       let gate = self.windowGates.first else { return false }
@@ -2062,8 +2070,16 @@ final class PromptAgent: ObservableObject {
             panelRelease: { [weak self] key in
                 self?.panelActionEnded(toolUseID: key)
             },
-            dispatchDriver: dispatch
+            dispatchDriverOutcome: dispatch
         )
+    }
+
+    /// Surfaces an ambiguous or unresolved fast-path outcome through the app's
+    /// existing `steps` and `message` surfaces in plain words (no new prompt).
+    func reportUnresolvedOutcome(_ notice: FastPathOperatorNotice) {
+        let text = notice.plainMessage
+        _ = appendStep(text)
+        message = text
     }
 
     // MARK: - Gates

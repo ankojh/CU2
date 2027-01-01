@@ -1679,6 +1679,7 @@ def harness_binary() -> Path:
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "CommandEnvelope.swift"),
             str(MAC / "FastPathAuth.swift"),
+            str(MAC / "FastPathVerify.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
@@ -9583,7 +9584,13 @@ def test_cu08_fast_path_auth_registered_and_choke_point_structure() -> None:
     dispatch_body = auth_src[dispatch_start:dispatch_end]
     assert "await " not in dispatch_body
     assert "DispatchQueue." not in dispatch_body
-    assert "let ok = dispatchDriver(envelope)" in dispatch_body
+    assert "dispatchWithOutcome(" in dispatch_body
+    dwo_start = auth_src.index("func dispatchWithOutcome(")
+    dwo_end = auth_src.index("private func authorize(")
+    dwo_body = auth_src[dwo_start:dwo_end]
+    assert "await " not in dwo_body
+    assert "DispatchQueue." not in dwo_body
+    assert "dispatchDriverOutcome(envelope)" in dwo_body
 
     # dispatch() must not accept caller-supplied evidence.
     sig = auth_src[dispatch_start : auth_src.index("-> FastPathDispatchResult", dispatch_start)]
@@ -10874,3 +10881,745 @@ def test_cu08_live_gates_through_make_fast_path_dispatcher(
     assert doc_res["dispatched"] == 0
     assert doc_res["doc_probe_calls"] >= 1
     assert doc_res["doc_check_result"].startswith("deny:")
+
+
+def test_cu09_fast_path_verify_registered_and_structure() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = FastPathVerify.swift;" in project
+    assert "/* FastPathVerify.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* FastPathVerify.swift in Sources */," in project
+
+    pb_src = Path(__file__).read_text(encoding="utf-8")
+    assert 'str(MAC / "FastPathVerify.swift"),' in pb_src
+
+    verify_src = (MAC / "FastPathVerify.swift").read_text(encoding="utf-8")
+    # Build-critical Swift traps caught in review.
+    assert "enum CodingKeys: String, CodingKey, CaseIterable" in verify_src
+    assert "effect: .none" not in verify_src
+    assert "ReceiptEffect.none" in verify_src
+    # App uses its own Keychain service/account (not shared with Python CLI).
+    assert 'static let service = "local.deskagent.app.receipts"' in verify_src
+    assert "deskagent.journal.request_digest_key.v1" not in verify_src
+    # No in-memory test fake left in production source.
+    assert "InMemoryReceiptKeyStore" not in verify_src
+
+    # CU-08 final check-to-dispatch path stays free of disk writes, awaits, and hops.
+    auth_src = (MAC / "FastPathAuth.swift").read_text(encoding="utf-8")
+    for fn_name in ("func dispatch(", "func dispatchWithOutcome(", "private func authorize("):
+        fn_start = auth_src.index(fn_name)
+        fn_end = auth_src.find("\n    func ", fn_start + 1)
+        if fn_end == -1:
+            fn_end = auth_src.find("\n    private func ", fn_start + 1)
+        body = auth_src[fn_start : fn_end if fn_end != -1 else len(auth_src)]
+        assert "receiptStore" not in body, fn_name
+        assert "fsync" not in body, fn_name
+        assert "await " not in body, fn_name
+        assert "DispatchQueue." not in body, fn_name
+
+
+_CU09_KEY_HEX = "11" * 32
+
+
+def _cu09_setup_live_agent(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[
+            _window(101, 100, owner="App", title="Inbox", x=0, y=0, width=800, height=600),
+        ],
+        running_apps=[
+            {"pid": 100, "name": "App", "bundle": "com.example.App"},
+        ],
+    )
+    assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+    # The fake CLI holds the turn open on "hang on the report" (same trigger as CU-08).
+    agent.send("run", text="hang on the report")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the live turn")
+    agent.send(
+        "fastPathObserve",
+        tool="get_window_state",
+        input={"pid": 100, "window_id": 101},
+        response={
+            "pid": 100,
+            "window_id": 101,
+            "snapshot_id": "s1",
+            "frame_scale": 1.0,
+            "tree_markdown": (
+                '[1] AXButton "Next Page"\n[2] AXButton "Send"\n[3] AXTextField "Note"\n'
+            ),
+        },
+    )
+
+
+def _cu09_wait(agent: Agent, started: dict[str, Any], label: str = "verify job") -> dict[str, Any]:
+    assert started["ok"] is True and started.get("started") is True, started
+    job = started["job"]
+    result: dict[str, Any] = {}
+
+    def _poll() -> bool:
+        nonlocal result
+        res = agent.send("fastPathVerifyResult", job=job)
+        if res.get("done"):
+            result = res
+            return True
+        return False
+
+    agent.until(lambda _s: _poll(), label)
+    return result
+
+
+def _cu09_exec(agent: Agent, **kwargs: Any) -> dict[str, Any]:
+    return _cu09_wait(agent, agent.send("fastPathVerifyExec", **kwargs))
+
+
+def _cu09_batch_exec(agent: Agent, **kwargs: Any) -> dict[str, Any]:
+    return _cu09_wait(agent, agent.send("fastPathVerifyBatch", **kwargs))
+
+
+def _cu09_check(
+    reader_id: str = "ax",
+    reader_kind: str = "ax",
+    subject: str = "win:101",
+    field: str = "field_value",
+    op: str = "eq",
+) -> dict[str, Any]:
+    return {
+        "readerKind": reader_kind,
+        "readerID": reader_id,
+        "subject": subject,
+        "field": field,
+        "op": op,
+    }
+
+
+def _cu09_reader(
+    entries: list[dict[str, Any]],
+    reader_id: str = "ax",
+    reader_kind: str = "ax",
+    fields: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "readerKind": reader_kind,
+        "readerID": reader_id,
+        "fields": fields or ["field_value", "button_state", "url"],
+        "entries": entries,
+    }
+
+
+def _cu09_target(token: str = "s1:1") -> dict[str, Any]:
+    return {
+        "kind": "node",
+        "pid": 100,
+        "window_id": 101,
+        "element_token": token,
+        "frame_id": None,
+        "bundle_id": "com.example.App",
+        "tab_id": None,
+    }
+
+
+def _cu09_batch_env(
+    steps: list[dict[str, Any]],
+    *,
+    idempotency_key: str = "idem-batch-1",
+    request: str = "req-batch-1",
+    observe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    args: dict[str, Any] = {"steps": steps}
+    if observe is not None:
+        args["observe"] = observe
+    return _cu08_env(
+        verb="batch",
+        target=_cu09_target("s1:1"),
+        args=args,
+        idempotency_key=idempotency_key,
+        request=request,
+    )
+
+
+def test_cu09_driver_ack_unchanged_ui_and_bool_false_via_real_dispatcher(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # 1. Bool true + unchanged UI -> NOT confirmed (unknown, BLOCKED), reaches operator.
+    agent = make_agent()
+    _cu09_setup_live_agent(agent)
+    env = _cu08_env(
+        target=_cu09_target("s1:1"),
+        args={"name": "Next Page"},
+        expected_change={"kind": "state_change", "summary": "Page definitely changed!"},
+    )
+    res = _cu09_exec(
+        agent,
+        dir=str(tmp_path / "ack-unchanged"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(env),
+        useBoolDispatcher=True,
+        driverOk=True,
+        checks=[_cu09_check()],
+        readers=[
+            _cu09_reader([{"state": "fail", "evidenceRef": "ax:unchanged", "provenAbsent": True}])
+        ],
+    )
+    assert res["dispatched"] == 1
+    assert res["outcome"]["outcome"] == "unknown"
+    assert res["outcome"]["state"] == "BLOCKED"
+    assert "didn't see the expected change" in res["operator_message"]
+    assert res["operator_message"] in res["operator_steps"]
+
+    # 2. Bool false maps to no_reply (NOT rejected/can_retry): unknown read -> BLOCKED;
+    #    pass read -> confirmed!
+    agent2 = make_agent()
+    _cu09_setup_live_agent(agent2)
+    false_unk = _cu09_exec(
+        agent2,
+        dir=str(tmp_path / "bool-false-unk"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(
+            _cu08_env(
+                target=_cu09_target("s1:1"), args={"name": "Next Page"}, idempotency_key="bf-1"
+            )
+        ),
+        useBoolDispatcher=True,
+        driverOk=False,
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "unknown"}])],
+    )
+    assert false_unk["outcome"]["outcome"] == "unknown"
+    assert false_unk["outcome"]["state"] == "BLOCKED"
+
+    agent3 = make_agent()
+    _cu09_setup_live_agent(agent3)
+    false_ok = _cu09_exec(
+        agent3,
+        dir=str(tmp_path / "bool-false-ok"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(
+            _cu08_env(
+                target=_cu09_target("s1:1"), args={"name": "Next Page"}, idempotency_key="bf-2"
+            )
+        ),
+        useBoolDispatcher=True,
+        driverOk=False,
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:applied"}])],
+    )
+    assert false_ok["dispatched"] == 1
+    assert false_ok["outcome"]["outcome"] == "confirmed"
+    assert false_ok["outcome"]["state"] == "VERIFIED"
+
+
+def test_cu09_lost_reply_confirmed_once_and_retry_with_new_generation(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    _cu09_setup_live_agent(agent)
+    rdir = str(tmp_path / "lost")
+    env = _cu08_env(
+        target=_cu09_target("s1:3"),
+        verb="type_text",
+        args={"text": "draft note"},
+        idempotency_key="idem-lost-reply",
+    )
+    res = _cu09_exec(
+        agent,
+        dir=rdir,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(env),
+        driverMode="no_reply",
+        driverCode="timeout",
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:snap2"}])],
+    )
+    assert res["dispatched"] == 1
+    assert res["outcome"]["outcome"] == "confirmed"
+    assert res["outcome"]["state"] == "VERIFIED"
+    assert res["outcome"]["evidence_ref"] == "ax:snap2"
+    # Second call with same idempotency key sees VERIFIED and never dispatches twice.
+    again = _cu09_exec(
+        agent,
+        dir=rdir,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(env),
+        driverMode="ack",
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:snap2"}])],
+    )
+    assert again["dispatched"] == 0
+    assert again["outcome"]["outcome"] == "confirmed"
+
+    # Non-protected proven_absent -> FAILED with effect == "none"; retry with new
+    # generation, revision, deadline_ms, and element_token shares lasting intent and runs once.
+    rdir2 = str(tmp_path / "retry-gen")
+    attempt1 = _cu08_env(
+        target=_cu09_target("s1:1"),
+        args={"name": "Next Page"},
+        generation=2,
+        revision=3,
+        deadline_ms=5000,
+        idempotency_key="idem-retry-1",
+    )
+    r1 = _cu09_exec(
+        agent,
+        dir=rdir2,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(attempt1),
+        driverMode="no_reply",
+        driverCode="timeout",
+        checks=[_cu09_check()],
+        readers=[
+            _cu09_reader([{"state": "fail", "evidenceRef": "ax:absent", "provenAbsent": True}])
+        ],
+    )
+    assert r1["outcome"]["outcome"] == "rejected"
+    assert r1["outcome"]["can_retry"] is True
+    assert r1["receipts"][0]["effect"] == "none"
+
+    agent.send(
+        "fastPathObserve",
+        tool="get_window_state",
+        input={"pid": 100, "window_id": 101},
+        response={
+            "pid": 100,
+            "window_id": 101,
+            "snapshot_id": "s2",
+            "frame_scale": 1.0,
+            "tree_markdown": '[1] AXButton "Next Page"\n',
+        },
+    )
+    attempt2 = _cu08_env(
+        target=_cu09_target("s2:1"),
+        args={"name": "Next Page"},
+        generation=7,
+        revision=3,
+        deadline_ms=8000,
+        idempotency_key="idem-retry-1",
+    )
+    r2 = _cu09_exec(
+        agent,
+        dir=rdir2,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(attempt2),
+        driverMode="ack",
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:now-done"}])],
+    )
+    assert r2["dispatched"] == 1
+    assert r2["outcome"]["outcome"] == "confirmed"
+    assert r2["outcome"]["state"] == "VERIFIED"
+
+
+def test_cu09_batch_crash_prefix_recovery_and_changed_plan_stop(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    _cu09_setup_live_agent(agent)
+    step = {"verb": "click", "target": _cu09_target("s1:1"), "args": {"name": "Next Page"}}
+    batch_env = _cu09_batch_env([step, step, step], idempotency_key="idem-batch-crash")
+    checks = {"0": [_cu09_check()], "1": [_cu09_check()], "2": [_cu09_check()]}
+
+    # Crash 1: step 0 VERIFIED, step 1 ISSUING, step 2 unstarted; read unknown -> stop at 1.
+    rdir1 = str(tmp_path / "batch1")
+    seed = agent.send(
+        "fastPathVerifyBatch",
+        dir=rdir1,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(batch_env),
+        seedOnly=True,
+        seedSteps=[
+            {"index": 0, "state": "VERIFIED", "actionID": "b1-0"},
+            {"index": 1, "state": "ISSUING", "actionID": "b1-1"},
+        ],
+    )
+    assert seed["ok"] is True
+    stopped = _cu09_batch_exec(
+        agent,
+        dir=rdir1,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(batch_env),
+        checksByStep=checks,
+        readers=[_cu09_reader([{"state": "unknown"}])],
+    )
+    assert stopped["verified_prefix"] == [0]
+    assert stopped["stopped_at_step"] == 1
+    assert stopped["dispatched"] == 0
+    assert stopped["notice"] is not None
+
+    # Crash 2: step 0 VERIFIED, step 1 ISSUING proven applied -> ONLY step 2 dispatches!
+    rdir2 = str(tmp_path / "batch2")
+    agent.send(
+        "fastPathVerifyBatch",
+        dir=rdir2,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(batch_env),
+        seedOnly=True,
+        seedSteps=[
+            {"index": 0, "state": "VERIFIED", "actionID": "b2-0"},
+            {"index": 1, "state": "ISSUING", "actionID": "b2-1"},
+        ],
+    )
+    resumed = _cu09_batch_exec(
+        agent,
+        dir=rdir2,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(batch_env),
+        checksByStep=checks,
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:reconciled"}])],
+    )
+    assert resumed["verified_prefix"] == [0, 1, 2]
+    assert resumed["stopped_at_step"] is None
+    assert resumed["dispatched_keys"] == ["idem-batch-crash:step:2"]
+
+    # Changed plan under the SAME batch ID -> stops immediately, zero dispatches.
+    changed_step = {"verb": "click", "target": _cu09_target("s1:1"), "args": {"name": "Other"}}
+    changed_batch = _cu09_batch_env([changed_step, step], idempotency_key="idem-batch-crash")
+    mismatch = _cu09_batch_exec(
+        agent,
+        dir=rdir2,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(changed_batch),
+        checksByStep=checks,
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:ok"}])],
+    )
+    assert mismatch["verified_prefix"] == []
+    assert mismatch["stopped_at_step"] == 0
+    assert mismatch["dispatched"] == 0
+    assert mismatch["notice"]["code"] == "batch_plan_mismatch"
+
+
+def test_cu09_uncertain_send_and_replanned_send_and_stale_recovery_read(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    _cu09_setup_live_agent(agent)
+    rdir = str(tmp_path / "send")
+    send_env = _cu08_env(
+        target=_cu09_target("s1:2"),
+        args={"name": "Send"},
+        idempotency_key="idem-send-1",
+    )
+    # Protected because grant is supplied (NO effect parameter!).
+    res = _cu09_exec(
+        agent,
+        dir=rdir,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(send_env),
+        issueGrant=True,
+        driverMode="no_reply",
+        driverCode="disconnect",
+        actionID="send-act-1",
+        checks=[_cu09_check()],
+        readers=[
+            _cu09_reader([{"state": "fail", "evidenceRef": "ax:empty", "provenAbsent": True}])
+        ],
+    )
+    assert res["dispatched"] == 1
+    assert res["outcome"]["outcome"] == "unknown"
+    assert res["outcome"]["state"] == "BLOCKED"
+    assert res["receipts"][0]["effect_class"] == "protected"
+    assert "didn't repeat it" in res["operator_message"]
+
+    # After restart: recover() sees effect_class on disk without caller declaring protected.
+    rec = agent.send(
+        "fastPathVerifyRecover",
+        dir=rdir,
+        keyHex=_CU09_KEY_HEX,
+        clockNs=5_000,
+        checksByReceipt={"send-act-1": [_cu09_check()]},
+        readers=[
+            _cu09_reader([{"state": "fail", "evidenceRef": "ax:empty", "provenAbsent": True}])
+        ],
+    )
+    assert rec["resolved"] == []
+    assert rec["issues"][0]["state"] == "BLOCKED"
+
+    # Re-planned Send in the same run with a NEW element_token AND NEW idempotency_key -> 0 dispatches!
+    replanned = _cu08_env(
+        target=_cu09_target("s1:99"),
+        args={"name": "Send"},
+        idempotency_key="idem-send-replanned",
+    )
+    blocked_again = _cu09_exec(
+        agent,
+        dir=rdir,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(replanned),
+        issueGrant=True,
+        driverMode="ack",
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:sent"}])],
+    )
+    assert blocked_again["dispatched"] == 0
+    assert blocked_again["outcome"]["outcome"] == "unknown"
+
+    # Recovery must reject a read taken after startedNs (1000) but before reconcileStartNs (5000).
+    rdir_stale = str(tmp_path / "stale-rec")
+    batch_stale = _cu09_batch_env(
+        [{"verb": "click", "target": _cu09_target("s1:1"), "args": {"name": "Next Page"}}],
+        idempotency_key="idem-stale-rec",
+    )
+    agent.send(
+        "fastPathVerifyBatch",
+        dir=rdir_stale,
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(batch_stale),
+        clockNs=1_000,
+        seedOnly=True,
+        seedSteps=[{"index": 0, "state": "ISSUING", "actionID": "stale-1"}],
+    )
+    rec_stale = agent.send(
+        "fastPathVerifyRecover",
+        dir=rdir_stale,
+        keyHex=_CU09_KEY_HEX,
+        clockNs=5_000,
+        checksByReceipt={"stale-1": [_cu09_check()]},
+        readers=[
+            _cu09_reader(
+                [
+                    {
+                        "state": "fail",
+                        "evidenceRef": "ax:before-rec",
+                        "provenAbsent": True,
+                        "offsetNs": -1,
+                    }
+                ]
+            )
+        ],
+    )
+    assert rec_stale["resolved"] == []
+    assert rec_stale["issues"][0]["state"] == "BLOCKED"
+
+
+def test_cu09_ambiguous_checks_and_batch_observe_guards(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    cases = [
+        ("no_checks", [], []),
+        (
+            "image_only",
+            [_cu09_check(field="screenshot_hash")],
+            [
+                _cu09_reader(
+                    [{"state": "pass", "evidenceRef": "ax:img"}],
+                    fields=["screenshot_hash"],
+                )
+            ],
+        ),
+        (
+            "stale_read",
+            [_cu09_check()],
+            [_cu09_reader([{"state": "pass", "evidenceRef": "ax:old", "stale": True}])],
+        ),
+    ]
+    for idx, (label, checks, readers) in enumerate(cases):
+        agent = make_agent()
+        _cu09_setup_live_agent(agent)
+        env = _cu08_env(
+            target=_cu09_target("s1:1"), args={"name": "Next Page"}, idempotency_key=f"amb-{idx}"
+        )
+        res = _cu09_exec(
+            agent,
+            dir=str(tmp_path / f"amb-{idx}"),
+            keyHex=_CU09_KEY_HEX,
+            raw=_cu08_json(env),
+            driverMode="ack",
+            checks=checks,
+            readers=readers,
+        )
+        assert res["outcome"]["outcome"] == "unknown", label
+        assert res["outcome"]["state"] == "BLOCKED", label
+        assert res["operator_message"] in res["operator_steps"], label
+
+    # executeStep refuses a .batch envelope; observe with screenshot_out_file creates a receipt.
+    agent = make_agent()
+    _cu09_setup_live_agent(agent)
+    step = {"verb": "click", "target": _cu09_target("s1:1"), "args": {"name": "Next Page"}}
+    batch_env = _cu09_batch_env([step], idempotency_key="idem-batch-direct")
+    refused = _cu09_exec(
+        agent,
+        dir=str(tmp_path / "batch-in-step"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(batch_env),
+        driverMode="ack",
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:ok"}])],
+    )
+    assert refused["dispatched"] == 0
+    assert refused["outcome"]["code"] == "batch_not_allowed"
+
+    obs_file = _cu08_env(
+        verb="observe",
+        target=_cu09_target("s1:1"),
+        args={"screenshot_out_file": "/tmp/shot.png"},
+        idempotency_key="idem-obs-file",
+    )
+    obs_res = _cu09_exec(
+        agent,
+        dir=str(tmp_path / "obs-file"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(obs_file),
+        issueGrant=True,
+        driverMode="ack",
+        checks=[],
+        readers=[],
+    )
+    assert obs_res["receipts"], "observe writing a file must record a receipt"
+
+    bad_batch = _cu09_batch_env(
+        [step],
+        idempotency_key="idem-batch-obs-file",
+        observe={"screenshot_out_file": "/tmp/shot.png"},
+    )
+    bad_batch_res = _cu09_batch_exec(
+        agent,
+        dir=str(tmp_path / "bad-batch"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(bad_batch),
+        checksByStep={"0": [_cu09_check()]},
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:ok"}])],
+    )
+    assert bad_batch_res["dispatched"] == 0
+    assert bad_batch_res["notice"]["code"] == "invalid_batch"
+
+
+def test_cu09_privacy_key_required_and_torn_tail_recovery(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    import hashlib
+
+    agent = make_agent()
+    _cu09_setup_live_agent(agent)
+    secret_text = "482913"
+    planted_url = "https://private.example/secret-doc"
+    planted_recipient = "vip-ceo@example.com"
+    planted_path = "/Users/owner/private/tax.pdf"
+    env = _cu08_env(
+        target=_cu09_target("s1:3"),
+        verb="type_text",
+        args={"text": f"{secret_text} {planted_url} {planted_recipient} {planted_path}"},
+        expected_change={"kind": "state_change", "summary": "Typed secret label Inbox"},
+        idempotency_key="idem-privacy-key",
+    )
+    res = _cu09_exec(
+        agent,
+        dir=str(tmp_path / "privacy"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(env),
+        driverMode="ack",
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:ok"}])],
+    )
+    raw_disk = res["receipt_raw"]
+    assert raw_disk
+    for needle in (
+        secret_text,
+        planted_url,
+        planted_recipient,
+        planted_path,
+        "Inbox",
+        "com.example.App",
+        "s1:3",
+        "idem-privacy-key",
+        hashlib.sha256(secret_text.encode()).hexdigest(),
+        hashlib.sha256(b"idem-privacy-key").hexdigest(),
+    ):
+        assert needle not in raw_disk, needle
+
+    # No digest key -> refuse to begin, ZERO dispatches.
+    nokey = _cu09_exec(
+        agent,
+        dir=str(tmp_path / "nokey"),
+        keyAvailable=False,
+        raw=_cu08_json(env),
+        driverMode="ack",
+        checks=[_cu09_check()],
+        readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:ok"}])],
+    )
+    assert nokey["key_available"] is False
+    assert nokey["dispatched"] == 0
+    assert nokey["outcome"]["code"] == "receipt_key_unavailable"
+
+    # Crash mid-write (partial trailing line) -> reload truncates, append succeeds, reload keeps both.
+    env2 = _cu08_env(
+        target=_cu09_target("s1:1"), args={"name": "Next Page"}, idempotency_key="idem-tail-2"
+    )
+    tail = agent.send(
+        "fastPathVerifyCorruptTail",
+        dir=str(tmp_path / "torn"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(env),
+        raw2=_cu08_json(env2),
+    )
+    assert tail["ok"] is True
+    assert tail["receipt_ids"] == ["tail-1", "tail-2"]
+    assert "torn-half" not in tail["receipt_raw"]
+
+
+def test_cu09_save_failure_and_stop_races_prevent_dispatch_and_keep_main_responsive(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    for label, flags in [
+        ("fail_prepared", {"failSave": True, "failSaveOnCall": 1}),
+        ("fail_issuing", {"failSave": True, "failSaveOnCall": 2}),
+        ("stop_during_save", {"stopDuringSave": True, "hookOnCall": 2}),
+        ("pause_during_save", {"pauseDuringSave": True, "hookOnCall": 2}),
+        ("revoke_during_save", {"revokeDuringSave": True, "hookOnCall": 2}),
+    ]:
+        agent = make_agent()
+        _cu09_setup_live_agent(agent)
+        env = _cu08_env(
+            target=_cu09_target("s1:2"), args={"name": "Send"}, idempotency_key=f"race-{label}"
+        )
+        res = _cu09_exec(
+            agent,
+            dir=str(tmp_path / label),
+            keyHex=_CU09_KEY_HEX,
+            raw=_cu08_json(env),
+            issueGrant=True,
+            useBoolDispatcher=True,
+            driverOk=True,
+            checks=[_cu09_check()],
+            readers=[_cu09_reader([{"state": "pass", "evidenceRef": "ax:ok"}])],
+            **flags,
+        )
+        assert res["dispatched"] == 0, label
+        assert res["remaining_grants"] == 0, label
+        assert res["outcome"]["outcome"] == "rejected", label
+
+    # Main thread stays responsive during verification wait, Stop leaves receipt unresolved
+    # and prevents the next batch step from starting.
+    agent = make_agent()
+    _cu09_setup_live_agent(agent)
+    step = {"verb": "click", "target": _cu09_target("s1:1"), "args": {"name": "Next Page"}}
+    batch_env = _cu09_batch_env([step, step], idempotency_key="idem-stop-mid-wait")
+    started = agent.send(
+        "fastPathVerifyBatch",
+        dir=str(tmp_path / "stop-mid-wait"),
+        keyHex=_CU09_KEY_HEX,
+        raw=_cu08_json(batch_env),
+        driverMode="ack",
+        waitNs=800_000_000,
+        pollDelaysMs=[200, 200, 200],
+        attemptOnce=False,
+        checksByStep={"0": [_cu09_check()], "1": [_cu09_check()]},
+        readers=[
+            _cu09_reader(
+                [
+                    {"state": "unknown", "sleepMs": 300},
+                    {"state": "pass", "evidenceRef": "ax:late"},
+                ]
+            )
+        ],
+    )
+    job = started["job"]
+    agent.until(
+        lambda _s: agent.send("fastPathVerifyResult", job=job).get("dispatched_so_far", 0) >= 1,
+        "step 0 dispatched",
+    )
+    # Main thread remains responsive while step 0 waits on reader polling.
+    assert agent.send("state")["phase"] == "running"
+    stopped = agent.send("stop")
+    assert stopped["phase"] == "stopped"
+    done = _cu09_wait(agent, started, "stopped batch")
+    assert done["stopped_at_step"] == 0
+    assert done["dispatched_keys"] == ["idem-stop-mid-wait:step:0"]
+    assert done["receipts"][0]["state"] == "ACK"
