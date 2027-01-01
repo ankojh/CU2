@@ -873,6 +873,365 @@ private final class FakeGroundingDriver: GroundingToolDispatching {
     }
 }
 
+private func fixtureFoundationToJSONValue(_ raw: Any) -> JSONValue {
+    if raw is NSNull { return .null }
+    if let number = raw as? NSNumber {
+        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return .bool(number.boolValue)
+        }
+        let objCType = String(cString: number.objCType)
+        if objCType == "d" || objCType == "f" {
+            return .double(number.doubleValue)
+        }
+        return .int(number.int64Value)
+    }
+    if let s = raw as? String { return .string(s) }
+    if let arr = raw as? [Any] { return .array(arr.map(fixtureFoundationToJSONValue)) }
+    if let dict = raw as? [String: Any] { return .object(dict.mapValues(fixtureFoundationToJSONValue)) }
+    return .null
+}
+
+// MARK: - CU-13 stateful step-group fake app, driver & independent reader
+
+private struct FakeStepGroupElement {
+    let index: Int
+    let role: String
+    let label: String
+    let actions: [String]
+    let parentIndex: Int?
+    let depth: Int
+    let enabled: Bool
+    let frameX: Double
+    let frameY: Double
+    let frameW: Double
+    let frameH: Double
+    let tabID: String?
+}
+
+private final class FakeStepGroupApp {
+    private let lock = NSLock()
+    var elements: [FakeStepGroupElement]
+    private var fields: [String: String]
+
+    init(elements: [FakeStepGroupElement], initialFields: [String: String] = [:]) {
+        self.elements = elements
+        self.fields = initialFields
+    }
+
+    func fieldValue(for key: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return fields[key] ?? ""
+    }
+
+    func setField(_ key: String, value: String) {
+        lock.lock()
+        fields[key] = value
+        lock.unlock()
+    }
+
+    func allFields() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return fields
+    }
+}
+
+private final class FakeStepGroupDriver: GroundingToolDispatching {
+    let app: FakeStepGroupApp
+    var isReadyForInstantCall: Bool
+    var connectionEpoch: Int
+    var holdWriteIndices: Set<Int> = []
+    var applyBeforeHoldIndices: Set<Int> = []
+    var dropEffectIndices: Set<Int> = []
+    var injectModalAfterWriteIndex: Int?
+    var closeWindowAfterWriteIndex: Int?
+    var moveWindowAfterWriteIndex: Int?
+    var stopOnWriteIndex: Int?
+    var stopOnStateIndex: Int?
+    var writeReplyMode: String = "ack"
+    var onWindowOrigin: () -> CGPoint = { CGPoint(x: 120, y: 80) }
+    var onInjectModal: (() -> Void)?
+    var onCloseWindow: (() -> Void)?
+    var onMoveWindow: (() -> Void)?
+    var onStop: ((Int) -> Void)?
+
+    private(set) var warmCalls = 0
+    private(set) var stateCalls: [[String: Any]] = []
+    private(set) var dispatchedCalls: [[String: Any]] = []
+    private var snapshotSeq = 0
+    private var latestTokenToLabel: [String: String] = [:]
+    private var pendingWrites: [(writeIndex: Int, completion: (DriverToolReply) -> Void)] = []
+
+    init(app: FakeStepGroupApp, warm: Bool = true, epoch: Int = 1) {
+        self.app = app
+        self.isReadyForInstantCall = warm
+        self.connectionEpoch = epoch
+    }
+
+    var pendingWriteCount: Int { pendingWrites.count }
+
+    func warmConnection() {
+        warmCalls += 1
+    }
+
+    func restart() {
+        connectionEpoch += 1
+    }
+
+    func resetTracking() {
+        stateCalls.removeAll()
+        dispatchedCalls.removeAll()
+        pendingWrites.removeAll()
+        latestTokenToLabel.removeAll()
+    }
+
+    func releasePendingWrite(index: Int, mode: String, code: String = "") -> Bool {
+        guard index >= 0, index < pendingWrites.count else { return false }
+        let item = pendingWrites.remove(at: index)
+        DispatchQueue.main.async {
+            item.completion(fixtureDriverToolReply(mode: mode, code: code))
+        }
+        return true
+    }
+
+    private func applyWrite(tool: String, label: String, arguments: [String: Any]) {
+        switch tool {
+        case "set_value":
+            if let value = arguments["value"] {
+                app.setField(label, value: "\(value)")
+            }
+        case "type_text":
+            let text = (arguments["text"] as? String) ?? ""
+            app.setField(label, value: app.fieldValue(for: label) + text)
+        case "click":
+            app.setField(label, value: "clicked")
+        default:
+            break
+        }
+    }
+
+    func callToolReplyIfReady(
+        _ name: String,
+        arguments: [String: Any],
+        timeout: TimeInterval,
+        completion: @escaping (DriverToolReply) -> Void
+    ) -> Bool {
+        let _ = timeout
+        guard isReadyForInstantCall else {
+            warmConnection()
+            return false
+        }
+        if name == "get_window_state" {
+            let stateIndex = stateCalls.count
+            stateCalls.append(["tool": name, "arguments": arguments])
+            if stopOnStateIndex == stateIndex {
+                let stopFn = onStop
+                DispatchQueue.main.async { stopFn?(stateIndex) }
+            }
+            snapshotSeq += 1
+            let snapID = "sg-snap-\(snapshotSeq)"
+            let pid = fixtureInt(arguments["pid"]) ?? 100
+            let wid = fixtureInt(arguments["window_id"]) ?? 101
+            let origin = onWindowOrigin()
+            var tokenMap: [String: String] = [:]
+            var rawElements: [[String: Any]] = []
+            for el in app.elements {
+                let token = "\(snapID):\(el.index)"
+                tokenMap[token] = el.label
+                var obj: [String: Any] = [
+                    "element_index": el.index,
+                    "element_token": token,
+                    "role": el.role,
+                    "label": el.label,
+                    "actions": el.actions,
+                    "frame": [
+                        "x": Double(origin.x) + el.frameX,
+                        "y": Double(origin.y) + el.frameY,
+                        "width": el.frameW,
+                        "height": el.frameH,
+                    ],
+                    "depth": el.depth,
+                    "enabled": el.enabled,
+                ]
+                if let parent = el.parentIndex { obj["parent_index"] = parent }
+                if let tabID = el.tabID { obj["tab_id"] = tabID }
+                let val = app.fieldValue(for: el.label)
+                if !val.isEmpty { obj["value"] = val }
+                rawElements.append(obj)
+            }
+            // Match Driver 0.55.0: a new get_window_state invalidates older element tokens.
+            latestTokenToLabel = tokenMap
+            let payload: [String: Any] = [
+                "structuredContent": [
+                    "pid": pid,
+                    "window_id": wid,
+                    "snapshot_id": snapID,
+                    "truncated": false,
+                    "elements_complete": true,
+                    "elements": rawElements,
+                ]
+            ]
+            DispatchQueue.main.async {
+                completion(.result(payload))
+            }
+            return true
+        }
+
+        let writeIndex = dispatchedCalls.count
+        dispatchedCalls.append(["tool": name, "arguments": arguments])
+        guard let token = arguments["element_token"] as? String,
+              let label = latestTokenToLabel[token] else {
+            DispatchQueue.main.async {
+                completion(.result([
+                    "isError": true,
+                    "structuredContent": ["applied": false, "status": "stale_token"],
+                ]))
+            }
+            return true
+        }
+
+        if holdWriteIndices.contains(writeIndex) {
+            if applyBeforeHoldIndices.contains(writeIndex) {
+                applyWrite(tool: name, label: label, arguments: arguments)
+            }
+            pendingWrites.append((writeIndex: writeIndex, completion: completion))
+            if stopOnWriteIndex == writeIndex {
+                let stopFn = onStop
+                DispatchQueue.main.async { stopFn?(writeIndex) }
+            }
+            return true
+        }
+
+        let dropEffect = dropEffectIndices.contains(writeIndex)
+        if !dropEffect && writeReplyMode != "reject" {
+            applyWrite(tool: name, label: label, arguments: arguments)
+        }
+        if injectModalAfterWriteIndex == writeIndex { onInjectModal?() }
+        if closeWindowAfterWriteIndex == writeIndex { onCloseWindow?() }
+        if moveWindowAfterWriteIndex == writeIndex { onMoveWindow?() }
+        if stopOnWriteIndex == writeIndex {
+            let stopFn = onStop
+            DispatchQueue.main.async { stopFn?(writeIndex) }
+        }
+        let replyMode = writeReplyMode
+        DispatchQueue.main.async {
+            completion(fixtureDriverToolReply(mode: replyMode))
+        }
+        return true
+    }
+}
+
+private final class FakeStepGroupStateReader: IndependentStateReader {
+    let kind: VerificationReaderKind = .ax
+    let readerID: String
+    let supportedFields: Set<String>
+    private let app: FakeStepGroupApp
+    private let expectedValues: [String: String]
+    private let unknownSubjects: Set<String>
+    private let stopOnReadSubject: String?
+    private let onStop: (() -> Void)?
+    private let lock = NSLock()
+    private var readSeq = 0
+    private var didTriggerStop = false
+    private var reads: [[String: Any]] = []
+
+    init(
+        readerID: String,
+        fields: [String],
+        app: FakeStepGroupApp,
+        expectedValues: [String: String],
+        unknownSubjects: Set<String>,
+        stopOnReadSubject: String? = nil,
+        onStop: (() -> Void)? = nil
+    ) {
+        self.readerID = readerID
+        self.supportedFields = Set(fields)
+        self.app = app
+        self.expectedValues = expectedValues
+        self.unknownSubjects = unknownSubjects
+        self.stopOnReadSubject = stopOnReadSubject
+        self.onStop = onStop
+    }
+
+    func snapshotReads() -> [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads
+    }
+
+    func read(check: VerificationCheck, notBeforeNs: UInt64, deadlineNs: UInt64) -> VerificationVerdict? {
+        let _ = deadlineNs
+        var shouldStop = false
+        lock.lock()
+        readSeq += 1
+        let seq = readSeq
+        if !didTriggerStop, let stopSub = stopOnReadSubject, stopSub == check.subject {
+            didTriggerStop = true
+            shouldStop = true
+        }
+        lock.unlock()
+
+        if shouldStop, let onStop {
+            if Thread.isMainThread {
+                onStop()
+            } else {
+                DispatchQueue.main.sync(execute: onStop)
+            }
+        }
+
+        // Check subjects are identifiers ("Field-One"); the app keys fields by label.
+        let observed = app.fieldValue(for: check.subject.replacingOccurrences(of: "-", with: " "))
+        let ref = "sg-ev-\(seq)"
+        if unknownSubjects.contains(check.subject) {
+            lock.lock()
+            reads.append([
+                "subject": check.subject,
+                "field": check.field,
+                "observed": observed,
+                "state": "unknown",
+            ])
+            lock.unlock()
+            return VerificationVerdict(
+                state: .unknown, checkID: check.checkID, evidenceRef: nil, observedNs: notBeforeNs
+            )
+        }
+        let expected = expectedValues[check.subject] ?? ""
+        let matched: Bool
+        switch check.op {
+        case .eq: matched = (observed == expected)
+        case .contains: matched = observed.contains(expected)
+        case .exists: matched = !observed.isEmpty
+        case .absent: matched = observed.isEmpty
+        }
+        lock.lock()
+        reads.append([
+            "subject": check.subject,
+            "field": check.field,
+            "observed": observed,
+            "state": matched ? "pass" : "fail",
+        ])
+        lock.unlock()
+        return VerificationVerdict(
+            state: matched ? .pass : .fail,
+            checkID: check.checkID,
+            evidenceRef: ref,
+            observedNs: notBeforeNs,
+            provenAbsent: !matched
+        )
+    }
+}
+
+private func fixtureStepGroupResultDict(_ r: StepGroupResult) -> [String: Any] {
+    var out = r.replanSummary()
+    out["grounding_calls"] = r.metrics.groundingCalls
+    out["write_calls"] = r.metrics.writeCalls
+    out["duration_ms"] = r.metrics.durationMs
+    out["batch_result_stopped_at_step"] = r.batchResult?.stoppedAtStep.map { $0 as Any } ?? NSNull()
+    out["outcomes"] = r.batchResult?.outcomes.map { $0.summaryDictionary() } ?? []
+    return out
+}
+
 private func fixtureGroundingSummary(
     _ result: GroundingResult,
     handleStore: inout [String: GroundedControlHandle],
@@ -1446,6 +1805,13 @@ enum Harness {
         var visualCropTicketMap: [String: VisualCropUploadTicket] = [:]
         var visualCropLastResult: [String: Any]?
         var visualCropDone = false
+        var stepGroupApp: FakeStepGroupApp?
+        var stepGroupDriver: FakeStepGroupDriver?
+        var stepGroupReader: FakeStepGroupStateReader?
+        var stepGroupStoreRef: FastPathReceiptStore?
+        var stepGroupLastResult: [String: Any]?
+        var stepGroupDone = false
+        var stepGroupCompletionCount = 0
         var instantReader: FakeInstantStateReader?
         var instantPanelKB: FakePanelKeyboard?
         let instantLock = NSLock()
@@ -4469,6 +4835,315 @@ enum Harness {
                     "late_mark_sent_rejected": lateMarkSentRejected,
                     "fresh_mark_sent_accepted": freshMarkSentAccepted,
                     "count_after_clear": ledger.count,
+                ]
+            case "stepGroupInstall":
+                let warm = (command["warm"] as? Bool) ?? true
+                let epoch = fixtureInt(command["epoch"]) ?? 1
+                var elements: [FakeStepGroupElement] = []
+                if let rawEls = command["elements"] as? [[String: Any]] {
+                    for (i, el) in rawEls.enumerated() {
+                        let f = (el["frame"] as? [String: Any]) ?? [:]
+                        elements.append(FakeStepGroupElement(
+                            index: fixtureInt(el["index"]) ?? i,
+                            role: (el["role"] as? String) ?? "AXTextField",
+                            label: (el["label"] as? String) ?? "",
+                            actions: (el["actions"] as? [String]) ?? [],
+                            parentIndex: fixtureInt(el["parent_index"]),
+                            depth: fixtureInt(el["depth"]) ?? 0,
+                            enabled: (el["enabled"] as? Bool) ?? true,
+                            frameX: fixtureDouble(f["x"]) ?? Double(20 + i * 24),
+                            frameY: fixtureDouble(f["y"]) ?? Double(40 + i * 40),
+                            frameW: fixtureDouble(f["width"] ?? f["w"]) ?? 160,
+                            frameH: fixtureDouble(f["height"] ?? f["h"]) ?? 28,
+                            tabID: el["tab_id"] as? String
+                        ))
+                    }
+                }
+                let initialFields = (command["fields"] as? [String: String]) ?? [:]
+                let app = FakeStepGroupApp(elements: elements, initialFields: initialFields)
+                let drv = FakeStepGroupDriver(app: app, warm: warm, epoch: epoch)
+                if let list = command["holdWriteIndices"] as? [Any] {
+                    drv.holdWriteIndices = Set(list.compactMap(fixtureInt))
+                }
+                if let list = command["applyBeforeHoldIndices"] as? [Any] {
+                    drv.applyBeforeHoldIndices = Set(list.compactMap(fixtureInt))
+                }
+                if let list = command["dropEffectIndices"] as? [Any] {
+                    drv.dropEffectIndices = Set(list.compactMap(fixtureInt))
+                }
+                drv.injectModalAfterWriteIndex = fixtureInt(command["injectModalAfterWriteIndex"])
+                drv.closeWindowAfterWriteIndex = fixtureInt(command["closeWindowAfterWriteIndex"])
+                drv.moveWindowAfterWriteIndex = fixtureInt(command["moveWindowAfterWriteIndex"])
+                drv.stopOnWriteIndex = fixtureInt(command["stopOnWriteIndex"])
+                drv.stopOnStateIndex = fixtureInt(command["stopOnStateIndex"])
+                drv.writeReplyMode = (command["writeReplyMode"] as? String) ?? "ack"
+                let targetPid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let targetWid = fixtureInt(command["windowID"]) ?? 101
+                drv.onWindowOrigin = {
+                    if let win = frontWorld?.windows.first(where: { $0.pid == targetPid && $0.windowID == targetWid }) {
+                        return win.bounds.origin
+                    }
+                    return CGPoint(x: 120, y: 80)
+                }
+                drv.onInjectModal = {
+                    let modal = FrontWindowInfo(
+                        windowID: 999,
+                        pid: targetPid,
+                        layer: 0,
+                        bounds: CGRect(x: 180, y: 140, width: 320, height: 220),
+                        isOnScreen: true,
+                        ownerName: "Editor",
+                        title: "Alert",
+                        zIndex: 0
+                    )
+                    frontWorld?.windows.insert(modal, at: 0)
+                }
+                drv.onCloseWindow = {
+                    frontWorld?.windows.removeAll { $0.pid == targetPid && $0.windowID == targetWid }
+                }
+                drv.onMoveWindow = {
+                    guard let world = frontWorld,
+                          let idx = world.windows.firstIndex(where: { $0.pid == targetPid && $0.windowID == targetWid }) else {
+                        return
+                    }
+                    let w = world.windows[idx]
+                    world.windows[idx] = FrontWindowInfo(
+                        windowID: w.windowID,
+                        pid: w.pid,
+                        layer: w.layer,
+                        bounds: w.bounds.offsetBy(dx: 40, dy: 20),
+                        isOnScreen: w.isOnScreen,
+                        ownerName: w.ownerName,
+                        title: w.title,
+                        zIndex: w.zIndex
+                    )
+                }
+                drv.onStop = { _ in
+                    agent.stop()
+                }
+                stepGroupApp = app
+                stepGroupDriver = drv
+                agent.groundingToolDispatcher = drv
+                groundingProcessStarts = [:]
+                if let starts = command["processStarts"] as? [String: Any] {
+                    for (k, v) in starts {
+                        if let p = Int32(k), let ns = fixtureInt(v) {
+                            groundingProcessStarts[p] = ns
+                        }
+                    }
+                }
+                agent.groundingProcessStartNs = { pid in
+                    groundingProcessStarts[pid] ?? 0
+                }
+                groundingAppIdentities = [:]
+                agent.groundingAppIdentity = { pid in
+                    guard let appInfo = frontWorld?.runningApps.first(where: { $0.pid == pid }),
+                          let bundle = appInfo.bundleID, !bundle.isEmpty else {
+                        return nil
+                    }
+                    return PromptAgent.GroundingAppIdentity(
+                        name: appInfo.name,
+                        bundleID: bundle,
+                        bundlePath: "/Applications/\(appInfo.name).app"
+                    )
+                }
+                stepGroupReader = nil
+                stepGroupStoreRef = nil
+                stepGroupLastResult = nil
+                stepGroupDone = false
+                stepGroupCompletionCount = 0
+                return ["ok": true, "epoch": drv.connectionEpoch]
+            case "stepGroupResetTracking":
+                stepGroupDriver?.resetTracking()
+                if let list = command["holdWriteIndices"] as? [Any] {
+                    stepGroupDriver?.holdWriteIndices = Set(list.compactMap(fixtureInt))
+                }
+                if let list = command["applyBeforeHoldIndices"] as? [Any] {
+                    stepGroupDriver?.applyBeforeHoldIndices = Set(list.compactMap(fixtureInt))
+                }
+                if let list = command["dropEffectIndices"] as? [Any] {
+                    stepGroupDriver?.dropEffectIndices = Set(list.compactMap(fixtureInt))
+                }
+                if command["clearStopOnWrite"] as? Bool == true {
+                    stepGroupDriver?.stopOnWriteIndex = nil
+                } else if let idx = fixtureInt(command["stopOnWriteIndex"]) {
+                    stepGroupDriver?.stopOnWriteIndex = idx
+                }
+                if command["clearInjectModal"] as? Bool == true {
+                    stepGroupDriver?.injectModalAfterWriteIndex = nil
+                }
+                stepGroupLastResult = nil
+                stepGroupDone = false
+                stepGroupCompletionCount = 0
+                return ["ok": true]
+            case "stepGroupSetField":
+                if let key = command["key"] as? String, let val = command["value"] as? String {
+                    stepGroupApp?.setField(key, value: val)
+                }
+                return ["ok": true]
+            case "stepGroupSetProcessStart":
+                if let p = fixtureInt(command["pid"]), let ns = fixtureInt(command["startNs"]) {
+                    groundingProcessStarts[pid_t(p)] = ns
+                }
+                return ["ok": true]
+            case "stepGroupRestartDriver":
+                stepGroupDriver?.restart()
+                return ["ok": true, "epoch": stepGroupDriver?.connectionEpoch ?? 0]
+            case "stepGroupInjectModal":
+                let targetPid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let modal = FrontWindowInfo(
+                    windowID: fixtureInt(command["windowID"]) ?? 999,
+                    pid: targetPid,
+                    layer: 0,
+                    bounds: CGRect(x: 180, y: 140, width: 320, height: 220),
+                    isOnScreen: true,
+                    ownerName: "Editor",
+                    title: "Alert",
+                    zIndex: 0
+                )
+                frontWorld?.windows.insert(modal, at: 0)
+                return ["ok": true]
+            case "stepGroupRun":
+                guard let app = stepGroupApp,
+                      let dirPath = command["dir"] as? String else {
+                    return ["ok": false, "error": "missing app or dir"]
+                }
+                let keyStore = fixtureReceiptKeyStore(command)
+                let clockNs = fixtureMakeClock(command)
+                let store: FastPathReceiptStore
+                do {
+                    store = try FastPathReceiptStore(
+                        directoryURL: URL(fileURLWithPath: dirPath, isDirectory: true),
+                        keyStore: keyStore,
+                        monoNs: clockNs
+                    )
+                } catch {
+                    return ["ok": false, "error": "store_init_failed", "detail": "\(error)"]
+                }
+                var steps: [StepGroupStep] = []
+                var expectedValues: [String: String] = [:]
+                var readerFields: Set<String> = ["field_value", "button_clicked"]
+                let rawSteps = (command["steps"] as? [[String: Any]]) ?? []
+                for raw in rawSteps {
+                    let verb = (raw["verb"] as? String) ?? ""
+                    let target = StepGroupSemanticTarget(
+                        role: (raw["role"] as? String) ?? "",
+                        name: (raw["name"] as? String) ?? "",
+                        ancestorName: raw["ancestorName"] as? String,
+                        tabID: raw["tabID"] as? String
+                    )
+                    let rawArgs = (raw["args"] as? [String: Any]) ?? [:]
+                    let args = rawArgs.mapValues(fixtureFoundationToJSONValue)
+                    var expectedChange: StepGroupExpectedChange?
+                    if let kindRaw = raw["expectedKind"] as? String,
+                       let kind = ExpectedChangeKind(rawValue: kindRaw),
+                       let rawCheck = raw["check"] as? [String: Any],
+                       let rKindRaw = rawCheck["readerKind"] as? String,
+                       let rKind = VerificationReaderKind(rawValue: rKindRaw),
+                       let rID = rawCheck["readerID"] as? String,
+                       let subject = rawCheck["subject"] as? String,
+                       let field = rawCheck["field"] as? String,
+                       let opRaw = rawCheck["op"] as? String,
+                       let op = VerificationCheckOp(rawValue: opRaw) {
+                        readerFields.insert(field)
+                        if let exp = rawCheck["expectedValue"] as? String {
+                            expectedValues[subject] = exp
+                        }
+                        expectedChange = StepGroupExpectedChange(
+                            kind: kind,
+                            check: VerificationCheck(
+                                readerKind: rKind,
+                                readerID: rID,
+                                subject: subject,
+                                field: field,
+                                op: op
+                            ),
+                            summary: raw["expectedSummary"] as? String
+                        )
+                    }
+                    steps.append(StepGroupStep(
+                        verb: verb,
+                        target: target,
+                        args: args,
+                        expectedChange: expectedChange,
+                        pid: fixtureInt(raw["pid"]).map { pid_t($0) },
+                        windowID: fixtureInt(raw["windowID"]),
+                        bundleID: raw["bundleID"] as? String,
+                        dependsOnEarlierObservation: (raw["dependsOnEarlierObservation"] as? Bool) ?? false
+                    ))
+                }
+                let plan = StepGroupPlan(
+                    requestID: (command["requestID"] as? String) ?? "sg-req-1",
+                    idempotencyKey: (command["idempotencyKey"] as? String) ?? "sg-key-1",
+                    pid: pid_t(fixtureInt(command["pid"]) ?? 100),
+                    windowID: fixtureInt(command["windowID"]) ?? 101,
+                    bundleID: command["bundleID"] as? String,
+                    steps: steps,
+                    planningTurns: fixtureInt(command["planningTurns"]) ?? 1,
+                    deadlineMs: Int64(fixtureInt(command["deadlineMs"]) ?? 5_000)
+                )
+                let unknownSubjects = Set((command["unknownSubjects"] as? [String]) ?? [])
+                let stopOnReadSubject = command["stopOnReadSubject"] as? String
+                let reader = FakeStepGroupStateReader(
+                    readerID: (command["readerID"] as? String) ?? "fake_ax",
+                    fields: Array(readerFields),
+                    app: app,
+                    expectedValues: expectedValues,
+                    unknownSubjects: unknownSubjects,
+                    stopOnReadSubject: stopOnReadSubject,
+                    onStop: { agent.stop() }
+                )
+                stepGroupReader = reader
+                stepGroupStoreRef = store
+                stepGroupLastResult = nil
+                stepGroupDone = false
+                stepGroupCompletionCount = 0
+                let stepTimeout = fixtureDouble(command["stepTimeout"]) ?? 1.5
+                let verifyWaitNs = fixtureInt(command["waitNs"]).map { UInt64(max(0, $0)) } ?? 200_000_000
+                let verifyPollDelaysMs = fixturePollDelays(command)
+                let verifyAttemptOnce = (command["attemptOnce"] as? Bool) ?? true
+                agent.runStepGroup(
+                    plan,
+                    readers: [reader.readerID: reader],
+                    receiptStore: store,
+                    stepTimeout: stepTimeout,
+                    verifyWaitNs: verifyWaitNs,
+                    verifyPollDelaysMs: verifyPollDelaysMs,
+                    verifyAttemptOnce: verifyAttemptOnce
+                ) { result in
+                    stepGroupCompletionCount += 1
+                    stepGroupLastResult = fixtureStepGroupResultDict(result)
+                    stepGroupDone = true
+                }
+                return ["ok": true]
+            case "stepGroupReleaseWrite":
+                let index = fixtureInt(command["index"]) ?? 0
+                let mode = (command["mode"] as? String) ?? "ack"
+                let code = (command["code"] as? String) ?? ""
+                let released = stepGroupDriver?.releasePendingWrite(index: index, mode: mode, code: code) ?? false
+                return ["ok": true, "released": released, "pending_writes": stepGroupDriver?.pendingWriteCount ?? 0]
+            case "stepGroupCancel":
+                if (command["mode"] as? String) == "pause" {
+                    agent.pause()
+                } else {
+                    agent.stop()
+                }
+                return ["ok": true]
+            case "stepGroupPoll":
+                return [
+                    "ok": true,
+                    "done": stepGroupDone,
+                    "completion_count": stepGroupCompletionCount,
+                    "result": stepGroupLastResult ?? NSNull(),
+                    "state_calls": stepGroupDriver?.stateCalls ?? [],
+                    "dispatched_calls": stepGroupDriver?.dispatchedCalls ?? [],
+                    "pending_writes": stepGroupDriver?.pendingWriteCount ?? 0,
+                    "read_calls": stepGroupReader?.snapshotReads() ?? [],
+                    "app_fields": stepGroupApp?.allFields() ?? [:],
+                    "receipts": stepGroupStoreRef?.listReceipts().map(fixtureReceiptDict) ?? [],
+                    "receipt_raw": stepGroupStoreRef.map(fixtureReceiptRaw) ?? "",
+                    "warm_calls": stepGroupDriver?.warmCalls ?? 0,
+                    "epoch": stepGroupDriver?.connectionEpoch ?? 0,
                 ]
             default: fatalError("unknown command")
             }

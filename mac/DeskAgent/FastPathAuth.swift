@@ -265,7 +265,7 @@ enum FastPathClassifier {
         "com.apple.systempreferences", "com.apple.systemsettings",
         "com.apple.keychainaccess", "com.apple.terminal", "com.googlecode.iterm2",
     ]
-    private static let editableTextRoles: Set<String> = [
+    static let editableTextRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
     ]
     private static let navKeys: Set<String> = [

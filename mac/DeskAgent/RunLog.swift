@@ -442,6 +442,38 @@ final class RunLog {
         }
     }
 
+    /// Content-free CU-13 step-group log entry.
+    /// Never accepts labels, values, titles, tokens, or arguments.
+    func stepGroup(
+        code: String,
+        verifiedSteps: Int,
+        stoppedAtStep: Int?,
+        effectKnown: Bool,
+        planningTurns: Int,
+        driverCalls: Int,
+        groundingCalls: Int,
+        writeCalls: Int,
+        durationMs: Double
+    ) {
+        let time = clock()
+        emit { run in
+            var entry: [String: Any] = [
+                "event": "step_group",
+                "at": time,
+                "code": code,
+                "verified_steps": max(0, verifiedSteps),
+                "effect_known": effectKnown,
+                "planning_turns": max(0, planningTurns),
+                "driver_calls": max(0, driverCalls),
+                "grounding_calls": max(0, groundingCalls),
+                "write_calls": max(0, writeCalls),
+                "duration_ms": max(0.0, durationMs),
+            ]
+            if let stoppedAtStep { entry["stopped_at_step"] = stoppedAtStep }
+            return run.timed(entry)
+        }
+    }
+
     /// Ends the active run and waits until its file is complete on disk.
     func endRun(outcome: String, ok: Bool, messageChars: Int, message: String? = nil) {
         let at = clock()

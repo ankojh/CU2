@@ -412,11 +412,15 @@ final class FastPathReceiptStore {
     }
 
     func requestDigest(for envelope: CommandEnvelope) -> String? {
-        guard let key = digestKey,
-              let canonical = FastPathCanonical.encode(ReceiptPrivacy.lastingIntentJSON(envelope)) else {
+        guard let canonical = FastPathCanonical.encode(ReceiptPrivacy.lastingIntentJSON(envelope)) else {
             return nil
         }
-        return ReceiptPrivacy.hmacHex(key: key, prefix: "deskagent.intent.v1\0", material: canonical)
+        return semanticDigest(for: canonical)
+    }
+
+    func semanticDigest(for material: Data) -> String? {
+        guard let key = digestKey else { return nil }
+        return ReceiptPrivacy.hmacHex(key: key, prefix: "deskagent.intent.v1\0", material: material)
     }
 
     func keyDigest(for idempotencyKey: String) -> String? {
@@ -462,7 +466,8 @@ final class FastPathReceiptStore {
         runID explicitRunID: String? = nil,
         isProtected: Bool,
         batchID: String? = nil,
-        stepIndex: Int? = nil
+        stepIndex: Int? = nil,
+        requestDigestOverride: String? = nil
     ) throws -> ReceiptRecord {
         guard digestKey != nil else { throw FastPathReceiptError.keyUnavailable }
         guard ReceiptPrivacy.isSafeIdentifier(actionID) else {
@@ -478,8 +483,12 @@ final class FastPathReceiptStore {
         if let stepIndex, stepIndex < 0 {
             throw FastPathReceiptError.invalidIdentifier("step_index")
         }
+        if let override = requestDigestOverride,
+           override.isEmpty || !override.allSatisfy({ $0.isHexDigit }) {
+            throw FastPathReceiptError.invalidIdentifier("request_digest")
+        }
         guard let target = targetRef(for: envelope.target),
-              let reqDigest = requestDigest(for: envelope),
+              let reqDigest = requestDigestOverride ?? requestDigest(for: envelope),
               let extDigest = keyDigest(for: envelope.idempotencyKey) else {
             throw FastPathReceiptError.keyUnavailable
         }
@@ -1292,6 +1301,57 @@ enum FastPathRecovery {
 
 // MARK: - Asynchronous verified execution & batch prefix runner
 
+struct FastPathBatchProgress: Equatable {
+    let verifiedPrefix: [Int]
+    let currentStepIndex: Int
+    let currentReceiptID: String?
+}
+
+/// Thread-safe single source of truth for a running batch's verified prefix,
+/// active step index, and active receipt ID across resume, reconciliation,
+/// execution, and cancellation.
+final class FastPathBatchTracker {
+    private let lock = NSLock()
+    private var verifiedPrefix: [Int] = []
+    private var currentStepIndex: Int = 0
+    private var currentReceiptID: String?
+
+    func setStep(_ index: Int, receiptID: String? = nil) {
+        lock.lock()
+        currentStepIndex = index
+        currentReceiptID = receiptID
+        lock.unlock()
+    }
+
+    func setReceiptID(_ receiptID: String?) {
+        lock.lock()
+        currentReceiptID = receiptID
+        lock.unlock()
+    }
+
+    func appendVerified(_ index: Int) {
+        lock.lock()
+        if !verifiedPrefix.contains(index) {
+            verifiedPrefix.append(index)
+        }
+        if currentStepIndex <= index {
+            currentStepIndex = index + 1
+        }
+        currentReceiptID = nil
+        lock.unlock()
+    }
+
+    func snapshot() -> FastPathBatchProgress {
+        lock.lock()
+        defer { lock.unlock() }
+        return FastPathBatchProgress(
+            verifiedPrefix: verifiedPrefix,
+            currentStepIndex: currentStepIndex,
+            currentReceiptID: currentReceiptID
+        )
+    }
+}
+
 struct FastPathBatchResult: Equatable {
     let batchID: String
     let verifiedPrefix: [Int]
@@ -1336,6 +1396,7 @@ enum FastPathExecutor {
         stepIndex: Int? = nil,
         actionID: String = UUID().uuidString.lowercased(),
         runID: String? = nil,
+        requestDigestOverride: String? = nil,
         isStopped: @escaping () -> Bool = { false },
         isPaused: @escaping () -> Bool = { false },
         clockNs: @escaping () -> UInt64 = {
@@ -1346,6 +1407,7 @@ enum FastPathExecutor {
         attemptOnce: Bool = false,
         workQueue: DispatchQueue = defaultWorkQueue,
         useAsyncDispatch: Bool = false,
+        onReceipt: ((String) -> Void)? = nil,
         operatorReport: ((FastPathOperatorNotice) -> Void)? = nil,
         completion: @escaping (FastPathExecutionOutcome) -> Void
     ) {
@@ -1417,7 +1479,8 @@ enum FastPathExecutor {
             do {
                 prepared = try receiptStore.begin(
                     envelope: envelope, actionID: actionID, runID: resolvedRunID,
-                    isProtected: isProtected, batchID: batchID, stepIndex: stepIndex
+                    isProtected: isProtected, batchID: batchID, stepIndex: stepIndex,
+                    requestDigestOverride: requestDigestOverride
                 )
             } catch FastPathReceiptError.conflictingUnresolvedWrite {
                 DispatchQueue.main.async {
@@ -1451,6 +1514,7 @@ enum FastPathExecutor {
                 }
                 return
             }
+            onReceipt?(prepared.id)
 
             let issuing: ReceiptRecord
             do {
@@ -1588,6 +1652,17 @@ enum FastPathExecutor {
         }
     }
 
+    /// Result of preparing one step right before execution in `executeLateBoundBatch`.
+    enum LateBoundStepPreparation {
+        case ready(
+            envelope: CommandEnvelope,
+            checks: [VerificationCheck],
+            grant: FastPathGrant? = nil,
+            requestDigestOverride: String? = nil
+        )
+        case stop(code: String, isProtected: Bool, message: String)
+    }
+
     /// Executes a `.batch` envelope by expanding it with `expandedBatchSteps()`
     /// so recorded steps can never diverge from the batch. Verifies the saved
     /// intent digest for every step in the prefix before skipping it.
@@ -1614,12 +1689,6 @@ enum FastPathExecutor {
         func discardAllGrants(from index: Int = 0) {
             for (k, g) in stepGrants where k >= index { dispatcher.discardGrant(g) }
         }
-        func finish(_ result: FastPathBatchResult, notice: FastPathOperatorNotice? = nil) {
-            DispatchQueue.main.async {
-                if let notice { operatorReport?(notice) }
-                completion(result)
-            }
-        }
         guard batchEnvelope.verb == .batch,
               !batchWritesFile(batchEnvelope),
               let steps = batchEnvelope.expandedBatchSteps(), !steps.isEmpty else {
@@ -1635,13 +1704,153 @@ enum FastPathExecutor {
             }
             return
         }
+        executeBatchCore(
+            batchIDProvider: { receiptStore.batchID(for: batchEnvelope.idempotencyKey) },
+            runIDProvider: { receiptStore.runID(for: batchEnvelope.request) },
+            stepVerbs: steps.map { $0.verb.rawValue },
+            stepDigestsProvider: { steps.map { receiptStore.requestDigest(for: $0) } },
+            dispatcher: dispatcher,
+            receiptStore: receiptStore,
+            checksByStep: checksByStep,
+            readers: readers,
+            status: status,
+            useAsyncDispatch: false,
+            isStopped: isStopped,
+            isPaused: isPaused,
+            clockNs: clockNs,
+            waitNs: waitNs,
+            pollDelaysMs: pollDelaysMs,
+            attemptOnce: attemptOnce,
+            workQueue: workQueue,
+            discardRemainingGrants: discardAllGrants,
+            prepareStep: { index, ready in
+                ready(.ready(
+                    envelope: steps[index],
+                    checks: checksByStep[index] ?? [],
+                    grant: stepGrants[index],
+                    requestDigestOverride: nil
+                ))
+            },
+            afterStepVerified: nil,
+            progressTracker: nil,
+            operatorReport: operatorReport,
+            completion: completion
+        )
+    }
+
+    /// Runs a sequence of steps whose envelopes and element tokens are grounded
+    /// just before each step runs, sharing the exact receipt-resume, reconciliation,
+    /// and prefix-stop loop with `executeBatch`. Guarantees `completion` fires once.
+    static func executeLateBoundBatch(
+        batchID: String,
+        runID: String,
+        stepVerbs: [String],
+        stepDigests: [String?],
+        dispatcher: FastPathDispatcher,
+        receiptStore: FastPathReceiptStore,
+        checksByStep: [Int: [VerificationCheck]],
+        readers: [String: IndependentStateReader],
+        status: FastPathEnvelopeStatus = .typed,
+        useAsyncDispatch: Bool = true,
+        isStopped: @escaping () -> Bool = { false },
+        isPaused: @escaping () -> Bool = { false },
+        clockNs: @escaping () -> UInt64 = {
+            UInt64(max(0, ProcessInfo.processInfo.systemUptime * 1_000_000_000.0))
+        },
+        waitNs: UInt64 = FastPathVerifier.verifyWaitNs,
+        pollDelaysMs: [UInt64] = FastPathVerifier.pollDelaysMs,
+        attemptOnce: Bool = false,
+        workQueue: DispatchQueue = defaultWorkQueue,
+        progressTracker: FastPathBatchTracker? = nil,
+        prepareStep: @escaping (Int, @escaping (LateBoundStepPreparation) -> Void) -> Void,
+        afterStepVerified: ((Int, @escaping (String?) -> Void) -> Void)? = nil,
+        operatorReport: ((FastPathOperatorNotice) -> Void)? = nil,
+        completion: @escaping (FastPathBatchResult) -> Void
+    ) {
+        executeBatchCore(
+            batchIDProvider: { batchID },
+            runIDProvider: { runID },
+            stepVerbs: stepVerbs,
+            stepDigestsProvider: { stepDigests },
+            dispatcher: dispatcher,
+            receiptStore: receiptStore,
+            checksByStep: checksByStep,
+            readers: readers,
+            status: status,
+            useAsyncDispatch: useAsyncDispatch,
+            isStopped: isStopped,
+            isPaused: isPaused,
+            clockNs: clockNs,
+            waitNs: waitNs,
+            pollDelaysMs: pollDelaysMs,
+            attemptOnce: attemptOnce,
+            workQueue: workQueue,
+            discardRemainingGrants: { _ in },
+            prepareStep: prepareStep,
+            afterStepVerified: afterStepVerified,
+            progressTracker: progressTracker,
+            operatorReport: operatorReport,
+            completion: completion
+        )
+    }
+
+    private static func executeBatchCore(
+        batchIDProvider: @escaping () -> String?,
+        runIDProvider: @escaping () -> String?,
+        stepVerbs: [String],
+        stepDigestsProvider: @escaping () -> [String?],
+        dispatcher: FastPathDispatcher,
+        receiptStore: FastPathReceiptStore,
+        checksByStep: [Int: [VerificationCheck]],
+        readers: [String: IndependentStateReader],
+        status: FastPathEnvelopeStatus,
+        useAsyncDispatch: Bool,
+        isStopped: @escaping () -> Bool,
+        isPaused: @escaping () -> Bool,
+        clockNs: @escaping () -> UInt64,
+        waitNs: UInt64,
+        pollDelaysMs: [UInt64],
+        attemptOnce: Bool,
+        workQueue: DispatchQueue,
+        discardRemainingGrants: @escaping (Int) -> Void,
+        prepareStep: @escaping (Int, @escaping (LateBoundStepPreparation) -> Void) -> Void,
+        afterStepVerified: ((Int, @escaping (String?) -> Void) -> Void)?,
+        progressTracker: FastPathBatchTracker?,
+        operatorReport: ((FastPathOperatorNotice) -> Void)?,
+        completion: @escaping (FastPathBatchResult) -> Void
+    ) {
+        var didComplete = false
+        func finish(_ result: FastPathBatchResult, notice: FastPathOperatorNotice? = nil) {
+            DispatchQueue.main.async {
+                guard !didComplete else { return }
+                didComplete = true
+                if let notice { operatorReport?(notice) }
+                completion(result)
+            }
+        }
+        func finishAlreadyOnMain(_ result: FastPathBatchResult) {
+            guard !didComplete else { return }
+            didComplete = true
+            completion(result)
+        }
+
+        guard !stepVerbs.isEmpty else {
+            finish(FastPathBatchResult(
+                batchID: "invalid", verifiedPrefix: [], stoppedAtStep: 0, outcomes: [],
+                notice: FastPathOperatorNotice(
+                    code: "invalid_batch", receiptID: nil, stepIndex: 0, isProtected: false,
+                    plainMessage: "Stopped at step 1: This batch cannot run on the fast path."
+                )
+            ))
+            return
+        }
 
         workQueue.async {
-            guard let batchID = receiptStore.batchID(for: batchEnvelope.idempotencyKey),
-                  let runID = receiptStore.runID(for: batchEnvelope.request) else {
+            guard let batchID = batchIDProvider(),
+                  let runID = runIDProvider() else {
                 DispatchQueue.main.async {
-                    discardAllGrants()
-                    completion(FastPathBatchResult(
+                    discardRemainingGrants(0)
+                    finishAlreadyOnMain(FastPathBatchResult(
                         batchID: "unavailable", verifiedPrefix: [], stoppedAtStep: 0, outcomes: [],
                         notice: FastPathOperatorNotice(
                             code: "receipt_key_unavailable", receiptID: nil, stepIndex: 0, isProtected: false,
@@ -1652,31 +1861,34 @@ enum FastPathExecutor {
                 return
             }
 
-            let stepDigests = steps.map { receiptStore.requestDigest(for: $0) }
-            var verifiedPrefix: [Int] = []
+            let tracker = progressTracker ?? FastPathBatchTracker()
+            let stepDigests = stepDigestsProvider()
             var outcomes: [FastPathExecutionOutcome] = []
             var startIndex = 0
 
-            while startIndex < steps.count {
+            while startIndex < stepVerbs.count {
                 guard let existing = receiptStore.latestReceipt(batchID: batchID, stepIndex: startIndex) else {
+                    tracker.setStep(startIndex, receiptID: nil)
                     break
                 }
-                guard let expectedDigest = stepDigests[startIndex],
+                tracker.setStep(startIndex, receiptID: existing.id)
+                guard startIndex < stepDigests.count,
+                      let expectedDigest = stepDigests[startIndex],
                       existing.requestDigest == expectedDigest,
-                      existing.op == steps[startIndex].verb.rawValue else {
+                      existing.op == stepVerbs[startIndex] else {
                     let notice = FastPathOperatorNotice.unresolved(
                         receipt: existing, code: "batch_plan_mismatch", stepIndex: startIndex
                     )
                     outcomes.append(.unknown(receipt: existing, code: "batch_plan_mismatch", reason: notice.plainMessage))
-                    DispatchQueue.main.async { discardAllGrants(from: startIndex) }
+                    DispatchQueue.main.async { discardRemainingGrants(startIndex) }
                     finish(FastPathBatchResult(
-                        batchID: batchID, verifiedPrefix: verifiedPrefix,
+                        batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
                         stoppedAtStep: startIndex, outcomes: outcomes, notice: notice
                     ), notice: notice)
                     return
                 }
                 if existing.state == .verified {
-                    verifiedPrefix.append(startIndex)
+                    tracker.appendVerified(startIndex)
                     outcomes.append(.confirmed(receipt: existing, evidenceRef: existing.checkRef ?? "verified"))
                     startIndex += 1
                     continue
@@ -1686,6 +1898,7 @@ enum FastPathExecutor {
                         id: existing.id, expected: .prepared, to: .failed,
                         evidence: ReceiptEvidence(reason: .abandonedOnRestart, code: "abandoned_on_restart", effect: ReceiptEffect.none, outcome: .failed)
                     )
+                    tracker.setStep(startIndex, receiptID: nil)
                     break
                 }
                 if existing.isUnresolved {
@@ -1700,11 +1913,12 @@ enum FastPathExecutor {
                     switch rec {
                     case .resolved(let item) where item.state == .verified:
                         let updated = receiptStore.getReceipt(id: existing.id) ?? existing
-                        verifiedPrefix.append(startIndex)
+                        tracker.appendVerified(startIndex)
                         outcomes.append(.confirmed(receipt: updated, evidenceRef: item.evidenceRef ?? "verified"))
                         startIndex += 1
                         continue
                     case .resolved(let item) where item.state == .failed && !existing.isProtected:
+                        tracker.setStep(startIndex, receiptID: nil)
                         break
                     case .resolved:
                         let updated = receiptStore.getReceipt(id: existing.id) ?? existing
@@ -1712,9 +1926,9 @@ enum FastPathExecutor {
                             receipt: updated, code: "protected_action_uncertain", stepIndex: startIndex
                         )
                         outcomes.append(.unknown(receipt: updated, code: "protected_action_uncertain", reason: notice.plainMessage))
-                        DispatchQueue.main.async { discardAllGrants(from: startIndex) }
+                        DispatchQueue.main.async { discardRemainingGrants(startIndex) }
                         finish(FastPathBatchResult(
-                            batchID: batchID, verifiedPrefix: verifiedPrefix,
+                            batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
                             stoppedAtStep: startIndex, outcomes: outcomes, notice: notice
                         ), notice: notice)
                         return
@@ -1722,68 +1936,134 @@ enum FastPathExecutor {
                         let updated = receiptStore.getReceipt(id: existing.id) ?? existing
                         let reason = notice?.plainMessage ?? item.reason
                         outcomes.append(.unknown(receipt: updated, code: item.reason, reason: reason))
-                        DispatchQueue.main.async { discardAllGrants(from: startIndex) }
+                        DispatchQueue.main.async { discardRemainingGrants(startIndex) }
                         finish(FastPathBatchResult(
-                            batchID: batchID, verifiedPrefix: verifiedPrefix,
+                            batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
                             stoppedAtStep: startIndex, outcomes: outcomes, notice: notice
                         ), notice: notice)
                         return
                     }
                 }
+                tracker.setStep(startIndex, receiptID: nil)
                 break
             }
 
             func runNext(_ index: Int) {
-                guard index < steps.count else {
-                    finish(FastPathBatchResult(
-                        batchID: batchID, verifiedPrefix: verifiedPrefix,
+                guard index < stepVerbs.count else {
+                    let result = FastPathBatchResult(
+                        batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
                         stoppedAtStep: nil, outcomes: outcomes, notice: nil
-                    ))
+                    )
+                    if Thread.isMainThread {
+                        finishAlreadyOnMain(result)
+                    } else {
+                        finish(result)
+                    }
                     return
                 }
+                tracker.setStep(index, receiptID: nil)
                 DispatchQueue.main.async {
+                    guard !didComplete else { return }
                     if isStopped() || isPaused() {
-                        discardAllGrants(from: index)
-                        completion(FastPathBatchResult(
-                            batchID: batchID, verifiedPrefix: verifiedPrefix,
+                        discardRemainingGrants(index)
+                        finishAlreadyOnMain(FastPathBatchResult(
+                            batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
                             stoppedAtStep: index, outcomes: outcomes, notice: nil
                         ))
                         return
                     }
-                    executeStep(
-                        envelope: steps[index], dispatcher: dispatcher, receiptStore: receiptStore,
-                        checks: checksByStep[index] ?? [], readers: readers, status: status,
-                        grant: stepGrants[index], batchID: batchID, stepIndex: index, runID: runID,
-                        isStopped: isStopped, isPaused: isPaused, clockNs: clockNs,
-                        waitNs: waitNs, pollDelaysMs: pollDelaysMs, attemptOnce: attemptOnce,
-                        workQueue: workQueue, operatorReport: operatorReport
-                    ) { outcome in
-                        outcomes.append(outcome)
-                        switch outcome {
-                        case .confirmed:
-                            verifiedPrefix.append(index)
-                            runNext(index + 1)
-                        case .rejected(let receipt, let code, let reason, _):
-                            discardAllGrants(from: index + 1)
-                            let notice = FastPathOperatorNotice(
-                                code: code, receiptID: receipt?.id, stepIndex: index,
-                                isProtected: stepGrants[index] != nil,
-                                plainMessage: "Stopped at step \(index + 1): \(reason)"
-                            )
-                            completion(FastPathBatchResult(
-                                batchID: batchID, verifiedPrefix: verifiedPrefix,
-                                stoppedAtStep: index, outcomes: outcomes, notice: notice
-                            ))
-                        case .unknown(let receipt, let code, let reason):
-                            discardAllGrants(from: index + 1)
-                            let notice = FastPathOperatorNotice(
-                                code: code, receiptID: receipt.id, stepIndex: index,
-                                isProtected: receipt.isProtected, plainMessage: reason
-                            )
-                            completion(FastPathBatchResult(
-                                batchID: batchID, verifiedPrefix: verifiedPrefix,
-                                stoppedAtStep: index, outcomes: outcomes, notice: notice
-                            ))
+                    prepareStep(index) { prep in
+                        DispatchQueue.main.async {
+                            guard !didComplete else { return }
+                            if isStopped() || isPaused() {
+                                if case .ready(_, _, let grant, _) = prep {
+                                    dispatcher.discardGrant(grant)
+                                }
+                                discardRemainingGrants(index)
+                                finishAlreadyOnMain(FastPathBatchResult(
+                                    batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
+                                    stoppedAtStep: index, outcomes: outcomes, notice: nil
+                                ))
+                                return
+                            }
+                            switch prep {
+                            case .stop(let code, let isProtected, let message):
+                                discardRemainingGrants(index)
+                                let notice = FastPathOperatorNotice(
+                                    code: code, receiptID: nil, stepIndex: index,
+                                    isProtected: isProtected, plainMessage: message
+                                )
+                                finishAlreadyOnMain(FastPathBatchResult(
+                                    batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
+                                    stoppedAtStep: index, outcomes: outcomes, notice: notice
+                                ))
+                            case .ready(let envelope, let checks, let grant, let digestOverride):
+                                executeStep(
+                                    envelope: envelope, dispatcher: dispatcher, receiptStore: receiptStore,
+                                    checks: checks, readers: readers, status: status,
+                                    grant: grant, batchID: batchID, stepIndex: index, runID: runID,
+                                    requestDigestOverride: digestOverride,
+                                    isStopped: isStopped, isPaused: isPaused, clockNs: clockNs,
+                                    waitNs: waitNs, pollDelaysMs: pollDelaysMs, attemptOnce: attemptOnce,
+                                    workQueue: workQueue, useAsyncDispatch: useAsyncDispatch,
+                                    onReceipt: { receiptID in
+                                        tracker.setReceiptID(receiptID)
+                                    },
+                                    operatorReport: operatorReport
+                                ) { outcome in
+                                    guard !didComplete else { return }
+                                    outcomes.append(outcome)
+                                    switch outcome {
+                                    case .confirmed:
+                                        tracker.appendVerified(index)
+                                        if let afterStepVerified, index + 1 < stepVerbs.count {
+                                            afterStepVerified(index) { stopCode in
+                                                DispatchQueue.main.async {
+                                                    guard !didComplete else { return }
+                                                    if let stopCode {
+                                                        discardRemainingGrants(index + 1)
+                                                        let stopIndex = index + 1
+                                                        let notice = FastPathOperatorNotice(
+                                                            code: stopCode, receiptID: nil, stepIndex: stopIndex,
+                                                            isProtected: false,
+                                                            plainMessage: "Stopped after step \(index + 1): \(stopCode)."
+                                                        )
+                                                        finishAlreadyOnMain(FastPathBatchResult(
+                                                            batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
+                                                            stoppedAtStep: stopIndex, outcomes: outcomes, notice: notice
+                                                        ))
+                                                        return
+                                                    }
+                                                    runNext(index + 1)
+                                                }
+                                            }
+                                        } else {
+                                            runNext(index + 1)
+                                        }
+                                    case .rejected(let receipt, let code, let reason, _):
+                                        discardRemainingGrants(index + 1)
+                                        let notice = FastPathOperatorNotice(
+                                            code: code, receiptID: receipt?.id, stepIndex: index,
+                                            isProtected: grant != nil,
+                                            plainMessage: "Stopped at step \(index + 1): \(reason)"
+                                        )
+                                        finishAlreadyOnMain(FastPathBatchResult(
+                                            batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
+                                            stoppedAtStep: index, outcomes: outcomes, notice: notice
+                                        ))
+                                    case .unknown(let receipt, let code, let reason):
+                                        discardRemainingGrants(index + 1)
+                                        let notice = FastPathOperatorNotice(
+                                            code: code, receiptID: receipt.id, stepIndex: index,
+                                            isProtected: receipt.isProtected, plainMessage: reason
+                                        )
+                                        finishAlreadyOnMain(FastPathBatchResult(
+                                            batchID: batchID, verifiedPrefix: tracker.snapshot().verifiedPrefix,
+                                            stoppedAtStep: index, outcomes: outcomes, notice: notice
+                                        ))
+                                    }
+                                }
+                            }
                         }
                     }
                 }

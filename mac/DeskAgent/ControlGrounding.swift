@@ -687,6 +687,10 @@ enum ControlGroundingResolver {
     private static let clickCompatibleActions: Set<String> = [
         "press", "click", "confirm", "pick", "open",
     ]
+    private static let textWriteActions: Set<String> = ["set_value", "type_text"]
+    private static let editableTextRoles = Set(
+        FastPathClassifier.editableTextRoles.map(ControlGroundingNormalizer.normalizeRole)
+    )
 
     static func resolve(request: GroundingRequest, observation: GroundingObservation) -> GroundingResult {
         guard !request.normalizedRole.isEmpty, !request.normalizedName.isEmpty else {
@@ -819,6 +823,10 @@ enum ControlGroundingResolver {
     }
 
     private static func elementSupportsAction(_ element: GroundedElement, intended: String) -> Bool {
+        // Writing text is not an accessibility action, so no element lists it. The role decides.
+        if textWriteActions.contains(intended) {
+            return editableTextRoles.contains(ControlGroundingNormalizer.normalizeRole(element.role))
+        }
         guard !intended.isEmpty, !element.actions.isEmpty else { return false }
         let normalized = Set(element.actions.map(ControlGroundingNormalizer.normalizeAction))
         if normalized.contains(intended) { return true }

@@ -1684,6 +1684,7 @@ def harness_binary() -> Path:
             str(MAC / "InstantCommand.swift"),
             str(MAC / "ControlGrounding.swift"),
             str(MAC / "VisualCrop.swift"),
+            str(MAC / "StepGroup.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
@@ -14067,3 +14068,974 @@ def test_cu12_upload_once_scopes_retry_and_byte_limit(
     )
     assert impossible["outcome"] == "refused"
     assert impossible["code"] == "image_too_large"
+
+
+# ---------------------------------------------------------------------------
+# CU-13: Step groups (late grounding, per-step verification, receipts, stops)
+# ---------------------------------------------------------------------------
+
+_CU13_KEY_HEX = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+
+
+def _cu13_default_elements() -> list[dict[str, Any]]:
+    return [
+        {
+            "index": 0,
+            "role": "AXGroup",
+            "label": "Compose Form",
+            "actions": [],
+            "depth": 0,
+            "frame": {"x": 20, "y": 40, "width": 520, "height": 340},
+        },
+        {
+            "index": 1,
+            "role": "AXTextField",
+            "label": "Field One",
+            "actions": ["AXConfirm", "AXShowMenu"],
+            "parent_index": 0,
+            "depth": 1,
+            "frame": {"x": 40, "y": 70, "width": 240, "height": 28},
+        },
+        {
+            "index": 2,
+            "role": "AXTextField",
+            "label": "Field Two",
+            "actions": ["AXShowMenu"],
+            "parent_index": 0,
+            "depth": 1,
+            "frame": {"x": 40, "y": 116, "width": 240, "height": 28},
+        },
+        {
+            "index": 3,
+            "role": "AXTextField",
+            "label": "Field Three",
+            "actions": [],
+            "parent_index": 0,
+            "depth": 1,
+            "frame": {"x": 40, "y": 162, "width": 240, "height": 28},
+        },
+        {
+            "index": 4,
+            "role": "AXButton",
+            "label": "Send",
+            "actions": ["AXPress"],
+            "parent_index": 0,
+            "depth": 1,
+            "frame": {"x": 40, "y": 212, "width": 100, "height": 32},
+        },
+    ]
+
+
+def _cu13_install_world(
+    agent: Agent,
+    *,
+    pid: int = 100,
+    window_id: int = 101,
+    extra_windows: list[dict[str, Any]] | None = None,
+    extra_apps: list[dict[str, Any]] | None = None,
+    process_starts: dict[str, int] | None = None,
+    elements: list[dict[str, Any]] | None = None,
+    **driver_opts: Any,
+) -> None:
+    windows = [
+        _window(
+            window_id,
+            pid,
+            owner="Editor",
+            title="Draft",
+            x=120,
+            y=80,
+            width=800,
+            height=600,
+        )
+    ]
+    if extra_windows:
+        windows.extend(extra_windows)
+    running_apps = [{"pid": pid, "name": "Editor", "bundle": "com.example.Editor"}]
+    if extra_apps:
+        running_apps.extend(extra_apps)
+    _front_world(
+        agent,
+        front_pid=pid,
+        windows=windows,
+        running_apps=running_apps,
+        panel_shield={"x": 20, "y": 20, "width": 160, "height": 120, "visible": True},
+    )
+    assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+    agent.send("run", text="hang on the report")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the live turn")
+    install_res = agent.send(
+        "stepGroupInstall",
+        pid=pid,
+        windowID=window_id,
+        processStarts=process_starts or {str(pid): 1000},
+        elements=elements if elements is not None else _cu13_default_elements(),
+        **driver_opts,
+    )
+    assert install_res["ok"] is True
+
+
+def _cu13_step(
+    verb: str,
+    name: str,
+    *,
+    role: str = "AXTextField",
+    ancestor: str | None = "Compose Form",
+    args: dict[str, Any] | None = None,
+    expected_kind: str | None = "text_present",
+    expected_value: str | None = None,
+    field: str = "field_value",
+    op: str = "eq",
+    pid: int | None = None,
+    window_id: int | None = None,
+    depends: bool = False,
+    subject: str | None = None,
+) -> dict[str, Any]:
+    step: dict[str, Any] = {
+        "verb": verb,
+        "role": role,
+        "name": name,
+        "args": args if args is not None else {},
+        "dependsOnEarlierObservation": depends,
+    }
+    if ancestor is not None:
+        step["ancestorName"] = ancestor
+    if pid is not None:
+        step["pid"] = pid
+    if window_id is not None:
+        step["windowID"] = window_id
+    if expected_kind is not None:
+        step["expectedKind"] = expected_kind
+        check: dict[str, Any] = {
+            "readerKind": "ax",
+            "readerID": "fake_ax",
+            "subject": subject or name.replace(" ", "-"),
+            "field": field,
+            "op": op,
+        }
+        if expected_value is not None:
+            check["expectedValue"] = expected_value
+        step["check"] = check
+    return step
+
+
+def _cu13_receipt_dir(tmp_path: Path, name: str) -> str:
+    d = tmp_path / name
+    d.mkdir(parents=True, exist_ok=True)
+    d.chmod(0o700)
+    return str(d)
+
+
+def _cu13_wait_done(agent: Agent, what: str = "step group") -> dict[str, Any]:
+    def probe() -> dict[str, Any] | None:
+        state = agent.send("stepGroupPoll")
+        return state if state["done"] else None
+
+    return dict(_wait(probe, what))
+
+
+def _cu13_no_run_steps(state: dict[str, Any]) -> None:
+    tools = [c["tool"] for c in state["dispatched_calls"]]
+    assert "run_steps" not in tools
+    state_tools = [c["tool"] for c in state["state_calls"]]
+    assert "run_steps" not in state_tools
+
+
+def test_cu13_three_fields_one_turn_vs_single_steps(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu13_install_world(agent)
+        group_dir = _cu13_receipt_dir(tmp_path, "sg-group")
+        group_steps = [
+            _cu13_step(
+                "set_value",
+                "Field One",
+                args={"value": "alpha"},
+                expected_value="alpha",
+            ),
+            _cu13_step(
+                "type_text",
+                "Field Two",
+                args={"text": "${total}"},
+                expected_value="${total}",
+            ),
+            _cu13_step(
+                "set_value",
+                "Field Three",
+                args={"value": "observed_value"},
+                expected_value="observed_value",
+            ),
+        ]
+        agent.send(
+            "stepGroupRun",
+            dir=group_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-group",
+            idempotencyKey="sg-key-group",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            planningTurns=1,
+            steps=group_steps,
+        )
+        group_state = _cu13_wait_done(agent, "3-step group")
+        _cu13_no_run_steps(group_state)
+        res = group_state["result"]
+        assert res["ok"] is True
+        assert res["code"] == "ok"
+        assert res["verified_prefix"] == [0, 1, 2]
+        assert res["stopped_at_step"] is None
+        assert res["effect_known"] is True
+        assert res["planning_turns"] == 1
+        assert res["verified_steps"] == 3
+        assert res["grounding_calls"] == 3
+        assert res["write_calls"] == 3
+        assert res["driver_calls"] == 6
+        assert group_state["completion_count"] == 1
+        assert group_state["app_fields"] == {
+            "Field One": "alpha",
+            "Field Two": "${total}",
+            "Field Three": "observed_value",
+        }
+        assert len(group_state["read_calls"]) == 3
+        assert [r["state"] for r in group_state["read_calls"]] == ["pass", "pass", "pass"]
+        assert [r["state"] for r in group_state["receipts"]] == [
+            "VERIFIED",
+            "VERIFIED",
+            "VERIFIED",
+        ]
+        assert [r["step_index"] for r in group_state["receipts"]] == [0, 1, 2]
+        assert len({r["batch_id"] for r in group_state["receipts"]}) == 1
+        raw_receipts = group_state["receipt_raw"]
+        for secret in ("alpha", "${total}", "observed_value", "Field One", "Compose Form"):
+            assert secret not in raw_receipts
+
+        # Compare with the same three fields executed as separate single-step plans.
+        for field in ("Field One", "Field Two", "Field Three"):
+            agent.send("stepGroupSetField", key=field, value="")
+        single_dir = _cu13_receipt_dir(tmp_path, "sg-single")
+        single_turns = 0
+        single_verified = 0
+        single_driver_calls = 0
+        for idx, step in enumerate(group_steps):
+            agent.send("stepGroupResetTracking")
+            agent.send(
+                "stepGroupRun",
+                dir=single_dir,
+                keyHex=_CU13_KEY_HEX,
+                requestID=f"sg-req-single-{idx}",
+                idempotencyKey=f"sg-key-single-{idx}",
+                pid=100,
+                windowID=101,
+                bundleID="com.example.Editor",
+                planningTurns=1,
+                steps=[step],
+            )
+            st = _cu13_wait_done(agent, f"single step {idx}")
+            assert st["result"]["ok"] is True
+            single_turns += st["result"]["planning_turns"]
+            single_verified += st["result"]["verified_steps"]
+            single_driver_calls += st["result"]["driver_calls"]
+        assert single_verified == res["verified_steps"] == 3
+        assert single_turns == 3
+        assert res["planning_turns"] < single_turns
+        assert res["driver_calls"] == single_driver_calls == 6
+    finally:
+        agent.send("stop")
+
+
+def test_cu13_final_step_window_change_still_ok(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    for mode, opt in (
+        ("move", {"moveWindowAfterWriteIndex": 1}),
+        ("close", {"closeWindowAfterWriteIndex": 1}),
+    ):
+        agent = make_agent()
+        try:
+            _cu13_install_world(agent, **opt)
+            steps = [
+                _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+                _cu13_step("set_value", "Field Two", args={"value": "two"}, expected_value="two"),
+            ]
+            agent.send(
+                "stepGroupRun",
+                dir=_cu13_receipt_dir(tmp_path, f"sg-final-{mode}"),
+                keyHex=_CU13_KEY_HEX,
+                requestID=f"sg-req-final-{mode}",
+                idempotencyKey=f"sg-key-final-{mode}",
+                pid=100,
+                windowID=101,
+                bundleID="com.example.Editor",
+                steps=steps,
+            )
+            st = _cu13_wait_done(agent, f"final step {mode}")
+            res = st["result"]
+            assert res["ok"] is True
+            assert res["code"] == "ok"
+            assert res["stopped_at_step"] is None
+            assert res["verified_prefix"] == [0, 1]
+            assert res["effect_known"] is True
+            assert st["completion_count"] == 1
+        finally:
+            agent.send("stop")
+
+
+def test_cu13_modal_after_first_field_stops_group(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu13_install_world(agent, injectModalAfterWriteIndex=0)
+        steps = [
+            _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+            _cu13_step("set_value", "Field Two", args={"value": "two"}, expected_value="two"),
+            _cu13_step("set_value", "Field Three", args={"value": "three"}, expected_value="three"),
+        ]
+        agent.send(
+            "stepGroupRun",
+            dir=_cu13_receipt_dir(tmp_path, "sg-modal"),
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-modal",
+            idempotencyKey="sg-key-modal",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        st = _cu13_wait_done(agent, "modal interruption")
+        _cu13_no_run_steps(st)
+        res = st["result"]
+        assert res["ok"] is False
+        assert res["verified_prefix"] == [0]
+        assert res["stopped_at_step"] == 1
+        assert res["code"] == "unexpected_modal"
+        assert len(st["dispatched_calls"]) == 1
+        assert st["app_fields"] == {"Field One": "one"}
+    finally:
+        agent.send("stop")
+
+
+def test_cu13_stop_between_steps_sends_nothing_more(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        # Stop lands after step 0 is verified, while step 1 is still being located.
+        _cu13_install_world(agent, stopOnStateIndex=1)
+        agent.send(
+            "stepGroupRun",
+            dir=_cu13_receipt_dir(tmp_path, "sg-stop-between"),
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-between",
+            idempotencyKey="sg-key-between",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=[
+                _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+                _cu13_step("set_value", "Field Two", args={"value": "two"}, expected_value="two"),
+            ],
+        )
+        st = _cu13_wait_done(agent, "stop between steps")
+        res = st["result"]
+        assert res["code"] == "stopped"
+        assert res["verified_prefix"] == [0]
+        assert res["stopped_at_step"] == 1
+        assert res["effect_known"] is True
+        time.sleep(0.15)
+        later = agent.send("stepGroupPoll")
+        assert later["completion_count"] == 1
+        assert len(later["dispatched_calls"]) == 1
+        assert later["app_fields"] == {"Field One": "one"}
+    finally:
+        agent.send("stop")
+
+
+def test_cu13_stop_in_flight_and_cancel_after_resume_keeps_prefix(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        receipt_dir = _cu13_receipt_dir(tmp_path, "sg-stop")
+        _cu13_install_world(agent, holdWriteIndices=[1], stopOnWriteIndex=1)
+        steps = [
+            _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+            _cu13_step("set_value", "Field Two", args={"value": "two"}, expected_value="two"),
+            _cu13_step("set_value", "Field Three", args={"value": "three"}, expected_value="three"),
+        ]
+        agent.send(
+            "stepGroupRun",
+            dir=receipt_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-stop",
+            idempotencyKey="sg-key-stop",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        st = _cu13_wait_done(agent, "stop in flight")
+        res = st["result"]
+        assert res["ok"] is False
+        assert res["verified_prefix"] == [0]
+        assert res["stopped_at_step"] == 1
+        assert res["code"] == "stopped"
+        assert res["effect_known"] is False
+        assert isinstance(res.get("receipt_id"), str) and res["receipt_id"]
+        assert st["completion_count"] == 1
+        step1_receipt_id = res["receipt_id"]
+
+        # Late driver reply after Stop must not advance or fire a second completion.
+        released = agent.send("stepGroupReleaseWrite", index=0, mode="ack")
+        assert released["released"] is True
+        time.sleep(0.15)
+        after_late = agent.send("stepGroupPoll")
+        assert after_late["completion_count"] == 1
+        assert len(after_late["dispatched_calls"]) == 2
+        receipts_by_step = {r["step_index"]: r for r in after_late["receipts"]}
+        assert receipts_by_step[0]["state"] == "VERIFIED"
+        assert receipts_by_step[1]["id"] == step1_receipt_id
+        assert receipts_by_step[1]["state"] == "UNCERTAIN"
+
+        # Review point 3: resume and Stop during reconciliation of step 1.
+        # Verified step 0 must stay in verified_prefix, stopped_at_step must be 1,
+        # and receipt_id must point to step 1's unresolved receipt.
+        agent.send("run", text="hang on the report")
+        agent.until(lambda s: s["steps"] == ["Opening Notes"], "the resumed live turn")
+        agent.send("stepGroupResetTracking", holdWriteIndices=[], clearStopOnWrite=True)
+        agent.send(
+            "stepGroupRun",
+            dir=receipt_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-stop",
+            idempotencyKey="sg-key-stop",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+            stopOnReadSubject="Field-Two",
+        )
+        resumed = _cu13_wait_done(agent, "cancel during resume reconcile")
+        rres = resumed["result"]
+        assert rres["code"] == "stopped"
+        assert rres["verified_prefix"] == [0]
+        assert rres["stopped_at_step"] == 1
+        assert rres["receipt_id"] == step1_receipt_id
+        assert rres["effect_known"] is False
+        assert resumed["completion_count"] == 1
+        assert len(resumed["dispatched_calls"]) == 0
+    finally:
+        agent.send("stop")
+
+
+def test_cu13_write_timeout_reads_back_and_ignores_late_reply(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # Subcase A: write timed out without applying; read-back proves absent -> FAILED/proven_absent.
+    agent = make_agent()
+    try:
+        _cu13_install_world(agent, holdWriteIndices=[0])
+        steps = [
+            _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+            _cu13_step("set_value", "Field Two", args={"value": "two"}, expected_value="two"),
+        ]
+        agent.send(
+            "stepGroupRun",
+            dir=_cu13_receipt_dir(tmp_path, "sg-timeout-absent"),
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-to-1",
+            idempotencyKey="sg-key-to-1",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            stepTimeout=0.15,
+            steps=steps,
+        )
+        st = _cu13_wait_done(agent, "write timeout absent")
+        res = st["result"]
+        assert res["ok"] is False
+        assert res["verified_prefix"] == []
+        assert res["stopped_at_step"] == 0
+        assert res["code"] == "proven_absent"
+        assert res["effect_known"] is True
+        assert isinstance(res.get("receipt_id"), str) and res["receipt_id"]
+        assert len(st["read_calls"]) >= 1
+        assert st["read_calls"][0]["subject"] == "Field-One"
+        assert st["receipts"][0]["state"] == "FAILED"
+        assert st["receipts"][0]["reason"] == "failed"
+        assert st["completion_count"] == 1
+
+        # Late driver reply after timeout must not advance or fire a second completion.
+        released = agent.send("stepGroupReleaseWrite", index=0, mode="ack")
+        assert released["released"] is True
+        time.sleep(0.15)
+        after_late = agent.send("stepGroupPoll")
+        assert after_late["completion_count"] == 1
+        assert len(after_late["dispatched_calls"]) == 1
+        assert after_late["receipts"][0]["state"] == "FAILED"
+    finally:
+        agent.send("stop")
+
+    # Subcase B: write timed out and read-back returns unknown -> BLOCKED, effect unknown.
+    agent2 = make_agent()
+    try:
+        _cu13_install_world(agent2, holdWriteIndices=[0])
+        steps = [
+            _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+        ]
+        agent2.send(
+            "stepGroupRun",
+            dir=_cu13_receipt_dir(tmp_path, "sg-timeout-unknown"),
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-to-2",
+            idempotencyKey="sg-key-to-2",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            stepTimeout=0.15,
+            unknownSubjects=["Field-One"],
+            steps=steps,
+        )
+        st2 = _cu13_wait_done(agent2, "write timeout unknown")
+        res2 = st2["result"]
+        assert res2["ok"] is False
+        assert res2["effect_known"] is False
+        assert st2["receipts"][0]["state"] == "BLOCKED"
+        assert len(st2["read_calls"]) >= 1
+        assert st2["completion_count"] == 1
+        agent2.send("stepGroupReleaseWrite", index=0, mode="ack")
+        time.sleep(0.15)
+        assert agent2.send("stepGroupPoll")["completion_count"] == 1
+    finally:
+        agent2.send("stop")
+
+
+def test_cu13_ack_without_effect_stops_without_repeat(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu13_install_world(agent, dropEffectIndices=[0])
+        steps = [
+            _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+            _cu13_step("set_value", "Field Two", args={"value": "two"}, expected_value="two"),
+        ]
+        agent.send(
+            "stepGroupRun",
+            dir=_cu13_receipt_dir(tmp_path, "sg-noeffect"),
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-noeffect",
+            idempotencyKey="sg-key-noeffect",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        st = _cu13_wait_done(agent, "ack without effect")
+        res = st["result"]
+        assert res["ok"] is False
+        assert res["verified_prefix"] == []
+        assert res["stopped_at_step"] == 0
+        assert res["effect_known"] is False
+        assert len(st["dispatched_calls"]) == 1
+        assert st["app_fields"] == {}
+        assert st["read_calls"][0]["state"] == "fail"
+        assert st["receipts"][0]["state"] == "BLOCKED"
+    finally:
+        agent.send("stop")
+
+
+def test_cu13_resume_partial_receipt_and_plan_mismatch(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        receipt_dir = _cu13_receipt_dir(tmp_path, "sg-resume")
+        _cu13_install_world(
+            agent,
+            injectModalAfterWriteIndex=0,
+            extra_windows=[
+                _window(
+                    102,
+                    100,
+                    owner="Editor",
+                    title="Other Draft",
+                    x=160,
+                    y=100,
+                    width=800,
+                    height=600,
+                ),
+                _window(
+                    201,
+                    200,
+                    owner="Editor",
+                    title="Other Proc",
+                    x=200,
+                    y=120,
+                    width=800,
+                    height=600,
+                ),
+            ],
+            extra_apps=[{"pid": 200, "name": "Editor", "bundle": "com.example.Editor"}],
+            process_starts={"100": 1000, "200": 1000},
+        )
+        steps = [
+            _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+            _cu13_step("set_value", "Field Two", args={"value": "two"}, expected_value="two"),
+            _cu13_step("set_value", "Field Three", args={"value": "three"}, expected_value="three"),
+        ]
+        # First run verifies step 0 then stops on injected modal before step 1.
+        agent.send(
+            "stepGroupRun",
+            dir=receipt_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-resume",
+            idempotencyKey="sg-key-resume",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        first = _cu13_wait_done(agent, "initial partial run")
+        assert first["result"]["verified_prefix"] == [0]
+        assert first["result"]["stopped_at_step"] == 1
+
+        # Review point 5: same key in a different window must fail with batch_plan_mismatch.
+        _front_world(
+            agent,
+            front_pid=100,
+            windows=[
+                _window(
+                    102,
+                    100,
+                    owner="Editor",
+                    title="Other Draft",
+                    x=160,
+                    y=100,
+                    width=800,
+                    height=600,
+                ),
+            ],
+            running_apps=[{"pid": 100, "name": "Editor", "bundle": "com.example.Editor"}],
+            panel_shield={"x": 20, "y": 20, "width": 160, "height": 120, "visible": True},
+        )
+        assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+        agent.send("stepGroupResetTracking", clearInjectModal=True)
+        agent.send(
+            "stepGroupRun",
+            dir=receipt_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-resume",
+            idempotencyKey="sg-key-resume",
+            pid=100,
+            windowID=102,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        diff_win = _cu13_wait_done(agent, "different window mismatch")
+        assert diff_win["result"]["code"] == "batch_plan_mismatch"
+        assert diff_win["dispatched_calls"] == []
+
+        # Different pid (same bundle & key) must fail with batch_plan_mismatch.
+        _front_world(
+            agent,
+            front_pid=200,
+            windows=[
+                _window(
+                    101,
+                    200,
+                    owner="Editor",
+                    title="Other Proc",
+                    x=200,
+                    y=120,
+                    width=800,
+                    height=600,
+                ),
+            ],
+            running_apps=[{"pid": 200, "name": "Editor", "bundle": "com.example.Editor"}],
+            panel_shield={"x": 20, "y": 20, "width": 160, "height": 120, "visible": True},
+        )
+        assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+        agent.send("stepGroupResetTracking")
+        agent.send(
+            "stepGroupRun",
+            dir=receipt_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-resume",
+            idempotencyKey="sg-key-resume",
+            pid=200,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        diff_pid = _cu13_wait_done(agent, "different pid mismatch")
+        assert diff_pid["result"]["code"] == "batch_plan_mismatch"
+        assert diff_pid["dispatched_calls"] == []
+
+        # Different processStartNs (app restarted) must fail with batch_plan_mismatch.
+        _front_world(
+            agent,
+            front_pid=100,
+            windows=[
+                _window(
+                    101,
+                    100,
+                    owner="Editor",
+                    title="Draft",
+                    x=120,
+                    y=80,
+                    width=800,
+                    height=600,
+                ),
+            ],
+            running_apps=[{"pid": 100, "name": "Editor", "bundle": "com.example.Editor"}],
+            panel_shield={"x": 20, "y": 20, "width": 160, "height": 120, "visible": True},
+        )
+        assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+        agent.send("stepGroupSetProcessStart", pid=100, startNs=2000)
+        agent.send("stepGroupResetTracking")
+        agent.send(
+            "stepGroupRun",
+            dir=receipt_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-resume",
+            idempotencyKey="sg-key-resume",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        diff_proc = _cu13_wait_done(agent, "different process start mismatch")
+        assert diff_proc["result"]["code"] == "batch_plan_mismatch"
+        assert diff_proc["dispatched_calls"] == []
+
+        # Restore original process start: changed step arg must also fail with batch_plan_mismatch.
+        agent.send("stepGroupSetProcessStart", pid=100, startNs=1000)
+        changed_steps = [
+            _cu13_step(
+                "set_value", "Field One", args={"value": "CHANGED"}, expected_value="CHANGED"
+            ),
+            steps[1],
+            steps[2],
+        ]
+        agent.send("stepGroupResetTracking")
+        agent.send(
+            "stepGroupRun",
+            dir=receipt_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-resume",
+            idempotencyKey="sg-key-resume",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=changed_steps,
+        )
+        diff_plan = _cu13_wait_done(agent, "changed plan mismatch")
+        assert diff_plan["result"]["code"] == "batch_plan_mismatch"
+        assert diff_plan["dispatched_calls"] == []
+
+        # Exact same plan in same window/pid/processStartNs resumes and skips step 0.
+        agent.send("stepGroupResetTracking")
+        agent.send(
+            "stepGroupRun",
+            dir=receipt_dir,
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-resume",
+            idempotencyKey="sg-key-resume",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        resumed = _cu13_wait_done(agent, "exact resume")
+        assert resumed["result"]["ok"] is True
+        assert resumed["result"]["verified_prefix"] == [0, 1, 2]
+        assert len(resumed["dispatched_calls"]) == 2
+        assert resumed["app_fields"] == {
+            "Field One": "one",
+            "Field Two": "two",
+            "Field Three": "three",
+        }
+    finally:
+        agent.send("stop")
+
+
+def test_cu13_protected_step_in_middle_stops_before_dispatch(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu13_install_world(agent)
+        steps = [
+            _cu13_step("set_value", "Field One", args={"value": "one"}, expected_value="one"),
+            _cu13_step(
+                "click",
+                "Send",
+                role="AXButton",
+                expected_kind="state_change",
+                field="button_clicked",
+                expected_value="clicked",
+            ),
+            _cu13_step("set_value", "Field Two", args={"value": "two"}, expected_value="two"),
+        ]
+        agent.send(
+            "stepGroupRun",
+            dir=_cu13_receipt_dir(tmp_path, "sg-protected"),
+            keyHex=_CU13_KEY_HEX,
+            requestID="sg-req-prot",
+            idempotencyKey="sg-key-prot",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            steps=steps,
+        )
+        st = _cu13_wait_done(agent, "protected step in middle")
+        res = st["result"]
+        assert res["ok"] is False
+        assert res["verified_prefix"] == [0]
+        assert res["stopped_at_step"] == 1
+        assert res["code"] == "review_required"
+        assert res["review_required"] is True
+        assert res["effect_known"] is True
+        assert len(st["dispatched_calls"]) == 1
+        assert st["app_fields"] == {"Field One": "one"}
+    finally:
+        agent.send("stop")
+
+
+def test_cu13_invalid_plans_no_driver_call(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu13_install_world(agent)
+        receipt_dir = _cu13_receipt_dir(tmp_path, "sg-invalid")
+        cases: list[tuple[str, list[dict[str, Any]], str]] = [
+            (
+                "five_steps",
+                [
+                    _cu13_step(
+                        "set_value",
+                        f"Field {i}",
+                        args={"value": str(i)},
+                        expected_value=str(i),
+                    )
+                    for i in range(5)
+                ],
+                "plan_too_large",
+            ),
+            (
+                "two_windows",
+                [
+                    _cu13_step(
+                        "set_value",
+                        "Field One",
+                        args={"value": "a"},
+                        expected_value="a",
+                        window_id=101,
+                    ),
+                    _cu13_step(
+                        "set_value",
+                        "Field Two",
+                        args={"value": "b"},
+                        expected_value="b",
+                        window_id=102,
+                    ),
+                ],
+                "multi_window",
+            ),
+            (
+                "missing_expected",
+                [
+                    _cu13_step(
+                        "set_value",
+                        "Field One",
+                        args={"value": "a"},
+                        expected_kind=None,
+                    )
+                ],
+                "missing_expected_change",
+            ),
+            (
+                "duplicate_target",
+                [
+                    _cu13_step("set_value", "Field One", args={"value": "a"}, expected_value="a"),
+                    _cu13_step("set_value", "Field One", args={"value": "b"}, expected_value="b"),
+                ],
+                "duplicate_target_write",
+            ),
+            (
+                "dependent_flag",
+                [
+                    _cu13_step(
+                        "set_value",
+                        "Field One",
+                        args={"value": "a"},
+                        expected_value="a",
+                        depends=True,
+                    )
+                ],
+                "dependent_step",
+            ),
+            (
+                "dependent_key",
+                [
+                    _cu13_step(
+                        "set_value",
+                        "Field One",
+                        args={"value": "a", "from_step": 0},
+                        expected_value="a",
+                    )
+                ],
+                "dependent_step",
+            ),
+            (
+                "unreadable_check",
+                [
+                    _cu13_step("set_value", "Field One", args={"value": "a"}, expected_value="a"),
+                    _cu13_step(
+                        "set_value",
+                        "Field Two",
+                        args={"value": "b"},
+                        expected_value="b",
+                        subject="Field Two",
+                    ),
+                ],
+                "invalid_check",
+            ),
+            (
+                "unknown_verb",
+                [
+                    _cu13_step(
+                        "teleport",
+                        "Field One",
+                        args={},
+                        expected_value="a",
+                    )
+                ],
+                "unknown_verb",
+            ),
+        ]
+        for label, steps, expected_code in cases:
+            agent.send("stepGroupResetTracking")
+            agent.send(
+                "stepGroupRun",
+                dir=receipt_dir,
+                keyHex=_CU13_KEY_HEX,
+                requestID=f"sg-req-{label}",
+                idempotencyKey=f"sg-key-{label}",
+                pid=100,
+                windowID=101,
+                bundleID="com.example.Editor",
+                steps=steps,
+            )
+            st = _cu13_wait_done(agent, label)
+            assert st["result"]["ok"] is False
+            assert st["result"]["code"] == expected_code, label
+            assert st["state_calls"] == [], label
+            assert st["dispatched_calls"] == [], label
+    finally:
+        agent.send("stop")

@@ -473,6 +473,7 @@ final class PromptAgent: ObservableObject {
         )
     }
     var groundingDriverTimeout: TimeInterval = 4.0
+    private var activeStepGroupSession: StepGroupSession?
     /// Every message written for the current run (also after its echo), so a
     /// fresh engine can be given the request if the old one is lost.
     private var runSent: [Outgoing] = []
@@ -581,6 +582,10 @@ final class PromptAgent: ObservableObject {
         visualCropLedger.clear()
         drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
+        if let active = activeStepGroupSession {
+            activeStepGroupSession = nil
+            active.cancel(code: "paused")
+        }
     }
 
     /// Leaves the paused state and asks the model to carry on with the task.
@@ -950,6 +955,10 @@ final class PromptAgent: ObservableObject {
         groundingEvidenceStore.clear()
         visualCropStore.clear()
         visualCropLedger.clear()
+        if let active = activeStepGroupSession {
+            activeStepGroupSession = nil
+            active.cancel(code: "stopped")
+        }
         cancelNoteLearning()
         liveRequestDriver.cancelUtterance()
         unfinishedContext = nil
@@ -2436,6 +2445,197 @@ final class PromptAgent: ObservableObject {
                 )
             }
             completion(result)
+        }
+    }
+
+    /// Real CU-13 step-group entry point off the cloud path.
+    /// Runs 1–4 low-risk semantic steps in one app and window as checked single
+    /// driver operations (never `run_steps`), grounding each step just before it
+    /// runs, verifying every expected change independently, checking surroundings
+    /// between steps and immediately before each input, and persisting content-free
+    /// per-step receipts. Nothing calls this in production yet.
+    func runStepGroup(
+        _ plan: StepGroupPlan,
+        readers: [String: IndependentStateReader],
+        receiptStore: FastPathReceiptStore? = nil,
+        stepTimeout: TimeInterval = 1.5,
+        verifyWaitNs: UInt64 = FastPathVerifier.verifyWaitNs,
+        verifyPollDelaysMs: [UInt64] = FastPathVerifier.pollDelaysMs,
+        verifyAttemptOnce: Bool = false,
+        completion: @escaping (StepGroupResult) -> Void
+    ) {
+        let startedAt = log.now()
+        func finishImmediate(
+            code: String,
+            detailCode: String? = nil,
+            stoppedAtStep: Int? = 0,
+            effectKnown: Bool = true,
+            reviewRequired: Bool = false,
+            visualNeededCode: String? = nil
+        ) {
+            let durationMs = max(0.0, (log.now() - startedAt) * 1000.0)
+            let metrics = StepGroupMetrics(
+                planningTurns: max(0, plan.planningTurns),
+                driverCalls: 0,
+                groundingCalls: 0,
+                writeCalls: 0,
+                verifiedSteps: 0,
+                durationMs: durationMs
+            )
+            log.stepGroup(
+                code: code,
+                verifiedSteps: 0,
+                stoppedAtStep: stoppedAtStep,
+                effectKnown: effectKnown,
+                planningTurns: metrics.planningTurns,
+                driverCalls: 0,
+                groundingCalls: 0,
+                writeCalls: 0,
+                durationMs: durationMs
+            )
+            completion(StepGroupResult(
+                batchID: "rejected",
+                verifiedPrefix: [],
+                stoppedAtStep: stoppedAtStep,
+                code: code,
+                detailCode: detailCode,
+                effectKnown: effectKnown,
+                receiptID: nil,
+                reviewRequired: reviewRequired,
+                visualNeededCode: visualNeededCode,
+                metrics: metrics,
+                batchResult: nil
+            ))
+        }
+        guard Thread.isMainThread else {
+            finishImmediate(code: "not_main_thread")
+            return
+        }
+        guard activeStepGroupSession == nil else {
+            finishImmediate(code: "step_group_busy")
+            return
+        }
+        // Admit the entire plan before touching the driver or receipt store.
+        if let failure = StepGroupAdmission.admit(plan, readers: readers) {
+            finishImmediate(code: failure.code, detailCode: failure.detailCode)
+            return
+        }
+        let ctx: GroundingTargetContext
+        switch validateGroundingTarget(pid: plan.pid, windowID: plan.windowID, refuseProtectedOS: false) {
+        case .success(let resolved):
+            ctx = resolved
+        case .failure(let err):
+            groundingEvidenceStore.invalidateWindow(pid: plan.pid, windowID: plan.windowID)
+            finishImmediate(code: err.code)
+            return
+        }
+        if let claimedBundle = plan.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !claimedBundle.isEmpty,
+           claimedBundle.lowercased() != ctx.bundleID.lowercased() {
+            finishImmediate(code: "bundle_mismatch")
+            return
+        }
+
+        let startWithStore: (FastPathReceiptStore) -> Void = { [weak self] store in
+            guard let self else { return }
+            guard self.activeStepGroupSession == nil else {
+                finishImmediate(code: "step_group_busy")
+                return
+            }
+            if self.paused {
+                finishImmediate(code: "paused")
+                return
+            }
+            if self.phase == .stopped || self.turnID != ctx.startTurnID {
+                finishImmediate(code: self.phase == .stopped ? "stopped" : "turn_changed")
+                return
+            }
+            if ctx.requireLiveTurn && (!self.turnLive || self.phase != .running) {
+                finishImmediate(code: "stopped")
+                return
+            }
+            let session = StepGroupSession(
+                plan: plan,
+                resolvedBundleID: ctx.bundleID,
+                gate: ctx.gate,
+                driver: ctx.driver,
+                groundingStore: self.groundingEvidenceStore,
+                receiptStore: store,
+                readers: readers,
+                processStartNs: self.groundingProcessStartNs,
+                bundleIDForPid: { [weak self] targetPid in self?.groundingAppIdentity(targetPid)?.bundleID },
+                isStopped: { [weak self] in
+                    guard let self else { return true }
+                    if self.phase == .stopped || self.turnID != ctx.startTurnID { return true }
+                    if ctx.requireLiveTurn && (!self.turnLive || self.phase != .running) { return true }
+                    return false
+                },
+                isPaused: { [weak self] in self?.paused ?? true },
+                currentTurnID: { [weak self] in self?.turnID ?? -1 },
+                currentGeneration: { [weak self] in Int64(self?.speechGeneration ?? 0) },
+                isDocumentApp: ctx.isDocumentApp,
+                documentHasText: ctx.documentHasText,
+                isProtectedOSApp: ctx.isProtectedOSApp,
+                isOwnPanel: ctx.isOwnPanel,
+                stepTimeout: min(self.groundingDriverTimeout, max(0.05, stepTimeout)),
+                clockNs: self.instantClockNs,
+                logNow: { [weak self] in self?.log.now() ?? ProcessInfo.processInfo.systemUptime },
+                verifyWaitNs: verifyWaitNs,
+                verifyPollDelaysMs: verifyPollDelaysMs,
+                verifyAttemptOnce: verifyAttemptOnce,
+                makeDispatcher: { [weak self] revisionForTarget, dispatchAsync in
+                    guard let self else {
+                        return FastPathDispatcher(
+                            stopState: { true },
+                            currentGeneration: { 0 },
+                            currentRevision: { _ in 0 },
+                            frontWindowCheck: { _ in false },
+                            windowSnapshot: { _ in nil },
+                            grantStore: FastPathGrantStore(),
+                            dispatchDriverOutcome: { _ in .noReply(code: "stopped") }
+                        )
+                    }
+                    return self.makeFastPathOutcomeDispatcher(
+                        revisionForTarget: revisionForTarget,
+                        dispatchAsync: dispatchAsync
+                    )
+                },
+                operatorReport: { [weak self] notice in
+                    self?.reportUnresolvedOutcome(notice)
+                }
+            ) { [weak self] result in
+                if let self {
+                    self.activeStepGroupSession = nil
+                    self.log.stepGroup(
+                        code: result.code,
+                        verifiedSteps: result.metrics.verifiedSteps,
+                        stoppedAtStep: result.stoppedAtStep,
+                        effectKnown: result.effectKnown,
+                        planningTurns: result.metrics.planningTurns,
+                        driverCalls: result.metrics.driverCalls,
+                        groundingCalls: result.metrics.groundingCalls,
+                        writeCalls: result.metrics.writeCalls,
+                        durationMs: result.metrics.durationMs
+                    )
+                }
+                completion(result)
+            }
+            self.activeStepGroupSession = session
+            session.start()
+        }
+
+        if let receiptStore {
+            startWithStore(receiptStore)
+        } else {
+            withInstantReceiptStore { store in
+                DispatchQueue.main.async {
+                    guard let store else {
+                        finishImmediate(code: "receipt_key_unavailable")
+                        return
+                    }
+                    startWithStore(store)
+                }
+            }
         }
     }
 
