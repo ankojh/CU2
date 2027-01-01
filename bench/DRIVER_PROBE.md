@@ -24,6 +24,18 @@ In the default macOS temporary folder the private socket path of `CuaClient` was
 
 These results do not enable a second task. Input from two sessions remains unproven.
 
+## Clicking and typing check (prepared, not run live)
+
+`--input` replaces the reading phases. It accepts the macOS definitions of `click` and `type_text` by their exact hashes, inside this check only. `profiles/desktop.json` still refuses input on macOS. The client refuses to send anything except background clicks and typing by element token into the two fixture windows: no coordinates, keys, scrolling, foreground delivery or new options.
+
+| Phase | What happens | What must hold |
+| --- | --- | --- |
+| `click`, `type` | A and B act on their own window at the same time | Each fixture counts exactly one click or one copy of its text |
+| `close_click`, `close_type` | A's connection closes while both actions are pending | B's action lands once. A's outcome is unknown to CU2, is looked up in the fixture and is never sent again |
+| `tokens` (first) | A uses its stale token; B uses A's token for its own window, then for A's window | The stale token changes nothing. The other two are recorded as observed |
+
+The fixtures report the click count and field text themselves, so the driver's reply is never the proof. A wrong, partial or repeated input stops the run. So does a change of front app, focus or pointer.
+
 ## Observed `0.55.0` schema mismatch on BMBP
 
 The pinned column below is the Linux build's definition. The macOS build of the same release differs in five tools (first seen on 2026-12-31).
@@ -55,4 +67,6 @@ xcodebuild -project mac/DeskAgent.xcodeproj -scheme Fixture -configuration Debug
 DESKAGENT_MAC_LIVE=1 .venv/bin/python -m bench.driver_probe --live
 ```
 
-One run holds the session lease, launches two disposable fixtures and uses at most two proxies at once. Limits are 5 s per fixture startup, 2 s per fixture request, 4 s per MCP handshake request and 3 s per tool call (at most 13). No screenshots requested, global input, model calls or spend. The probe uses one daemon under its own temporary `HOME`, and cleanup stops it together with the proxies and fixtures. The app's daemon is not touched. Keep the JSON with the checkout revision and OS build. Exit 2 means blocked or incomplete cancellation. Exit 0 means observations collected. Retain each BLOCKED cell.
+Add `--input` for the clicking and typing check. It makes at most 23 tool calls, and it needs the owner's separate approval.
+
+One run holds the session lease, launches two disposable fixtures and uses at most two proxies at once. Limits are 5 s per fixture startup, 2 s per fixture request, 4 s per MCP handshake request and 3 s per tool call (at most 13 when reading). No screenshots requested, global input, model calls or spend. The probe uses one daemon under its own temporary `HOME`, and cleanup stops it together with the proxies and fixtures. The app's daemon is not touched. Keep the JSON with the checkout revision and OS build. Exit 2 means blocked or incomplete cancellation. Exit 0 means observations collected. Retain each BLOCKED cell.

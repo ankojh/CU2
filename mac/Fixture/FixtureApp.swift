@@ -184,6 +184,7 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
     var visibleIds: [Int] = []
     private var probeOwner: pid_t?
     private var probePointer: NSPoint?
+    private var probeClicks = 0
 
     init(config: FixtureConfig) {
         self.config = config
@@ -426,6 +427,7 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
     }
 
     @objc private func recordClicked(_ sender: NSButton) {
+        probeClicks += 1
         guard !modalOpen, focusedWindow == "main" else { return }
         let id = sender.tag
         selectedRecord = id
@@ -632,13 +634,20 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
                 probeOwner = owner
                 probePointer = pointer
             }
-            let label = "Fixture \(config.targetId) " + String(UUID().uuidString.prefix(8))
+            // `keep` only looks, so an element token taken before stays comparable.
+            let keep = (params["keep"] as? Bool) ?? false
+            let label = keep
+                ? button.title
+                : "Fixture \(config.targetId) " + String(UUID().uuidString.prefix(8))
             button.title = label
             button.setAccessibilityLabel(label)
+            noteField.setAccessibilityLabel("Note " + label)
+            noteField.cell?.setAccessibilityLabel("Note " + label)
             return (200, [
                 "pid": Int(getpid()), "window": mainWindow.windowNumber, "label": label,
                 "focus": owner == probeOwner && owner != getpid() && !mainWindow.isKeyWindow,
-                "pointer": pointer == probePointer,
+                "pointer": pointer == probePointer, "clicks": probeClicks,
+                "note": noteField.currentEditor()?.string ?? noteField.stringValue,
             ])
         case "observe":
             logEvent("desktop_observe", [

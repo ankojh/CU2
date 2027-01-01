@@ -1045,14 +1045,33 @@ for line in sys.stdin:
         if mode == "probe":
             args = message["params"]["arguments"]
             pid = args["pid"]
-            snapshot = f"s{pid * 100 + request_id:08x}"
             time.sleep(0.08)  # Leave a pending response for transport-close tests.
+            if tool != "get_window_state":
+                # Like the driver, a token carries its window; only the newest snapshot counts.
+                shown = args["element_token"].split(":")[0]
+                owner = next((int(p.stem) for p in here.glob("*.snapshot")
+                              if p.read_text() == shown), None)
+                if owner != pid:
+                    emit({"jsonrpc": "2.0", "id": request_id, "result": {"isError": True,
+                          "structuredContent": {"status": "refused",
+                                                "code": "stale_element_token"}}})
+                    continue
+                effect = here / f"{owner}.{tool}"
+                old = effect.read_text() if effect.exists() else ""
+                effect.write_text(old + args.get("text", "x") * config.get("repeat", 1))
+                emit({"jsonrpc": "2.0", "id": request_id,
+                      "result": {"structuredContent": {"effect": "confirmed"}}})
+                continue
+            snapshot = "s" + os.urandom(4).hex()
+            (here / f"{pid}.snapshot").write_text(snapshot)
             emit({"jsonrpc": "2.0", "id": request_id, "result": {"structuredContent": {
                 "window_title": "Records — DeskAgent Fixture", "window_id": args["window_id"],
                 "pid": pid, "window_bounds": {"width": 760, "height": 560},
                 "snapshot_id": snapshot, "session_id": args["session"],
                 "elements": [{"element_token": snapshot + ":0", "actions": ["press"],
-                              "role": "button", "label": (here / str(pid)).read_text()}],
+                              "role": "button", "label": (here / str(pid)).read_text()},
+                             {"element_token": snapshot + ":1", "actions": [], "role": "textfield",
+                              "label": "Note " + (here / str(pid)).read_text()}],
             }}})
             continue
         if mode == "refused":
@@ -1411,7 +1430,16 @@ def test_two_proxy_probe_uses_only_scoped_reads(
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    from bench.driver_probe import BLOCKED, Blocked, ProbeClient, Report, Target, cancel, measure
+    from bench.driver_probe import (
+        BLOCKED,
+        Blocked,
+        Challenge,
+        ProbeClient,
+        Report,
+        Target,
+        cancel,
+        measure,
+    )
 
     fake = _make_fake_server(tmp_path, call_mode="probe")
     if sys.platform == "darwin":
@@ -1421,10 +1449,10 @@ def test_two_proxy_probe_uses_only_scoped_reads(
         return ProbeClient(fake.manifest, str(fake.executable), tmp_path, row)
 
     def target(pid: int) -> Target:
-        def challenge() -> tuple[int, int, str]:
+        def challenge() -> Challenge:
             label = f"Fixture {pid} {time.monotonic_ns()}"
             (fake.executable.parent / str(pid)).write_text(label)
-            return pid, pid + 10, label
+            return Challenge(pid, pid + 10, label)
 
         return challenge
 
@@ -1442,12 +1470,94 @@ def test_two_proxy_probe_uses_only_scoped_reads(
     assert len({m["arguments"]["session"] for m in calls if m["arguments"]["pid"] == 2}) == 1
     bad = client({})
     with bad, pytest.raises(Blocked, match="challenge"):
-        bad.read((2, 12, "stale"))
+        bad.read(Challenge(2, 12, "stale"))
     late = client({})
     with late, ThreadPoolExecutor(max_workers=1) as pool:
         # Queue behind the read to force a completed response before the close.
         monkeypatch.setattr(late.sent, "wait", lambda timeout: pool.submit(lambda: True).result())
         assert cancel(pool, late, target(1), "read") == BLOCKED and late.verified == 1
+
+
+def test_two_proxy_input_probe_stays_in_its_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bench.driver_probe as probe
+
+    full = load_desktop_profile().manifest
+    reads = full.for_host("Darwin")
+    pins = {name: full.tool_schemas[name] for name in ("click", "type_text")}
+    fake = _make_fake_server(
+        tmp_path,
+        call_mode="probe",
+        tools=[
+            {"name": name, "inputSchema": dict(pin.input_schema)}
+            for name, pin in {**reads.tool_schemas, **pins}.items()
+        ],
+    )
+    manifest = replace(
+        reads,
+        executable_size=fake.manifest.executable_size,
+        executable_sha256=fake.manifest.executable_sha256,
+    )
+    here = fake.executable.parent
+    monkeypatch.setattr(probe, "SETTLE_S", 0.2)
+    if sys.platform == "darwin":
+        monkeypatch.setattr(probe.ProbeClient, "_resolve_executable", lambda self: fake.executable)
+    hashes = {name: pin.schema_sha256 for name, pin in pins.items()}
+
+    def client(row: probe.Report, pinned: Mapping[str, str] = hashes) -> probe.InputClient:
+        windows = frozenset({(1, 11), (2, 12)})
+        return probe.InputClient(manifest, str(fake.executable), tmp_path, row, windows, pinned)
+
+    def target(pid: int) -> probe.Target:
+        def challenge(keep: bool = False) -> probe.Challenge:
+            shown = here / str(pid)
+            label = shown.read_text() if keep else f"Fixture {pid} {time.monotonic_ns()}"
+            shown.write_text(label)
+            clicks, note = (here / f"{pid}.{tool}" for tool in ("click", "type_text"))
+            return probe.Challenge(
+                pid,
+                pid + 10,
+                label,
+                len(clicks.read_text()) if clicks.exists() else 0,
+                note.read_text() if note.exists() else "",
+            )
+
+        return challenge
+
+    def run() -> probe.Report:
+        report: probe.Report = {name: {} for name in probe.INPUT_PHASES}
+        probe.measure_input(client, target(1), target(2), report)
+        return report
+
+    report = run()
+    assert probe.input_proven(report)
+    for name in ("close_click", "close_type"):
+        assert report[name]["a_answer"] == "unknown"
+        assert report[name]["b_answer"] == "accepted: confirmed"
+    assert report["tokens"]["stale"] == "refused: stale_element_token"
+    assert report["tokens"]["other_window_effect"] == ["none", "none"]
+    # The fake daemon has no session ownership, which the check must show rather than hide.
+    assert report["tokens"]["other_session_effect"] == ["once", "none"]
+    sent = [m["params"] for m in _fake_records(fake) if m["method"] == "tools/call"]
+    acts = [m["arguments"] for m in sent if m["name"] != "get_window_state"]
+    assert {m["delivery_mode"] for m in acts} == {"background"}
+    assert all("element_token" in m and "x" not in m for m in acts)
+
+    with client({}) as outside:
+        count = len(_fake_records(fake))
+        with pytest.raises(probe.Blocked, match="foreign window"):
+            outside.click(pid=3, window_id=13, element_token="s00000000:0")
+        with pytest.raises(probe.Blocked, match="unscoped input"):
+            outside.click(pid=1, window_id=11, x=1, y=1)
+        assert len(_fake_records(fake)) == count
+    with pytest.raises(CuaSchemaMismatch):
+        client({}, probe.MAC_INPUT_SHA256).start()
+
+    config = json.loads((here / "fake_config.json").read_text())
+    (here / "fake_config.json").write_text(json.dumps({**config, "repeat": 2}))
+    with pytest.raises(probe.Blocked, match="repeated"):
+        run()
 
 
 # ---------------------------------------------------------------------------

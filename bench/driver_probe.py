@@ -1,4 +1,7 @@
-"""CU-04. Read-only two-transport experiment. No production capability switches."""
+"""CU-04. Two-transport experiment on two disposable windows. No production capability switches.
+
+Reads only by default. `--input` adds clicks and typing into those two windows.
+"""
 
 from __future__ import annotations
 
@@ -12,17 +15,24 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+from jsonschema import Draft202012Validator
 
 from deskagent.drivers.desktop import (
     CuaClient,
     CuaManifest,
+    CuaSchemaMismatch,
     CuaSessionLost,
+    CuaToolResult,
     HandleStore,
+    ToolSchemaPin,
     canonical_digest,
     load_desktop_profile,
     normalize_tool_schema,
@@ -33,10 +43,32 @@ from deskagent.runtime.lease import acquire_session_lock
 from .apps.desktop.boundary import default_desktop_config, launch_desktop_fixture
 
 Report = dict[str, Any]
-Challenge = tuple[int, int, str]
-Target = Callable[[], Challenge]
+
+
+class Challenge(NamedTuple):
+    """What a fixture window says about itself, independently of the driver."""
+
+    pid: int
+    window: int
+    label: str
+    clicks: int = 0
+    note: str = ""
+
+
+Target = Callable[..., Challenge]
+Act = Callable[[], CuaToolResult]
 BLOCKED = "BLOCKED"
 PHASES = ("read", "batch", "idle")
+# Typing comes last, so a field that refuses text cannot hide the other results.
+PAIRS = ("click", "close_click", "type", "close_type")
+INPUT_PHASES = ("tokens", *PAIRS)
+SETTLE_S = 1.0
+# The macOS 0.55.0 definitions seen on 2026-12-31. They are accepted in this check only;
+# profiles/desktop.json keeps input refused on macOS.
+MAC_INPUT_SHA256 = {
+    "click": "8b016cede0520aac0f3500b1dbbf8dc99c21ad132b71add768cdaf3a14a637bc",
+    "type_text": "d4dbdbe81820efd1a1628a0b174972ecb6e7d99c00a30aa1e1134eacf8140ca6",
+}
 
 
 class Blocked(Exception):
@@ -80,16 +112,15 @@ def fixture(stack: ExitStack, root: Path, number: int, report: Report) -> Target
     )
     window: int | None = None
 
-    def challenge() -> Challenge:
+    def challenge(keep: bool = False) -> Challenge:
         nonlocal window
         require(proc.poll() is None, "fixture exited")
         with closing(http.client.HTTPConnection("127.0.0.1", app.port, timeout=2)) as conn:
-            conn.request(
-                "POST", "/command", b'{"action":"probe","params":{}}', {"X-Session": secret}
-            )
+            body = json.dumps({"action": "probe", "params": {"keep": keep}})
+            conn.request("POST", "/command", body, {"X-Session": secret})
             response = conn.getresponse()
             require(response.status == 200, "fixture challenge")
-            state = json.loads(response.read(1024))
+            state = json.loads(response.read(4096))
         if window is None:
             window = state["window"]
         if type(window) is not int or window <= 0 or state["window"] != window:
@@ -99,7 +130,7 @@ def fixture(stack: ExitStack, root: Path, number: int, report: Report) -> Target
             if state[sample] is not True:
                 report[sample] = "CHANGED"
                 raise Blocked(sample)
-        return proc.pid, window, state["label"]
+        return Challenge(proc.pid, window, state["label"], state["clicks"], state["note"])
 
     return challenge
 
@@ -150,7 +181,7 @@ class ProbeClient(CuaClient):
             return not self.dead and any(q.empty() for q in self._pending.values())
 
     def read(self, challenge: Challenge) -> str:
-        pid, window, label = challenge
+        pid, window, label = challenge[:3]
         result = self.get_window_state(
             pid=pid,
             window_id=window,
@@ -214,7 +245,76 @@ class ProbeClient(CuaClient):
         matches = [h for h in snapshot.handles if label in (h.label, h.description)]
         require(len(matches) == 1, "missing or ambiguous challenge handle")
         self.verified += 1
+        # Taken from the raw rows: CU2's own handles leave out controls without a known action.
+        self.notes = [
+            e
+            for e in rows
+            if f"Note {label}" in (e.get("label"), e.get("title"), e.get("description"))
+        ]
         return matches[0].element_token
+
+
+class InputClient(ProbeClient):
+    """Adds background clicks and typing by element token, into the given windows only."""
+
+    def __init__(
+        self,
+        manifest: CuaManifest,
+        executable: str,
+        root: Path,
+        row: Report,
+        windows: frozenset[tuple[int, int]],
+        pins: Mapping[str, str] = MAC_INPUT_SHA256,
+    ):
+        super().__init__(manifest, executable, root, row)
+        self.windows = windows
+        self.pins = pins
+
+    def _verify_and_pin_tools(self, tools: Sequence[Any]) -> None:
+        """Verify the reading tools as usual, then accept input by its exact definition hash."""
+        super()._verify_and_pin_tools(tools)
+        schemas = dict(self.manifest.tool_schemas)
+        for name, digest in self.pins.items():
+            found = [normalize_tool_schema(t["inputSchema"]) for t in tools if t["name"] == name]
+            if len(found) != 1 or canonical_digest(found[0]) != digest:
+                raise CuaSchemaMismatch(f"CUA tool schema for {name} is not the one reviewed")
+            (schema,) = found
+            names = tuple(sorted(schema["properties"]))
+            schemas[name] = ToolSchemaPin(name, schema, digest, names, tuple(schema["required"]))
+            self._validators[name] = Draft202012Validator(schema)
+        allowed = (*self.manifest.allowed_tools, *self.pins)
+        self.manifest = replace(self.manifest, allowed_tools=allowed, tool_schemas=schemas)
+        self._active_tools = self._active_tools | frozenset(self.pins)
+        self.row["matched"] = sorted(self.active_tools)
+
+    def _send_raw(self, payload: Mapping[str, Any]) -> None:
+        if payload.get("method") == "tools/call":
+            tool, sent = payload["params"]["name"], payload["params"]["arguments"]
+            require((sent["pid"], sent["window_id"]) in self.windows, "foreign window")
+            if tool != "get_window_state":
+                keys = {"pid", "window_id", "session", "delivery_mode", "element_token"}
+                require(
+                    set(sent) == (keys if tool == "click" else keys | {"text"})
+                    and tool in self.pins
+                    and sent["delivery_mode"] == "background",
+                    "unscoped input",
+                )
+        super()._send_raw(payload)
+
+    def field(self) -> str:
+        """The text field's token from the latest read."""
+        require(len(self.notes) == 1, "missing or ambiguous text field")
+        (note,) = self.notes
+        self.row["text_field"] = {"role": note.get("role"), "actions": note.get("actions")}
+        return str(note["element_token"])
+
+    def press(self, where: Challenge, token: str) -> Act:
+        return lambda: self.click(pid=where.pid, window_id=where.window, element_token=token)
+
+    def write(self, where: Challenge, token: str, text: str) -> Act:
+        return lambda: self.type_text(
+            pid=where.pid, window_id=where.window, text=text, element_token=token
+        )
 
 
 def cancel(pool: ThreadPoolExecutor, a: ProbeClient, target: Target, phase: str) -> str:
@@ -297,6 +397,103 @@ def measure(
                     row["session_ids"] = "distinct reported IDs"
 
 
+def answer(act: Act) -> str:
+    """The driver's own word on an action. The fixture decides what really happened."""
+    try:
+        result = act()
+    except CuaSessionLost:
+        return "unknown"
+    code = result.refusal_code or result.error_code or result.effect or "unspecified"
+    code = code if re.fullmatch(r"[a-z_]{1,48}", code) else "other"
+    return f"{'accepted' if result.ok else 'refused'}: {code}"
+
+
+def effect(old: Challenge, new: Challenge, text: str | None) -> str:
+    """Compare one window before and after one click (text is None) or one typed text."""
+    clicks = new.clicks - old.clicks
+    if clicks == 0 and new.note == old.note:
+        return "none"
+    if text is None and clicks == 1 and new.note == old.note:
+        return "once"
+    if text is not None and clicks == 0 and new.note in (old.note + text, text + old.note, text):
+        return "once"
+    raise Blocked("wrong, partial or repeated input")
+
+
+def measure_input(
+    client: Callable[[Report], InputClient], left: Target, right: Target, report: Report
+) -> None:
+    rows = report["transports"] = {"B": {}}
+
+    def settled() -> tuple[Challenge, Challenge]:
+        time.sleep(SETTLE_S)
+        return left(True), right(True)
+
+    def phase(name: str) -> tuple[Report, InputClient]:
+        print(f"{name} trial", file=sys.stderr, flush=True)
+        return report[name], client(rows.setdefault("A_" + name, {}))
+
+    b = client(rows["B"])
+    with ThreadPoolExecutor(max_workers=2) as pool, b:
+        row, a = phase("tokens")
+        with a:
+            stale = a.read(left())
+            x, y = left(), right()
+            token = a.read(x)
+            before = (x, y)
+            for trial, act in (
+                ("stale", a.press(x, stale)),
+                ("other_window", b.press(y, token)),
+                ("other_session", b.press(x, token)),
+            ):
+                row[trial] = answer(act)
+                after = settled()
+                row[trial + "_effect"] = [
+                    effect(o, n, None) for o, n in zip(before, after, strict=True)
+                ]
+                before = after
+        for name in PAIRS:
+            row, a = phase(name)
+            closing_a, typing = name.startswith("close"), name.endswith("type")
+            with a:
+                x, y = left(), right()
+                require(x.pid != y.pid and x.window != y.window, "shared fixture")
+                press_a, press_b = a.read(x), b.read(y)
+                text_a, text_b = (secrets.token_hex(4) if typing else None for _ in "ab")
+                act_a = a.write(x, a.field(), text_a) if text_a else a.press(x, press_a)
+                act_b = b.write(y, b.field(), text_b) if text_b else b.press(y, press_b)
+                for c in (a, b):
+                    c.trigger = c.calls + 1
+                    c.sent.clear()
+                first, second = pool.submit(answer, act_a), pool.submit(answer, act_b)
+                both = a.sent.wait(3) and b.sent.wait(3) and a.pending() and b.pending()
+                row["overlap"] = "both pending" if both else BLOCKED
+                if closing_a:
+                    a.close()
+                row["a_answer"], row["b_answer"] = first.result(), second.result()
+                after = settled()
+                # Nothing is ever sent again: an unknown outcome is only looked up.
+                row["a_effect"] = effect(x, after[0], text_a)
+                row["b_effect"] = effect(y, after[1], text_b)
+                if closing_a:
+                    row["closed_token"] = answer(b.press(x, press_a))
+                    last = settled()
+                    row["closed_token_effect"] = effect(after[0], last[0], None)
+                    require(effect(after[1], last[1], None) == "none", "token crossed windows")
+
+
+def input_proven(report: Report) -> bool:
+    """Each window got its own input once, and closing A neither stopped nor repeated B's."""
+    rows = [report[name] for name in PAIRS]
+    return (
+        all(row["b_effect"] == "once" and row["overlap"] != BLOCKED for row in rows)
+        and all(report[name]["a_effect"] == "once" for name in ("click", "type"))
+        and all(report[name]["a_answer"] == "unknown" for name in ("close_click", "close_type"))
+        and report["tokens"]["stale"].startswith("refused")
+        and report["tokens"]["stale_effect"] == ["none", "none"]
+    )
+
+
 def driver(cli: str, home: Path, command: str) -> str:
     done = subprocess.run(
         [cli, command],
@@ -312,6 +509,7 @@ def driver(cli: str, home: Path, command: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--input", action="store_true", help="click and type in the two windows")
     args = parser.parse_args()
     manifest = load_desktop_profile().manifest.for_host()
     report: Report = {
@@ -332,6 +530,10 @@ def main() -> int:
     checks = (*identity, "targeting", "overlap", "cancel", "survival", "stale")
     for phase in PHASES:
         report[phase] = dict.fromkeys(checks, BLOCKED)
+    if args.input:
+        for phase in PHASES:
+            del report[phase]
+        report.update({name: {} for name in INPUT_PHASES})
     try:
         require(args.live and os.getenv("DESKAGENT_MAC_LIVE") == "1", "opt-in required")
         require(
@@ -352,8 +554,7 @@ def main() -> int:
             report["signature"] = installed.as_report()
             root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp")))
             left, right = (fixture(stack, root, n, report) for n in (1, 2))
-            left()
-            right()
+            windows = frozenset(target()[:2] for target in (left, right))
             stack.callback(driver, installed.cli_path, root / "home", "stop")
             pids: list[str] = []
 
@@ -368,14 +569,26 @@ def main() -> int:
                     sample()
                 return ProbeClient(manifest, installed.cli_path, root, row)
 
-            measure(client, left, right, report)
+            def input_client(row: Report) -> InputClient:
+                if row is not report["transports"]["B"]:
+                    sample()
+                return InputClient(manifest, installed.cli_path, root, row, windows)
+
+            if args.input:
+                measure_input(input_client, left, right, report)
+            else:
+                measure(client, left, right, report)
             sample()
             if len(set(pids)) == 1 and BLOCKED not in pids:
                 report["daemon"] = "one shared daemon survived every close"
             left()
             right()
             report["focus"] = report["pointer"] = "unchanged at samples"
-        require(all(report[p]["cancel"] != BLOCKED for p in PHASES), "missed cancellation")
+        if args.input:
+            require(input_proven(report), "input not proven")
+            report["writes"] = "each window changed once"
+        else:
+            require(all(report[p]["cancel"] != BLOCKED for p in PHASES), "missed cancellation")
         report["status"] = "observations collected"
     except Blocked as exc:
         report["reason"] = str(exc)
