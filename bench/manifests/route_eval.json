@@ -1,0 +1,183 @@
+{
+  "format": "deskagent.route_eval.v1",
+  "description": "Fixed easy, hard, and misleading-keyword prompts comparing legacy Auto (frozen table), new Auto, and always-Smart.",
+  "legacy_auto_frozen_note": "Frozen expected starting model from ModelRouter prior to CU-18. Old code is intentionally not retained.",
+  "cases": [
+    {
+      "id": "easy_note",
+      "category": "easy",
+      "prompt": "ok make a note",
+      "legacy_auto_start": "haiku",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "easy_calc",
+      "category": "easy",
+      "prompt": "open Calculator and calculate 17 times 23",
+      "legacy_auto_start": "haiku",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "easy_three_parts",
+      "category": "easy",
+      "prompt": "open Calculator, press 1, and press 2",
+      "legacy_auto_start": "haiku",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "misleading_design_folder",
+      "category": "misleading",
+      "prompt": "open the Design folder",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "misleading_charts_tab",
+      "category": "misleading",
+      "prompt": "click the Charts tab",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "misleading_quoted_compare",
+      "category": "misleading",
+      "prompt": "type 'compare both reports' in the search field",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "misleading_rename_logo",
+      "category": "misleading",
+      "prompt": "rename it to logo-final",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "misleading_draw_button",
+      "category": "misleading",
+      "prompt": "press the Draw button",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "misleading_filename_layout",
+      "category": "misleading",
+      "prompt": "open report-layout.pdf",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "misleading_quoted_parts",
+      "category": "misleading",
+      "prompt": "type 'one, two, three, four' in the note field",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "haiku",
+      "failure": "none"
+    },
+    {
+      "id": "hard_draw_cat",
+      "category": "hard",
+      "prompt": "draw a cat",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "sonnet",
+      "failure": "none"
+    },
+    {
+      "id": "hard_layout_slides",
+      "category": "hard",
+      "prompt": "arrange the layout of my slides",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "sonnet",
+      "failure": "none"
+    },
+    {
+      "id": "hard_tile_windows",
+      "category": "hard",
+      "prompt": "tile the windows side by side",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "sonnet",
+      "failure": "none"
+    },
+    {
+      "id": "hard_compare_articles",
+      "category": "hard",
+      "prompt": "compare these two articles",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "sonnet",
+      "failure": "none"
+    },
+    {
+      "id": "hard_summarize_docs",
+      "category": "hard",
+      "prompt": "summarize all three documents",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "sonnet",
+      "failure": "none"
+    },
+    {
+      "id": "hard_four_parts",
+      "category": "hard",
+      "prompt": "open Calculator, press 1, press 2, press 3",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "sonnet",
+      "failure": "none"
+    },
+    {
+      "id": "hard_design_button",
+      "category": "hard",
+      "prompt": "design a button",
+      "legacy_auto_start": "sonnet",
+      "new_auto_start": "sonnet",
+      "failure": "none"
+    },
+    {
+      "id": "scripted_ambiguous_twice",
+      "category": "scripted_failure",
+      "prompt": "Click Expand in the Atlas window",
+      "legacy_auto_start": "haiku",
+      "new_auto_start": "haiku",
+      "failure": "ambiguous_twice"
+    },
+    {
+      "id": "scripted_failed_repair",
+      "category": "scripted_failure",
+      "prompt": "Click Expand and set Name to Alice",
+      "legacy_auto_start": "haiku",
+      "new_auto_start": "haiku",
+      "failure": "failed_verified_repair"
+    },
+    {
+      "id": "scripted_unknown_write",
+      "category": "scripted_failure",
+      "prompt": "Set Name to Alice",
+      "legacy_auto_start": "haiku",
+      "new_auto_start": "haiku",
+      "failure": "unknown_write"
+    },
+    {
+      "id": "scripted_slow_page",
+      "category": "scripted_failure",
+      "prompt": "Click Expand after page loads",
+      "legacy_auto_start": "haiku",
+      "new_auto_start": "haiku",
+      "failure": "slow_page"
+    },
+    {
+      "id": "scripted_rate_limit",
+      "category": "scripted_failure",
+      "prompt": "Click Expand",
+      "legacy_auto_start": "haiku",
+      "new_auto_start": "haiku",
+      "failure": "rate_limit"
+    }
+  ]
+}

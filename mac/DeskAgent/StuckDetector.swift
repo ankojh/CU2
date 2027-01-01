@@ -182,6 +182,12 @@ final class StuckDetector {
         return .fine
     }
 
+    /// Marks that another escalation mechanism already escalated this task, so
+    /// subsequent stuck triggers return `.stop` instead of `.stepUp`.
+    func markSteppedUp() {
+        steppedUp = true
+    }
+
     /// Forgets everything for a new task.
     func reset() {
         open.removeAll()

@@ -7056,6 +7056,195 @@ enum Harness {
                     "exists_after_init": existsAfterInit,
                     "exists_after_snapshot": existsAfterSnapshot,
                 ]
+            case "cu18EscalationCheck":
+                let pref = (command["preference"] as? String) ?? ModelRouter.auto
+                let state = TaskEscalationState()
+                state.noteTaskStarted(at: 10.0)
+                if (command["already_escalated"] as? Bool) == true {
+                    _ = state.recordEscalation(
+                        reason: .sameActionFailedTwice,
+                        preference: ModelRouter.auto,
+                        fromModel: ModelRouter.fast,
+                        toModel: ModelRouter.smart,
+                        fromRoute: .cli,
+                        toRoute: .cli,
+                        at: 11.0,
+                        turnsBefore: 1,
+                        verifiedCount: 0,
+                        remainingCount: 0
+                    )
+                }
+                if let verifiedList = command["verified"] as? [[String: Any]] {
+                    for (idx, item) in verifiedList.enumerated() {
+                        state.recordVerifiedStep(VerifiedStepRecord(
+                            verb: (item["verb"] as? String) ?? "click",
+                            role: (item["role"] as? String) ?? "AXButton",
+                            name: (item["name"] as? String) ?? "",
+                            ancestorName: item["ancestor"] as? String,
+                            value: item["value"] as? String,
+                            result: (item["result"] as? String) ?? "verified",
+                            stepIndex: idx
+                        ))
+                    }
+                }
+                let events = (command["events"] as? [[String: Any]]) ?? []
+                var decisions: [[String: Any]] = []
+                for ev in events {
+                    let code = (ev["code"] as? String) ?? ""
+                    let effectKnown = (ev["effect_known"] as? Bool) ?? true
+                    let reviewRequired = (ev["review_required"] as? Bool) ?? false
+                    let hasUnresolved = (ev["unresolved_receipt"] as? Bool) ?? false
+                    let conflict: ObservedSourceConflict?
+                    if let c = ev["conflict"] as? [String: Any] {
+                        conflict = ObservedSourceConflict(
+                            readerKindA: (c["reader_a"] as? String) ?? "",
+                            readerKindB: (c["reader_b"] as? String) ?? "",
+                            subject: (c["subject"] as? String) ?? "",
+                            field: (c["field"] as? String) ?? "",
+                            valueDigestA: (c["digest_a"] as? String) ?? "",
+                            valueDigestB: (c["digest_b"] as? String) ?? ""
+                        )
+                    } else {
+                        conflict = nil
+                    }
+                    let metrics: ObservedLayoutMetrics?
+                    if let m = ev["layout"] as? [String: Any] {
+                        metrics = ObservedLayoutMetrics(
+                            elementCount: fixtureInt(m["elements"]) ?? 0,
+                            maxDepth: fixtureInt(m["depth"]) ?? 0,
+                            containerCount: fixtureInt(m["containers"]) ?? 0,
+                            isTruncated: (m["truncated"] as? Bool) ?? false,
+                            opaqueRegionFraction: (m["opaque"] as? Double) ?? 0.0
+                        )
+                    } else {
+                        metrics = nil
+                    }
+                    let stuck: StuckReason?
+                    switch ev["stuck"] as? String {
+                    case "sameActionFailedTwice": stuck = .sameActionFailedTwice(action: "click")
+                    case "noVisibleChange": stuck = .noVisibleChange(actions: 3)
+                    case "returnedToEarlierState": stuck = .returnedToEarlierState(times: 2)
+                    default: stuck = nil
+                    }
+                    let decision = state.evaluateStepFailure(
+                        code: code,
+                        effectKnown: effectKnown,
+                        reviewRequired: reviewRequired,
+                        hasUnresolvedReceipt: hasUnresolved,
+                        preference: pref,
+                        conflict: conflict,
+                        layoutMetrics: metrics,
+                        stuckReason: stuck
+                    )
+                    switch decision {
+                    case .none:
+                        decisions.append(["action": "none"])
+                    case .retryOnce:
+                        decisions.append(["action": "retry_once"])
+                    case .stopUnknownWrite:
+                        decisions.append(["action": "stop_unknown_write"])
+                    case .stopAfterEscalation(let r):
+                        decisions.append(["action": "stop_after_escalation", "reason": r])
+                    case .escalate(let r):
+                        let ok = state.recordEscalation(
+                            reason: r,
+                            preference: pref,
+                            fromModel: ModelRouter.fast,
+                            toModel: ModelRouter.smart,
+                            fromRoute: .directAnthropic,
+                            toRoute: .cli,
+                            at: 12.0,
+                            turnsBefore: 2,
+                            verifiedCount: state.verifiedSteps.count,
+                            remainingCount: 1
+                        )
+                        decisions.append(["action": "escalate", "reason": r.rawValue, "recorded": ok])
+                    }
+                }
+                var cliRefusals: [Bool] = []
+                if let probe = command["cli_probe"] as? [String: Any] {
+                    for _ in 0..<2 {
+                        cliRefusals.append(state.refuseRepeatOnce(
+                            tool: (probe["tool"] as? String) ?? "",
+                            input: (probe["input"] as? [String: Any]) ?? [:]
+                        ))
+                    }
+                }
+                return [
+                    "ok": true,
+                    "escalated": state.escalated,
+                    "reason": state.reason?.rawValue ?? NSNull(),
+                    "decisions": decisions,
+                    "cli_refusals": cliRefusals,
+                    "all_reasons": EscalationReason.allCases.map(\.rawValue),
+                    "all_non_reasons": EscalationNonReason.allCases.map(\.rawValue),
+                ]
+            case "cu18HandoffCheck":
+                let reasonRaw = (command["reason"] as? String) ?? EscalationReason.failedVerifiedRepair.rawValue
+                let reason = EscalationReason(rawValue: reasonRaw) ?? .failedVerifiedRepair
+                let ownerRequest = (command["owner_request"] as? String) ?? ""
+                let secrets = (command["register_secrets"] as? [String]) ?? []
+                for s in secrets { CloudPrivacy.registerSecret(s) }
+                defer { if !secrets.isEmpty { CloudPrivacy.clearSecrets() } }
+                let verified = ((command["verified"] as? [[String: Any]]) ?? []).enumerated().map { idx, item in
+                    VerifiedStepRecord(
+                        verb: (item["verb"] as? String) ?? "click",
+                        role: (item["role"] as? String) ?? "AXButton",
+                        name: (item["name"] as? String) ?? "",
+                        result: (item["result"] as? String) ?? "verified",
+                        stepIndex: idx
+                    )
+                }
+                let failed: FailedStepRecord?
+                if let f = command["failed"] as? [String: Any] {
+                    failed = FailedStepRecord(
+                        verb: (f["verb"] as? String) ?? "click",
+                        role: (f["role"] as? String) ?? "AXButton",
+                        name: (f["name"] as? String) ?? "",
+                        code: (f["code"] as? String) ?? "failed",
+                        stepIndex: fixtureInt(f["index"])
+                    )
+                } else {
+                    failed = nil
+                }
+                let remaining = ((command["remaining"] as? [[String: Any]]) ?? []).map { item in
+                    RemainingStepRecord(
+                        verb: (item["verb"] as? String) ?? "click",
+                        role: (item["role"] as? String) ?? "AXButton",
+                        name: (item["name"] as? String) ?? ""
+                    )
+                }
+                let tried = (command["tried"] as? [String]) ?? []
+                let handoff = EscalationHandoff.build(
+                    reason: reason,
+                    ownerRequest: ownerRequest,
+                    verifiedSteps: verified,
+                    failedStep: failed,
+                    remainingSteps: remaining,
+                    tried: tried
+                )
+                return [
+                    "ok": true,
+                    "handoff": handoff,
+                    "length": handoff.count,
+                    "max_chars": EscalationHandoff.maxChars,
+                ]
+            case "cu18AgentEscalationState":
+                return [
+                    "ok": true,
+                    "escalated": agent.taskEscalation.escalated,
+                    "reason": agent.taskEscalation.reason?.rawValue ?? NSNull(),
+                    "from_model": agent.taskEscalation.fromModel ?? NSNull(),
+                    "to_model": agent.taskEscalation.toModel ?? NSNull(),
+                    "from_route": agent.taskEscalation.fromRoute?.rawValue ?? NSNull(),
+                    "to_route": agent.taskEscalation.toRoute?.rawValue ?? NSNull(),
+                    "verified_count": agent.taskEscalation.verifiedSteps.count,
+                    "turns_before": agent.taskEscalation.turnsBefore,
+                    "turns_after": agent.taskEscalation.turnsAfter,
+                    "model_pref": agent.model,
+                    "desired_model": agent.desiredModel,
+                    "stuck_stepped_up": fixtureStuckDetector(agent)?.steppedUp ?? false,
+                ]
             default: fatalError("unknown command")
             }
             return state()

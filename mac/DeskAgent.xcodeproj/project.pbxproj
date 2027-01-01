@@ -58,6 +58,7 @@
 		A10000000000000000000040 /* CloudPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000040 /* CloudPlanner.swift */; };
 		A10000000000000000000041 /* AnthropicDirectPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000041 /* AnthropicDirectPlanner.swift */; };
 		A10000000000000000000042 /* CloudSpendLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000042 /* CloudSpendLedger.swift */; };
+		A10000000000000000000043 /* TaskEscalation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000043 /* TaskEscalation.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -117,6 +118,7 @@
 		B10000000000000000000040 /* CloudPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPlanner.swift; sourceTree = "<group>"; };
 		B10000000000000000000041 /* AnthropicDirectPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnthropicDirectPlanner.swift; sourceTree = "<group>"; };
 		B10000000000000000000042 /* CloudSpendLedger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSpendLedger.swift; sourceTree = "<group>"; };
+		B10000000000000000000043 /* TaskEscalation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskEscalation.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -182,6 +184,7 @@
 				B10000000000000000000040 /* CloudPlanner.swift */,
 				B10000000000000000000041 /* AnthropicDirectPlanner.swift */,
 				B10000000000000000000042 /* CloudSpendLedger.swift */,
+				B10000000000000000000043 /* TaskEscalation.swift */,
 				B10000000000000000000035 /* DevSpeechFile.swift */,
 				B10000000000000000000034 /* SpeechActivityGate.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
@@ -352,6 +355,7 @@
 				A10000000000000000000040 /* CloudPlanner.swift in Sources */,
 				A10000000000000000000041 /* AnthropicDirectPlanner.swift in Sources */,
 				A10000000000000000000042 /* CloudSpendLedger.swift in Sources */,
+				A10000000000000000000043 /* TaskEscalation.swift in Sources */,
 				A10000000000000000000035 /* DevSpeechFile.swift in Sources */,
 				A10000000000000000000034 /* SpeechActivityGate.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,

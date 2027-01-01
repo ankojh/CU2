@@ -536,6 +536,73 @@ final class RunLog {
         }
     }
 
+    /// Content-free CU-18 model escalation event.
+    /// Never records prompts, screen text, labels, values, or handoff text.
+    func modelEscalation(
+        reason: String,
+        fromModel: String,
+        toModel: String,
+        fromRoute: String,
+        toRoute: String,
+        verifiedSteps: Int,
+        remainingSteps: Int,
+        turnsBefore: Int,
+        turnsAfter: Int,
+        timeToSwitchMs: Double
+    ) {
+        let time = clock()
+        emit { run in
+            run.timed([
+                "event": "model_escalation",
+                "at": time,
+                "reason": reason,
+                "from_model": fromModel,
+                "to_model": toModel,
+                "from_route": fromRoute,
+                "to_route": toRoute,
+                "verified_steps": max(0, verifiedSteps),
+                "remaining_steps": max(0, remainingSteps),
+                "turns_before": max(0, turnsBefore),
+                "turns_after": max(0, turnsAfter),
+                "time_to_switch_ms": max(0.0, timeToSwitchMs),
+            ])
+        }
+    }
+
+    /// Content-free CU-18 summary emitted at run end when an escalation happened.
+    func modelEscalationResult(
+        reason: String,
+        fromModel: String,
+        toModel: String,
+        fromRoute: String,
+        toRoute: String,
+        verifiedSteps: Int,
+        remainingSteps: Int,
+        turnsBefore: Int,
+        turnsAfter: Int,
+        timeToSwitchMs: Double,
+        outcome: String
+    ) {
+        let time = clock()
+        emit { run in
+            run.timed([
+                "event": "model_escalation_result",
+                "at": time,
+                "reason": reason,
+                "from_model": fromModel,
+                "to_model": toModel,
+                "from_route": fromRoute,
+                "to_route": toRoute,
+                "verified_steps": max(0, verifiedSteps),
+                "remaining_steps": max(0, remainingSteps),
+                "turns_before": max(0, turnsBefore),
+                "turns_after": max(0, turnsAfter),
+                "time_to_switch_ms": max(0.0, timeToSwitchMs),
+                "outcome": outcome,
+            ])
+        }
+    }
+
     /// Ends the active run and waits until its file is complete on disk.
     func endRun(outcome: String, ok: Bool, messageChars: Int, message: String? = nil) {
         let at = clock()

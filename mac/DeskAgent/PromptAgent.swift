@@ -256,10 +256,9 @@ final class PromptAgent: ObservableObject {
     /// Model alias the current task should use. The prompt only changes when a
     /// new task starts, so a mid-turn follow-up never flips or resets it.
     var desiredModel: String {
-        if let stuckModelOverride { return stuckModelOverride }
         let preference = model
         if preference != ModelRouter.auto { return preference }
-        if let upgradedModel { return upgradedModel }
+        if taskEscalation.escalated, let target = taskEscalation.toModel { return target }
         return ModelRouter.route(prompt, preference: preference).alias
     }
 
@@ -402,8 +401,7 @@ final class PromptAgent: ObservableObject {
     /// The model the running session is actually using.
     private var sessionModel: String?
     private let stuckDetector = StuckDetector()
-    private var stuckModelOverride: String?
-    private var upgradedModel: String?
+    let taskEscalation = TaskEscalationState()
     private var continuingAfterStepUp = false
     private var drawingInstructionsSent = false
     private struct AppContext {
@@ -515,6 +513,12 @@ final class PromptAgent: ObservableObject {
     private var directVerifiedStepsCount = 0
     private var directFirstDispatch: Double? = nil
     private var directFirstVerifiedResult: Double? = nil
+    /// What the direct run was asked, with its context and app notes, for a handoff.
+    private var directRunRequest = ""
+    private var directRunNotes = ""
+    /// Optional structured source-conflict report injected by paired independent
+    /// readers when available. Nothing in production populates this yet.
+    var observedSourceConflict: ObservedSourceConflict? = nil
     /// Every message written for the current run (also after its echo), so a
     /// fresh engine can be given the request if the old one is lost.
     private var runSent: [Outgoing] = []
@@ -624,6 +628,7 @@ final class PromptAgent: ObservableObject {
         drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
         let wasDirectRun = endDirectRun(reason: "paused")
+        continuingAfterStepUp = false
         if let active = activeStepGroupSession {
             activeStepGroupSession = nil
             active.cancel(code: "paused")
@@ -824,7 +829,12 @@ final class PromptAgent: ObservableObject {
             let item = Outgoing(uuid: UUID().uuidString.lowercased(), text: content,
                                 finishSpeechGeneration: finishSpeechGeneration)
             if needsModelUpgrade(for: text) {
-                upgradedModel = ModelRouter.smart
+                taskEscalation.recordRoutingUpgrade(
+                    preference: model,
+                    fromModel: desiredModel,
+                    toModel: ModelRouter.smart,
+                    at: log.now()
+                )
                 outbox.append(item)
                 if let current = session, sessionReady {
                     applyModelChange(refused: { [weak self] current in
@@ -852,16 +862,18 @@ final class PromptAgent: ObservableObject {
         let continuing = resuming && text.lowercased() == "continue" && !prompt.isEmpty
         if !continuing && !continuingAfterStepUp {
             stuckDetector.reset()
-            stuckModelOverride = nil
-            upgradedModel = nil
+            taskEscalation.reset()
+            taskEscalation.noteTaskStarted(at: log.now())
+            observedSourceConflict = nil
             drawingInstructionsSent = false
             recentScreenText = ""
             retryApp = nil
             if !nextTaskPrepared { beginTaskContext() }
         }
         nextTaskPrepared = false
+        let steppingUp = continuingAfterStepUp
         continuingAfterStepUp = false
-        if !continuing { prompt = ownerWords }
+        if !continuing && !steppingUp { prompt = ownerWords }
         steps = []
         stepByTool = [:]
         message = ""
@@ -917,7 +929,8 @@ final class PromptAgent: ObservableObject {
         pendingInstantOpenSucceeded = false
         speakingDeniedInRun = false
         let chosenRoute = ModelRouter.route(prompt, preference: model)
-        let eligibleForDirect = shouldUseDirectAPI(
+        // A task that got stuck on the signed-in route stays there; it never moves to paid requests.
+        let eligibleForDirect = !steppingUp && !taskEscalation.escalated && shouldUseDirectAPI(
             for: chosenRoute,
             isSpeech: speechMessage || finishSpeechGeneration != nil,
             isContinuing: continuing,
@@ -970,8 +983,9 @@ final class PromptAgent: ObservableObject {
     private func startCarriedOwnerRun(_ carried: [Outgoing], stuckNote: String) {
         for documents in gates.compactMap({ $0 as? DocumentGuard }) { documents.beginRun() }
         stuckDetector.reset()
-        stuckModelOverride = nil
-        upgradedModel = nil
+        taskEscalation.reset()
+        taskEscalation.noteTaskStarted(at: log.now())
+        observedSourceConflict = nil
         drawingInstructionsSent = false
         recentScreenText = ""
         retryApp = nil
@@ -1039,6 +1053,7 @@ final class PromptAgent: ObservableObject {
     /// It never steps down in a running task.
     private func needsModelUpgrade(for text: String) -> Bool {
         guard phase == .running, model == ModelRouter.auto,
+              !taskEscalation.escalated,
               sessionReady, session != nil, desiredModel == ModelRouter.fast else { return false }
         let combined = prompt + " " + text
         return ModelRouter.route(combined, preference: ModelRouter.auto).alias == ModelRouter.smart
@@ -1048,6 +1063,7 @@ final class PromptAgent: ObservableObject {
     /// conversation. Pending gate checks and later actions from this turn are
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
+        continuingAfterStepUp = false
         fastPathGrants.revokeAll()
         groundingEvidenceStore.clear()
         visualCropStore.clear()
@@ -1224,7 +1240,9 @@ final class PromptAgent: ObservableObject {
         liveRequestDriver.awaitingAnswer = false
         carriedSummary = ""
         contextTokens = 0
-        upgradedModel = nil
+        taskEscalation.reset()
+        observedSourceConflict = nil
+        continuingAfterStepUp = false
         drawingInstructionsSent = false
         retryApp = nil
         beginTaskContext()
@@ -1243,6 +1261,7 @@ final class PromptAgent: ObservableObject {
 
     func shutdown() {
         shuttingDown = true
+        continuingAfterStepUp = false
         heardNotSentTimer?.cancel()
         heardNotSentTimer = nil
         removeEnvironmentObservers()
@@ -1431,7 +1450,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func flushOutbox(on current: ClaudeSession) {
-        guard !instantOpening, sessionReady, session === current, !outbox.isEmpty else { return }
+        guard !instantOpening, !paused, phase == .running, sessionReady, session === current, !outbox.isEmpty else { return }
         let items = outbox
         outbox = []
         for item in items { send(item, on: current) }
@@ -1444,7 +1463,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func drainSceneOutbox(on current: ClaudeSession) {
-        guard !preparingScene, session === current, phase == .running,
+        guard !preparingScene, !paused, session === current, phase == .running,
               let item = sceneOutbox.first else { return }
         if awaitingFreshScope || !item.includeScene || Self.performanceDisabled("scene") {
             sceneOutbox.removeFirst()
@@ -1458,7 +1477,7 @@ final class PromptAgent: ObservableObject {
         let sceneStart = log.now()
         sceneReader.read(scope: allowedCloudScope) { [weak self, weak current] scene in
             guard let self, let current, self.session === current,
-                  self.turnID == generation, self.phase == .running,
+                  self.turnID == generation, self.phase == .running, !self.paused,
                   self.sceneOutbox.first?.uuid == item.uuid else { return }
             self.preparingScene = false
             if self.speechGeneration == requestedGeneration { self.log.mark(.sceneReady, startedAt: sceneStart) }
@@ -1821,6 +1840,26 @@ final class PromptAgent: ObservableObject {
 
     private func finishLog(outcome: String, ok: Bool) {
         guard runLogged else { return }
+        if taskEscalation.escalated,
+           let escReason = taskEscalation.reason,
+           let fromModel = taskEscalation.fromModel,
+           let toModel = taskEscalation.toModel,
+           let fromRoute = taskEscalation.fromRoute,
+           let toRoute = taskEscalation.toRoute {
+            log.modelEscalationResult(
+                reason: escReason.rawValue,
+                fromModel: fromModel,
+                toModel: toModel,
+                fromRoute: fromRoute.rawValue,
+                toRoute: toRoute.rawValue,
+                verifiedSteps: taskEscalation.verifiedStepCountAtSwitch,
+                remainingSteps: taskEscalation.remainingStepCountAtSwitch,
+                turnsBefore: taskEscalation.turnsBefore,
+                turnsAfter: taskEscalation.turnsAfter,
+                timeToSwitchMs: taskEscalation.timeToSwitchMs(),
+                outcome: outcome
+            )
+        }
         if !loggedModelResolution {
             let resolved = sessionModel == desiredModel ? reportedModelName : nil
             log.modelResolved(alias: desiredModel, resolved: resolved)
@@ -1871,6 +1910,9 @@ final class PromptAgent: ObservableObject {
                                                 screenText: learning.screenText)
                 }
                 return
+            }
+            if taskEscalation.escalated {
+                taskEscalation.noteTurnAfterEscalation()
             }
             handleResult(event)
             return
@@ -3409,6 +3451,15 @@ final class PromptAgent: ObservableObject {
             #endif
             return
         }
+        if taskEscalation.refuseRepeatOnce(tool: tool, input: hook.input) {
+            current.replyHook(
+                requestId: hook.requestId,
+                decision: "deny",
+                reason: "This step was already done and verified before you took over. Look at the screen first. Ask for it again only if the task needs it a second time."
+            )
+            log.hookDenied(tool: tool, duration: log.now() - startedAt, reason: "denied")
+            return
+        }
         log.mark(.commandReady, id: hook.toolUseID)
         if !driverReady {
             holdHook(hook, tool: tool, session: current, startedAt: startedAt)
@@ -3730,15 +3781,46 @@ final class PromptAgent: ObservableObject {
         case .fine:
             break
         case .stepUp(let reason):
-            guard stuckModelOverride == nil else { return }
-            let original = prompt
-            let tried = CloudPrivacy.redactOrDrop(stuckDetector.triedSummary()) ?? ""
-            let summary = "A different approach is needed: \(reason.plain). Tried: \(tried). Continue the task another way without repeating those actions. The task was: \(original)"
-            stuckModelOverride = ModelRouter.smart
+            let escReason = EscalationReason(stuckReason: reason)
+            // Only Auto on the fast model switches. Otherwise the task gets its one
+            // retry on the model it already has.
+            let fromModel = desiredModel
+            let switching = fromModel == ModelRouter.fast && taskEscalation.recordEscalation(
+                reason: escReason,
+                preference: model,
+                fromModel: fromModel,
+                toModel: ModelRouter.smart,
+                fromRoute: .cli,
+                toRoute: .cli,
+                at: log.now(),
+                turnsBefore: 1,
+                verifiedCount: taskEscalation.verifiedSteps.count,
+                remainingCount: 0
+            )
+            let handoff = EscalationHandoff.build(
+                reason: escReason,
+                ownerRequest: prompt,
+                verifiedSteps: taskEscalation.verifiedSteps,
+                tried: [stuckDetector.triedSummary()]
+            )
             let queuedOwner = interruptTurn(reason: "Stopped.", ownerStop: false)
             carriedOwnerMessages.append(contentsOf: queuedOwner)
             continuingAfterStepUp = true
-            add(summary)
+            enqueue(handoff, context: "")
+            guard switching, phase == .running else { return }
+            _ = appendStep("Switched to the Smart model: \(escReason.plainMessage)")
+            log.modelEscalation(
+                reason: escReason.rawValue,
+                fromModel: fromModel,
+                toModel: ModelRouter.smart,
+                fromRoute: CloudPlannerRoute.cli.rawValue,
+                toRoute: CloudPlannerRoute.cli.rawValue,
+                verifiedSteps: taskEscalation.verifiedSteps.count,
+                remainingSteps: 0,
+                turnsBefore: 1,
+                turnsAfter: 0,
+                timeToSwitchMs: taskEscalation.timeToSwitchMs()
+            )
         case .stop(let reason):
             let queuedOwner = interruptTurn(reason: "I'm stuck: \(reason.plain).", ownerStop: false)
             carriedOwnerMessages.append(contentsOf: queuedOwner)
@@ -3768,6 +3850,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func fail(_ text: String) {
+        continuingAfterStepUp = false
         liveRequestDriver.cancelUtterance()
         resetTurn()
         message = text
@@ -4021,6 +4104,133 @@ final class PromptAgent: ObservableObject {
         return " Already done: \(parts.joined(separator: ", "))."
     }
 
+    private func directHasUnresolvedReceipt(_ stepResult: StepGroupResult) -> Bool {
+        if !stepResult.effectKnown { return true }
+        if let outcomes = stepResult.batchResult?.outcomes {
+            for outcome in outcomes {
+                if case .unknown = outcome { return true }
+            }
+        }
+        if let receiptID = stepResult.receiptID,
+           let store = directAPIReceiptStore,
+           let record = store.getReceipt(id: receiptID),
+           record.isUnresolved {
+            return true
+        }
+        return false
+    }
+
+    private func beginEscalatedCLIRun(
+        handoffText: String,
+        attachedNotes: String,
+        stepNotice: String
+    ) {
+        stepByTool = [:]
+        message = ""
+        resetTurn()
+        turnID += 1
+        let handoffTurnID = turnID
+        allowedInRun = false
+        actedInRun = false
+        openedAppInRun = false
+        pendingInstantOpenSucceeded = false
+        speakingDeniedInRun = false
+        let carried = carriedOwnerMessages
+        carriedOwnerMessages = []
+        var initialOutbox: [Outgoing] = [
+            Outgoing(uuid: UUID().uuidString.lowercased(), text: handoffText,
+                     attachedNotes: attachedNotes, includeScene: true),
+        ]
+        initialOutbox.append(contentsOf: carried.map { item in
+            let safeNotes = CloudPrivacy.validateNotesSection(item.attachedNotes).map { $0 } ?? ""
+            return Outgoing(uuid: item.uuid, text: item.text, attachedNotes: safeNotes,
+                            includeScene: item.includeScene,
+                            finishSpeechGeneration: item.finishSpeechGeneration)
+        })
+        outbox = initialOutbox
+        setPhase(.running)
+        _ = appendStep(stepNotice)
+        if let current = session {
+            if !sessionReady {
+                if desiredModel != sessionModel {
+                    endSession(current)
+                    startSession()
+                }
+            } else if desiredModel != sessionModel {
+                applyModelChange(refused: { [weak self] current in
+                    guard let self, self.phase == .running, !self.paused, self.turnID == handoffTurnID else { return }
+                    self.recoverAfterEngineLoss(current)
+                }, then: { [weak self, weak current] in
+                    guard let self, let current, self.session === current,
+                          self.phase == .running, !self.paused, self.turnID == handoffTurnID else { return }
+                    self.flushOutbox(on: current)
+                })
+            } else {
+                flushOutbox(on: current)
+            }
+        } else {
+            startSession()
+        }
+    }
+
+    private func escalateFromDirectRun(
+        planner: AnthropicDirectPlanner,
+        reason: EscalationReason,
+        failedStep: FailedStepRecord?,
+        remainingSteps: [RemainingStepRecord],
+        turnsBefore: Int,
+        generation: Int
+    ) -> Bool {
+        guard directRunActive, phase == .running, !paused, turnID == generation else { return false }
+        guard taskEscalation.canEscalate(preference: model) else { return false }
+        guard planner.ledger.callsInFlight == 0 else { return false }
+
+        let verified = taskEscalation.verifiedSteps
+        let tried = taskEscalation.triedSummaries
+        let recorded = taskEscalation.recordEscalation(
+            reason: reason,
+            preference: model,
+            fromModel: ModelRouter.fast,
+            toModel: ModelRouter.smart,
+            fromRoute: .directAnthropic,
+            toRoute: .cli,
+            at: log.now(),
+            turnsBefore: turnsBefore,
+            verifiedCount: verified.count,
+            remainingCount: remainingSteps.count
+        )
+        guard recorded else { return false }
+        stuckDetector.markSteppedUp()
+        _ = endDirectRun(reason: "escalation")
+        turnLive = false
+        let handoff = EscalationHandoff.build(
+            reason: reason,
+            ownerRequest: directRunRequest,
+            verifiedSteps: verified,
+            failedStep: failedStep,
+            remainingSteps: remainingSteps,
+            tried: tried
+        )
+        log.modelEscalation(
+            reason: reason.rawValue,
+            fromModel: ModelRouter.fast,
+            toModel: ModelRouter.smart,
+            fromRoute: CloudPlannerRoute.directAnthropic.rawValue,
+            toRoute: CloudPlannerRoute.cli.rawValue,
+            verifiedSteps: verified.count,
+            remainingSteps: remainingSteps.count,
+            turnsBefore: turnsBefore,
+            turnsAfter: 0,
+            timeToSwitchMs: taskEscalation.timeToSwitchMs()
+        )
+        beginEscalatedCLIRun(
+            handoffText: handoff,
+            attachedNotes: directRunNotes,
+            stepNotice: "Switched to the Smart model: \(reason.plainMessage)"
+        )
+        return true
+    }
+
     private func startDirectPlanningRun(
         userText: String,
         attachedNotes: String,
@@ -4070,6 +4280,8 @@ final class PromptAgent: ObservableObject {
         )
         lastPlannerCostTotals = planner.costTotals
         directRunActive = true
+        directRunRequest = userText
+        directRunNotes = attachedNotes
         directPlanningTurnCount = 0
         directAcceptedProposalCount = 0
         directDispatchedWriteCount = 0
@@ -4317,6 +4529,13 @@ final class PromptAgent: ObservableObject {
                     let bounds = self.windowGates.first?.windows()
                         .first(where: { $0.pid == targetWindow.pid && $0.windowID == targetWindow.windowID })?
                         .bounds ?? targetWindow.bounds
+                    var layoutMetrics: ObservedLayoutMetrics? = nil
+                    let observingReader: DirectAXTreeReader = { [weak self] pid, winBounds in
+                        let snap = self?.directAXTreeReader(pid, winBounds)
+                            ?? DirectAXTreeSnapshot(nodes: [], truncated: true, windowMatched: false)
+                        layoutMetrics = ObservedLayoutMetrics.from(snapshot: snap)
+                        return snap
+                    }
                     let built = DirectAXPlanBuilder.build(
                         proposal: proposal,
                         targetPID: targetWindow.pid,
@@ -4327,13 +4546,73 @@ final class PromptAgent: ObservableObject {
                         idempotencyKey: hostIdemKey,
                         deadlineMs: 5_000,
                         planningTurn: turnNumber,
-                        treeReader: self.directAXTreeReader,
+                        treeReader: observingReader,
                         clockNs: self.instantClockNs
                     )
                     let plan: StepGroupPlan
                     let readers: [String: IndependentStateReader]
                     switch built {
                     case .preflightRejected(let code, let stoppedAtStep):
+                        let failedStep: FailedStepRecord?
+                        if stoppedAtStep >= 0 && stoppedAtStep < proposal.steps.count {
+                            let s = proposal.steps[stoppedAtStep]
+                            failedStep = FailedStepRecord(
+                                verb: s.verb.rawValue,
+                                role: s.target.role,
+                                name: s.target.name,
+                                code: code,
+                                stepIndex: stoppedAtStep
+                            )
+                        } else {
+                            failedStep = nil
+                        }
+                        let remaining = proposal.steps.map {
+                            RemainingStepRecord(verb: $0.verb.rawValue, role: $0.target.role, name: $0.target.name)
+                        }
+                        let preflightDecision = self.taskEscalation.evaluateStepFailure(
+                            code: code,
+                            effectKnown: true,
+                            reviewRequired: false,
+                            hasUnresolvedReceipt: false,
+                            preference: self.model,
+                            conflict: self.observedSourceConflict,
+                            layoutMetrics: layoutMetrics
+                        )
+                        if case .escalate(let escReason) = preflightDecision {
+                            self.log.plannerAttempt(
+                                route: planner.route.rawValue,
+                                costBasis: planner.costBasis.rawValue,
+                                timings: outcome.timings,
+                                usage: outcome.usage,
+                                outcome: code,
+                                attempts: outcome.attempts,
+                                planningTurn: turnNumber,
+                                reservedMicroUSD: planner.lastReservedMicroUSD,
+                                settledMicroUSD: planner.lastSettledMicroUSD,
+                                unknownMicroUSD: planner.lastUnknownMicroUSD,
+                                refusalLimit: planner.lastRefusalLimit?.rawValue,
+                                callsInFlight: planner.ledger.callsInFlight,
+                                usageConflict: planner.lastUsageConflict
+                            )
+                            if self.escalateFromDirectRun(
+                                planner: planner,
+                                reason: escReason,
+                                failedStep: failedStep,
+                                remainingSteps: remaining,
+                                turnsBefore: turnNumber,
+                                generation: generation
+                            ) {
+                                return
+                            }
+                        }
+                        if case .stopAfterEscalation(let blockReason) = preflightDecision {
+                            self.directRunActive = false
+                            self.turnLive = false
+                            self.message = "I stopped: \(blockReason)."
+                            self.finishLog(outcome: code, ok: false)
+                            self.setPhase(.stopped)
+                            return
+                        }
                         self.sendDirectPreflightResult(
                             planner: planner,
                             toolUseID: toolUseID,
@@ -4371,6 +4650,23 @@ final class PromptAgent: ObservableObject {
                            self.directFirstVerifiedResult == nil {
                             self.directFirstVerifiedResult = self.log.now()
                         }
+                        // Record verified steps and attempt summary before any replan or escalation.
+                        for idx in stepResult.verifiedPrefix where idx >= 0 && idx < proposal.steps.count {
+                            let s = proposal.steps[idx]
+                            self.taskEscalation.recordVerifiedStep(VerifiedStepRecord(
+                                verb: s.verb.rawValue,
+                                role: s.target.role,
+                                name: s.target.name,
+                                ancestorName: s.target.ancestorName,
+                                value: s.text,
+                                result: "verified",
+                                stepIndex: idx
+                            ))
+                        }
+                        if let stopIdx = stepResult.stoppedAtStep, stopIdx >= 0 && stopIdx < proposal.steps.count {
+                            let s = proposal.steps[stopIdx]
+                            self.taskEscalation.recordTried("\(s.verb.rawValue) \(s.target.role) \"\(s.target.name)\" -> \(stepResult.code)")
+                        }
                         var timings = outcome.timings
                         timings.firstDispatch = self.directFirstDispatch
                         timings.firstVerifiedResult = self.directFirstVerifiedResult
@@ -4392,8 +4688,9 @@ final class PromptAgent: ObservableObject {
                         guard self.directRunActive, self.phase == .running, self.turnID == generation else {
                             return
                         }
-                        // Unknown write outcome: NEVER ask the model again.
-                        if !stepResult.effectKnown {
+                        // Unknown write outcome or unresolved receipt: NEVER ask the model again or hand off.
+                        let unresolved = self.directHasUnresolvedReceipt(stepResult)
+                        if unresolved {
                             self.directRunActive = false
                             self.turnLive = false
                             self.message = "A step may already have happened and its outcome is unknown, so I stopped without repeating it."
@@ -4409,6 +4706,70 @@ final class PromptAgent: ObservableObject {
                             self.finishLog(outcome: stepResult.code, ok: false)
                             self.setPhase(.stopped)
                             return
+                        }
+                        if stepResult.ok {
+                            self.taskEscalation.noteStepGroupSucceeded()
+                        } else {
+                            let verifiedSet = Set(stepResult.verifiedPrefix)
+                            let remaining = proposal.steps.enumerated().compactMap { idx, s -> RemainingStepRecord? in
+                                guard !verifiedSet.contains(idx) else { return nil }
+                                return RemainingStepRecord(
+                                    verb: s.verb.rawValue,
+                                    role: s.target.role,
+                                    name: s.target.name
+                                )
+                            }
+                            let failedStep: FailedStepRecord?
+                            if let stopIdx = stepResult.stoppedAtStep, stopIdx >= 0 && stopIdx < proposal.steps.count {
+                                let s = proposal.steps[stopIdx]
+                                failedStep = FailedStepRecord(
+                                    verb: s.verb.rawValue,
+                                    role: s.target.role,
+                                    name: s.target.name,
+                                    code: stepResult.code,
+                                    stepIndex: stopIdx
+                                )
+                            } else {
+                                failedStep = nil
+                            }
+                            let decision = self.taskEscalation.evaluateStepFailure(
+                                code: stepResult.code,
+                                effectKnown: stepResult.effectKnown,
+                                reviewRequired: stepResult.reviewRequired,
+                                hasUnresolvedReceipt: unresolved,
+                                preference: self.model,
+                                conflict: self.observedSourceConflict,
+                                layoutMetrics: layoutMetrics
+                            )
+                            switch decision {
+                            case .escalate(let escReason):
+                                if self.escalateFromDirectRun(
+                                    planner: planner,
+                                    reason: escReason,
+                                    failedStep: failedStep,
+                                    remainingSteps: remaining,
+                                    turnsBefore: turnNumber,
+                                    generation: generation
+                                ) {
+                                    return
+                                }
+                            case .stopUnknownWrite:
+                                self.directRunActive = false
+                                self.turnLive = false
+                                self.message = "A step may already have happened and its outcome is unknown, so I stopped without repeating it."
+                                self.finishLog(outcome: "unresolved", ok: false)
+                                self.setPhase(.failed)
+                                return
+                            case .stopAfterEscalation(let blockReason):
+                                self.directRunActive = false
+                                self.turnLive = false
+                                self.message = "I stopped: \(blockReason)."
+                                self.finishLog(outcome: stepResult.code, ok: false)
+                                self.setPhase(.stopped)
+                                return
+                            case .none, .retryOnce:
+                                break
+                            }
                         }
                         let summaryBytes = DeterministicJSON.encodeAny(stepResult.replanSummary()) ?? Data("{}".utf8)
                         let summaryJSON = String(decoding: summaryBytes, as: UTF8.self)

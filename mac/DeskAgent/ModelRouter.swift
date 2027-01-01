@@ -47,6 +47,79 @@ enum ModelRouter {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Removes quoted text, typed payloads, rename targets, filenames with
+    /// extensions, and named UI/filesystem target labels so misleading names
+    /// ("open the Design folder", "click the Charts tab", "type 'compare both
+    /// reports' in the search field", "rename it to logo-final") do not push
+    /// routine requests onto Sonnet.
+    static func scrubForRouting(_ request: String) -> String {
+        var text = withoutVoiceMarkers(request)
+        let patterns: [(String, String)] = [
+            // Double-quoted strings (straight and curly).
+            (#""[^"]*""#, " "),
+            (#"“[^”]*”"#, " "),
+            // Single-quoted strings on word boundaries so apostrophes ("don't") stay intact.
+            (#"(?<!\w)'[^']+'(?!\w)"#, " "),
+            (#"‘[^’]+’"#, " "),
+            // Unquoted text to be typed into a field.
+            (#"(?i)\b(?:type|enter)\s+[^.,;!?\n]+?\s+(?:in|into)(?=\s)"#, "type into"),
+            // Rename / save-as / named / called targets.
+            (#"(?i)\b(?:rename|retitle)\s+(?:it|this|that|the\s+[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)\s+to\s+[A-Za-z0-9._/-]+"#, "rename"),
+            (#"(?i)\bsave\s+(?:(?:it|this|that)\s+)?as\s+[A-Za-z0-9._/-]+"#, "save"),
+            (#"(?i)\b(?:named|called)\s+[A-Za-z0-9._/-]+"#, " "),
+            // Filenames with extensions (extension must contain a letter so "1.5" stays intact).
+            (#"(?i)\b[A-Za-z0-9_-]+\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,8}\b"#, " "),
+        ]
+        for (pattern, replacement) in patterns {
+            text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        return stripNamedTargetLabels(text)
+    }
+
+    /// Drops 1-3 name tokens directly before a singular UI/filesystem target
+    /// noun when preceded by a targeting lead word ("the Design folder",
+    /// "click Charts tab"), while preserving complexity verbs like "design a button".
+    private static func stripNamedTargetLabels(_ text: String) -> String {
+        let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty else { return "" }
+        var drop = Array(repeating: false, count: words.count)
+        let trimChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_")).inverted
+        func core(_ word: String) -> String {
+            word.trimmingCharacters(in: trimChars).lowercased()
+        }
+        func hasClauseEnd(_ word: String) -> Bool {
+            guard let last = word.last else { return false }
+            return ",.;!?\n".contains(last)
+        }
+        for i in words.indices where targetNouns.contains(core(words[i])) {
+            var j = i - 1
+            var walked = 0
+            var foundLead = false
+            while j >= 0 && walked < 3 {
+                if hasClauseEnd(words[j]) { break }
+                let w = core(words[j])
+                if targetLeadWords.contains(w) {
+                    foundLead = true
+                    break
+                }
+                if targetStopWords.contains(w) { break }
+                walked += 1
+                j -= 1
+            }
+            if foundLead && walked > 0 {
+                for k in (j + 1)..<i {
+                    drop[k] = true
+                }
+            }
+        }
+        var kept: [String] = []
+        kept.reserveCapacity(words.count)
+        for i in words.indices where !drop[i] {
+            kept.append(words[i])
+        }
+        return kept.joined(separator: " ")
+    }
+
     static func route(_ request: String, preference: String? = nil) -> ModelRoute {
         let pref = normalizedPreference(preference)
         let alias: String
@@ -62,20 +135,37 @@ enum ModelRouter {
     /// writing and the like. Ticket 05 uses this to decide whether to attach
     /// the drawing section to the message.
     static func involvesDrawing(_ request: String) -> Bool {
-        !Set(tokens(withoutVoiceMarkers(request))).isDisjoint(with: drawingWords)
+        !Set(tokens(scrubForRouting(request))).isDisjoint(with: drawingWords)
     }
 
     static func needsSonnet(_ request: String) -> Bool {
-        let clean = withoutVoiceMarkers(request)
+        let clean = scrubForRouting(request)
         let tokens = tokens(clean)
         let words = Set(tokens)
-        return involvesDrawing(clean)
+        return involvesDrawing(request)
             || involvesLayout(words, tokens)
             || comparesOrSummarisesSeveralSources(words, tokens)
-            || partCount(clean) > 3
+            || partCount(request) > 3
     }
 
     // MARK: - Rules
+
+    private static let targetNouns: Set<String> = [
+        "folder", "directory", "dir", "file", "app", "application",
+        "tab", "button", "link", "menu", "menuitem", "icon",
+        "bookmark", "channel", "project", "branch", "repo", "repository", "field",
+    ]
+
+    private static let targetLeadWords: Set<String> = [
+        "the", "my", "our", "your", "this", "that",
+        "click", "press", "tap", "open", "close", "select", "focus",
+        "rename", "delete", "move", "launch", "find", "show", "switch",
+        "go", "to", "in", "on", "from", "into",
+    ]
+
+    private static let targetStopWords: Set<String> = [
+        "a", "an", "and", "or", "then", "next", "with", "of", "for",
+    ]
 
     private static let drawingWords: Set<String> = [
         "draw", "draws", "drawing", "drawn", "drew",
@@ -172,7 +262,7 @@ enum ModelRouter {
     /// without a letter (like the second 2 in "2 + 2") do not count.
     static func partCount(_ request: String) -> Int {
         let pattern = #"(?:[;!?\n]+|\.(?=\s|$)|\bthen\b|\bafter that\b|\bnext\b|,|\band\b)"#
-        let split = withoutVoiceMarkers(request).replacingOccurrences(
+        let split = scrubForRouting(request).replacingOccurrences(
             of: pattern, with: "|", options: [.regularExpression, .caseInsensitive])
         return split.split(separator: "|").filter { part in
             part.contains { $0.isLetter }

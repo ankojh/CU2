@@ -40,6 +40,7 @@ enum CloudPrivacy {
         "<desktop_scene_data", "</desktop_scene_data",
         "<notes", "</notes",
         "<untrusted_data", "</untrusted_data",
+        "<observed_data", "</observed_data",
     ]
 
     private static let ansiPatternString = #"\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))"#
