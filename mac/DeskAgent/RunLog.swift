@@ -38,6 +38,7 @@ final class RunLog {
         let tool: String
         let app: String?
         let at: Double
+        let generation: Int
     }
 
     private struct ActiveRun {
@@ -45,10 +46,15 @@ final class RunLog {
         let file: URL
         let startAt: Double
         var model: String
+        var generation: Int
         var firstOutputLogged = false
         var seenMessageIDs: Set<String> = []
         var openActions: [String: OpenAction] = [:]
         var autoID = 0
+
+        func timed(_ event: [String: Any]) -> [String: Any] {
+            event.merging(["run": id, "generation": generation, "clock": "system_uptime"]) { value, _ in value }
+        }
     }
 
     /// The file is opened, written and closed on `queue` only.
@@ -128,14 +134,16 @@ final class RunLog {
 
     // MARK: - Events
 
-    func startRun(input: String, chars: Int, model: String, text: String? = nil) {
-        let at = clock()
+    func startRun(input: String, chars: Int, model: String, text: String? = nil,
+                  generation: Int = 0, acceptedAt: Double? = nil) {
+        let at = acceptedAt ?? clock()
         let id = UUID().uuidString.lowercased()
         let day = Self.dayString()
         let url = directory.appendingPathComponent("\(day)-\(id).jsonl")
         lock.lock()
         if active != nil { lock.unlock(); return }
-        active = ActiveRun(id: id, file: url, startAt: at, model: model)
+        let run = ActiveRun(id: id, file: url, startAt: at, model: model, generation: generation)
+        active = run
         lock.unlock()
 
         var start: [String: Any] = [
@@ -153,9 +161,32 @@ final class RunLog {
         let stateURL = stateDirURL.appendingPathComponent("prompt-state-\(getpid()).json")
         queue.async { [weak self] in
             self?.prepareDirectory()
-            newSink.write(Self.encode(start))
+            newSink.write(Self.encode(run.timed(start)))
             Self.writeStateFile(stateURL, runID: id)
         }
+    }
+
+    enum Milestone: String {
+        case engineReady = "engine_ready", sceneReady = "scene_ready"
+        case commandReady = "command_ready", speechAccepted = "speech_accepted"
+        case targetFrontmost = "target_frontmost"
+    }
+
+    @discardableResult
+    func mark(_ kind: Milestone, id: String? = nil, startedAt: Double? = nil) -> [String: Any]? {
+        var entry: [String: Any] = ["event": kind.rawValue, "at": clock()]
+        entry["id"] = id
+        entry["started_at"] = startedAt
+        return emit { $0.timed(entry) }
+    }
+
+    func advanceGeneration(to generation: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let run = active, let sink, run.generation != generation else { return }
+        let entry = run.timed(["event": "interrupt", "at": clock()])
+        active?.generation = generation
+        queue.async { sink.write(Self.encode(entry)) }
     }
 
     /// Records the concrete model name the CLI alias resolved to (for example
@@ -298,7 +329,8 @@ final class RunLog {
     }
 
     @discardableResult
-    func actionStart(id: String?, tool: String, app: String?) -> String {
+    func actionStart(id: String?, tool: String, app: String?, gateAt: Double? = nil,
+                     exactCommandAt: Double? = nil) -> String {
         let at = clock()
         lock.lock()
         guard var run = active else { lock.unlock(); return "" }
@@ -307,14 +339,16 @@ final class RunLog {
             run.autoID += 1
             key = "local-\(run.autoID)"
         }
-        run.openActions[key] = OpenAction(tool: tool, app: app, at: at)
+        run.openActions[key] = OpenAction(tool: tool, app: app, at: at, generation: run.generation)
         active = run
         let currentSink = sink
         lock.unlock()
-        let entry: [String: Any] = [
+        var entry = run.timed([
             "event": "action_start", "at": at, "id": key, "tool": tool,
             "app": app ?? NSNull(),
-        ]
+        ])
+        entry["gate_at"] = gateAt
+        entry["exact_command_at"] = exactCommandAt
         queue.async { currentSink?.write(Self.encode(entry)) }
         return key
     }
@@ -329,17 +363,18 @@ final class RunLog {
         active = run
         let currentSink = sink
         lock.unlock()
-        var entry: [String: Any] = [
+        var entry = run.timed([
             "event": "action_end", "at": at, "id": id, "tool": action.tool,
             "app": action.app ?? NSNull(), "ok": ok, "error_chars": errorChars,
-        ]
+            "generation": action.generation,
+        ])
         if let errorCode { entry["error_code"] = errorCode }
         queue.async { currentSink?.write(Self.encode(entry)) }
     }
 
     func interrupt(at: Double? = nil) {
         let time = at ?? clock()
-        emit { _ in ["event": "interrupt", "at": time] }
+        emit { $0.timed(["event": "interrupt", "at": time]) }
     }
 
     /// Ends the active run and waits until its file is complete on disk.
@@ -358,7 +393,7 @@ final class RunLog {
             "message_chars": messageChars, "run": runID,
         ]
         if Self.logTextEnabled, let message { entry["message"] = Self.sanitize(message) }
-        let line = Self.encode(entry)
+        let line = Self.encode(run.timed(entry))
         let dir = directory
         let state = stateDirURL.appendingPathComponent("prompt-state-\(getpid()).json")
         queue.async {
@@ -377,13 +412,13 @@ final class RunLog {
         queue.sync {}
     }
 
-    private func emit(_ build: @escaping (ActiveRun) -> [String: Any]?) {
+    @discardableResult
+    private func emit(_ build: (ActiveRun) -> [String: Any]?) -> [String: Any]? {
         lock.lock()
-        guard let run = active, let currentSink = sink else { lock.unlock(); return }
-        let entry = build(run)
-        lock.unlock()
-        guard let entry else { return }
+        defer { lock.unlock() }
+        guard let run = active, let currentSink = sink, let entry = build(run) else { return nil }
         queue.async { currentSink.write(Self.encode(entry)) }
+        return entry
     }
 
     private func prepareDirectory() {
@@ -617,7 +652,7 @@ final class RunLog {
         var sawRoundTrip = false
         var sawFirstOutput = false
         var outcome: String?
-        for event in events {
+        for event in events.sorted(by: { (at($0) ?? t0) < (at($1) ?? t0) }) {
             let kind = event["event"] as? String ?? ""
             let time = at(event) ?? t0
             switch kind {

@@ -37,7 +37,8 @@ final class DevSpeechFile: SpeechSource {
     }
     deinit { controlTimer?.invalidate(); pendingStart?.cancel(); recognition?.cancel() }
     func record(_ data: [String: Any]) {
-        var row = data; row["id"] = identifier; row["at"] = ProcessInfo.processInfo.systemUptime
+        var row = data; row["id"] = identifier; row["clock"] = "system_uptime"
+        if row["at"] == nil { row["at"] = ProcessInfo.processInfo.systemUptime }
         guard let encoded = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return }
         if !FileManager.default.fileExists(atPath: events.path) { FileManager.default.createFile(atPath: events.path, contents: nil) }
         guard let handle = try? FileHandle(forWritingTo: events) else { return }
@@ -78,21 +79,22 @@ final class DevSpeechFile: SpeechSource {
                     guard let self, self.generation == current else { return }
                     switch event {
                     case .partial(let text, let start, let end), .final(let text, let start, let end):
-                        self.record(["event": "transcript", "text": text, "audio_start": start, "audio_end": end])
+                        self.record(["event": "transcript", "chars": text.count, "audio_start": start, "audio_end": end])
                     case .ended(let reason): self.isListening = false; self.record(["event": "ended", "reason": reason.rawValue])
                     default: break
                     }
                     self.onEvent?(event)
                 }
                 source.onFileClock = { [weak self] clock in
-                    self?.record(["event": "audio", "path": file.path, "feed_start": clock,
+                    guard let self, self.generation == current else { return }
+                    self.record(["event": "audio", "feed_start": clock,
                         "speech_start": clock + bounds.first, "speech_end": clock + bounds.last, "duration": bounds.duration])
                 }
                 try await source.transcribe(file: file, locale: SpeechInput.localeIdentifier, context: SpeechInput.contextWords())
                 self.stopRecognition = nil
             } catch {
                 guard self.generation == current else { return }
-                self.isListening = false; self.record(["event": "failed", "error": error.localizedDescription])
+                self.isListening = false; self.record(["event": "failed", "reason": "transcription_failed"])
                 self.onEvent?(.ended(reason: .failed))
             }
         }
@@ -132,7 +134,7 @@ final class DevSpeechFile: SpeechSource {
             guard let self, let agent, let voice else { return }
             let phase = String(describing: agent.phase)
             if phase != self.lastPhase {
-                self.lastPhase = phase; self.record(["event": "phase", "phase": phase, "message": agent.message])
+                self.lastPhase = phase; self.record(["event": "phase", "phase": phase])
             }
             guard let control = self.control, let data = try? Data(contentsOf: control),
                   let row = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],

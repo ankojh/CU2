@@ -432,10 +432,12 @@ final class PromptAgent: ObservableObject {
     /// Adds a message to the current turn while running, or starts a new run
     /// when idle. This is what `run` and the mid-turn path both use.
     func add(_ text: String, context: String = "") {
+        let acceptedAt = log.now()
         cancelNoteLearning()
         let clean = LiveRequest.sanitize(text)
         if phase != .running, !Self.performanceDisabled("instant"),
            let app = liveRequestDriver.typedOpenApp(clean) {
+            let commandAt = log.now()
             resetTurn()
             turnID += 1
             let generation = turnID
@@ -443,15 +445,17 @@ final class PromptAgent: ObservableObject {
             steps = []
             stepByTool = [:]
             message = ""
-            beginLog(clean)
+            beginLog(clean, acceptedAt: acceptedAt)
             allowedInRun = false
             instantOpening = true
             setPhase(.running)
             _ = appendStep("Opening " + app)
-            let action = log.actionStart(id: nil, tool: "launch_app", app: app)
+            let probe = liveRequestDriver.exactOpenProbe(app)
+            let action = log.actionStart(id: nil, tool: "launch_app", app: app, exactCommandAt: commandAt)
             liveRequestDriver.openExactApp(app) { [weak self] ok in
                 guard let self, self.phase == .running, self.turnID == generation else { return }
                 self.log.actionEnd(id: action, ok: ok, errorChars: 0)
+                if ok && probe() { self.log.mark(.targetFrontmost, id: action) }
                 self.instantOpening = false
                 if !self.outbox.isEmpty || !self.sceneOutbox.isEmpty || !self.pendingAcks.isEmpty || self.awaitingResult {
                     let status = ok
@@ -475,17 +479,27 @@ final class PromptAgent: ObservableObject {
             }
             return
         }
-        enqueue(clean, context: LiveRequest.sanitize(context))
+        enqueue(clean, context: LiveRequest.sanitize(context), acceptedAt: acceptedAt)
     }
 
     /// Internal transport for state-machine generated markers, never raw input.
     #if DESKAGENT_DEV_HARNESS
     var onDevToolEvent: (([String: Any]) -> Void)?
     #endif
-    var speechGeneration = 0
+    var speechGeneration = 0 {
+        didSet { log.advanceGeneration(to: speechGeneration) }
+    }
     func addLiveMessage(_ text: String) {
         cancelNoteLearning()
         enqueue(text, context: "", finishSpeechGeneration: text.hasPrefix("[finished speaking]") ? speechGeneration : nil)
+    }
+
+    private func acceptSpeech() {
+        #if DESKAGENT_DEV_HARNESS
+        if let receipt = log.mark(.speechAccepted) { onDevToolEvent?(receipt) }
+        #else
+        log.mark(.speechAccepted)
+        #endif
     }
 
     /// Called as soon as the owner starts speaking, before the next request
@@ -512,6 +526,7 @@ final class PromptAgent: ObservableObject {
 
     func interruptSpeechBatch() {
         guard phase == .running else { return }
+        log.interrupt()
         gateRunner.cancelAll(reason: "The owner is correcting the request. Read the new words before continuing.")
         let interruptible: Set<String> = ["type_text", "set_value", "click", "double_click", "right_click", "drag", "draw", "run_steps", "press_key", "hotkey", "scroll", "invoke_menu"]
         let interrupted = inFlightActions.values.contains { interruptible.contains($0) }
@@ -524,13 +539,14 @@ final class PromptAgent: ObservableObject {
         }
     }
 
-    private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil) {
+    private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil, acceptedAt: Double? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let resuming = paused
         if paused { paused = false }
         let ownerWords = LiveRequest.ownerText(text)
         if phase == .running {
+            if finishSpeechGeneration != nil { acceptSpeech() }
             cancelNoteLearning()
             if prompt.isEmpty && !ownerWords.isEmpty { prompt = ownerWords }
             var content = text
@@ -584,7 +600,8 @@ final class PromptAgent: ObservableObject {
         let speechMessage = text.hasPrefix("[still speaking]") || text.hasPrefix("[finished speaking]") || text.hasPrefix("[correction]")
         let wasAwaitingAnswer = liveRequestDriver.awaitingAnswer
         liveRequestDriver.awaitingAnswer = false
-        beginLog(ownerWords, input: speechMessage ? "speech" : "typed")
+        beginLog(ownerWords, input: speechMessage ? "speech" : "typed", acceptedAt: acceptedAt)
+        if finishSpeechGeneration != nil { acceptSpeech() }
         guard driverVerified != false else {
             return fail("Cua Driver is missing or isn't the expected version. DeskAgent needs it to control apps.")
         }
@@ -1082,6 +1099,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func send(_ item: Outgoing, on current: ClaudeSession) {
+        log.mark(.engineReady)
         sceneOutbox.append(item)
         drainSceneOutbox(on: current)
     }
@@ -1097,11 +1115,14 @@ final class PromptAgent: ObservableObject {
         }
         preparingScene = true
         let generation = turnID
+        let requestedGeneration = speechGeneration
+        let sceneStart = log.now()
         sceneReader.read { [weak self, weak current] scene in
             guard let self, let current, self.session === current,
                   self.turnID == generation, self.phase == .running,
                   self.sceneOutbox.first?.uuid == item.uuid else { return }
             self.preparingScene = false
+            if self.speechGeneration == requestedGeneration { self.log.mark(.sceneReady, startedAt: sceneStart) }
             self.sceneOutbox.removeFirst()
             self.sendWithScene(item, scene: scene, on: current)
             self.drainSceneOutbox(on: current)
@@ -1122,7 +1143,7 @@ final class PromptAgent: ObservableObject {
         runSent.append(sent)
         log.messageSent(chars: sent.text.count, text: sent.text)
         #if DESKAGENT_DEV_HARNESS
-        onDevToolEvent?(["event": "message_sent", "uuid": sent.uuid, "text": sent.text, "chars": sent.text.count, "scene_chars": scene.count])
+        onDevToolEvent?(["event": "message_sent", "uuid": sent.uuid, "chars": sent.text.count, "scene_chars": scene.count])
         #endif
         scheduleWatchdog()
     }
@@ -1389,9 +1410,10 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Events
 
-    private func beginLog(_ text: String, input: String = "typed") {
+    private func beginLog(_ text: String, input: String = "typed", acceptedAt: Double? = nil) {
         guard !runLogged else { return }
-        log.startRun(input: input, chars: text.count, model: desiredModel, text: text)
+        log.startRun(input: input, chars: text.count, model: desiredModel, text: text,
+                     generation: speechGeneration, acceptedAt: acceptedAt)
         loggedModelResolution = false
         runLogged = true
     }
@@ -1511,7 +1533,7 @@ final class PromptAgent: ObservableObject {
                     for gate in windowGates { gate.actionResult(toolUseID: id) }
                     panelActionEnded(toolUseID: id)
                     #if DESKAGENT_DEV_HARNESS
-                    onDevToolEvent?(["event": "tool_result", "tool_use_id": id, "result": block])
+                    onDevToolEvent?(["event": "tool_result", "tool_use_id": id])
                     #endif
                     let isError = block["is_error"] as? Bool == true
                     let fingerprint = StuckDetector.observationFingerprint(
@@ -1733,9 +1755,10 @@ final class PromptAgent: ObservableObject {
             return
         }
         #if DESKAGENT_DEV_HARNESS
-        onDevToolEvent?(["event": "tool_hook", "tool": tool, "arguments": hook.input, "tool_use_id": hook.toolUseID ?? ""])
+        onDevToolEvent?(["event": "tool_hook", "tool": tool, "tool_use_id": hook.toolUseID ?? ""])
         #endif
         let startedAt = log.now()
+        log.mark(.commandReady, id: hook.toolUseID)
         if !driverReady {
             holdHook(hook, tool: tool, session: current, startedAt: startedAt)
             return
@@ -1825,7 +1848,8 @@ final class PromptAgent: ObservableObject {
             limit: budget,
             completion: { [weak self, weak current] result in
                 guard let self, let current, self.session === current else { return }
-                let duration = self.log.now() - startedAt
+                let gateAt = self.log.now()
+                let duration = gateAt - startedAt
                 // Speech may begin while front-window raising is asynchronous.
                 // Re-enter from the speaking gate with the original deadline.
                 if result.allowed, self.speechGeneration != checkedSpeechGeneration {
@@ -1857,8 +1881,6 @@ final class PromptAgent: ObservableObject {
                             self.speakingDeniedInRun = false
                         }
                     }
-                    self.log.actionStart(id: toolUseID, tool: tool,
-                                         app: RunLog.appName(tool: tool, input: result.arguments))
                     var arguments = result.arguments
                     // Only run_steps accepts observe in this driver release.
                     // Other action schemas reject it (additionalProperties=false).
@@ -1875,6 +1897,8 @@ final class PromptAgent: ObservableObject {
                        arguments["screenshot_out_file"] == nil {
                         arguments["include_screenshot"] = false
                     }
+                    self.log.actionStart(id: toolUseID, tool: tool,
+                                         app: RunLog.appName(tool: tool, input: result.arguments), gateAt: gateAt)
                     current.replyHook(requestId: hook.requestId, decision: "allow",
                                       updatedInput: arguments)
                 } else {

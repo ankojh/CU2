@@ -21,6 +21,7 @@ final class LiveRequestDriver {
     private var request: LiveRequest
     private var timer: Timer?
     private let appNames: [String]
+    private let exactTargets: [String: URL]
     private let openApp: (String, @escaping (Bool) -> Void) -> Void
     var inspectFront: () -> Void = { _ = FrontWindowInfo.onScreen() }
 
@@ -30,6 +31,7 @@ final class LiveRequestDriver {
          openAppAsync: ((String, @escaping (Bool) -> Void) -> Void)? = nil) {
         self.agent = agent
         let apps = Self.installedApplications()
+        exactTargets = openApp == nil && openAppAsync == nil ? apps : [:]
         appNames = installedApps ?? Array(apps.keys)
         request = LiveRequest(installedApps: appNames, now: now)
         self.openApp = { name, done in
@@ -109,6 +111,25 @@ final class LiveRequestDriver {
 
     func openExactApp(_ name: String, completion: @escaping (Bool) -> Void) {
         openApp(name, completion)
+    }
+
+    /// Only an exact typed open has a known foreground goal. A launch during
+    /// a longer task may be preparation. Never infer a change from activate().
+    func exactOpenProbe(_ name: String) -> () -> Bool {
+        guard let target = exactTargets[name],
+              let previous = NSWorkspace.shared.frontmostApplication?.bundleURL,
+              previous != target else { return { false } }
+        let start = ProcessInfo.processInfo.systemUptime
+        return {
+            guard NSWorkspace.shared.frontmostApplication?.bundleURL == target else { return false }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let input: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
+                .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown,
+                .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            return input.allSatisfy {
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) > elapsed
+            }
+        }
     }
 
     private func apply(_ commands: [LiveRequest.Command]) {

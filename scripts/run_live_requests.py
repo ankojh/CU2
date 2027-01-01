@@ -140,20 +140,19 @@ def _prepare_owned_window(
 
 
 def _summarize_run(req_id: int, audio_path: Path, events_path: Path) -> dict[str, Any]:
-    rows = _read_jsonl(events_path)
-    audio = next((r for r in rows if r.get("event") == "audio"), None)
-    speech_start = audio.get("speech_start") if audio else None
-    speech_end = audio.get("speech_end") if audio else None
-    first_action = next(
-        (r.get("at") for r in rows if r.get("event") in ("tool_hook", "action_start")),
-        None,
-    )
+    if __package__:
+        from .live_request_results import measurements, rows
+    else:
+        from live_request_results import measurements, rows
+
+    results = measurements(rows(events_path)) if events_path.exists() else []
+    result = results[0] if len(results) == 1 else {}
     return {
         "id": req_id,
         "recording": str(audio_path.resolve()),
-        "speech_start": speech_start,
-        "speech_end": speech_end,
-        "first_visible_action": first_action,
+        "speech_start": result.get("speech_start"),
+        "speech_end": result.get("speech_end"),
+        "first_visible_action": result.get("first_visible_action"),
     }
 
 
@@ -344,9 +343,9 @@ def main() -> int:
                         _write_json_atomic(
                             control_path, {"id": "timeout-stop", "stop": True, "quit": True}
                         )
-                    observations.append(_summarize_run(rid, audio_path, events_path))
                     if stopped_by_owner:
                         break
+                    observations.append(_summarize_run(rid, audio_path, events_path))
             finally:
                 subprocess.run([str(args.screen_script), "release", "07"], check=False)
     finally:

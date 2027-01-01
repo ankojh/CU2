@@ -269,13 +269,14 @@ def test_bounds_and_audio_event_measure_first_and_last_voiced_samples(
     assert len(audio_rows) == 1
     row = audio_rows[0]
     assert row["id"] == "initial"
-    assert row["path"] == str(audio)
+    assert "path" not in row and row["clock"] == "system_uptime"
     assert row["feed_start"] == pytest.approx(1000.0, abs=1e-6)
     assert row["speech_start"] == pytest.approx(1000.1, abs=1e-6)
     assert row["speech_end"] == pytest.approx(1000.801, abs=1e-6)
     assert row["duration"] == pytest.approx(1.0, abs=1e-6)
     transcripts = [row for row in rows if row.get("event") == "transcript"]
-    assert [row["text"] for row in transcripts] == ["hel", "hello world"]
+    assert [row["chars"] for row in transcripts] == [3, 11]
+    assert all("text" not in row for row in transcripts)
     assert any(row.get("event") == "ended" and row["reason"] == "stopped" for row in rows)
 
 
@@ -415,6 +416,107 @@ def test_results_script_pairs_actions_with_the_same_run_file_and_local_id(
     assert request["first_successful"]["tool"] == "click"
     assert request["first_successful_latency"] == pytest.approx(0.3, abs=1e-6)
     assert request["next_useful"]["run_file"] == str(ok_run)
+    assert request["latency"] is None
+
+
+def test_results_script_requires_independent_matching_change(tmp_path: Path) -> None:
+    events = tmp_path / "events.jsonl"
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    scope = dict(run="r", generation=2, clock="system_uptime")
+    action = dict(id="a", tool="click")
+    receipt = dict(event="fixture_change", at=10.2, id="a", reason="expected_change")
+
+    def write(path: Path, *rows: dict[str, Any]) -> None:
+        path.write_text("\n".join(json.dumps(scope | row) for row in reversed(rows)))
+
+    def report() -> dict[str, Any]:
+        script = REPO_ROOT / "scripts" / "live_request_results.py"
+        data = subprocess.check_output([sys.executable, script, events, runs], text=True, timeout=5)
+        assert "SECRET" not in data
+        result: dict[str, Any] = json.loads(data)
+        assert result["missing"] == int(result["median"] is None)
+        assert result["median"] == result["requests"][0]["latency"]
+        row: dict[str, Any] = result["requests"][0]
+        return row
+
+    start = dict(event="run_start", at=10, input="typed")
+    launch = dict(id="a", tool="launch_app")
+    write(
+        events,
+        start,
+        dict(event="command_ready", id="b", at=10.005),
+        dict(launch, event="action_start", at=10.02, exact_command_at=10.01),
+        dict(launch, event="action_end", ok=True, at=10.04),
+        dict(event="target_frontmost", id="a", at=10.2),
+    )
+    owner = dict(event="input", owner_or_unknown=True, source_pid=0)
+    with events.open("a") as log:
+        log.write("\n" + json.dumps(dict(owner, at=9)))
+    row = report()
+    assert row["latency"] == pytest.approx(0.2)
+    assert (row["first_command_at"], row["command_at"]) == (10.005, 10.01)
+    with events.open("a") as log:
+        log.write("\n" + json.dumps(dict(owner, at=10.17)))
+    assert report()["reason"] == "owner_input"
+
+    audio = dict(event="audio", id="clip", at=9, feed_start=9, speech_start=9.1, speech_end=10)
+    accepted = dict(event="speech_accepted", at=10.001)
+    link = dict(accepted, id="clip")
+    write(
+        runs / "r.jsonl",
+        dict(start, input="speech", at=9.5),
+        accepted,
+        dict(event="engine_ready", at=9.6),
+        dict(event="scene_ready", at=9.7),
+        dict(action, event="action_start", id="early", at=9.8, gate_at=9.75),
+        dict(event="command_ready", id="b", at=10.005),
+        dict(event="command_ready", id="a", at=10.01),
+        dict(action, event="action_start", at=10.02, gate_at=10.015, arguments="SECRET"),
+        dict(action, event="action_end", at=10.1, ok=True),
+        dict(action, event="action_start", at=10.05, id="b"),
+        dict(action, event="action_end", at=10.15, id="b", ok=True),
+        dict(event="result", at=10.3, ok=True),
+    )
+    early = dict(receipt, id="early", at=9.9)
+    write(events, audio, link, early)
+    row = report()
+    assert row["early"] and row["first_visible_action"] == 9.9 and row["latency"] is None
+    write(events, audio, link, early, receipt)
+    row = report()
+    assert row["first_visible_action"] == 9.9 and row["verified_at"] == 10.2
+    assert row["first_action"]["id"] == "early" and row["verified_step"] == "a"
+    assert row["latency"] == pytest.approx(0.2)
+    assert row["from_speech_start"] == pytest.approx(1.1)
+    assert row["action_time"] == pytest.approx(0.13)
+    assert (row["engine_ready_at"], row["scene_ready_at"]) == (9.6, 9.7)
+    write(events, audio, link, receipt, dict(event="input", at=10.17, owner_or_unknown=True))
+    assert report()["reason"] == "owner_input"
+    assert [row[k + "_at"] for k in ("command", "gate", "dispatch", "ack", "completion")] == [
+        10.01,
+        10.015,
+        10.02,
+        10.1,
+        10.3,
+    ]
+    for change in (
+        dict(event="input"),
+        dict(event="window_changed"),
+        dict(run="x"),
+        dict(generation=3),
+        dict(id="x"),
+        dict(at=10.01),
+        dict(at=10.4),
+        dict(clock="wall"),
+        dict(reason="SECRET"),
+    ):
+        write(events, audio, link, receipt | change)
+        row = report()
+        assert row["latency"] is None and row["first_visible_action"] is None, change
+    with (runs / "r.jsonl").open("a") as log:
+        log.write("\n" + json.dumps(dict(scope, event="interrupt", at=10.16)))
+    write(events, audio, link, receipt)
+    assert report()["reason"] == "interrupted"
 
 
 def _standard_world() -> dict[str, Any]:
