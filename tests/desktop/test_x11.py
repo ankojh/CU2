@@ -1380,6 +1380,14 @@ def test_macos_build_allows_only_reviewed_reads(
     assert stops == [([str(fake.executable), "stop"], str(home))]
     assert not home.exists()
 
+    default = CuaClient(fake.manifest)
+    session_dir, env = default._create_private_session()
+    try:
+        socket = Path(env["HOME"]) / "Library/Caches/cua-driver/cua-driver.sock"
+        assert session_dir.parent == Path("/tmp") and len(str(socket)) < 104
+    finally:
+        shutil.rmtree(session_dir)
+
     # The driver refuses the same input as a clean refusal, never as "maybe happened".
     driver, obs, _window, scope, spy = _synthetic_driver(
         profile=load_desktop_profile(),

@@ -20,7 +20,7 @@ Reply shape: `elements` rows carry `label`, `title`, `description`, `role`, `act
 
 The first run that day stopped with `KeyError`: the probe expected `window_bounds` without a screenshot. It also showed that a proxy with a private `HOME` starts its own daemon, which outlives the proxy. `CuaClient.close()` now stops that private daemon.
 
-Known limit: with the default macOS temporary folder the private socket path of `CuaClient` is 118 characters, over the system's 104-character limit. One definitions-only start there ended with `CUA MCP session ended`, most likely for this reason. Pass a short `temp_root`, as the probe does. Only the probe, benchmarks and tests start `CuaClient`; the app and its Advanced session do not.
+In the default macOS temporary folder the private socket path of `CuaClient` was 118 characters, over the system's 104-character limit. One definitions-only start there ended with `CUA MCP session ended`, most likely for this reason. `CuaClient` now uses `/tmp` on macOS; that start has not been repeated live. It matters for **DA > Advanced > Verify Setup**, whose one driver call is a window read.
 
 These results do not enable a second task. Input from two sessions remains unproven.
 

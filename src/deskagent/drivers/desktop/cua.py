@@ -1376,6 +1376,10 @@ class CuaClient:
         else:
             preferred = Path("/tmp/opencode")
             base = preferred if preferred.is_dir() else Path(tempfile.gettempdir())
+            if os.uname().sysname == "Darwin":
+                # The daemon's socket lives under this folder, and macOS limits a socket
+                # path to 104 characters. The default temporary folder is too long.
+                base = Path("/tmp")
         session_dir = Path(tempfile.mkdtemp(prefix="deskagent-cua-", dir=str(base)))
         os.chmod(session_dir, 0o700)
         home = session_dir / "home"
