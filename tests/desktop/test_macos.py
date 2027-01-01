@@ -695,6 +695,11 @@ def test_macos_profile_rejects_tampered_pin(tmp_path: Path) -> None:
         lambda d: d["cua_driver"]["macos"].__setitem__("app_executable_sha256", "nothex"),
         lambda d: d["cua_driver"]["macos"].__setitem__("min_os_major", 13),
         lambda d: d["cua_driver"]["macos"].__setitem__("mcp_argv", ["mcp", "--x"]),
+        lambda d: d["cua_driver"]["macos"]["allowed_tools"].append("click"),
+        lambda d: d["cua_driver"]["macos"].__setitem__("tools_digest", "0" * 64),
+        lambda d: d["cua_driver"]["macos"]["tool_schemas"]["get_window_state"][
+            "input_schema"
+        ].__setitem__("required", ["pid"]),
     )
     for mutate in mutations:
         tampered = json.loads(json.dumps(data))

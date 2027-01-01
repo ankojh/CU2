@@ -1039,7 +1039,224 @@
         "accessibility": "Accessibility",
         "screen_recording": "Screen & System Audio Recording",
         "input_monitoring": "Input Monitoring"
-      }
+      },
+      "allowed_tools": [
+        "list_windows",
+        "get_window_state",
+        "zoom"
+      ],
+      "required_tools": [
+        "list_windows",
+        "get_window_state"
+      ],
+      "optional_tools": [
+        "zoom"
+      ],
+      "tool_schemas": {
+        "list_windows": {
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "type": "string"
+              },
+              "on_screen_only": {
+                "type": "boolean"
+              },
+              "pid": {
+                "type": "integer"
+              },
+              "session": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "schema_sha256": "6c104a487a90a2ae7cbab341ac1b89ed987b35c1e3ea5d64e2a4d8175b7059b2",
+          "parameters": [
+            "app",
+            "on_screen_only",
+            "pid",
+            "session"
+          ],
+          "required": []
+        },
+        "get_window_state": {
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "capture_mode": {
+                "enum": [
+                  "ax",
+                  "vision"
+                ],
+                "type": "string"
+              },
+              "display_only": {
+                "type": "boolean"
+              },
+              "full_output": {
+                "type": "boolean"
+              },
+              "include_accessibility_tree": {
+                "type": "boolean"
+              },
+              "include_screenshot": {
+                "type": "boolean"
+              },
+              "max_depth": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "max_dimension": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "max_elements": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "max_image_dimension": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pid": {
+                "type": "integer"
+              },
+              "query": {
+                "type": "string"
+              },
+              "screenshot_format": {
+                "enum": [
+                  "png",
+                  "jpeg"
+                ],
+                "type": "string"
+              },
+              "screenshot_out_file": {
+                "type": "string"
+              },
+              "screenshot_quality": {
+                "maximum": 95,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "session": {
+                "type": "string"
+              },
+              "since": {
+                "type": "string"
+              },
+              "timeout_ms": {
+                "default": 1000,
+                "maximum": 120000,
+                "minimum": 100,
+                "type": "integer"
+              },
+              "tree_format": {
+                "enum": [
+                  "markdown",
+                  "elements",
+                  "both"
+                ],
+                "type": "string"
+              },
+              "verbose": {
+                "type": "boolean"
+              },
+              "window_id": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pid",
+              "window_id"
+            ],
+            "type": "object"
+          },
+          "schema_sha256": "bc455decae2e464dab45d4df3aef63046d6d448e76819dfbe9998f0f68d69fbc",
+          "parameters": [
+            "capture_mode",
+            "display_only",
+            "full_output",
+            "include_accessibility_tree",
+            "include_screenshot",
+            "max_depth",
+            "max_dimension",
+            "max_elements",
+            "max_image_dimension",
+            "pid",
+            "query",
+            "screenshot_format",
+            "screenshot_out_file",
+            "screenshot_quality",
+            "session",
+            "since",
+            "timeout_ms",
+            "tree_format",
+            "verbose",
+            "window_id"
+          ],
+          "required": [
+            "pid",
+            "window_id"
+          ]
+        },
+        "zoom": {
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "pid": {
+                "type": "integer"
+              },
+              "session": {
+                "type": "string"
+              },
+              "window_id": {
+                "type": "integer"
+              },
+              "x1": {
+                "type": "number"
+              },
+              "x2": {
+                "type": "number"
+              },
+              "y1": {
+                "type": "number"
+              },
+              "y2": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "window_id",
+              "x1",
+              "y1",
+              "x2",
+              "y2"
+            ],
+            "type": "object"
+          },
+          "schema_sha256": "b92e43bdc62c009400ba1746b14e5fd84565d7d9f885db868bbfb57b83a30f0b",
+          "parameters": [
+            "pid",
+            "session",
+            "window_id",
+            "x1",
+            "x2",
+            "y1",
+            "y2"
+          ],
+          "required": [
+            "window_id",
+            "x1",
+            "y1",
+            "x2",
+            "y2"
+          ]
+        }
+      },
+      "tools_digest": "7163dfa70e18927d65780e240400121c3c70041110a1d80723fc75c6cdda75da"
     }
   }
 }

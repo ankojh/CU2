@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -1098,7 +1099,7 @@ def _make_fake_server(
 ) -> FakeMcp:
     directory = tmp_path / name
     directory.mkdir()
-    manifest = load_desktop_profile().manifest
+    manifest = load_desktop_profile().manifest.for_host()
     tool_entries: list[dict[str, Any]] = []
     if tools is None:
         for tool_name, pin in manifest.tool_schemas.items():
@@ -1333,6 +1334,56 @@ def test_cua_typed_wrappers_validate_allowlist_and_share_session_label(tmp_path:
             refused_client.close()
     finally:
         client.close()
+
+
+def test_macos_build_allows_only_reviewed_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deskagent.drivers.desktop import cua
+
+    uname = os.uname()
+    monkeypatch.setattr(
+        cua.os,
+        "uname",
+        lambda: os.uname_result(("Darwin", *uname[1:])),
+    )
+    fake = _make_fake_server(tmp_path, name="mac")
+    reads = ("list_windows", "get_window_state", "zoom")
+    assert fake.manifest.allowed_tools == reads
+    monkeypatch.setattr(CuaClient, "_resolve_executable", lambda self: fake.executable)
+    client = _start_fake_client(fake, tmp_path)
+    token = "s00000001:7"
+    with client:
+        assert client.active_tools == frozenset(reads)
+        assert client.list_windows().ok
+        assert client.get_window_state(pid=1, window_id=2, include_screenshot=False).ok
+        for call in (
+            lambda: client.click(pid=1, window_id=2, element_token=token),
+            lambda: client.type_text(pid=1, window_id=2, text="x", element_token=token),
+            lambda: client.press_key(pid=1, window_id=2, key="enter"),
+            lambda: client.scroll(pid=1, window_id=2, direction="down"),
+        ):
+            with pytest.raises(CuaProtocolError, match="not allowlisted"):
+                call()
+    sent = [m["params"]["name"] for m in _fake_records(fake) if m["method"] == "tools/call"]
+    assert sent == ["list_windows", "get_window_state"]
+
+    # The driver refuses the same input as a clean refusal, never as "maybe happened".
+    driver, obs, _window, scope, spy = _synthetic_driver(
+        profile=load_desktop_profile(),
+        elements=[_element(0, role="button", label="Search", actions=["click"])],
+    )
+    intent = driver.resolve(
+        Step(op=StepOp.CLICK, target=obs.nodes[0].ref, args=[], x=None, y=None),
+        obs,
+        _task(scope),
+    )
+    bound = SimpleNamespace(observation_id=obs.id)
+    result = driver._execute(intent, cast(Any, bound))
+    assert (result.status, result.code) == ("refused", ErrorCode.REFUSAL)
+    assert intent.action_id not in driver._tool_issued
+    assert spy.calls == []
+    asyncio.run(driver.close())
 
 
 def test_two_proxy_probe_uses_only_scoped_reads(

@@ -86,6 +86,13 @@ or factories.
   lists, per-tool SHA-256 and a combined `tools_digest` captured from an actual
   `tools/list` of the pinned binary.
 
+The macOS build of the same release describes five of these tools differently, so
+`cua_driver.macos` pins its own definitions, captured from the signed app. Only the
+reading tools `list_windows`, `get_window_state` and `zoom` are reviewed there.
+`CuaManifest.for_host()` picks the list; on macOS `CuaClient` refuses `click`,
+`type_text`, `press_key` and `scroll` before sending anything, and `CuaDriver`
+reports them as refused. The prompt bar has its own Swift client and is unaffected.
+
 Download the official release archive outside the repository (do not run
 unaudited pipe-to-shell installers and do not modify the system), extract the
 executable and point the adapter at it:

@@ -278,7 +278,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
     args = parser.parse_args()
-    manifest = load_desktop_profile().manifest
+    manifest = load_desktop_profile().manifest.for_host()
     report: Report = {
         "version": manifest.version,
         "expected_tools_digest": manifest.tools_digest,

@@ -102,7 +102,7 @@
       "bench/manifests/eval.json": "5d227b4b1f182c0964358807957fffb093be2fb0b000a165638bdb1e1ff19db1",
       "bench/manifests/split.json": "9e76be9deb9e563fc230cb557d7e259d4d73931be6c84e0d68994d8472de45c5",
       "profiles/base.json": "d9609ab2a568f9d600eeaa17337fded95f6e144d63f65b84e16e12f8d4a60374",
-      "profiles/desktop.json": "eb565396f680ed29d6fdae1083e9eba8aa5c81413c568fbaa281d2758059f306",
+      "profiles/desktop.json": "c6fae818fde9ff65f23b50593b89ee21ea3c5b32a5ba733470776b11e1f30d1e",
       "profiles/orders.json": "5eec4bc68bee5170323a4c4ba0518ba2cdd1eb459fbc974499ca2ae2a633cd39",
       "profiles/tools.json": "b5719b5f1276b7b13642709ae09e448067b289c9689e82b724cc6d7ba8a95c39",
       "prompts/v1.txt": "32d7af6b2c1650ef8c15cd518bbd3ea081d795383086de12f5f8ab749d7b6d96",

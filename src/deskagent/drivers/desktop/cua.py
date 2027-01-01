@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -367,6 +367,11 @@ class CuaMacOSPin:
     mcp_argv: tuple[str, ...]
     protocol_version: str
     permissions: Mapping[str, str]
+    allowed_tools: tuple[str, ...]
+    required_tools: tuple[str, ...]
+    optional_tools: tuple[str, ...]
+    tool_schemas: Mapping[str, ToolSchemaPin]
+    tools_digest: str
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -391,6 +396,13 @@ class CuaMacOSPin:
             "mcp_argv": list(self.mcp_argv),
             "protocol_version": self.protocol_version,
             "permissions": dict(self.permissions),
+            "allowed_tools": list(self.allowed_tools),
+            "required_tools": list(self.required_tools),
+            "optional_tools": list(self.optional_tools),
+            "tool_schemas": {
+                name: pin.as_dict() for name, pin in sorted(self.tool_schemas.items())
+            },
+            "tools_digest": self.tools_digest,
         }
 
 
@@ -420,6 +432,23 @@ class CuaManifest:
     platforms: tuple[str, ...] = ("linux-x11",)
     macos_backend: str = "ticket-09"
     macos: CuaMacOSPin | None = None
+
+    def for_host(self, sysname: str | None = None) -> CuaManifest:
+        """The tools reviewed for this host's driver build.
+
+        The macOS and Linux builds of one release describe their tools differently.
+        On macOS only the reading tools are reviewed, so input stays refused there.
+        """
+        if (sysname or os.uname().sysname) != "Darwin" or self.macos is None:
+            return self
+        return replace(
+            self,
+            allowed_tools=self.macos.allowed_tools,
+            required_tools=self.macos.required_tools,
+            optional_tools=self.macos.optional_tools,
+            tool_schemas=self.macos.tool_schemas,
+            tools_digest=self.macos.tools_digest,
+        )
 
     def schema_for(self, tool: str) -> ToolSchemaPin | None:
         return self.tool_schemas.get(tool)
@@ -623,6 +652,48 @@ class DesktopRegistry:
         return frozenset(self._fields)
 
 
+def _parse_tool_pins(
+    data: Mapping[str, Any], allowed_tools: tuple[str, ...], *, label: str
+) -> tuple[dict[str, ToolSchemaPin], str]:
+    """Strictly validate the pinned tool schemas of one driver build."""
+    raw_schemas = data.get("tool_schemas")
+    if not isinstance(raw_schemas, Mapping) or set(raw_schemas) != set(allowed_tools):
+        raise DesktopConfigurationError(f"{label}.tool_schemas must cover exactly allowed_tools")
+    pins: dict[str, ToolSchemaPin] = {}
+    for tool in allowed_tools:
+        entry = raw_schemas[tool]
+        if not isinstance(entry, Mapping):
+            raise DesktopConfigurationError(f"schema pin for {tool} must be an object")
+        schema = normalize_tool_schema(entry.get("input_schema"))
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            raise DesktopConfigurationError(f"schema for {tool} must be an object schema")
+        properties = schema.get("properties")
+        if not isinstance(properties, dict):
+            raise DesktopConfigurationError(f"schema for {tool} must declare properties")
+        parameters = tuple(sorted(str(key) for key in properties))
+        if parameters != _parse_str_list(entry.get("parameters"), label=f"{tool}.parameters"):
+            raise DesktopConfigurationError(f"schema parameters for {tool} do not match properties")
+        required = _parse_str_list(entry.get("required", []), label=f"{tool}.required")
+        if not set(required) <= set(parameters):
+            raise DesktopConfigurationError(f"schema required fields for {tool} are invalid")
+        digest = _require_str(entry.get("schema_sha256"), label=f"{tool}.schema_sha256")
+        if digest != canonical_digest(schema) or _HEX64_RE.fullmatch(digest) is None:
+            raise DesktopConfigurationError(f"schema digest for {tool} does not match schema")
+        Draft202012Validator.check_schema(schema)
+        pins[tool] = ToolSchemaPin(
+            name=tool,
+            input_schema=schema,
+            schema_sha256=digest,
+            parameters=parameters,
+            required=required,
+        )
+    tools_digest = _require_str(data.get("tools_digest"), label=f"{label}.tools_digest")
+    expected_digest = canonical_digest({name: pin.as_dict() for name, pin in sorted(pins.items())})
+    if tools_digest != expected_digest:
+        raise DesktopConfigurationError(f"{label}.tools_digest does not match tool schemas")
+    return pins, tools_digest
+
+
 def _parse_manifest(data: Any) -> CuaManifest:
     if not isinstance(data, Mapping):
         raise DesktopConfigurationError("cua_driver manifest must be an object")
@@ -677,41 +748,7 @@ def _parse_manifest(data: Any) -> CuaManifest:
         )
     if set(required_tools) & set(optional_tools):
         raise DesktopConfigurationError("required_tools and optional_tools must be disjoint")
-    raw_schemas = data.get("tool_schemas")
-    if not isinstance(raw_schemas, Mapping) or set(raw_schemas) != set(allowed_tools):
-        raise DesktopConfigurationError("cua_driver.tool_schemas must cover exactly allowed_tools")
-    pins: dict[str, ToolSchemaPin] = {}
-    for tool in allowed_tools:
-        entry = raw_schemas[tool]
-        if not isinstance(entry, Mapping):
-            raise DesktopConfigurationError(f"schema pin for {tool} must be an object")
-        schema = normalize_tool_schema(entry.get("input_schema"))
-        if not isinstance(schema, dict) or schema.get("type") != "object":
-            raise DesktopConfigurationError(f"schema for {tool} must be an object schema")
-        properties = schema.get("properties")
-        if not isinstance(properties, dict):
-            raise DesktopConfigurationError(f"schema for {tool} must declare properties")
-        parameters = tuple(sorted(str(key) for key in properties))
-        if parameters != _parse_str_list(entry.get("parameters"), label=f"{tool}.parameters"):
-            raise DesktopConfigurationError(f"schema parameters for {tool} do not match properties")
-        required = _parse_str_list(entry.get("required", []), label=f"{tool}.required")
-        if not set(required) <= set(parameters):
-            raise DesktopConfigurationError(f"schema required fields for {tool} are invalid")
-        digest = _require_str(entry.get("schema_sha256"), label=f"{tool}.schema_sha256")
-        if digest != canonical_digest(schema) or _HEX64_RE.fullmatch(digest) is None:
-            raise DesktopConfigurationError(f"schema digest for {tool} does not match schema")
-        Draft202012Validator.check_schema(schema)
-        pins[tool] = ToolSchemaPin(
-            name=tool,
-            input_schema=schema,
-            schema_sha256=digest,
-            parameters=parameters,
-            required=required,
-        )
-    tools_digest = _require_str(data.get("tools_digest"), label="cua_driver.tools_digest")
-    expected_digest = canonical_digest({name: pin.as_dict() for name, pin in sorted(pins.items())})
-    if tools_digest != expected_digest:
-        raise DesktopConfigurationError("cua_driver.tools_digest does not match tool schemas")
+    pins, tools_digest = _parse_tool_pins(data, allowed_tools, label="cua_driver")
     enabled = _require_bool(data.get("enabled", True), label="cua_driver.enabled")
     production = _require_bool(data.get("production", True), label="cua_driver.production")
     requires_checks = _require_bool(
@@ -831,6 +868,24 @@ def _parse_macos_pin(
         key: _require_str(permissions_raw[key], label=f"cua_driver.macos.permissions.{key}")
         for key in sorted(expected_permissions)
     }
+    allowed_tools = _parse_str_list(
+        raw.get("allowed_tools"), label="cua_driver.macos.allowed_tools"
+    )
+    required_tools = _parse_str_list(
+        raw.get("required_tools"), label="cua_driver.macos.required_tools"
+    )
+    optional_tools = _parse_str_list(
+        raw.get("optional_tools"), label="cua_driver.macos.optional_tools"
+    )
+    if (allowed_tools, required_tools, optional_tools) != (
+        ("list_windows", "get_window_state", "zoom"),
+        ("list_windows", "get_window_state"),
+        ("zoom",),
+    ):
+        raise DesktopConfigurationError(
+            "cua_driver.macos tools must be exactly the reviewed reading tools"
+        )
+    pins, tools_digest = _parse_tool_pins(raw, allowed_tools, label="cua_driver.macos")
     return CuaMacOSPin(
         min_os_major=min_os_major,
         arch="arm64",
@@ -853,6 +908,11 @@ def _parse_macos_pin(
         mcp_argv=mcp_argv,
         protocol_version=protocol_version,
         permissions=permissions,
+        allowed_tools=allowed_tools,
+        required_tools=required_tools,
+        optional_tools=optional_tools,
+        tool_schemas=pins,
+        tools_digest=tools_digest,
     )
 
 
@@ -1194,6 +1254,7 @@ class CuaClient:
             raise DesktopConfigurationError("default_timeout_s must be positive")
         if type(start_timeout_s) not in (int, float) or start_timeout_s <= 0:
             raise DesktopConfigurationError("start_timeout_s must be positive")
+        manifest = manifest.for_host()
         label = session_label or f"da{new_uuid4().replace('-', '')[:10]}"
         if not _SAFE_ID_RE.fullmatch(label):
             raise DesktopConfigurationError("session_label is not an opaque label")
@@ -2007,6 +2068,15 @@ def _same_intent(first: Intent, second: Intent) -> bool:
     return first.model_dump(mode="json") == second.model_dump(mode="json")
 
 
+_INPUT_TOOLS = {
+    StepOp.CLICK: "click",
+    StepOp.POINT: "click",
+    StepOp.FILL: "type_text",
+    StepOp.PRESS: "press_key",
+    StepOp.SCROLL: "scroll",
+}
+
+
 def _ok_result(
     intent: Intent,
     *,
@@ -2234,7 +2304,7 @@ class CuaDriver:
         else:
             loaded_policy = load_profile(policy_profile)
         self.policy_profile = loaded_policy
-        self._manifest = manifest or loaded_profile.manifest
+        self._manifest = (manifest or loaded_profile.manifest).for_host()
         self._client = client
         self._explicit_executable = executable
         self._display = display
@@ -3817,6 +3887,10 @@ class CuaDriver:
             or self._current_observation.id != bound.observation_id
         ):
             return _refused_result(intent, ErrorCode.STALE)
+        tool = _INPUT_TOOLS.get(intent.op)
+        if tool is not None and tool not in self._manifest.allowed_tools:
+            # Not reviewed for this host's driver build: nothing is sent.
+            return _refused_result(intent, ErrorCode.REFUSAL)
         if self._remaining_ms(intent.deadline_ns) <= 0:
             return _refused_result(intent, ErrorCode.TIMEOUT)
         fresh_window = self._before_input_recheck(intent, bound)
