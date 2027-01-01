@@ -427,6 +427,23 @@ final class PromptAgent: ObservableObject {
     /// Messages received during a native app launch wait for its outcome.
     /// No model turn is allowed to race the native completion.
     private var instantOpening = false
+    private var instantDispatchInFlight = false
+    private var panelKeyEvents = 0
+    private static let instantPausedMessage = "DeskAgent is paused."
+    private static let instantPanelKeyboardMessage = "DeskAgent's panel still has the keyboard."
+    private let instantReceiptQueue = DispatchQueue(label: "local.deskagent.instant.receipts", qos: .userInitiated)
+    private var cachedInstantReceiptStore: FastPathReceiptStore?
+    var instantReceiptStoreFactory: () throws -> FastPathReceiptStore = { try FastPathReceiptStore() }
+    var instantToolDispatcher: InstantToolDispatching?
+    var instantStateReader: InstantCommandStateReading = InstantAccessibilityReader()
+    var instantClockNs: () -> UInt64 = {
+        UInt64(max(0, ProcessInfo.processInfo.systemUptime * 1_000_000_000.0))
+    }
+    var instantVerifyWaitNs: UInt64 = FastPathVerifier.verifyWaitNs
+    var instantVerifyPollDelaysMs: [UInt64] = FastPathVerifier.pollDelaysMs
+    var instantVerifyAttemptOnce: Bool = false
+    var instantDriverTimeout: TimeInterval = 4.0
+    var instantInstalledAppsOverride: [String]? = nil
     /// Every message written for the current run (also after its echo), so a
     /// fresh engine can be given the request if the old one is lost.
     private var runSent: [Outgoing] = []
@@ -593,6 +610,13 @@ final class PromptAgent: ObservableObject {
             }
             return
         }
+        if phase != .running, !Self.performanceDisabled("instant") {
+            let apps = instantInstalledAppsOverride ?? liveRequestDriver.installedAppNames
+            if let intent = InstantCommandParser.parse(clean, installedApps: apps) {
+                startInstantCommand(intent: intent, rawText: clean, context: context, acceptedAt: acceptedAt)
+                return
+            }
+        }
         enqueue(clean, context: LiveRequest.sanitize(context), acceptedAt: acceptedAt)
     }
 
@@ -625,6 +649,7 @@ final class PromptAgent: ObservableObject {
     /// Called on the first key the owner types into the panel for the same
     /// reason: drop and interrupt any hidden note-learning turn.
     func ownerStartedTyping() {
+        panelKeyEvents += 1
         cancelNoteLearning()
     }
 
@@ -926,6 +951,7 @@ final class PromptAgent: ObservableObject {
             liveRequestDriver.awaitingAnswer = false
         }
         instantOpening = false
+        instantDispatchInFlight = false
         turnLive = false
         awaitingResult = false
         outbox = []
@@ -1584,11 +1610,13 @@ final class PromptAgent: ObservableObject {
 
     // MARK: - Events
 
-    private func beginLog(_ text: String, input: String = "typed", acceptedAt: Double? = nil) {
+    private func beginLog(_ text: String, input: String = "typed", acceptedAt: Double? = nil,
+                          path: String? = nil, driverWarm: Bool? = nil) {
         guard !runLogged else { return }
         log.startRun(input: input, chars: text.count, model: desiredModel,
                      text: CloudPrivacy.logSafeText(text),
-                     generation: speechGeneration, acceptedAt: acceptedAt)
+                     generation: speechGeneration, acceptedAt: acceptedAt,
+                     path: path, driverWarm: driverWarm)
         loggedModelResolution = false
         runLogged = true
     }
@@ -1635,6 +1663,7 @@ final class PromptAgent: ObservableObject {
 
     private func resetTurn() {
         instantOpening = false
+        instantDispatchInFlight = false
         cancelWatchdog()
         outbox = []
         pendingAcks = []
@@ -2026,11 +2055,14 @@ final class PromptAgent: ObservableObject {
         }
     }
 
-    /// Variant of `makeFastPathDispatcher` for CU-09 callers that distinguish
-    /// driver acknowledgement, explicit pre-apply rejection, and lost replies.
+    /// Variant of `makeFastPathDispatcher` for CU-09/CU-10 callers that
+    /// distinguish driver acknowledgement, explicit pre-apply rejection, and
+    /// lost replies. Supply `dispatchAsync` to write immediately on the main
+    /// thread without blocking for the driver reply.
     func makeFastPathOutcomeDispatcher(
         revisionForTarget: ((CommandTarget) -> Int64)? = nil,
-        dispatch: @escaping FastPathDispatcher.OutcomeDriverDispatch
+        dispatchAsync: FastPathDispatcher.OutcomeAsyncDriverDispatch? = nil,
+        dispatch: @escaping FastPathDispatcher.OutcomeDriverDispatch = { _ in .noReply(code: "async_required") }
     ) -> FastPathDispatcher {
         FastPathDispatcher(
             stopState: { [weak self] in
@@ -2070,8 +2102,483 @@ final class PromptAgent: ObservableObject {
             panelRelease: { [weak self] key in
                 self?.panelActionEnded(toolUseID: key)
             },
-            dispatchDriverOutcome: dispatch
+            dispatchDriverOutcome: dispatch,
+            dispatchDriverOutcomeAsync: dispatchAsync
         )
+    }
+
+    /// Lazily creates one receipt store off the main thread and reuses it.
+    private func withInstantReceiptStore(_ body: @escaping (FastPathReceiptStore?) -> Void) {
+        let factory = instantReceiptStoreFactory
+        instantReceiptQueue.async { [weak self] in
+            guard let self else { body(nil); return }
+            if let existing = self.cachedInstantReceiptStore {
+                body(existing)
+                return
+            }
+            guard let created = try? factory() else {
+                body(nil)
+                return
+            }
+            self.cachedInstantReceiptStore = created
+            body(created)
+        }
+    }
+
+    /// Runs launch recovery off the main thread using the shared receipt store.
+    /// Only reports notices for receipts newly left unresolved by this recovery;
+    /// already-BLOCKED receipts are not repeated on every launch.
+    func recoverInstantReceipts(completion: (([FastPathOperatorNotice]) -> Void)? = nil) {
+        let clockNs = instantClockNs
+        withInstantReceiptStore { [weak self] store in
+            guard let store else {
+                DispatchQueue.main.async { completion?([]) }
+                return
+            }
+            let alreadyBlocked = Set(store.listReceipts().filter { $0.state == .blocked }.map(\.id))
+            let result = try? FastPathRecovery.recover(
+                store: store, checksByReceipt: [:], readers: [:],
+                clockNs: clockNs, isStopped: { false }, operatorReport: nil
+            )
+            let freshNotices = (result?.notices ?? []).filter { notice in
+                guard let id = notice.receiptID else { return true }
+                return !alreadyBlocked.contains(id)
+            }
+            DispatchQueue.main.async { [weak self] in
+                for notice in freshNotices {
+                    self?.reportUnresolvedOutcome(notice)
+                }
+                completion?(freshNotices)
+            }
+        }
+    }
+
+    /// Picks the unambiguous frontmost on-screen window that is not DeskAgent's
+    /// own panel, using local window and running-app data.
+    private func resolveInstantTarget() -> InstantWindowTarget? {
+        guard let gate = windowGates.first else { return nil }
+        let ownPID = getpid()
+        guard let frontPID = gate.frontmostPid() else { return nil }
+        let candidates = gate.windows().filter { $0.layer == 0 && $0.isOnScreen && $0.pid != ownPID }
+        guard let top = candidates.first else { return nil }
+        if frontPID != ownPID, top.pid != frontPID {
+            return nil
+        }
+        if let topZ = top.zIndex,
+           candidates.dropFirst().contains(where: { $0.zIndex == topZ }) {
+            return nil
+        }
+        guard let bundleID = gate.bundleID(forPid: top.pid), !bundleID.isEmpty else {
+            return nil
+        }
+        return InstantWindowTarget(pid: top.pid, windowID: top.windowID, bundleID: bundleID, bounds: top.bounds)
+    }
+
+    private var hasQueuedMessages: Bool {
+        !outbox.isEmpty || !sceneOutbox.isEmpty || !pendingAcks.isEmpty || awaitingResult
+    }
+
+    private func flushQueuedAfterInstant(note: String) {
+        outbox.insert(
+            Outgoing(uuid: UUID().uuidString.lowercased(), text: note, includeScene: true),
+            at: 0
+        )
+        if let current = session {
+            if sessionReady { flushOutbox(on: current) }
+        } else {
+            startSession()
+        }
+    }
+
+    private func ownerTypedAfterInstantAccept(
+        keyEventsAtAccept: Int,
+        initialLastKey: TimeInterval?
+    ) -> Bool {
+        if panelKeyEvents != keyEventsAtAccept { return true }
+        guard let panel = panelKeyboard,
+              let since = panel.secondsSinceLastKey(),
+              since >= 0 else {
+            return false
+        }
+        guard let initial = initialLastKey else { return true }
+        return since + 0.001 < initial
+    }
+
+    private func finishInstantWithoutSending(
+        generation: Int,
+        text: String,
+        ok: Bool,
+        outcome: String,
+        queuedNote: String? = nil
+    ) {
+        guard phase == .running, turnID == generation else { return }
+        instantOpening = false
+        instantDispatchInFlight = false
+        turnLive = false
+        if hasQueuedMessages {
+            flushQueuedAfterInstant(note: queuedNote ?? text)
+            return
+        }
+        message = text
+        finishLog(outcome: outcome, ok: ok)
+        setPhase(ok ? .done : .failed)
+        prewarm()
+    }
+
+    private func fallThroughInstantToCloud(
+        generation: Int,
+        rawText: String,
+        context: String,
+        acceptedAt: Double
+    ) {
+        guard phase == .running, turnID == generation, !instantDispatchInFlight else { return }
+        let queued = outbox
+        outbox = []
+        instantOpening = false
+        instantDispatchInFlight = false
+        turnLive = false
+        if runLogged { finishLog(outcome: "fallback_cloud", ok: false) }
+        phase = .idle
+        enqueue(rawText, context: LiveRequest.sanitize(context), acceptedAt: acceptedAt)
+        for item in queued {
+            enqueue(item.text, context: "", finishSpeechGeneration: item.finishSpeechGeneration)
+        }
+    }
+
+    private func startInstantCommand(
+        intent: InstantIntent,
+        rawText: String,
+        context: String,
+        acceptedAt: Double
+    ) {
+        resetTurn()
+        turnID += 1
+        let generation = turnID
+        prompt = rawText
+        steps = []
+        stepByTool = [:]
+        message = ""
+        allowedInRun = false
+        paused = false
+        instantOpening = true
+        instantDispatchInFlight = false
+        turnLive = true
+        let keyEventsAtAccept = panelKeyEvents
+        let initialLastKey = panelKeyboard?.secondsSinceLastKey()
+        setPhase(.running)
+        _ = appendStep(intent.label)
+
+        guard let target = resolveInstantTarget() else {
+            fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+            return
+        }
+        if intent.isTabSwitch && !InstantCommandBrowserAllowlist.contains(target.bundleID) {
+            fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+            return
+        }
+        let driver = instantToolDispatcher ?? (windowGates.first?.raiser as? InstantToolDispatching)
+        let warm = driver?.isReadyForInstantCall ?? false
+        beginLog(rawText, acceptedAt: acceptedAt, path: "instant", driverWarm: warm)
+        guard let driver, warm else {
+            driver?.warmConnection()
+            fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+            return
+        }
+
+        let reader = instantStateReader
+        instantReceiptQueue.async { [weak self] in
+            let baselineResult = reader.readBaseline(for: intent, target: target)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.phase == .running, self.turnID == generation else { return }
+                if self.paused {
+                    self.finishInstantWithoutSending(
+                        generation: generation,
+                        text: Self.instantPausedMessage,
+                        ok: false,
+                        outcome: "stopped",
+                        queuedNote: "DeskAgent was paused before running that command."
+                    )
+                    return
+                }
+                switch baselineResult {
+                case .alreadyAtEnd(let direction):
+                    let note = direction == "up" ? "Already at the top." : "Already at the bottom."
+                    self.finishInstantWithoutSending(
+                        generation: generation, text: note, ok: true, outcome: "done",
+                        queuedNote: "[already done] \(note)"
+                    )
+                case .unavailable:
+                    self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                case .ready(let baseline):
+                    if case .scroll(let scrollBaseline) = baseline {
+                        guard let areaFrame = scrollBaseline.areaFrame else {
+                            self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                            return
+                        }
+                        guard driver.isReadyForInstantCall else {
+                            driver.warmConnection()
+                            self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                            return
+                        }
+                        let stateArgs: [String: Any] = [
+                            "pid": Int(target.pid),
+                            "window_id": target.windowID,
+                            "include_accessibility_tree": false,
+                        ]
+                        let sent = driver.callToolReplyIfReady(
+                            "get_window_state",
+                            arguments: stateArgs,
+                            // Nothing has been sent yet, so give up early and use the cloud.
+                            timeout: min(self.instantDriverTimeout, 1.5)
+                        ) { [weak self] reply in
+                            guard let self, self.phase == .running, self.turnID == generation else { return }
+                            if self.paused {
+                                self.finishInstantWithoutSending(
+                                    generation: generation,
+                                    text: Self.instantPausedMessage,
+                                    ok: false,
+                                    outcome: "stopped",
+                                    queuedNote: "DeskAgent was paused before running that command."
+                                )
+                                return
+                            }
+                            guard case .result(let optDict) = reply,
+                                  let scale = PanelClickGate.extractFrameScale(from: optDict) else {
+                                self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                                return
+                            }
+                            // Drop screenshot/image fields immediately; pass only scale metadata to PanelClickGate.
+                            let stripped: [String: Any] = [
+                                "pid": Int(target.pid),
+                                "window_id": target.windowID,
+                                "frame_scale": Double(scale),
+                            ]
+                            self.panelClickGates.first?.postToolUse(
+                                tool: "get_window_state",
+                                toolUseID: nil,
+                                input: ["pid": Int(target.pid), "window_id": target.windowID],
+                                response: stripped,
+                                completion: {}
+                            )
+                            guard let scrollPoint = InstantCommandBuilder.scrollTargetPoint(
+                                areaFrame: areaFrame,
+                                windowBounds: target.bounds,
+                                frameScale: scale
+                            ) else {
+                                self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                                return
+                            }
+                            self.continueInstantCommand(
+                                generation: generation,
+                                intent: intent,
+                                target: target,
+                                driver: driver,
+                                reader: reader,
+                                baseline: baseline,
+                                scrollPoint: scrollPoint,
+                                rawText: rawText,
+                                context: context,
+                                acceptedAt: acceptedAt,
+                                keyEventsAtAccept: keyEventsAtAccept,
+                                initialLastKey: initialLastKey
+                            )
+                        }
+                        if !sent {
+                            driver.warmConnection()
+                            self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                        }
+                        return
+                    }
+                    self.continueInstantCommand(
+                        generation: generation,
+                        intent: intent,
+                        target: target,
+                        driver: driver,
+                        reader: reader,
+                        baseline: baseline,
+                        scrollPoint: nil,
+                        rawText: rawText,
+                        context: context,
+                        acceptedAt: acceptedAt,
+                        keyEventsAtAccept: keyEventsAtAccept,
+                        initialLastKey: initialLastKey
+                    )
+                }
+            }
+        }
+    }
+
+    private func continueInstantCommand(
+        generation: Int,
+        intent: InstantIntent,
+        target: InstantWindowTarget,
+        driver: InstantToolDispatching,
+        reader: InstantCommandStateReading,
+        baseline: InstantBaseline,
+        scrollPoint: CGPoint?,
+        rawText: String,
+        context: String,
+        acceptedAt: Double,
+        keyEventsAtAccept: Int,
+        initialLastKey: TimeInterval?
+    ) {
+        if intent.isTabSwitch {
+            if ownerTypedAfterInstantAccept(keyEventsAtAccept: keyEventsAtAccept, initialLastKey: initialLastKey) {
+                fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                return
+            }
+            if let panel = panelKeyboard, panel.hasKeyboard {
+                panel.handBackKeyboard()
+                if panel.hasKeyboard {
+                    fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                    return
+                }
+            }
+        }
+        let actionID = UUID().uuidString.lowercased()
+        guard let envelope = InstantCommandBuilder.build(
+            intent: intent, target: target, actionID: actionID,
+            generation: Int64(speechGeneration), revision: Int64(generation),
+            scrollPoint: scrollPoint
+        ), let driverArgs = InstantCommandBuilder.driverArguments(from: envelope) else {
+            fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+            return
+        }
+        let (check, stateReader) = reader.makeVerificationCheck(for: intent, target: target, baseline: baseline)
+        withInstantReceiptStore { [weak self] store in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.phase == .running, self.turnID == generation else { return }
+                if self.paused {
+                    self.finishInstantWithoutSending(
+                        generation: generation,
+                        text: Self.instantPausedMessage,
+                        ok: false,
+                        outcome: "stopped",
+                        queuedNote: "DeskAgent was paused before running that command."
+                    )
+                    return
+                }
+                guard let store else {
+                    self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                    return
+                }
+                let dispatcher = self.makeFastPathOutcomeDispatcher(
+                    dispatchAsync: { [weak self] _, reply in
+                        guard let self else {
+                            reply(.rejected(code: "stopped"))
+                            return
+                        }
+                        if intent.isTabSwitch {
+                            if self.ownerTypedAfterInstantAccept(
+                                keyEventsAtAccept: keyEventsAtAccept,
+                                initialLastKey: initialLastKey
+                            ) {
+                                reply(.rejected(code: "owner_typing"))
+                                return
+                            }
+                            if let panel = self.panelKeyboard, panel.hasKeyboard {
+                                reply(.rejected(code: "panel_keyboard"))
+                                return
+                            }
+                        }
+                        guard driver.isReadyForInstantCall else {
+                            driver.warmConnection()
+                            reply(.rejected(code: "driver_cold"))
+                            return
+                        }
+                        self.instantDispatchInFlight = true
+                        self.log.mark(.commandDispatched, id: actionID, driverWarm: true)
+                        let sent = driver.callToolIfReady(
+                            intent.verb.rawValue,
+                            arguments: driverArgs,
+                            timeout: self.instantDriverTimeout,
+                            completion: reply
+                        )
+                        if !sent {
+                            self.instantDispatchInFlight = false
+                            driver.warmConnection()
+                            reply(.rejected(code: "driver_cold"))
+                        }
+                    }
+                )
+                var noticedMessage: String?
+                FastPathExecutor.executeStep(
+                    envelope: envelope,
+                    dispatcher: dispatcher,
+                    receiptStore: store,
+                    checks: [check],
+                    readers: [stateReader.readerID: stateReader],
+                    actionID: actionID,
+                    isStopped: { [weak self] in
+                        guard let self else { return true }
+                        return self.phase != .running || self.turnID != generation
+                    },
+                    isPaused: { [weak self] in self?.paused ?? true },
+                    clockNs: self.instantClockNs,
+                    waitNs: self.instantVerifyWaitNs,
+                    pollDelaysMs: self.instantVerifyPollDelaysMs,
+                    attemptOnce: self.instantVerifyAttemptOnce,
+                    workQueue: self.instantReceiptQueue,
+                    useAsyncDispatch: true,
+                    operatorReport: { [weak self] notice in
+                        noticedMessage = notice.plainMessage
+                        self?.reportUnresolvedOutcome(notice)
+                    }
+                ) { [weak self] outcome in
+                    guard let self, self.phase == .running, self.turnID == generation else { return }
+                    let didWrite = self.instantDispatchInFlight
+                    self.instantOpening = false
+                    self.instantDispatchInFlight = false
+                    self.turnLive = false
+                    switch outcome {
+                    case .confirmed:
+                        self.log.mark(.changeVerified, id: actionID)
+                        if self.hasQueuedMessages {
+                            self.flushQueuedAfterInstant(note: "[already done] \(intent.doneMessage)")
+                            return
+                        }
+                        self.message = intent.doneMessage
+                        self.finishLog(outcome: "done", ok: true)
+                        self.setPhase(.done)
+                        self.prewarm()
+                    case .rejected(_, _, let reason, _):
+                        if !didWrite && !self.paused {
+                            self.fallThroughInstantToCloud(
+                                generation: generation,
+                                rawText: rawText,
+                                context: context,
+                                acceptedAt: acceptedAt
+                            )
+                            return
+                        }
+                        let note = self.paused
+                            ? Self.instantPausedMessage
+                            : (reason.isEmpty ? "The command was not applied." : reason)
+                        if self.hasQueuedMessages {
+                            self.flushQueuedAfterInstant(note: note)
+                            return
+                        }
+                        self.message = note
+                        self.finishLog(outcome: self.paused ? "stopped" : "failed", ok: false)
+                        self.setPhase(.failed)
+                        self.prewarm()
+                    case .unknown(_, _, let reason):
+                        let base = noticedMessage ?? reason
+                        let queuedNote = base.lowercased().contains("may already have happened")
+                            ? "[unresolved] \(base)"
+                            : "[unresolved] \(base) This action may already have happened and must not be repeated without checking first."
+                        if self.hasQueuedMessages {
+                            self.flushQueuedAfterInstant(note: queuedNote)
+                            return
+                        }
+                        self.message = base
+                        self.finishLog(outcome: "unresolved", ok: false)
+                        self.setPhase(.failed)
+                        self.prewarm()
+                    }
+                }
+            }
+        }
     }
 
     /// Surfaces an ambiguous or unresolved fast-path outcome through the app's

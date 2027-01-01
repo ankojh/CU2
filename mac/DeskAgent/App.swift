@@ -309,6 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startPromptBar() {
         AppNotes.ensureStarterNotes()
+        promptAgent.recoverInstantReceipts()
         promptAgent.onPhaseChanged = { [weak self] _ in self?.updateMenuPresentation() }
         hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
             self?.promptBar.toggleSpeech()

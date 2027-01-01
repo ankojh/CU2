@@ -135,7 +135,8 @@ final class RunLog {
     // MARK: - Events
 
     func startRun(input: String, chars: Int, model: String, text: String? = nil,
-                  generation: Int = 0, acceptedAt: Double? = nil) {
+                  generation: Int = 0, acceptedAt: Double? = nil,
+                  path: String? = nil, driverWarm: Bool? = nil) {
         let at = acceptedAt ?? clock()
         let id = UUID().uuidString.lowercased()
         let day = Self.dayString()
@@ -150,6 +151,8 @@ final class RunLog {
             "event": "run_start", "at": at, "run": id, "input": input,
             "chars": chars, "model": model,
         ]
+        if let path { start["path"] = path }
+        if let driverWarm { start["driver_warm"] = driverWarm }
         if Self.logTextEnabled, let text {
             start["text"] = Self.sanitize(text)
         }
@@ -170,13 +173,17 @@ final class RunLog {
         case engineReady = "engine_ready", sceneReady = "scene_ready"
         case commandReady = "command_ready", speechAccepted = "speech_accepted"
         case targetFrontmost = "target_frontmost"
+        case commandDispatched = "command_dispatched"
+        case changeVerified = "change_verified"
     }
 
     @discardableResult
-    func mark(_ kind: Milestone, id: String? = nil, startedAt: Double? = nil) -> [String: Any]? {
+    func mark(_ kind: Milestone, id: String? = nil, startedAt: Double? = nil,
+              driverWarm: Bool? = nil) -> [String: Any]? {
         var entry: [String: Any] = ["event": kind.rawValue, "at": clock()]
         entry["id"] = id
         entry["started_at"] = startedAt
+        if let driverWarm { entry["driver_warm"] = driverWarm }
         return emit { $0.timed(entry) }
     }
 

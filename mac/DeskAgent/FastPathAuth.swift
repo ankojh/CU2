@@ -424,6 +424,12 @@ enum FastPathClassifier {
         case .observe:
             return (.read, "allowed_read")
         case .bringToFront, .scroll:
+            if verb == .scroll && envelope.branch == "instant" {
+                guard let x = numericArg(args["x"]), let y = numericArg(args["y"]),
+                      x.isFinite, y.isFinite else {
+                    return (.deny, "untargeted_scroll")
+                }
+            }
             return (envelope.target.pid != nil && envelope.target.windowID != nil)
                 ? (.reversibleDraft, "allowed_draft") : (.protected, "missing_target")
         case .launchApp:
@@ -467,6 +473,12 @@ enum FastPathClassifier {
                     return (.protected, "document_with_text")
                 }
             }
+            if verb == .hotkey,
+               InstantCommandBrowserAllowlist.contains(localBundle),
+               InstantCommandBrowserAllowlist.isTabSwitchShortcut(keys: keys) {
+                return (envelope.target.pid != nil && envelope.target.windowID != nil)
+                    ? (.reversibleDraft, "allowed_draft") : (.protected, "missing_target")
+            }
             return (.protected, "shortcut_action")
         case .click, .doubleClick, .rightClick:
             if verb == .rightClick { return (.protected, "context_menu") }
@@ -495,6 +507,15 @@ enum FastPathClassifier {
                 ? (.reversibleDraft, "allowed_draft") : (.protected, "risky_action_label")
         case .batch:
             return (.deny, "nested_batch")
+        }
+    }
+
+    private static func numericArg(_ value: JSONValue?) -> Double? {
+        guard let value else { return nil }
+        switch value {
+        case .int(let i): return Double(i)
+        case .double(let d): return d
+        default: return nil
         }
     }
 
@@ -943,6 +964,7 @@ enum FastPathDispatchOutcome: Equatable {
 final class FastPathDispatcher {
     typealias DriverDispatch = (CommandEnvelope) -> Bool
     typealias OutcomeDriverDispatch = (CommandEnvelope) -> FastPathDriverOutcome
+    typealias OutcomeAsyncDriverDispatch = (CommandEnvelope, @escaping (FastPathDriverOutcome) -> Void) -> Void
     typealias TargetResolver = (CommandTarget) -> CommandTarget?
     typealias EvidenceResolver = (CommandEnvelope) -> FastPathTargetEvidence?
 
@@ -968,6 +990,7 @@ final class FastPathDispatcher {
     private let panelReserve: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget], String) -> Void)?
     private let panelRelease: ((String) -> Void)?
     private let dispatchDriverOutcome: OutcomeDriverDispatch
+    private let dispatchDriverOutcomeAsync: OutcomeAsyncDriverDispatch?
 
     init(
         stopState: @escaping () -> Bool,
@@ -987,7 +1010,8 @@ final class FastPathDispatcher {
         drawPermits: DrawPermitStore? = nil,
         panelReserve: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget], String) -> Void)? = nil,
         panelRelease: ((String) -> Void)? = nil,
-        dispatchDriverOutcome: @escaping OutcomeDriverDispatch
+        dispatchDriverOutcome: @escaping OutcomeDriverDispatch,
+        dispatchDriverOutcomeAsync: OutcomeAsyncDriverDispatch? = nil
     ) {
         self.stopState = stopState; self.isPaused = isPaused; self.isSpeaking = isSpeaking
         self.currentGeneration = currentGeneration; self.currentRevision = currentRevision
@@ -996,6 +1020,7 @@ final class FastPathDispatcher {
         self.windowSnapshot = windowSnapshot; self.grantStore = grantStore
         self.drawPermits = drawPermits; self.panelReserve = panelReserve
         self.panelRelease = panelRelease; self.dispatchDriverOutcome = dispatchDriverOutcome
+        self.dispatchDriverOutcomeAsync = dispatchDriverOutcomeAsync
     }
 
     func discardGrant(_ grant: FastPathGrant?) {
@@ -1331,5 +1356,60 @@ final class FastPathDispatcher {
             issuedDrawPermit: issuedDrawPermit,
             panelKey: panelKey
         ))
+    }
+
+    /// Asynchronous CU-08 dispatch: runs `authorize` and immediately invokes
+    /// the driver write closure in the same main-thread turn with no hop or wait,
+    /// holding `panelRelease` until the reply callback fires.
+    func dispatchWithOutcomeAsync(
+        envelope: CommandEnvelope,
+        status: FastPathEnvelopeStatus = .typed,
+        grant: FastPathGrant? = nil,
+        stepGrants: [Int: FastPathGrant] = [:],
+        startedAt: TimeInterval? = nil,
+        deadlineAt: TimeInterval? = nil,
+        completion: @escaping (FastPathDispatchOutcome) -> Void
+    ) {
+        switch authorize(
+            envelope: envelope, status: status, grant: grant, stepGrants: stepGrants,
+            startedAt: startedAt, deadlineAt: deadlineAt
+        ) {
+        case .denied(let code, let reason):
+            completion(.denied(code: code, reason: reason))
+        case .authorized(let auth):
+            let releasePanel = panelRelease
+            let permits = drawPermits
+            var completed = false
+            let finish: (FastPathDriverOutcome) -> Void = { driverOutcome in
+                guard !completed else { return }
+                completed = true
+                defer { releasePanel?(auth.panelKey) }
+                switch driverOutcome {
+                case .acknowledged:
+                    completion(.acknowledged(
+                        envelopeDigest: auth.envelopeDigest,
+                        effect: auth.classification.effect
+                    ))
+                case .rejected(let code):
+                    if auth.issuedDrawPermit { permits?.removeAll() }
+                    completion(.rejected(
+                        code: code,
+                        reason: "Driver rejected command before applying.",
+                        effect: auth.classification.effect
+                    ))
+                case .noReply(let code):
+                    if auth.issuedDrawPermit { permits?.removeAll() }
+                    completion(.noReply(
+                        code: code,
+                        effect: auth.classification.effect
+                    ))
+                }
+            }
+            if let asyncDispatch = dispatchDriverOutcomeAsync {
+                asyncDispatch(envelope, finish)
+            } else {
+                finish(dispatchDriverOutcome(envelope))
+            }
+        }
     }
 }

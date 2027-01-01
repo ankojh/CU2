@@ -377,9 +377,15 @@ final class PanelClickGate: ActionGate, ActionEndObserving, FrontWindowObserving
         return (window.bounds, snapshotScales["\(pid):\(wid)"])
     }
 
+    static func extractFrameScale(from response: Any?) -> CGFloat? {
+        guard let raw = jsonObject(response),
+              let scale = findNumber("frame_scale", in: raw), scale > 0 else { return nil }
+        return scale
+    }
+
     private func observeScale(input: [String: Any], response: Any?) {
         guard let raw = Self.jsonObject(response),
-              let scale = Self.findNumber("frame_scale", in: raw), scale > 0 else { return }
+              let scale = Self.extractFrameScale(from: raw) else { return }
         let object = raw as? [String: Any] ?? [:]
         let pid = Self.integer(object["pid"]) ?? Self.integer(input["pid"])
         let wid = Self.integer(object["window_id"]) ?? Self.integer(input["window_id"])

@@ -21,6 +21,7 @@ final class LiveRequestDriver {
     private var request: LiveRequest
     private var timer: Timer?
     private let appNames: [String]
+    var installedAppNames: [String] { appNames }
     private let exactTargets: [String: URL]
     private let openApp: (String, @escaping (Bool) -> Void) -> Void
     var inspectFront: () -> Void = { _ = FrontWindowInfo.onScreen() }
@@ -101,6 +102,7 @@ final class LiveRequestDriver {
         #if DESKAGENT_DEV_HARNESS
         guard Self.enableTypedOpen else { return nil }
         #endif
+        guard !InstantCommandParser.containsQuotes(text) else { return nil }
         let words = LiveRequest.words(text)
         let prefixes = [["open"], ["launch"], ["switch", "to"], ["go", "to"]]
         let matches = appNames.filter { name in

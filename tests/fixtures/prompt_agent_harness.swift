@@ -726,6 +726,202 @@ private func fixtureMakeClock(_ command: [String: Any]) -> () -> UInt64 {
     return { UInt64(max(0, ProcessInfo.processInfo.systemUptime * 1_000_000_000.0)) }
 }
 
+private func fixtureDriverToolReply(mode: String, code: String = "") -> DriverToolReply {
+    switch mode {
+    case "ack":
+        return .result(["structuredContent": ["ok": true]])
+    case "reject":
+        return .result(["isError": true, "structuredContent": ["applied": false, "status": "not_applied"]])
+    case "rpcReject":
+        return .rpcError(["code": -32602, "message": code])
+    default:
+        return .noReply
+    }
+}
+
+/// Fake async driver seam for CU-10 instant commands.
+private final class FakeInstantDriver: InstantToolDispatching {
+    var isReadyForInstantCall: Bool
+    var autoReplyMode: String?
+    var autoReplyCode: String = ""
+    var frameScale: Double? = 1.0
+    var stateReplyMode: String = "result"
+    var onBeforeToolWrite: (() -> Void)?
+    private(set) var warmCalls = 0
+    private(set) var calls: [[String: Any]] = []
+    private(set) var stateCalls: [[String: Any]] = []
+    private var pendingReplies: [(DriverToolReply) -> Void] = []
+
+    init(warm: Bool) {
+        self.isReadyForInstantCall = warm
+    }
+
+    var pendingCount: Int { pendingReplies.count }
+
+    func warmConnection() {
+        warmCalls += 1
+    }
+
+    func callToolReplyIfReady(
+        _ name: String,
+        arguments: [String: Any],
+        timeout: TimeInterval,
+        completion: @escaping (DriverToolReply) -> Void
+    ) -> Bool {
+        let _ = timeout
+        guard isReadyForInstantCall else {
+            warmConnection()
+            return false
+        }
+        if name == "get_window_state" {
+            stateCalls.append(["tool": name, "arguments": arguments])
+            let scale = frameScale
+            let mode = stateReplyMode
+            let pid = arguments["pid"] ?? 0
+            let wid = arguments["window_id"] ?? 0
+            DispatchQueue.main.async {
+                if mode == "noReply" {
+                    completion(.noReply)
+                    return
+                }
+                if mode == "rpcError" {
+                    completion(.rpcError(["code": -32000, "message": "failed"]))
+                    return
+                }
+                var payload: [String: Any] = ["pid": pid, "window_id": wid, "image": "discard-me"]
+                if let scale { payload["frame_scale"] = scale }
+                completion(.result(payload))
+            }
+            return true
+        }
+        onBeforeToolWrite?()
+        calls.append(["tool": name, "arguments": arguments])
+        if let mode = autoReplyMode {
+            let code = autoReplyCode
+            DispatchQueue.main.async {
+                completion(fixtureDriverToolReply(mode: mode, code: code))
+            }
+        } else {
+            pendingReplies.append(completion)
+        }
+        return true
+    }
+
+    func completeNext(mode: String, code: String = "") -> Bool {
+        guard !pendingReplies.isEmpty else { return false }
+        let reply = pendingReplies.removeFirst()
+        reply(fixtureDriverToolReply(mode: mode, code: code))
+        return true
+    }
+}
+
+/// Thread-safe fake state reader delegating comparison logic to InstantAccessibilityReader.
+private final class FakeInstantStateReader: InstantCommandStateReading {
+    private let lock = NSLock()
+    private var scrollValues: [Double?]
+    private var tabStates: [(index: Int, count: Int)?]
+    private var baselineSleepMs: Int
+    private var verifySleepMs: Int
+    private var _baselineStarted = false
+    private var _readCalls = 0
+    private var backing: InstantAccessibilityReader!
+
+    init(
+        scrollValues: [Double?],
+        tabStates: [(index: Int, count: Int)?],
+        baselineSleepMs: Int = 0,
+        verifySleepMs: Int = 0
+    ) {
+        self.scrollValues = scrollValues
+        self.tabStates = tabStates
+        self.baselineSleepMs = baselineSleepMs
+        self.verifySleepMs = verifySleepMs
+        self.backing = InstantAccessibilityReader(
+            readScrollPosition: { [weak self] _ in self?.nextScroll() },
+            readTabState: { [weak self] _ in self?.nextTab() }
+        )
+    }
+
+    var baselineStarted: Bool { lock.lock(); defer { lock.unlock() }; return _baselineStarted }
+    var readCalls: Int { lock.lock(); defer { lock.unlock() }; return _readCalls }
+
+    func update(scrollValues: [Double?]?, tabStates: [(index: Int, count: Int)?]?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let scrollValues { self.scrollValues = scrollValues }
+        if let tabStates { self.tabStates = tabStates }
+    }
+
+    private func nextScroll() -> Double? {
+        lock.lock()
+        _readCalls += 1
+        let sleepMs = verifySleepMs
+        let value: Double?
+        if scrollValues.isEmpty {
+            value = nil
+        } else if scrollValues.count == 1 {
+            value = scrollValues[0]
+        } else {
+            value = scrollValues.removeFirst()
+        }
+        lock.unlock()
+        if sleepMs > 0 { Thread.sleep(forTimeInterval: Double(sleepMs) / 1000.0) }
+        return value
+    }
+
+    private func nextTab() -> (index: Int, count: Int)? {
+        lock.lock()
+        _readCalls += 1
+        let sleepMs = verifySleepMs
+        let value: (index: Int, count: Int)?
+        if tabStates.isEmpty {
+            value = nil
+        } else if tabStates.count == 1 {
+            value = tabStates[0]
+        } else {
+            value = tabStates.removeFirst()
+        }
+        lock.unlock()
+        if sleepMs > 0 { Thread.sleep(forTimeInterval: Double(sleepMs) / 1000.0) }
+        return value
+    }
+
+    func readBaseline(for intent: InstantIntent, target: InstantWindowTarget) -> InstantBaselineResult {
+        lock.lock()
+        _baselineStarted = true
+        let sleepMs = baselineSleepMs
+        lock.unlock()
+        if sleepMs > 0 { Thread.sleep(forTimeInterval: Double(sleepMs) / 1000.0) }
+        return backing.readBaseline(for: intent, target: target)
+    }
+
+    func makeVerificationCheck(
+        for intent: InstantIntent,
+        target: InstantWindowTarget,
+        baseline: InstantBaseline
+    ) -> (check: VerificationCheck, reader: IndependentStateReader) {
+        backing.makeVerificationCheck(for: intent, target: target, baseline: baseline)
+    }
+}
+
+private func fixtureOptionalDoubles(_ raw: Any?) -> [Double?] {
+    guard let list = raw as? [Any] else { return [] }
+    return list.map { item in
+        if item is NSNull { return nil }
+        return (item as? NSNumber)?.doubleValue
+    }
+}
+
+private func fixtureOptionalTabs(_ raw: Any?) -> [(index: Int, count: Int)?] {
+    guard let list = raw as? [Any] else { return [] }
+    return list.map { item in
+        guard let dict = item as? [String: Any],
+              let index = fixtureInt(dict["index"]),
+              let count = fixtureInt(dict["count"]) else { return nil }
+        return (index: index, count: count)
+    }
+}
+
 /// Deterministic fake AX tree for a SceneProbe: records every attribute read.
 private final class SceneProbeFixture {
     let nodes: [Int: [String: Any]]
@@ -1042,6 +1238,15 @@ enum Harness {
         var clickGate: PanelClickGate?
         var liveDocGate: DocumentGuard?
         var verifyJobs: [String: [String: Any]] = [:]
+        var instantDriver: FakeInstantDriver?
+        var instantReader: FakeInstantStateReader?
+        var instantPanelKB: FakePanelKeyboard?
+        let instantLock = NSLock()
+        var instantStoreRef: FastPathReceiptStore?
+        var instantFactoryCalls = 0
+        var instantFactoryOffMain = true
+        var instantRecoveryDone = false
+        var instantRecoveryNotices: [[String: Any]] = []
         var verifyDispatched: [String: Int] = [:]
         var liveDocProbeCount = 0
         var gateCalls: [[String: Any]] = []
@@ -3039,6 +3244,322 @@ enum Harness {
                 } catch {
                     return ["ok": false, "error": "corrupt_tail_failed", "detail": "\(error)"]
                 }
+            case "instantInstall":
+                let warm = (command["driverWarm"] as? Bool) ?? true
+                let driver = FakeInstantDriver(warm: warm)
+                driver.autoReplyMode = command["autoReplyMode"] as? String
+                driver.autoReplyCode = command["autoReplyCode"] as? String ?? ""
+                if let rawScale = command["frameScale"] {
+                    driver.frameScale = rawScale is NSNull ? nil : (rawScale as? NSNumber)?.doubleValue
+                }
+                if let stateMode = command["stateReplyMode"] as? String {
+                    driver.stateReplyMode = stateMode
+                }
+                let reader = FakeInstantStateReader(
+                    scrollValues: fixtureOptionalDoubles(command["scrollValues"]),
+                    tabStates: fixtureOptionalTabs(command["tabStates"]),
+                    baselineSleepMs: fixtureInt(command["baselineSleepMs"]) ?? 0,
+                    verifySleepMs: fixtureInt(command["verifySleepMs"]) ?? 0
+                )
+                instantDriver = driver
+                instantReader = reader
+                agent.instantToolDispatcher = driver
+                agent.instantStateReader = reader
+                if let apps = command["installedApps"] as? [String] {
+                    agent.instantInstalledAppsOverride = apps
+                } else {
+                    agent.instantInstalledAppsOverride = []
+                }
+                if let waitNs = fixtureInt(command["waitNs"]) {
+                    agent.instantVerifyWaitNs = UInt64(max(0, waitNs))
+                }
+                if command["pollDelaysMs"] != nil {
+                    agent.instantVerifyPollDelaysMs = fixturePollDelays(command)
+                }
+                if let once = command["attemptOnce"] as? Bool {
+                    agent.instantVerifyAttemptOnce = once
+                }
+                if let kb = command["panelKeyboard"] as? [String: Any] {
+                    let fakeKB = FakePanelKeyboard(
+                        hasKeyboard: (kb["hasKeyboard"] as? Bool) ?? false,
+                        lastKey: (kb["lastKey"] as? NSNumber)?.doubleValue,
+                        releaseOnHandBack: (kb["releaseOnHandBack"] as? Bool) ?? true
+                    )
+                    instantPanelKB = fakeKB
+                    agent.panelKeyboard = fakeKB
+                } else {
+                    instantPanelKB = nil
+                    agent.panelKeyboard = nil
+                }
+                if let dirPath = command["receiptDir"] as? String {
+                    let keyStore = fixtureReceiptKeyStore(command)
+                    let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+                    instantLock.lock()
+                    instantStoreRef = nil
+                    instantFactoryCalls = 0
+                    instantFactoryOffMain = true
+                    instantLock.unlock()
+                    let failFactory = (command["failReceiptFactory"] as? Bool) ?? false
+                    agent.instantReceiptStoreFactory = {
+                        let onMain = Thread.isMainThread
+                        instantLock.lock()
+                        instantFactoryCalls += 1
+                        if onMain { instantFactoryOffMain = false }
+                        instantLock.unlock()
+                        if failFactory {
+                            throw FastPathReceiptError.storageError("injected_failure")
+                        }
+                        let created = try FastPathReceiptStore(directoryURL: dirURL, keyStore: keyStore)
+                        instantLock.lock()
+                        instantStoreRef = created
+                        instantLock.unlock()
+                        return created
+                    }
+                }
+                return ["ok": true]
+            case "instantSetReader":
+                let scrollArg = command["scrollValues"] != nil ? fixtureOptionalDoubles(command["scrollValues"]) : nil
+                let tabArg = command["tabStates"] != nil ? fixtureOptionalTabs(command["tabStates"]) : nil
+                instantReader?.update(scrollValues: scrollArg, tabStates: tabArg)
+                return ["ok": true]
+            case "instantDriverComplete":
+                let mode = command["mode"] as? String ?? "ack"
+                let code = command["code"] as? String ?? ""
+                let ok = instantDriver?.completeNext(mode: mode, code: code) ?? false
+                return ["ok": ok, "pending": instantDriver?.pendingCount ?? 0]
+            case "instantState":
+                instantLock.lock()
+                let store = instantStoreRef
+                let fCalls = instantFactoryCalls
+                let fOffMain = instantFactoryOffMain
+                instantLock.unlock()
+                return [
+                    "phase": "\(agent.phase)",
+                    "message": agent.message,
+                    "steps": agent.steps.map(\.text),
+                    "driver_calls": instantDriver?.calls ?? [],
+                    "driver_state_calls": instantDriver?.stateCalls ?? [],
+                    "driver_pending": instantDriver?.pendingCount ?? 0,
+                    "warm_calls": instantDriver?.warmCalls ?? 0,
+                    "reader_baseline_started": instantReader?.baselineStarted ?? false,
+                    "reader_read_calls": instantReader?.readCalls ?? 0,
+                    "factory_calls": fCalls,
+                    "factory_off_main": fOffMain,
+                    "receipts": (store?.listReceipts() ?? []).map(fixtureReceiptDict),
+                    "panel_hand_backs": instantPanelKB?.handBacks ?? 0,
+                    "panel_has_keyboard": instantPanelKB?.hasKeyboard ?? false,
+                    "panel_pointer_active": panelShield?.pointerActionActive ?? false,
+                ]
+            case "instantSeedReceipt":
+                guard let dirPath = command["dir"] as? String,
+                      let raw = command["raw"] as? String,
+                      let env = try? CommandEnvelope.parse(Data(raw.utf8)) else {
+                    return ["ok": false, "error": "invalid_input"]
+                }
+                let keyStore = fixtureReceiptKeyStore(command)
+                let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+                let targetState = command["state"] as? String ?? "ISSUING"
+                do {
+                    let store = try FastPathReceiptStore(directoryURL: dirURL, keyStore: keyStore)
+                    let rec = try store.begin(envelope: env, actionID: command["actionID"] as? String ?? UUID().uuidString.lowercased(), isProtected: false)
+                    if targetState == "ISSUING" || targetState == "ACK" || targetState == "BLOCKED" {
+                        _ = try store.advance(id: rec.id, expected: .prepared, to: .issuing)
+                    }
+                    if targetState == "ACK" || targetState == "BLOCKED" {
+                        _ = try store.advance(id: rec.id, expected: .issuing, to: .ack,
+                                              evidence: ReceiptEvidence(reason: .acknowledged, code: "ack", outcome: .ack))
+                    }
+                    if targetState == "BLOCKED" {
+                        _ = try store.advance(id: rec.id, expected: .ack, to: .blocked,
+                                              evidence: ReceiptEvidence(reason: .manualReconciliationRequired, code: "unchanged", effect: .possible, outcome: .blocked))
+                    }
+                    return ["ok": true, "id": rec.id]
+                } catch {
+                    return ["ok": false, "error": "\(error)"]
+                }
+            case "instantRecover":
+                instantRecoveryDone = false
+                instantRecoveryNotices = []
+                agent.recoverInstantReceipts { notices in
+                    instantRecoveryNotices = notices.map { n in
+                        [
+                            "code": n.code,
+                            "receipt_id": n.receiptID ?? NSNull(),
+                            "plain_message": n.plainMessage,
+                        ]
+                    }
+                    instantRecoveryDone = true
+                }
+                return ["ok": true]
+            case "instantRecoveryState":
+                instantLock.lock()
+                let store = instantStoreRef
+                instantLock.unlock()
+                return [
+                    "done": instantRecoveryDone,
+                    "notices": instantRecoveryNotices,
+                    "steps": agent.steps.map(\.text),
+                    "message": agent.message,
+                    "receipts": (store?.listReceipts() ?? []).map(fixtureReceiptDict),
+                ]
+            case "instantTypedOpenCheck":
+                LiveRequestDriver.enableTypedOpen = true
+                let apps = command["installedApps"] as? [String] ?? ["Notes"]
+                let tempDriver = LiveRequestDriver(agent: agent, installedApps: apps)
+                let text = command["text"] as? String ?? ""
+                return ["matched": tempDriver.typedOpenApp(text) ?? NSNull()]
+            case "instantClassifyShortcut":
+                let bundle = command["bundleID"] as? String ?? "com.example.App"
+                let keys = (command["keys"] as? [String]) ?? ["ctrl", "tab"]
+                let envJSON: JSONValue = .object([
+                    "v": .int(1), "request": .string("instant-classify"), "branch": .string("instant"),
+                    "generation": .int(1), "revision": .int(1),
+                    "target": .object([
+                        "kind": .string("browser"), "pid": .int(100), "window_id": .int(101),
+                        "element_token": .null, "frame_id": .null, "bundle_id": .string(bundle), "tab_id": .null,
+                    ]),
+                    "verb": .string("hotkey"),
+                    "args": .object(["keys": .array(keys.map { .string($0) })]),
+                    "expected_change": .null, "deadline_ms": .int(5000),
+                    "idempotency_key": .string("instant:classify"),
+                ])
+                guard let env = try? CommandEnvelope.validate(json: envJSON) else {
+                    return ["ok": false, "error": "invalid_envelope"]
+                }
+                let ev = FastPathTargetEvidence(bundleID: bundle)
+                let cls = FastPathClassifier.classify(envelope: env, status: .typed, targetEvidence: ev)
+                return ["ok": true, "result": cls.summaryDictionary()]
+            case "instantClassifyScroll":
+                let branch = command["branch"] as? String ?? "instant"
+                var args: [String: JSONValue] = [
+                    "direction": .string("down"),
+                    "amount": .int(3),
+                    "by": .string("line"),
+                ]
+                if let x = (command["x"] as? NSNumber)?.doubleValue,
+                   let y = (command["y"] as? NSNumber)?.doubleValue {
+                    args["x"] = .double(x)
+                    args["y"] = .double(y)
+                }
+                let envJSON: JSONValue = .object([
+                    "v": .int(1), "request": .string("instant-scroll-check"), "branch": .string(branch),
+                    "generation": .int(1), "revision": .int(1),
+                    "target": .object([
+                        "kind": .string("window"), "pid": .int(100), "window_id": .int(101),
+                        "element_token": .null, "frame_id": .null, "bundle_id": .string("com.apple.Safari"), "tab_id": .null,
+                    ]),
+                    "verb": .string("scroll"),
+                    "args": .object(args),
+                    "expected_change": .null, "deadline_ms": .int(5000),
+                    "idempotency_key": .string("instant:scroll-check"),
+                ])
+                guard let env = try? CommandEnvelope.validate(json: envJSON) else {
+                    return ["ok": false, "error": "invalid_envelope"]
+                }
+                let ev = FastPathTargetEvidence(bundleID: "com.apple.Safari")
+                let cls = FastPathClassifier.classify(envelope: env, status: .typed, targetEvidence: ev)
+                let target = InstantWindowTarget(
+                    pid: 100, windowID: 101, bundleID: "com.apple.Safari",
+                    bounds: CGRect(x: 0, y: 0, width: 800, height: 600)
+                )
+                let builderUntargetedNil = InstantCommandBuilder.build(
+                    intent: .scroll(direction: "down", amount: 3, by: "line"),
+                    target: target, actionID: "test", generation: 1, revision: 1, scrollPoint: nil
+                ) == nil
+                return [
+                    "ok": true,
+                    "result": cls.summaryDictionary(),
+                    "builder_untargeted_nil": builderUntargetedNil,
+                ]
+            case "instantReaderDecision":
+                let target = InstantWindowTarget(
+                    pid: 100, windowID: 101, bundleID: "com.apple.Safari",
+                    bounds: CGRect(x: 0, y: 0, width: 800, height: 600)
+                )
+                func evalScroll(direction: String, before: Double?, after: Double?) -> [String: Any] {
+                    var values: [Double?] = [before, after]
+                    let reader = InstantAccessibilityReader(
+                        readScrollPosition: { _ in
+                            guard !values.isEmpty else { return nil }
+                            return values.removeFirst()
+                        },
+                        clockNs: { 100 }
+                    )
+                    let intent: InstantIntent = .scroll(direction: direction, amount: 3, by: "line")
+                    switch reader.readBaseline(for: intent, target: target) {
+                    case .alreadyAtEnd(let dir):
+                        return ["baseline": "alreadyAtEnd", "direction": dir]
+                    case .unavailable(let code):
+                        return ["baseline": "unavailable", "code": code]
+                    case .ready(let baseline):
+                        let (check, stateReader) = reader.makeVerificationCheck(for: intent, target: target, baseline: baseline)
+                        let verdict = stateReader.read(check: check, notBeforeNs: 0, deadlineNs: 1000)
+                        return [
+                            "baseline": "ready",
+                            "state": verdict.map { "\($0.state)" } ?? "nil",
+                            "proven_absent": verdict?.provenAbsent ?? false,
+                            "evidence_ref": verdict?.evidenceRef ?? NSNull(),
+                        ]
+                    }
+                }
+                func evalTab(delta: Int, before: (Int, Int)?, after: (Int, Int)?) -> [String: Any] {
+                    var values: [(index: Int, count: Int)?] = [before, after]
+                    let reader = InstantAccessibilityReader(
+                        readTabState: { _ in
+                            guard !values.isEmpty else { return nil }
+                            return values.removeFirst()
+                        },
+                        clockNs: { 100 }
+                    )
+                    let intent: InstantIntent = .switchTab(delta: delta)
+                    switch reader.readBaseline(for: intent, target: target) {
+                    case .alreadyAtEnd(let dir):
+                        return ["baseline": "alreadyAtEnd", "direction": dir]
+                    case .unavailable(let code):
+                        return ["baseline": "unavailable", "code": code]
+                    case .ready(let baseline):
+                        let (check, stateReader) = reader.makeVerificationCheck(for: intent, target: target, baseline: baseline)
+                        let verdict = stateReader.read(check: check, notBeforeNs: 0, deadlineNs: 1000)
+                        return [
+                            "baseline": "ready",
+                            "state": verdict.map { "\($0.state)" } ?? "nil",
+                            "proven_absent": verdict?.provenAbsent ?? false,
+                            "evidence_ref": verdict?.evidenceRef ?? NSNull(),
+                        ]
+                    }
+                }
+                return [
+                    "ok": true,
+                    "scroll_small_move_down": evalScroll(direction: "down", before: 0.2, after: 0.2 + 1e-6),
+                    "scroll_small_move_up": evalScroll(direction: "up", before: 0.2, after: 0.2 - 1e-6),
+                    "scroll_at_top": evalScroll(direction: "up", before: 1e-6, after: 1e-6),
+                    "scroll_at_bottom": evalScroll(direction: "down", before: 1.0 - 1e-6, after: 1.0),
+                    "scroll_0999_not_bottom": evalScroll(direction: "down", before: 0.999, after: 0.9995),
+                    "scroll_same_pos": evalScroll(direction: "down", before: 0.2, after: 0.2),
+                    "tab_expected_next": evalTab(delta: 1, before: (0, 3), after: (1, 3)),
+                    "tab_unexpected_index": evalTab(delta: 1, before: (0, 3), after: (2, 3)),
+                    "tab_changed_count": evalTab(delta: 1, before: (0, 3), after: (1, 4)),
+                    "tab_unchanged": evalTab(delta: 1, before: (0, 3), after: (0, 3)),
+                    "scroll_point_scale2": {
+                        guard let pt = InstantCommandBuilder.scrollTargetPoint(
+                            areaFrame: CGRect(x: 100, y: 100, width: 600, height: 400),
+                            windowBounds: CGRect(x: 100, y: 50, width: 800, height: 600),
+                            frameScale: 2.0
+                        ) else { return NSNull() }
+                        return ["x": Double(pt.x), "y": Double(pt.y)]
+                    }(),
+                    "scroll_point_bad_scale": InstantCommandBuilder.scrollTargetPoint(
+                        areaFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                        windowBounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                        frameScale: 0.0
+                    ) == nil,
+                ]
+            case "instantOwnerKeyEvent":
+                agent.ownerStartedTyping()
+                return ["ok": true]
+            case "instantDriverSetWarm":
+                instantDriver?.isReadyForInstantCall = (command["warm"] as? Bool) ?? false
+                return ["ok": true]
             default: fatalError("unknown command")
             }
             return state()

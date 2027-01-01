@@ -1680,6 +1680,7 @@ def harness_binary() -> Path:
             str(MAC / "CommandEnvelope.swift"),
             str(MAC / "FastPathAuth.swift"),
             str(MAC / "FastPathVerify.swift"),
+            str(MAC / "InstantCommand.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
@@ -11623,3 +11624,694 @@ def test_cu09_save_failure_and_stop_races_prevent_dispatch_and_keep_main_respons
     assert done["stopped_at_step"] == 0
     assert done["dispatched_keys"] == ["idem-stop-mid-wait:step:0"]
     assert done["receipts"][0]["state"] == "ACK"
+
+
+# ---------------------------------------------------------------------------
+# CU-10: Complete simple commands without a cloud round trip
+# ---------------------------------------------------------------------------
+
+
+def _cu10_setup_agent(
+    agent: Agent,
+    tmp_path: Path,
+    *,
+    bundle: str = "com.apple.Safari",
+    app_name: str = "Safari",
+    driver_warm: bool = True,
+    auto_reply_mode: str | None = "ack",
+    auto_reply_code: str = "",
+    scroll_values: list[float | None] | None = None,
+    tab_states: list[dict[str, int] | None] | None = None,
+    installed_apps: list[str] | None = None,
+    panel_keyboard: dict[str, Any] | None = None,
+    baseline_sleep_ms: int = 0,
+    verify_sleep_ms: int = 0,
+    attempt_once: bool = True,
+    poll_delays_ms: list[int] | None = None,
+    wait_ns: int = 800_000_000,
+    receipt_dir: Path | None = None,
+    frame_scale: float | None = 1.0,
+    include_frame_scale: bool = True,
+    fail_receipt_factory: bool = False,
+) -> Path:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[
+            _window(
+                101,
+                100,
+                owner=app_name,
+                title="Private Page Title",
+                x=0,
+                y=0,
+                width=800,
+                height=600,
+            ),
+        ],
+        running_apps=[
+            {"pid": 100, "name": app_name, "bundle": bundle},
+        ],
+    )
+    assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+    rdir = receipt_dir or (tmp_path / "instant-receipts")
+    payload: dict[str, Any] = {
+        "driverWarm": driver_warm,
+        "receiptDir": str(rdir),
+        "keyHex": _CU09_KEY_HEX,
+        "scrollValues": scroll_values or [0.2, 0.5],
+        "tabStates": tab_states or [{"index": 0, "count": 3}, {"index": 1, "count": 3}],
+        "installedApps": installed_apps or [],
+        "baselineSleepMs": baseline_sleep_ms,
+        "verifySleepMs": verify_sleep_ms,
+        "attemptOnce": attempt_once,
+        "waitNs": wait_ns,
+    }
+    if auto_reply_mode is not None:
+        payload["autoReplyMode"] = auto_reply_mode
+        payload["autoReplyCode"] = auto_reply_code
+    if poll_delays_ms is not None:
+        payload["pollDelaysMs"] = poll_delays_ms
+    if panel_keyboard is not None:
+        payload["panelKeyboard"] = panel_keyboard
+    if include_frame_scale:
+        payload["frameScale"] = frame_scale
+    if fail_receipt_factory:
+        payload["failReceiptFactory"] = True
+    assert agent.send("instantInstall", **payload) == {"ok": True}
+    return rdir
+
+
+def _cu10_wait_idle(agent: Agent, what: str = "instant command") -> dict[str, Any]:
+    def probe() -> dict[str, Any] | None:
+        state = agent.send("instantState")
+        return state if state["phase"] != "running" else None
+
+    return dict(_wait(probe, what))
+
+
+def test_cu10_instant_command_registered_and_structure() -> None:
+    project = (MAC.parent / "DeskAgent.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+    assert "path = InstantCommand.swift;" in project
+    assert "/* InstantCommand.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* InstantCommand.swift in Sources */," in project
+    pb_src = Path(__file__).read_text(encoding="utf-8")
+    assert 'str(MAC / "InstantCommand.swift"),' in pb_src
+
+    src = (MAC / "InstantCommand.swift").read_text(encoding="utf-8")
+    assert "InstantCommandParser.containsQuotes" in (MAC / "LiveRequestDriver.swift").read_text(
+        encoding="utf-8"
+    )
+    assert "AXUIElementSetMessagingTimeout" in src
+    auth_src = (MAC / "FastPathAuth.swift").read_text(encoding="utf-8")
+    verify_src = (MAC / "FastPathVerify.swift").read_text(encoding="utf-8")
+    fw_src = (MAC / "FrontWindow.swift").read_text(encoding="utf-8")
+    pa_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    assert "dispatchWithOutcomeAsync(" in auth_src
+    assert "onDispatched" not in auth_src
+    assert "onDispatched" not in verify_src
+    assert "callToolReplyIfReady(" in fw_src
+    assert "FastPathDriverOutcome" not in fw_src
+    assert "InstantToolDispatching" not in fw_src
+    assert "callToolIfReady(" in src
+    assert "InstantDriverReplyClassifier" in src
+    assert "AXWebArea" in src
+    assert "makeFastPathOutcomeAsyncDispatcher" not in pa_src
+    assert "FrontWindowGate.pausedReason" not in pa_src
+    assert "FrontWindowGate.typingReason" not in pa_src
+    assert "FrontWindowGate.panelKeyboardReason" not in pa_src
+
+
+def test_cu10_scroll_and_next_tab_succeed_only_after_reader_confirms(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # Scroll down with held driver reply: no success until reply + reader confirm.
+    agent = make_agent()
+    _cu10_setup_agent(
+        agent,
+        tmp_path / "scroll",
+        auto_reply_mode=None,
+        scroll_values=[0.2, 0.2, 0.55],
+        attempt_once=False,
+        poll_delays_ms=[40, 40, 40],
+        wait_ns=1_000_000_000,
+    )
+    agent.send("add", text="scroll down 2 pages")
+    _wait(
+        lambda: agent.send("instantState")["driver_pending"] == 1 or None,
+        "scroll dispatched and waiting for reply",
+    )
+    mid = agent.send("instantState")
+    assert mid["phase"] == "running"
+    assert mid["message"] == ""
+    assert mid["driver_state_calls"] == [
+        {
+            "tool": "get_window_state",
+            "arguments": {
+                "pid": 100,
+                "window_id": 101,
+                "include_accessibility_tree": False,
+            },
+        }
+    ]
+    assert mid["driver_calls"] == [
+        {
+            "tool": "scroll",
+            "arguments": {
+                "pid": 100,
+                "window_id": 101,
+                "delivery_mode": "foreground",
+                "direction": "down",
+                "amount": 2,
+                "by": "page",
+                "x": 400.0,
+                "y": 300.0,
+            },
+        }
+    ]
+    assert "discard-me" not in json.dumps(mid)
+    assert agent.send("instantDriverComplete", mode="ack")["ok"] is True
+    done = _cu10_wait_idle(agent, "scroll verified")
+    assert done["phase"] == "done"
+    assert done["factory_calls"] == 1
+    assert done["factory_off_main"] is True
+    assert agent.events("prompt") == []
+    assert len(done["driver_calls"]) == 1
+    assert done["receipts"][0]["state"] == "VERIFIED"
+    assert done["receipts"][0]["check_ref"] == "ax:scroll_changed"
+    assert "Private Page Title" not in json.dumps(done["receipts"])
+    log_events = _read_log(_latest_log(agent))
+    start = next(e for e in log_events if e["event"] == "run_start")
+    assert start["path"] == "instant"
+    assert start["driver_warm"] is True
+    names = [e["event"] for e in log_events]
+    assert "command_dispatched" in names
+    assert "change_verified" in names
+    assert "Private Page Title" not in json.dumps(log_events)
+
+    # Next tab in allowlisted browser with keyboard hand-back.
+    agent2 = make_agent()
+    _cu10_setup_agent(
+        agent2,
+        tmp_path / "tab",
+        bundle="com.apple.Safari",
+        app_name="Safari",
+        auto_reply_mode=None,
+        tab_states=[{"index": 0, "count": 3}, {"index": 1, "count": 3}],
+        panel_keyboard={"hasKeyboard": True, "lastKey": 5.0, "releaseOnHandBack": True},
+    )
+    agent2.send("add", text="go to the next tab")
+    _wait(
+        lambda: agent2.send("instantState")["driver_pending"] == 1 or None,
+        "next tab dispatched and waiting for reply",
+    )
+    assert agent2.send("instantState")["phase"] == "running"
+    assert agent2.send("instantDriverComplete", mode="ack")["ok"] is True
+    tab_done = _cu10_wait_idle(agent2, "next tab verified")
+    assert tab_done["phase"] == "done"
+    assert tab_done["panel_hand_backs"] == 1
+    assert tab_done["panel_has_keyboard"] is False
+    assert tab_done["driver_calls"] == [
+        {
+            "tool": "hotkey",
+            "arguments": {
+                "pid": 100,
+                "window_id": 101,
+                "delivery_mode": "foreground",
+                "keys": ["ctrl", "tab"],
+            },
+        }
+    ]
+    assert agent2.events("prompt") == []
+    assert len(tab_done["driver_calls"]) == 1
+    assert tab_done["receipts"][0]["state"] == "VERIFIED"
+    assert tab_done["receipts"][0]["check_ref"] == "ax:tab_changed"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "don't scroll down",
+        "do not go to the next tab",
+        'scroll "down"',
+        "scroll down and next tab",
+        "next tab",  # collides with installed app named "Next Tab" below
+        "scroll down 99 pages",
+        "scroll down 25 lines",
+        "scroll down 0 lines",
+        "go to the next tab please",
+        "scroll down now",
+    ],
+)
+def test_cu10_rejected_texts_and_dictation_go_to_cloud(
+    make_agent: Callable[..., Agent], tmp_path: Path, text: str
+) -> None:
+    agent = make_agent()
+    _cu10_setup_agent(
+        agent,
+        tmp_path / "reject",
+        installed_apps=["Next Tab", "Notes"],
+    )
+    agent.send("add", text=text)
+    _wait(lambda: agent.events("prompt"), f"{text!r} sent to cloud")
+    prompts = agent.events("prompt")
+    assert len(prompts) == 1
+    assert prompts[0]["content"] == text
+    state = agent.send("instantState")
+    assert state["driver_calls"] == []
+    assert state["receipts"] == []
+
+
+def test_cu10_dictation_and_quoted_open_app_never_take_shortcut(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    _cu10_setup_agent(agent, tmp_path / "dictation")
+    agent.send("addLive", text="scroll down")
+    _wait(lambda: agent.events("prompt"), "dictation sent to cloud")
+    prompts = agent.events("prompt")
+    assert len(prompts) == 1
+    assert prompts[0]["content"] == "scroll down"
+    assert agent.send("instantState")["driver_calls"] == []
+
+    # Quoted text must stop matching typedOpenApp too.
+    assert agent.send("instantTypedOpenCheck", text='open "Notes"', installedApps=["Notes"]) == {
+        "matched": None
+    }
+    assert agent.send("instantTypedOpenCheck", text="open Notes", installedApps=["Notes"]) == {
+        "matched": "Notes"
+    }
+
+
+def test_cu10_ack_unchanged_and_lost_reply_unreadable_block_without_cloud(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # Acknowledged but reader shows unchanged scroll position.
+    agent = make_agent()
+    _cu10_setup_agent(
+        agent,
+        tmp_path / "unchanged",
+        auto_reply_mode="ack",
+        scroll_values=[0.2, 0.2],
+        attempt_once=True,
+    )
+    agent.send("add", text="scroll down")
+    done = _cu10_wait_idle(agent, "ack unchanged blocks")
+    assert done["phase"] == "failed"
+    assert len(done["driver_calls"]) == 1
+    assert agent.events("prompt") == []
+    assert done["receipts"][0]["state"] == "BLOCKED"
+    assert done["message"] != ""
+
+    # Lost reply with unreadable post-action state.
+    agent2 = make_agent()
+    _cu10_setup_agent(
+        agent2,
+        tmp_path / "lost",
+        auto_reply_mode="noReply",
+        auto_reply_code="timeout",
+        scroll_values=[0.2, None],
+        attempt_once=True,
+    )
+    agent2.send("add", text="scroll down")
+    done2 = _cu10_wait_idle(agent2, "lost reply blocks")
+    assert done2["phase"] == "failed"
+    assert len(done2["driver_calls"]) == 1
+    assert agent2.events("prompt") == []
+    assert done2["receipts"][0]["state"] == "BLOCKED"
+    assert done2["message"] != ""
+
+
+def test_cu10_stop_before_dispatch_and_stop_mid_wait(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # Stop during pre-read sends nothing.
+    agent = make_agent()
+    _cu10_setup_agent(agent, tmp_path / "stop-before", baseline_sleep_ms=250)
+    agent.send("add", text="scroll down")
+    _wait(lambda: agent.send("instantState")["reader_baseline_started"] or None, "baseline started")
+    assert agent.send("stop")["phase"] == "stopped"
+    time.sleep(0.35)
+    after = agent.send("instantState")
+    assert after["phase"] == "stopped"
+    assert after["driver_calls"] == []
+    assert after["receipts"] == []
+    assert agent.events("prompt") == []
+
+    # Stop while waiting for driver reply reports no success.
+    agent2 = make_agent()
+    _cu10_setup_agent(
+        agent2,
+        tmp_path / "stop-wait",
+        auto_reply_mode=None,
+        scroll_values=[0.2, 0.7],
+    )
+    agent2.send("add", text="scroll down")
+    _wait(lambda: agent2.send("instantState")["driver_pending"] == 1 or None, "waiting for reply")
+    assert agent2.send("stop")["phase"] == "stopped"
+    assert agent2.send("instantDriverComplete", mode="ack")["ok"] is True
+    time.sleep(0.15)
+    after2 = agent2.send("instantState")
+    assert after2["phase"] == "stopped"
+    assert "Scrolled" not in after2["message"]
+    assert after2["receipts"][0]["state"] in ("ACK", "ISSUING", "UNCERTAIN")
+
+
+def test_cu10_cold_connection_unreadable_before_and_panel_keyboard(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # Cold driver warms connection and goes to cloud before any effect.
+    agent = make_agent()
+    _cu10_setup_agent(agent, tmp_path / "cold", driver_warm=False)
+    agent.send("add", text="next tab")
+    _wait(lambda: agent.events("prompt"), "cold fallback to cloud")
+    cold = agent.send("instantState")
+    assert cold["driver_calls"] == []
+    assert cold["warm_calls"] == 1
+    assert agent.events("prompt")[0]["content"] == "next tab"
+    assert any(
+        e.get("event") == "run_start"
+        and e.get("path") == "instant"
+        and e.get("driver_warm") is False
+        for path in _run_files(agent)
+        for e in _read_log(path)
+    )
+
+    # Unreadable "before" value goes to cloud before receipt/dispatch.
+    agent2 = make_agent()
+    _cu10_setup_agent(agent2, tmp_path / "unreadable", tab_states=[None])
+    agent2.send("add", text="next tab")
+    _wait(lambda: agent2.events("prompt"), "unreadable fallback to cloud")
+    u_state = agent2.send("instantState")
+    assert u_state["driver_calls"] == []
+    assert u_state["receipts"] == []
+    assert agent2.events("prompt")[0]["content"] == "next tab"
+
+    # Panel still holding keyboard: nothing sent, fall through to cloud.
+    agent3 = make_agent()
+    _cu10_setup_agent(
+        agent3,
+        tmp_path / "panel-kb",
+        panel_keyboard={"hasKeyboard": True, "lastKey": 0.0, "releaseOnHandBack": False},
+    )
+    agent3.send("add", text="next tab")
+    _wait(lambda: agent3.events("prompt"), "panel keyboard falls through to cloud")
+    kb_state = agent3.send("instantState")
+    assert kb_state["panel_hand_backs"] == 1
+    assert kb_state["driver_calls"] == []
+    assert [p["content"] for p in agent3.events("prompt")] == ["next tab"]
+
+
+def test_cu10_tab_shortcut_protected_outside_browser_allowlist(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    for denied_bundle in (
+        "com.example.Notes",
+        "org.mozilla.firefox",
+        "company.thebrowser.Browser",
+        "com.brave.Browser",
+        "com.microsoft.edgemac",
+    ):
+        res = agent.send("instantClassifyShortcut", bundleID=denied_bundle, keys=["ctrl", "tab"])
+        assert res["ok"] is True, denied_bundle
+        assert res["result"]["effect"] == "protected", denied_bundle
+        assert res["result"]["code"] == "shortcut_action", denied_bundle
+
+    for allowed_bundle in ("com.apple.Safari", "com.google.Chrome"):
+        res = agent.send("instantClassifyShortcut", bundleID=allowed_bundle, keys=["ctrl", "tab"])
+        assert res["ok"] is True, allowed_bundle
+        assert res["result"]["effect"] == "reversible_draft", allowed_bundle
+        assert res["result"]["code"] == "allowed_draft", allowed_bundle
+
+
+def test_cu10_launch_recovery_does_not_repeat_already_blocked_notice(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    rdir = tmp_path / "recovery"
+    env_blocked = {
+        "v": 1,
+        "request": "instant-old-blocked",
+        "branch": "instant",
+        "generation": 1,
+        "revision": 1,
+        "target": {
+            "kind": "window",
+            "pid": 100,
+            "window_id": 101,
+            "element_token": None,
+            "frame_id": None,
+            "bundle_id": "com.apple.Safari",
+            "tab_id": None,
+        },
+        "verb": "scroll",
+        "args": {"direction": "down", "amount": 3, "by": "line"},
+        "expected_change": None,
+        "deadline_ms": 5000,
+        "idempotency_key": "instant:old-blocked",
+    }
+    env_ack = dict(env_blocked)
+    env_ack["request"] = "instant-new-ack"
+    env_ack["idempotency_key"] = "instant:new-ack"
+
+    agent = make_agent()
+    _cu10_setup_agent(agent, tmp_path, receipt_dir=rdir)
+    assert (
+        agent.send(
+            "instantSeedReceipt",
+            dir=str(rdir),
+            keyHex=_CU09_KEY_HEX,
+            raw=_cu08_json(env_blocked),
+            state="BLOCKED",
+            actionID="old-blocked",
+        )["ok"]
+        is True
+    )
+    assert (
+        agent.send(
+            "instantSeedReceipt",
+            dir=str(rdir),
+            keyHex=_CU09_KEY_HEX,
+            raw=_cu08_json(env_ack),
+            state="ACK",
+            actionID="new-ack",
+        )["ok"]
+        is True
+    )
+
+    def wait_recovery(target_agent: Agent, label: str) -> dict[str, Any]:
+        def probe() -> dict[str, Any] | None:
+            state = target_agent.send("instantRecoveryState")
+            return state if state["done"] else None
+
+        return dict(_wait(probe, label))
+
+    agent.send("instantRecover")
+    first = wait_recovery(agent, "first recovery")
+    assert [n["receipt_id"] for n in first["notices"]] == ["new-ack"]
+
+    # Second launch recovery must not repeat already-BLOCKED notices.
+    agent2 = make_agent()
+    _cu10_setup_agent(agent2, tmp_path, receipt_dir=rdir)
+    agent2.send("instantRecover")
+    second = wait_recovery(agent2, "second recovery")
+    assert second["notices"] == []
+
+
+def test_cu10_scroll_requires_targets_and_frame_scale_2(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # Classifier denies untargeted instant scroll; non-instant scroll keeps its existing class.
+    classifier_agent = make_agent()
+    untargeted = classifier_agent.send("instantClassifyScroll", branch="instant")
+    assert untargeted["ok"] is True
+    assert untargeted["result"]["effect"] == "deny"
+    assert untargeted["result"]["code"] == "untargeted_scroll"
+    assert untargeted["builder_untargeted_nil"] is True
+
+    targeted = classifier_agent.send("instantClassifyScroll", branch="instant", x=400.0, y=300.0)
+    assert targeted["ok"] is True
+    assert targeted["result"]["effect"] == "reversible_draft"
+
+    existing = classifier_agent.send("instantClassifyScroll", branch="cloud")
+    assert existing["ok"] is True
+    assert existing["result"]["effect"] == "reversible_draft"
+
+    # Scroll sends window-local screenshot pixels scaled by frame_scale == 2.
+    agent = make_agent()
+    _cu10_setup_agent(
+        agent,
+        tmp_path / "scale2",
+        frame_scale=2.0,
+        scroll_values=[0.2, 0.6],
+    )
+    agent.send("add", text="scroll down 2 pages")
+    done = _cu10_wait_idle(agent, "scale2 scroll verified")
+    assert done["phase"] == "done"
+    assert done["driver_calls"] == [
+        {
+            "tool": "scroll",
+            "arguments": {
+                "pid": 100,
+                "window_id": 101,
+                "delivery_mode": "foreground",
+                "direction": "down",
+                "amount": 2,
+                "by": "page",
+                "x": 800.0,
+                "y": 600.0,
+            },
+        }
+    ]
+    assert agent.events("prompt") == []
+
+    # Missing frame_scale falls through to cloud without sending scroll.
+    agent_missing = make_agent()
+    _cu10_setup_agent(agent_missing, tmp_path / "missing-scale", frame_scale=None)
+    agent_missing.send("add", text="scroll down")
+    _wait(lambda: agent_missing.events("prompt"), "missing scale falls through")
+    assert [p["content"] for p in agent_missing.events("prompt")] == ["scroll down"]
+    assert agent_missing.send("instantState")["driver_calls"] == []
+
+    # Non-positive frame_scale falls through to cloud without sending scroll.
+    agent_zero = make_agent()
+    _cu10_setup_agent(agent_zero, tmp_path / "zero-scale", frame_scale=0.0)
+    agent_zero.send("add", text="scroll down")
+    _wait(lambda: agent_zero.events("prompt"), "zero scale falls through")
+    assert [p["content"] for p in agent_zero.events("prompt")] == ["scroll down"]
+    assert agent_zero.send("instantState")["driver_calls"] == []
+
+
+def test_cu10_tab_shortcut_ignores_submitting_keystroke(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    _cu10_setup_agent(
+        agent,
+        tmp_path / "submit-key",
+        bundle="com.google.Chrome",
+        app_name="Google Chrome",
+        tab_states=[{"index": 0, "count": 3}, {"index": 1, "count": 3}],
+        panel_keyboard={"hasKeyboard": True, "lastKey": 0.0, "releaseOnHandBack": True},
+    )
+    agent.send("add", text="next tab")
+    done = _cu10_wait_idle(agent, "tab shortcut ignores submit key")
+    assert done["phase"] == "done"
+    assert done["panel_hand_backs"] == 1
+    assert done["panel_has_keyboard"] is False
+    assert agent.events("prompt") == []
+    assert len(done["driver_calls"]) == 1
+
+
+def test_cu10_queued_messages_survive_confirmed_and_unresolved(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # Confirmed scroll followed by queued message sends [already done] note + queued message.
+    agent = make_agent()
+    _cu10_setup_agent(
+        agent,
+        tmp_path / "queued-ok",
+        auto_reply_mode=None,
+        scroll_values=[0.2, 0.6],
+    )
+    agent.send("add", text="scroll down")
+    _wait(
+        lambda: agent.send("instantState")["driver_pending"] == 1 or None,
+        "confirmed queued waiting for reply",
+    )
+    agent.send("add", text="then summarize")
+    assert agent.send("instantDriverComplete", mode="ack")["ok"] is True
+    _wait(lambda: len(agent.events("prompt")) >= 2 or None, "queued confirmed prompts")
+    prompts = [p["content"] for p in agent.events("prompt")]
+    assert prompts[0].startswith("[already done] Scrolled down.")
+    assert prompts[1] == "then summarize"
+
+    # Unresolved scroll (ack + unchanged) forwards warning note + queued message.
+    agent2 = make_agent()
+    _cu10_setup_agent(
+        agent2,
+        tmp_path / "queued-unresolved",
+        auto_reply_mode=None,
+        scroll_values=[0.2, 0.2],
+        attempt_once=True,
+    )
+    agent2.send("add", text="scroll down")
+    _wait(
+        lambda: agent2.send("instantState")["driver_pending"] == 1 or None,
+        "unresolved queued waiting for reply",
+    )
+    agent2.send("add", text="then summarize")
+    assert agent2.send("instantDriverComplete", mode="ack")["ok"] is True
+    _wait(lambda: len(agent2.events("prompt")) >= 2 or None, "queued unresolved prompts")
+    prompts2 = [p["content"] for p in agent2.events("prompt")]
+    assert "may already have happened" in prompts2[0].lower()
+    assert "must not be repeated without checking" in prompts2[0].lower()
+    assert prompts2[1] == "then summarize"
+
+
+def test_cu10_prewrite_failures_fall_through_to_cloud_once(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # Receipt store failure before write falls through to cloud once.
+    agent = make_agent()
+    _cu10_setup_agent(
+        agent,
+        tmp_path / "receipt-fail",
+        fail_receipt_factory=True,
+    )
+    agent.send("add", text="scroll down")
+    _wait(lambda: agent.events("prompt"), "receipt failure falls through")
+    assert [p["content"] for p in agent.events("prompt")] == ["scroll down"]
+    assert agent.send("instantState")["driver_calls"] == []
+
+    # Front window changes during pre-read -> pre-write not_front denial falls through once.
+    agent2 = make_agent()
+    _cu10_setup_agent(
+        agent2,
+        tmp_path / "window-change",
+        baseline_sleep_ms=250,
+    )
+    agent2.send("add", text="scroll down")
+    _wait(
+        lambda: agent2.send("instantState")["reader_baseline_started"] or None,
+        "baseline started before window change",
+    )
+    _front_world(
+        agent2,
+        front_pid=200,
+        windows=[
+            _window(202, 200, owner="Other", title="Other", x=0, y=0, width=800, height=600),
+        ],
+        running_apps=[
+            {"pid": 200, "name": "Other", "bundle": "com.example.Other"},
+        ],
+    )
+    _wait(lambda: agent2.events("prompt"), "window change falls through")
+    assert [p["content"] for p in agent2.events("prompt")] == ["scroll down"]
+    assert agent2.send("instantState")["driver_calls"] == []
+
+
+def test_cu10_reader_decision_thresholds_and_edge_cases(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    res = agent.send("instantReaderDecision")
+    assert res["ok"] is True
+    assert res["scroll_small_move_down"]["state"] == "pass"
+    assert res["scroll_small_move_down"]["evidence_ref"] == "ax:scroll_changed"
+    assert res["scroll_small_move_up"]["state"] == "pass"
+    assert res["scroll_at_top"] == {"baseline": "alreadyAtEnd", "direction": "up"}
+    assert res["scroll_at_bottom"] == {"baseline": "alreadyAtEnd", "direction": "down"}
+    assert res["scroll_0999_not_bottom"]["baseline"] == "ready"
+    assert res["scroll_0999_not_bottom"]["state"] == "pass"
+    assert res["scroll_same_pos"]["state"] == "fail"
+    assert res["scroll_same_pos"]["proven_absent"] is True
+    assert res["tab_expected_next"]["state"] == "pass"
+    assert res["tab_unexpected_index"]["state"] == "unknown"
+    assert res["tab_unexpected_index"]["proven_absent"] is False
+    assert res["tab_changed_count"]["state"] == "unknown"
+    assert res["tab_changed_count"]["proven_absent"] is False
+    assert res["tab_unchanged"]["state"] == "fail"
+    assert res["tab_unchanged"]["proven_absent"] is True
+    assert res["scroll_point_scale2"] == {"x": 600.0, "y": 500.0}
+    assert res["scroll_point_bad_scale"] is True

@@ -77,8 +77,16 @@ protocol WindowRaising: AnyObject {
     func listWindows(pid: Int?, completion: @escaping ([FrontWindowInfo]) -> Void)
 }
 
-/// A persistent `cua-driver mcp` connection of our own. Used for bring_to_front and
-/// list_windows only; it survives a driver restart by relaunching on the next call.
+/// Raw MCP `tools/call` reply for ready-only callers without depending on `FastPathAuth.swift`.
+enum DriverToolReply {
+    case result([String: Any]?)
+    case rpcError([String: Any])
+    case noReply
+}
+
+/// A persistent `cua-driver mcp` connection of our own. Used for bring_to_front,
+/// list_windows, and ready-only CU-10 instant commands; it survives a driver
+/// restart by relaunching on the next call.
 final class DriverMCPClient: WindowRaising {
     private let driverPath: String
     private var process: Process?
@@ -88,7 +96,7 @@ final class DriverMCPClient: WindowRaising {
     private var nextID = 0
     private var initialized = false
     private var startWaiters: [() -> Void] = []
-    private var pending: [Int: (completion: (Any?) -> Void, timeout: DispatchWorkItem)] = [:]
+    private var pending: [Int: (completion: (Any?, Bool) -> Void, timeout: DispatchWorkItem)] = [:]
 
     init(path: String = CuaPin.appPath + "/Contents/MacOS/cua-driver") {
         self.driverPath = path
@@ -194,7 +202,7 @@ final class DriverMCPClient: WindowRaising {
                 "clientInfo": ["name": "DeskAgent", "version": "1"],
             ],
         ]
-        register(rid: rid, timeout: 4.0) { [weak self] result in
+        register(rid: rid, timeout: 4.0) { [weak self] result, _ in
             guard let self else { return }
             guard result != nil else {
                 self.teardown(failWaiters: true)
@@ -215,13 +223,62 @@ final class DriverMCPClient: WindowRaising {
         for item in waiting { item() }
     }
 
+    // MARK: Ready-only instant dispatch
+
+    var isReadyForInstantCall: Bool {
+        initialized && process?.isRunning == true && input != nil
+    }
+
+    func warmConnection() {
+        ensureStarted()
+    }
+
+    func callToolReplyIfReady(
+        _ name: String,
+        arguments: [String: Any],
+        timeout: TimeInterval,
+        completion: @escaping (DriverToolReply) -> Void
+    ) -> Bool {
+        guard Thread.isMainThread else {
+            return false
+        }
+        guard isReadyForInstantCall else {
+            ensureStarted()
+            return false
+        }
+        let rid = nextRequestID()
+        let body: [String: Any] = [
+            "jsonrpc": "2.0", "id": rid, "method": "tools/call",
+            "params": ["name": name, "arguments": arguments],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body), let handle = input else {
+            return false
+        }
+        register(rid: rid, timeout: timeout) { result, isRPCError in
+            if isRPCError, let dict = result as? [String: Any] {
+                completion(.rpcError(dict))
+            } else if let dict = result as? [String: Any] {
+                completion(.result(dict))
+            } else {
+                completion(.noReply)
+            }
+        }
+        do {
+            try handle.write(contentsOf: data + Data([0x0A]))
+        } catch {
+            // Write may or may not have reached the driver; teardown fails pending as noReply.
+            reset()
+        }
+        return true
+    }
+
     private func callTool(_ name: String, arguments: [String: Any], timeout: TimeInterval,
                           completion: @escaping ([String: Any]?) -> Void) {
         whenReady { [weak self] in
             guard let self else { completion(nil); return }
             guard self.process?.isRunning == true, self.initialized else { completion(nil); return }
             let rid = self.nextRequestID()
-            self.register(rid: rid, timeout: timeout) { result in
+            self.register(rid: rid, timeout: timeout) { result, _ in
                 completion(result as? [String: Any])
             }
             let body: [String: Any] = [
@@ -237,11 +294,11 @@ final class DriverMCPClient: WindowRaising {
         return nextID
     }
 
-    private func register(rid: Int, timeout: TimeInterval, completion: @escaping (Any?) -> Void) {
+    private func register(rid: Int, timeout: TimeInterval, completion: @escaping (Any?, Bool) -> Void) {
         let item = DispatchWorkItem { [weak self] in
             guard let self, let waiting = self.pending.removeValue(forKey: rid) else { return }
             waiting.timeout.cancel()
-            waiting.completion(nil)
+            waiting.completion(nil, false)
         }
         pending[rid] = (completion, item)
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout), execute: item)
@@ -262,9 +319,9 @@ final class DriverMCPClient: WindowRaising {
               let waiting = pending.removeValue(forKey: number.intValue) else { return }
         waiting.timeout.cancel()
         if let error = object["error"] as? [String: Any] {
-            waiting.completion(error)
+            waiting.completion(error, true)
         } else {
-            waiting.completion(object["result"])
+            waiting.completion(object["result"], false)
         }
     }
 
@@ -285,7 +342,7 @@ final class DriverMCPClient: WindowRaising {
         pending.removeAll()
         for (_, item) in waiting {
             item.timeout.cancel()
-            item.completion(nil)
+            item.completion(nil, false)
         }
         if let child, child.isRunning { child.terminate() }
         if failWaiters {

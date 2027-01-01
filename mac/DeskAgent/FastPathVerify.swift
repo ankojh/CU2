@@ -1345,6 +1345,7 @@ enum FastPathExecutor {
         pollDelaysMs: [UInt64] = FastPathVerifier.pollDelaysMs,
         attemptOnce: Bool = false,
         workQueue: DispatchQueue = defaultWorkQueue,
+        useAsyncDispatch: Bool = false,
         operatorReport: ((FastPathOperatorNotice) -> Void)? = nil,
         completion: @escaping (FastPathExecutionOutcome) -> Void
     ) {
@@ -1463,114 +1464,125 @@ enum FastPathExecutor {
                 return
             }
 
-            // Phase 3 (main thread): CU-08 single synchronous choke point (zero disk writes inside).
+            // Phase 3 (main thread): CU-08 single choke point (zero disk writes inside).
             DispatchQueue.main.async {
                 let dispatchBoundaryNs = clockNs()
-                let dispatchOutcome = dispatcher.dispatchWithOutcome(
-                    envelope: envelope, status: status, grant: grant,
-                    startedAt: startedAt, deadlineAt: deadlineAt
-                )
-                workQueue.async {
-                    switch dispatchOutcome {
-                    case .denied(let code, let reason):
-                        let safeCode = ReceiptPrivacy.safeToken(code)
-                        let failed = (try? receiptStore.advance(
-                            id: issuing.id, expected: issuing.state, to: .failed,
-                            evidence: ReceiptEvidence(
-                                evidenceRef: "gate:\(safeCode)", readBack: true,
-                                reason: .refused, code: safeCode, effect: ReceiptEffect.none, outcome: .refused
-                            )
-                        )) ?? issuing
-                        finishOnMain(.rejected(receipt: failed, code: code, reason: reason, canRetry: false))
-
-                    case .rejected(let code, let reason, _):
-                        let safeCode = ReceiptPrivacy.safeToken(code)
-                        let failed = (try? receiptStore.advance(
-                            id: issuing.id, expected: issuing.state, to: .failed,
-                            evidence: ReceiptEvidence(
-                                evidenceRef: "drv:\(safeCode)", readBack: true,
-                                reason: .refused, code: safeCode, effect: ReceiptEffect.none, outcome: .refused
-                            )
-                        )) ?? issuing
-                        finishOnMain(.rejected(receipt: failed, code: code, reason: reason, canRetry: true))
-
-                    case .acknowledged, .noReply:
-                        let fromAck: Bool
-                        let targetState: ReceiptState
-                        let transitionEvidence: ReceiptEvidence
-                        if case .noReply(let code, _) = dispatchOutcome {
-                            fromAck = false
-                            targetState = .uncertain
-                            transitionEvidence = ReceiptEvidence(
-                                reason: code == "timeout" ? .timeout : .transportFailure,
-                                code: ReceiptPrivacy.safeToken(code), effect: .possible, outcome: .uncertain
-                            )
-                        } else {
-                            fromAck = true
-                            targetState = .ack
-                            transitionEvidence = ReceiptEvidence(reason: .acknowledged, code: "ack", outcome: .ack)
-                        }
-                        let current = (try? receiptStore.advance(
-                            id: issuing.id, expected: issuing.state, to: targetState, evidence: transitionEvidence
-                        )) ?? issuing
-
-                        FastPathVerifier.verifyChecksAsync(
-                            checks, readers: readers, clockNs: clockNs,
-                            notBeforeNs: dispatchBoundaryNs, waitNs: waitNs,
-                            pollDelaysMs: pollDelaysMs, attemptOnce: attemptOnce,
-                            workQueue: workQueue, isStopped: isStopped, isPaused: isPaused
-                        ) { checkResult in
-                            // Stop or pause during verification leaves the receipt unresolved.
-                            if checkResult.reason == "interrupted" {
-                                finishOnMain(.unknown(
-                                    receipt: current, code: "interrupted",
-                                    reason: "Stopped while checking whether the action went through."
-                                ))
-                                return
-                            }
-                            if checkResult.ok, let ref = checkResult.evidenceRefs.first {
-                                let verified = (try? receiptStore.advance(
-                                    id: current.id, expected: current.state, to: .verified,
-                                    evidence: ReceiptEvidence(
-                                        evidenceRef: ref, readBack: true,
-                                        reason: .verified, code: "ok", effect: .confirmed, outcome: .verified
-                                    )
-                                )) ?? current
-                                finishOnMain(.confirmed(receipt: verified, evidenceRef: ref))
-                                return
-                            }
-                            if !fromAck, checkResult.provenAbsent, !current.isProtected,
-                               let ref = checkResult.evidenceRefs.first {
-                                let failed = (try? receiptStore.advance(
-                                    id: current.id, expected: current.state, to: .failed,
-                                    evidence: ReceiptEvidence(
-                                        evidenceRef: ref, readBack: true,
-                                        reason: .failed, code: "proven_absent", effect: ReceiptEffect.none, outcome: .failed
-                                    )
-                                )) ?? current
-                                finishOnMain(.rejected(
-                                    receipt: failed, code: "proven_absent",
-                                    reason: "Confirmed the action was not applied.", canRetry: true
-                                ))
-                                return
-                            }
-                            let noticeCode = (!fromAck && current.isProtected && checkResult.provenAbsent)
-                                ? "protected_action_uncertain"
-                                : checkResult.reason
-                            let blocked = (try? receiptStore.advance(
-                                id: current.id, expected: current.state, to: .blocked,
+                let handleDispatchOutcome: (FastPathDispatchOutcome) -> Void = { dispatchOutcome in
+                    workQueue.async {
+                        switch dispatchOutcome {
+                        case .denied(let code, let reason):
+                            let safeCode = ReceiptPrivacy.safeToken(code)
+                            let failed = (try? receiptStore.advance(
+                                id: issuing.id, expected: issuing.state, to: .failed,
                                 evidence: ReceiptEvidence(
-                                    reason: .manualReconciliationRequired,
-                                    code: ReceiptPrivacy.safeToken(noticeCode),
-                                    effect: .possible, outcome: .blocked
+                                    evidenceRef: "gate:\(safeCode)", readBack: true,
+                                    reason: .refused, code: safeCode, effect: ReceiptEffect.none, outcome: .refused
                                 )
-                            )) ?? current
-                            let notice = FastPathOperatorNotice.unresolved(
-                                receipt: blocked, code: noticeCode, stepIndex: stepIndex
-                            )
-                            finishOnMain(.unknown(receipt: blocked, code: noticeCode, reason: notice.plainMessage), notice: notice)
+                            )) ?? issuing
+                            finishOnMain(.rejected(receipt: failed, code: code, reason: reason, canRetry: false))
+
+                        case .rejected(let code, let reason, _):
+                            let safeCode = ReceiptPrivacy.safeToken(code)
+                            let failed = (try? receiptStore.advance(
+                                id: issuing.id, expected: issuing.state, to: .failed,
+                                evidence: ReceiptEvidence(
+                                    evidenceRef: "drv:\(safeCode)", readBack: true,
+                                    reason: .refused, code: safeCode, effect: ReceiptEffect.none, outcome: .refused
+                                )
+                            )) ?? issuing
+                            finishOnMain(.rejected(receipt: failed, code: code, reason: reason, canRetry: true))
+
+                        case .acknowledged, .noReply:
+                            let fromAck: Bool
+                            let targetState: ReceiptState
+                            let transitionEvidence: ReceiptEvidence
+                            if case .noReply(let code, _) = dispatchOutcome {
+                                fromAck = false
+                                targetState = .uncertain
+                                transitionEvidence = ReceiptEvidence(
+                                    reason: code == "timeout" ? .timeout : .transportFailure,
+                                    code: ReceiptPrivacy.safeToken(code), effect: .possible, outcome: .uncertain
+                                )
+                            } else {
+                                fromAck = true
+                                targetState = .ack
+                                transitionEvidence = ReceiptEvidence(reason: .acknowledged, code: "ack", outcome: .ack)
+                            }
+                            let current = (try? receiptStore.advance(
+                                id: issuing.id, expected: issuing.state, to: targetState, evidence: transitionEvidence
+                            )) ?? issuing
+
+                            FastPathVerifier.verifyChecksAsync(
+                                checks, readers: readers, clockNs: clockNs,
+                                notBeforeNs: dispatchBoundaryNs, waitNs: waitNs,
+                                pollDelaysMs: pollDelaysMs, attemptOnce: attemptOnce,
+                                workQueue: workQueue, isStopped: isStopped, isPaused: isPaused
+                            ) { checkResult in
+                                // Stop or pause during verification leaves the receipt unresolved.
+                                if checkResult.reason == "interrupted" {
+                                    finishOnMain(.unknown(
+                                        receipt: current, code: "interrupted",
+                                        reason: "Stopped while checking whether the action went through."
+                                    ))
+                                    return
+                                }
+                                if checkResult.ok, let ref = checkResult.evidenceRefs.first {
+                                    let verified = (try? receiptStore.advance(
+                                        id: current.id, expected: current.state, to: .verified,
+                                        evidence: ReceiptEvidence(
+                                            evidenceRef: ref, readBack: true,
+                                            reason: .verified, code: "ok", effect: .confirmed, outcome: .verified
+                                        )
+                                    )) ?? current
+                                    finishOnMain(.confirmed(receipt: verified, evidenceRef: ref))
+                                    return
+                                }
+                                if !fromAck, checkResult.provenAbsent, !current.isProtected,
+                                   let ref = checkResult.evidenceRefs.first {
+                                    let failed = (try? receiptStore.advance(
+                                        id: current.id, expected: current.state, to: .failed,
+                                        evidence: ReceiptEvidence(
+                                            evidenceRef: ref, readBack: true,
+                                            reason: .failed, code: "proven_absent", effect: ReceiptEffect.none, outcome: .failed
+                                        )
+                                    )) ?? current
+                                    finishOnMain(.rejected(
+                                        receipt: failed, code: "proven_absent",
+                                        reason: "Confirmed the action was not applied.", canRetry: true
+                                    ))
+                                    return
+                                }
+                                let noticeCode = (!fromAck && current.isProtected && checkResult.provenAbsent)
+                                    ? "protected_action_uncertain"
+                                    : checkResult.reason
+                                let blocked = (try? receiptStore.advance(
+                                    id: current.id, expected: current.state, to: .blocked,
+                                    evidence: ReceiptEvidence(
+                                        reason: .manualReconciliationRequired,
+                                        code: ReceiptPrivacy.safeToken(noticeCode),
+                                        effect: .possible, outcome: .blocked
+                                    )
+                                )) ?? current
+                                let notice = FastPathOperatorNotice.unresolved(
+                                    receipt: blocked, code: noticeCode, stepIndex: stepIndex
+                                )
+                                finishOnMain(.unknown(receipt: blocked, code: noticeCode, reason: notice.plainMessage), notice: notice)
+                            }
                         }
                     }
+                }
+                if useAsyncDispatch {
+                    dispatcher.dispatchWithOutcomeAsync(
+                        envelope: envelope, status: status, grant: grant,
+                        startedAt: startedAt, deadlineAt: deadlineAt,
+                        completion: handleDispatchOutcome
+                    )
+                } else {
+                    let dispatchOutcome = dispatcher.dispatchWithOutcome(
+                        envelope: envelope, status: status, grant: grant,
+                        startedAt: startedAt, deadlineAt: deadlineAt
+                    )
+                    handleDispatchOutcome(dispatchOutcome)
                 }
             }
         }
