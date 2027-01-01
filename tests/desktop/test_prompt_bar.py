@@ -1678,6 +1678,8 @@ def harness_binary() -> Path:
             str(MAC / "DocumentGuard.swift"),
             str(MAC / "LiveRequestDriver.swift"),
             str(MAC / "ClaudeSession.swift"),
+            str(MAC / "CloudPlanner.swift"),
+            str(MAC / "AnthropicDirectPlanner.swift"),
             str(MAC / "CommandEnvelope.swift"),
             str(MAC / "FastPathAuth.swift"),
             str(MAC / "FastPathVerify.swift"),
@@ -15548,3 +15550,1226 @@ def test_cu15_swift_remaining_goal_shared_vectors(agent: Agent) -> None:
         else:
             assert res["ok"] is False, (case["name"], res)
             assert res["error_code"] == case["error_code"], (case["name"], res)
+
+
+# ---------------------------------------------------------------------------
+# CU-16: Direct Anthropic API planner, SSE parser, privacy, caps & CLI compare
+# ---------------------------------------------------------------------------
+
+
+def _cu16_sse_frame(event: str, payload: dict[str, Any]) -> bytes:
+    return (
+        f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'), sort_keys=True)}\n\n"
+    ).encode()
+
+
+def _cu16_tool_stream(
+    *,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    tool_use_id: str = "toolu_cu16_1",
+    fresh: int = 120,
+    cache_write: int = 0,
+    cache_read: int = 900,
+    output: int = 60,
+    stop_reason: str = "tool_use",
+    include_stop: bool = True,
+    include_thinking: bool = False,
+    split_input_chunks: int = 2,
+    extra_events: list[bytes] | None = None,
+) -> bytes:
+    parts: list[bytes] = [
+        _cu16_sse_frame("ping", {"type": "ping"}),
+        _cu16_sse_frame("future_unknown_event", {"type": "future_unknown_event", "x": 1}),
+        _cu16_sse_frame(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_cu16_1",
+                    "model": "claude-haiku-5-5",
+                    "usage": {
+                        "input_tokens": fresh,
+                        "cache_creation_input_tokens": cache_write,
+                        "cache_read_input_tokens": cache_read,
+                        "output_tokens": 0,
+                    },
+                },
+            },
+        ),
+    ]
+    idx = 0
+    if include_thinking:
+        parts.append(
+            _cu16_sse_frame(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {"type": "thinking", "thinking": ""},
+                },
+            )
+        )
+        parts.append(
+            _cu16_sse_frame(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "thinking_delta", "thinking": "Plan carefully."},
+                },
+            )
+        )
+        parts.append(
+            _cu16_sse_frame(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "signature_delta", "signature": "sig_opaque_cu16"},
+                },
+            )
+        )
+        parts.append(
+            _cu16_sse_frame("content_block_stop", {"type": "content_block_stop", "index": idx})
+        )
+        idx += 1
+    parts.append(
+        _cu16_sse_frame(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": tool_use_id,
+                    "name": tool_name,
+                    "input": {},
+                },
+            },
+        )
+    )
+    encoded_input = json.dumps(tool_input, separators=(",", ":"), sort_keys=True)
+    if split_input_chunks > 1:
+        step = max(1, len(encoded_input) // split_input_chunks)
+        for i in range(0, len(encoded_input), step):
+            parts.append(
+                _cu16_sse_frame(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": encoded_input[i : i + step],
+                        },
+                    },
+                )
+            )
+    else:
+        parts.append(
+            _cu16_sse_frame(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "input_json_delta", "partial_json": encoded_input},
+                },
+            )
+        )
+    parts.append(
+        _cu16_sse_frame("content_block_stop", {"type": "content_block_stop", "index": idx})
+    )
+    if extra_events:
+        parts.extend(extra_events)
+    if include_stop:
+        parts.append(
+            _cu16_sse_frame(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason},
+                    "usage": {"output_tokens": output},
+                },
+            )
+        )
+        parts.append(_cu16_sse_frame("message_stop", {"type": "message_stop"}))
+    return b"".join(parts)
+
+
+def _cu16_b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _cu16_wait_direct(agent: Agent, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        polled = agent.send("cu16PollDirect")
+        if polled["done"]:
+            return polled
+        time.sleep(0.01)
+    raise AssertionError("direct planner scenario did not complete in time")
+
+
+def _cu16_wait_agent_done(agent: Agent, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = agent.send("cu16AgentDirectState")
+        if st["phase"] in {"done", "failed", "stopped"} and not st["direct_run_active"]:
+            return st
+        time.sleep(0.01)
+    raise AssertionError("agent direct run did not finish in time")
+
+
+def _cu16_install_window(agent: Agent, tmp_path: Path, **install_extra: Any) -> str:
+    receipt_dir = tmp_path / "cu16_receipts"
+    receipt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[
+            _window(
+                101,
+                100,
+                owner="DemoApp",
+                title="Demo Window",
+                x=120,
+                y=80,
+                width=600,
+                height=400,
+            )
+        ],
+        running_apps=[{"pid": 100, "name": "DemoApp", "bundle": "com.example.demoapp"}],
+        panel_shield={"x": 20, "y": 20, "width": 160, "height": 120, "visible": True},
+    )
+    assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+    payload: dict[str, Any] = {
+        "pid": 100,
+        "windowID": 101,
+        "warm": True,
+        "epoch": 1,
+        "processStarts": {"100": 123456789},
+        "fields": {"Name": ""},
+        "elements": [
+            {
+                "index": 0,
+                "role": "AXTextField",
+                "label": "Name",
+                "actions": [],
+                "depth": 0,
+                "enabled": True,
+                "frame": {"x": 140, "y": 140, "width": 200, "height": 28},
+            },
+            {
+                "index": 1,
+                "role": "AXButton",
+                "label": "Expand",
+                "actions": ["AXPress"],
+                "depth": 0,
+                "enabled": True,
+                "frame": {"x": 140, "y": 190, "width": 100, "height": 30},
+            },
+        ],
+    }
+    payload.update(install_extra)
+    assert agent.send("stepGroupInstall", **payload)["ok"] is True
+    return str(receipt_dir)
+
+
+def _cu16_install_direct(agent: Agent, **fields: Any) -> None:
+    assert agent.send("cu16AgentInstallDirect", **fields) == {"ok": True}
+
+
+def _cu16_step_input(
+    verb: str,
+    *,
+    role: str,
+    name: str,
+    ancestor_name: str | None = None,
+    text: str | None = None,
+    submit: bool | None = None,
+    expect: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "verb": verb,
+        "target": {"role": role, "name": name, "ancestor_name": ancestor_name},
+        "text": text,
+        "submit": submit,
+        "expect": expect,
+    }
+
+
+@pytest.mark.macos
+def test_cu16_swift_and_python_prices_agree(agent: Agent) -> None:
+    from bench.pricing import DEFAULT_PRICING, compute_cost_micro_usd
+
+    vectors = [
+        {
+            "model": "claude-haiku-5-5",
+            "fresh": 10,
+            "cache_write_5m": 200,
+            "cache_read": 100,
+            "output": 20,
+        },
+        {
+            "model": "claude-haiku-5-5",
+            "fresh": 0,
+            "cache_write_5m": 1000,
+            "cache_read": 0,
+            "output": 500,
+        },
+        {
+            "model": "claude-haiku-5-5",
+            "fresh": 500,
+            "cache_write_5m": 0,
+            "cache_read": 100_000,
+            "output": 200,
+        },
+    ]
+    res = agent.send("cu16Pricing", vectors=vectors)
+    assert res["model_id"] == DEFAULT_PRICING.model_id
+    assert res["as_of"] == DEFAULT_PRICING.as_of
+    assert res["rate_rev"] == DEFAULT_PRICING.rate_rev
+    assert float(res["fresh_input"]) == float(DEFAULT_PRICING.fresh_input_usd_per_million)
+    assert float(res["cache_write_5m"]) == float(DEFAULT_PRICING.cache_write_5m_usd_per_million)
+    assert float(res["cache_read"]) == float(DEFAULT_PRICING.cache_read_usd_per_million)
+    assert float(res["output"]) == float(DEFAULT_PRICING.output_usd_per_million)
+    assert res["unknown_cost"] is None
+    for vec, got in zip(vectors, res["vectors"], strict=True):
+        assert got["cost_micro_usd"] == compute_cost_micro_usd(vec)
+
+
+@pytest.mark.macos
+def test_cu16_settings_default_off_and_malformed_off(agent: Agent) -> None:
+    for mode in ("missing", "string_true", "int_one", "array", "dict", "bool_false"):
+        assert agent.send("cu16SettingsCheck", mode=mode)["enabled"] is False
+    assert agent.send("cu16SettingsCheck", mode="bool_true")["enabled"] is True
+
+
+@pytest.mark.macos
+def test_cu16_prefix_byte_stable_and_excludes_scene(agent: Agent) -> None:
+    info = agent.send("cu16PrefixInfo")
+    parsed_prefix = json.loads(info["prefix_utf8"])
+    assert {"system", "tools"} == set(parsed_prefix.keys())
+    propose_tool = next(t for t in parsed_prefix["tools"] if t["name"] == "propose_step_group")
+    schema_text = json.dumps(propose_tool["input_schema"])
+    for forbidden_key in (
+        '"pid"',
+        '"window_id"',
+        '"bundle_id"',
+        '"request_id"',
+        '"idempotency_key"',
+        '"deadline_ms"',
+        '"reader_id"',
+        '"reader_kind"',
+        '"subject"',
+        '"field"',
+        '"tab_id"',
+    ):
+        assert forbidden_key not in schema_text
+    scene_canary = "CANARY_SCENE_SECRET_9911"
+    assert scene_canary not in info["prefix_utf8"]
+    stream = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "Done."},
+        fresh=100,
+        cache_write=900,
+        cache_read=0,
+        output=20,
+    )
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key="test-canary-key-123456",
+        user_text="first request",
+        scene_text=f"<desktop_scene_data>{scene_canary}</desktop_scene_data>",
+        responses=[{"status": 200, "body_base64": _cu16_b64(stream), "connection_reused": False}],
+    )
+    r1 = _cu16_wait_direct(agent)
+    body1 = json.loads(r1["recorded_requests"][0]["body_utf8"])
+
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key="test-canary-key-123456",
+        user_text="second different request",
+        scene_text="<desktop_scene_data>OTHER_SCENE_TEXT</desktop_scene_data>",
+        responses=[{"status": 200, "body_base64": _cu16_b64(stream), "connection_reused": True}],
+    )
+    r2 = _cu16_wait_direct(agent)
+    body2 = json.loads(r2["recorded_requests"][0]["body_utf8"])
+
+    prefix1 = json.dumps(
+        {"system": body1["system"], "tools": body1["tools"]}, sort_keys=True, separators=(",", ":")
+    )
+    prefix2 = json.dumps(
+        {"system": body2["system"], "tools": body2["tools"]}, sort_keys=True, separators=(",", ":")
+    )
+    assert prefix1 == prefix2 == info["prefix_utf8"]
+    assert scene_canary not in prefix1
+    assert body1["model"] == "claude-haiku-5-5"
+    assert body1["max_tokens"] == 2048
+    assert body1["thinking"] == {"type": "adaptive"}
+    assert body1["output_config"] == {"effort": "low"}
+    assert body1["tool_choice"] == {"type": "auto"}
+    assert body1["stream"] is True
+
+
+@pytest.mark.macos
+def test_cu16_sse_split_at_every_byte_boundary_and_cache_scenarios(agent: Agent) -> None:
+    stream = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "Héllo 🚀 world."},
+        fresh=120,
+        cache_write=0,
+        cache_read=900,
+        output=35,
+        include_thinking=True,
+    )
+    res = agent.send("cu16SSEByteSplit", body_base64=_cu16_b64(stream))
+    assert res["ok"] is True
+    assert res["all_match"] is True
+    assert res["event_count"] == res["byte_event_count"]
+    assert res["usage"]["cache_read_input_tokens"] == 900
+    assert res["usage"]["cache_outcome"] == "hit"
+
+    # Cold (cache write), warm (cache read), cache miss
+    for name, fresh, write, read, expected_outcome, reused in [
+        ("cold", 120, 900, 0, "write", False),
+        ("warm", 120, 0, 900, "hit", True),
+        ("miss", 1020, 0, 0, "miss", True),
+    ]:
+        s = _cu16_tool_stream(
+            tool_name="final_response",
+            tool_input={"status": "done", "message": name},
+            fresh=fresh,
+            cache_write=write,
+            cache_read=read,
+            output=10,
+        )
+        agent.send(
+            "cu16RunDirectScenario",
+            api_key="test-canary-key-123456",
+            responses=[{"status": 200, "body_base64": _cu16_b64(s), "connection_reused": reused}],
+        )
+        polled = _cu16_wait_direct(agent)
+        assert polled["result"]["ok"] is True
+        assert polled["last_usage"]["cache_outcome"] == expected_outcome
+        assert polled["last_timings"]["connection_reused"] is reused
+
+
+@pytest.mark.macos
+def test_cu16_failures_retries_cancel_and_caps(agent: Agent) -> None:
+    key = "test-canary-key-SECRET-9f3a"
+    ok_stream = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "Recovered."},
+    )
+
+    # 429 with retry-after retries once and succeeds
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[
+            {
+                "status": 429,
+                "headers": {"retry-after": "0.25"},
+                "body_utf8": '{"error":{"type":"rate_limit_error"}}',
+            },
+            {"status": 200, "body_base64": _cu16_b64(ok_stream)},
+        ],
+    )
+    r429 = _cu16_wait_direct(agent)
+    assert r429["result"]["ok"] is True
+    assert r429["request_count"] == 2
+    assert r429["retry_delays"] == [0.25]
+
+    # 529 retries once and succeeds
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[
+            {"status": 529, "body_utf8": '{"error":{"type":"overloaded_error"}}'},
+            {"status": 200, "body_base64": _cu16_b64(ok_stream)},
+        ],
+    )
+    r529 = _cu16_wait_direct(agent)
+    assert r529["result"]["ok"] is True
+    assert r529["request_count"] == 2
+
+    # 400, 401, 403 are never retried
+    for status in (400, 401, 403):
+        agent.send(
+            "cu16RunDirectScenario",
+            api_key=key,
+            responses=[
+                {
+                    "status": status,
+                    "body_utf8": f'{{"error":{{"type":"err_{status}","message":"{key}"}}}}',
+                }
+            ],
+        )
+        r = _cu16_wait_direct(agent)
+        assert r["result"]["ok"] is False
+        assert r["request_count"] == 1
+        assert key not in json.dumps(r["result"])
+
+    # Disconnect before output retries once; disconnect after output does not retry
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[
+            {"error_before_output": True},
+            {"status": 200, "body_base64": _cu16_b64(ok_stream)},
+        ],
+    )
+    r_pre = _cu16_wait_direct(agent)
+    assert r_pre["result"]["ok"] is True and r_pre["request_count"] == 2
+
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[
+            {"status": 200, "body_base64": _cu16_b64(ok_stream), "error_after_output": True}
+        ],
+    )
+    r_post = _cu16_wait_direct(agent)
+    assert r_post["result"]["ok"] is False
+    assert r_post["result"]["failure"]["kind"] == "connection_lost"
+    assert r_post["request_count"] == 1
+
+    # Refusal never retried
+    refusal = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "ignored"},
+        stop_reason="refusal",
+    )
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[{"status": 200, "body_base64": _cu16_b64(refusal)}],
+    )
+    r_ref = _cu16_wait_direct(agent)
+    assert r_ref["result"]["failure"]["kind"] == "refusal"
+    assert r_ref["request_count"] == 1
+
+    # Error event after HTTP 200
+    err_sse = _cu16_sse_frame(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-haiku-5-5",
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        },
+    ) + _cu16_sse_frame(
+        "error", {"type": "error", "error": {"type": "overloaded_error", "message": key}}
+    )
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[{"status": 200, "body_base64": _cu16_b64(err_sse)}],
+    )
+    r_err = _cu16_wait_direct(agent)
+    assert r_err["result"]["failure"]["kind"] == "stream_error"
+    assert key not in json.dumps(r_err["result"])
+
+    # Truncated tool input & max_tokens
+    truncated = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "cut"},
+        include_stop=False,
+    )
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[{"status": 200, "body_base64": _cu16_b64(truncated)}],
+    )
+    assert _cu16_wait_direct(agent)["result"]["failure"]["kind"] == "truncated_stream"
+
+    max_tok = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "cut"},
+        stop_reason="max_tokens",
+    )
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[{"status": 200, "body_base64": _cu16_b64(max_tok)}],
+    )
+    assert _cu16_wait_direct(agent)["result"]["failure"]["kind"] == "truncated_tool_input"
+
+    # Cancel mid-stream: one completion, late events ignored, usage unknown (never zero)
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[
+            {"status": 200, "body_base64": _cu16_b64(ok_stream), "hold_after_first_chunk": True}
+        ],
+    )
+    agent.send("cu16CancelDirect", late_body_base64=_cu16_b64(ok_stream))
+    r_cancel = _cu16_wait_direct(agent)
+    assert r_cancel["completion_count"] == 1
+    assert r_cancel["result"]["failure"]["kind"] == "cancelled"
+    assert r_cancel["last_usage"]["usage_known"] is False
+    assert r_cancel["last_usage"]["fresh_input_tokens"] is None
+    assert r_cancel["budget"]["estimated_unknown"] > 0
+
+    # Cap refuses before sending & unknown price refuses
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        cap_micro_usd=1,
+        responses=[{"status": 200, "body_base64": _cu16_b64(ok_stream)}],
+    )
+    r_cap = _cu16_wait_direct(agent)
+    assert r_cap["result"]["failure"]["kind"] == "cap_exceeded"
+    assert r_cap["request_count"] == 0
+
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        model="claude-unknown-99",
+        responses=[{"status": 200, "body_base64": _cu16_b64(ok_stream)}],
+    )
+    r_price = _cu16_wait_direct(agent)
+    assert r_price["result"]["failure"]["kind"] == "unknown_price"
+    assert r_price["request_count"] == 0
+
+    # Disabled default: prepare does not read Keychain or open connection
+    agent.send("cu16RunDirectScenario", mode="prepare", enabled=False, api_key=key)
+    r_off = _cu16_wait_direct(agent)
+    assert r_off["result"]["failure"]["kind"] == "disabled"
+    assert r_off["credential_read_count"] == 0
+    assert r_off["prepare_count"] == 0
+
+
+@pytest.mark.macos
+def test_cu16_step_group_execution_invalid_unknown_write_and_stop(
+    agent: Agent, tmp_path: Path
+) -> None:
+    receipt_dir = _cu16_install_window(agent, tmp_path)
+    key = "test-canary-key-AGENT-7741"
+    screen_canary = "CANARY_SCREEN_SECRET_4412"
+    base_nodes = [
+        {"role": "AXTextField", "name": "Name", "value": ""},
+        {"role": "AXButton", "name": "Expand"},
+    ]
+    post_nodes = [
+        {"role": "AXTextField", "name": "Name", "value": ""},
+        {"role": "AXButton", "name": "Expand"},
+        {"role": "AXStaticText", "name": "Saved"},
+    ]
+    try:
+        # 1. Valid proposal runs through host AX reader + runStepGroup, then final_response.
+        propose_stream = _cu16_tool_stream(
+            tool_name="propose_step_group",
+            tool_input={
+                "steps": [
+                    _cu16_step_input(
+                        "click",
+                        role="AXButton",
+                        name="Expand",
+                        expect={
+                            "role": "AXStaticText",
+                            "name": "Saved",
+                            "state": "present",
+                            "value": None,
+                        },
+                    )
+                ]
+            },
+            include_thinking=True,
+        )
+        final_stream = _cu16_tool_stream(
+            tool_name="final_response",
+            tool_input={"status": "done", "message": "Saved."},
+            tool_use_id="toolu_cu16_2",
+        )
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=base_nodes,
+            ax_post_write_nodes=post_nodes,
+            responses=[
+                {
+                    "status": 200,
+                    "body_base64": _cu16_b64(propose_stream),
+                    "connection_reused": False,
+                },
+                {"status": 200, "body_base64": _cu16_b64(final_stream), "connection_reused": True},
+            ],
+        )
+        agent.send("run", text="Click Expand", context=f"In DemoApp {screen_canary}")
+        st = _cu16_wait_agent_done(agent)
+        assert st["phase"] == "done"
+        assert st["request_count"] == 2
+        assert st["driver_write_count"] >= 1
+        assert st["ax_read_count"] >= 2
+        assert any("Clicking" in s and "Expand" in s for s in st["steps"])
+        assert key not in json.dumps(st)
+
+        # Every recorded request body and tool_result.content must be valid JSON.
+        parsed_bodies = [json.loads(req["body_utf8"]) for req in st["recorded_requests"]]
+        assert len(parsed_bodies) == 2
+        second_messages = parsed_bodies[1]["messages"]
+        tool_result_blocks = [
+            block
+            for msg in second_messages
+            for block in msg.get("content", [])
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+        ]
+        assert len(tool_result_blocks) == 1
+        parsed_tool_result = json.loads(tool_result_blocks[0]["content"])
+        assert parsed_tool_result["ok"] is True
+
+        # 2. Invalid proposal causes zero driver input.
+        agent.send("stepGroupResetTracking")
+        bad_stream = _cu16_tool_stream(
+            tool_name="propose_step_group",
+            tool_input={"bad_extra": True},
+        )
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=base_nodes,
+            responses=[{"status": 200, "body_base64": _cu16_b64(bad_stream)}],
+        )
+        agent.send("run", text="Do bad thing")
+        st_bad = _cu16_wait_agent_done(agent)
+        assert st_bad["phase"] == "failed"
+        assert st_bad["driver_write_count"] == 0
+        assert st_bad["last_error"]["kind"] == "invalid_tool_input"
+
+        # 3. The driver never answered, but the new label that proves the click is there.
+        # The independent check settles it: one click, and the run goes on.
+        _cu16_install_window(agent, tmp_path, writeReplyMode="no_reply")
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=base_nodes,
+            ax_post_write_nodes=post_nodes,
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(propose_stream)},
+                {"status": 200, "body_base64": _cu16_b64(final_stream)},
+            ],
+        )
+        agent.send("run", text="Click Expand")
+        st_unk = _cu16_wait_agent_done(agent)
+        assert st_unk["phase"] == "done"
+        assert st_unk["request_count"] == 2
+        assert st_unk["driver_write_count"] == 1
+
+        # 3b. The driver never answered and the expected result is not visible. That does
+        # not prove the click did nothing, so the model must not get to repeat it.
+        _cu16_install_window(agent, tmp_path, writeReplyMode="no_reply")
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=base_nodes,
+            ax_post_write_nodes=base_nodes,
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(propose_stream)},
+                {"status": 200, "body_base64": _cu16_b64(propose_stream)},
+            ],
+        )
+        agent.send("run", text="Click Expand")
+        st_unseen = _cu16_wait_agent_done(agent)
+        assert st_unseen["phase"] == "failed"
+        assert st_unseen["request_count"] == 1
+        assert st_unseen["driver_write_count"] == 1
+        assert "may already have happened" in st_unseen["message"]
+
+        # 3c. A baseline that was cut short cannot back any check: no input at all.
+        _cu16_install_window(agent, tmp_path)
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=base_nodes,
+            ax_truncated=True,
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(propose_stream)},
+                {"status": 200, "body_base64": _cu16_b64(final_stream)},
+            ],
+        )
+        agent.send("run", text="Click Expand")
+        st_cut = _cu16_wait_agent_done(agent)
+        assert st_cut["driver_write_count"] == 0
+        assert "check_unreadable" in st_cut["recorded_requests"][1]["body_utf8"]
+
+        # 4. Stop during held stream cancels cleanly with zero dispatches.
+        _cu16_install_window(agent, tmp_path)
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=base_nodes,
+            responses=[
+                {
+                    "status": 200,
+                    "body_base64": _cu16_b64(propose_stream),
+                    "hold_after_first_chunk": True,
+                }
+            ],
+        )
+        agent.send("run", text="Click Expand")
+        agent.send("stop")
+        agent.send("cu16AgentReleaseStream")
+        st_stop = _cu16_wait_agent_done(agent)
+        assert st_stop["phase"] == "stopped"
+        assert st_stop["driver_write_count"] == 0
+        assert st_stop["cancel_count"] >= 1
+    finally:
+        agent.send("cu16AgentResetDirect")
+
+
+@pytest.mark.macos
+def test_cu16_ax_reader_set_value_type_text_preflight_and_secure(
+    agent: Agent, tmp_path: Path
+) -> None:
+    receipt_dir = _cu16_install_window(agent, tmp_path)
+    key = "test-canary-key-AX-1122"
+    final_stream = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "Done."},
+        tool_use_id="toolu_cu16_fin",
+    )
+    try:
+        # set_value with expect=null verifies exact equality via host AX reader.
+        set_stream = _cu16_tool_stream(
+            tool_name="propose_step_group",
+            tool_input={
+                "steps": [
+                    _cu16_step_input("set_value", role="AXTextField", name="Name", text="Alice")
+                ]
+            },
+        )
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=[{"role": "AXTextField", "name": "Name", "value": ""}],
+            ax_post_write_nodes=[{"role": "AXTextField", "name": "Name", "value": "Alice"}],
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(set_stream)},
+                {"status": 200, "body_base64": _cu16_b64(final_stream)},
+            ],
+        )
+        agent.send("run", text="Set Name to Alice")
+        st_set = _cu16_wait_agent_done(agent)
+        assert st_set["phase"] == "done"
+        assert st_set["driver_write_count"] == 1
+
+        # type_text with expect=null passes only when occurrence count rises over baseline.
+        _cu16_install_window(agent, tmp_path, fields={"Name": "hi "})
+        type_stream = _cu16_tool_stream(
+            tool_name="propose_step_group",
+            tool_input={
+                "steps": [_cu16_step_input("type_text", role="AXTextField", name="Name", text="hi")]
+            },
+        )
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=[{"role": "AXTextField", "name": "Name", "value": "hi "}],
+            ax_post_write_nodes=[{"role": "AXTextField", "name": "Name", "value": "hi hi"}],
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(type_stream)},
+                {"status": 200, "body_base64": _cu16_b64(final_stream)},
+            ],
+        )
+        agent.send("run", text="Type hi into Name")
+        st_type = _cu16_wait_agent_done(agent)
+        assert st_type["phase"] == "done"
+        assert st_type["driver_write_count"] == 1
+
+        # already_satisfied preflight sends tool_result with zero driver writes.
+        _cu16_install_window(agent, tmp_path)
+        click_stream = _cu16_tool_stream(
+            tool_name="propose_step_group",
+            tool_input={
+                "steps": [
+                    _cu16_step_input(
+                        "click",
+                        role="AXButton",
+                        name="Expand",
+                        expect={
+                            "role": "AXStaticText",
+                            "name": "Saved",
+                            "state": "present",
+                            "value": None,
+                        },
+                    )
+                ]
+            },
+        )
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=[
+                {"role": "AXButton", "name": "Expand"},
+                {"role": "AXStaticText", "name": "Saved"},
+            ],
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(click_stream)},
+                {"status": 200, "body_base64": _cu16_b64(final_stream)},
+            ],
+        )
+        agent.send("run", text="Click Expand")
+        st_sat = _cu16_wait_agent_done(agent)
+        assert st_sat["phase"] == "done"
+        assert st_sat["driver_write_count"] == 0
+        body2 = json.loads(st_sat["recorded_requests"][1]["body_utf8"])
+        tr_sat = next(
+            b
+            for m in body2["messages"]
+            for b in m.get("content", [])
+            if isinstance(b, dict) and b.get("type") == "tool_result"
+        )
+        assert json.loads(tr_sat["content"])["code"] == "already_satisfied"
+
+        # check_unreadable preflight (missing target field) sends zero driver writes.
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=[{"role": "AXButton", "name": "Expand"}],
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(set_stream)},
+                {"status": 200, "body_base64": _cu16_b64(final_stream)},
+            ],
+        )
+        agent.send("run", text="Set Name to Alice")
+        st_unr = _cu16_wait_agent_done(agent)
+        assert st_unr["phase"] == "done"
+        assert st_unr["driver_write_count"] == 0
+        body2_unr = json.loads(st_unr["recorded_requests"][1]["body_utf8"])
+        tr_unr = next(
+            b
+            for m in body2_unr["messages"]
+            for b in m.get("content", [])
+            if isinstance(b, dict) and b.get("type") == "tool_result"
+        )
+        assert json.loads(tr_unr["content"])["code"] == "check_unreadable"
+
+        # Secure field gives unknown verdict and never leaks value/name.
+        sec_verdict = agent.send(
+            "cu16DirectAXReaderCheck",
+            mode="value_is",
+            role="AXTextField",
+            name="SecretPasswordField",
+            expected="s3cr3t",
+            nodes=[
+                {
+                    "role": "AXTextField",
+                    "name": "SecretPasswordField",
+                    "value": "s3cr3t",
+                    "is_secure": True,
+                }
+            ],
+        )
+        assert sec_verdict["state"] == "unknown"
+        assert sec_verdict["evidence_ref"] is None
+
+        # Truncated walk can never prove absent.
+        trunc_verdict = agent.send(
+            "cu16DirectAXReaderCheck",
+            mode="absent",
+            role="AXStaticText",
+            name="ErrorBanner",
+            truncated=True,
+            nodes=[],
+        )
+        assert trunc_verdict["state"] == "unknown"
+        assert trunc_verdict["proven_absent"] is False
+    finally:
+        agent.send("cu16AgentResetDirect")
+
+
+@pytest.mark.macos
+def test_cu16_routing_guards_go_to_cli(agent: Agent, tmp_path: Path) -> None:
+    receipt_dir = _cu16_install_window(agent, tmp_path)
+    key = "test-canary-key-ROUTE-3344"
+    ok_stream = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "Direct should not run."},
+    )
+    try:
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=[{"role": "AXButton", "name": "Expand"}],
+            responses=[{"status": 200, "body_base64": _cu16_b64(ok_stream)}],
+        )
+        # Speech request goes to CLI.
+        agent.send("addLive", text="[still speaking] click Expand")
+        st = agent.send("cu16AgentDirectState")
+        assert st["request_count"] == 0
+        assert st["direct_run_active"] is False
+        agent.send("stop")
+
+        # Drawing request goes to CLI.
+        agent.send("run", text="draw a circle on the canvas")
+        st = agent.send("cu16AgentDirectState")
+        assert st["request_count"] == 0
+        assert st["direct_run_active"] is False
+        agent.send("stop")
+
+        # Continue from a paused CLI run stays on CLI.
+        agent.send("addLive", text="[still speaking] click Expand slowly")
+        # Pause while CLI is running, then resume.
+        agent.send("cu16AgentPause")
+        agent.send("cu16AgentResume")
+        st = agent.send("cu16AgentDirectState")
+        assert st["request_count"] == 0
+        assert st["direct_run_active"] is False
+        agent.send("stop")
+
+        # Waiting carried owner messages force CLI route.
+        agent.send("cu16SeedCarried", text="previous unfinished note")
+        agent.send("run", text="click Expand")
+        st = agent.send("cu16AgentDirectState")
+        assert st["request_count"] == 0
+        assert st["direct_run_active"] is False
+        agent.send("stop")
+    finally:
+        agent.send("cu16AgentResetDirect")
+
+
+@pytest.mark.macos
+def test_cu16_direct_added_text_and_pause(agent: Agent, tmp_path: Path) -> None:
+    receipt_dir = _cu16_install_window(agent, tmp_path)
+    key = "test-canary-key-PAUSE-5566"
+    ok_stream = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "Done."},
+    )
+    try:
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=[{"role": "AXButton", "name": "Expand"}],
+            responses=[
+                {
+                    "status": 200,
+                    "body_base64": _cu16_b64(ok_stream),
+                    "hold_after_first_chunk": True,
+                }
+            ],
+        )
+        agent.send("run", text="Click Expand")
+        # Adding text mid-run keeps direct run going and warns the owner.
+        agent.send("add", text="also check email")
+        st_add = agent.send("cu16AgentDirectState")
+        assert st_add["phase"] == "running"
+        assert st_add["direct_run_active"] is True
+        assert st_add["message"] == "Finish or stop the current task first."
+        assert st_add["cancel_count"] == 0
+
+        # Pausing stops cleanly and clears paused so Continue cannot fire a bare turn.
+        agent.send("cu16AgentPause")
+        agent.send("cu16AgentReleaseStream")
+        st_pause = _cu16_wait_agent_done(agent)
+        assert st_pause["phase"] == "stopped"
+        assert st_pause["paused"] is False
+        assert st_pause["direct_run_active"] is False
+        assert st_pause["cancel_count"] >= 1
+        assert (
+            st_pause["message"]
+            == "Stopped. A direct API task can't be paused and continued. Type the request again to start over."
+        )
+        reqs_before_resume = st_pause["request_count"]
+        agent.send("cu16AgentResume")
+        assert agent.send("cu16AgentDirectState")["request_count"] == reqs_before_resume
+    finally:
+        agent.send("cu16AgentResetDirect")
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("action", ["stop", "pause"])
+def test_cu16_stop_or_pause_with_an_input_in_flight(
+    agent: Agent, tmp_path: Path, action: str
+) -> None:
+    agent.ready()
+    receipt_dir = _cu16_install_window(agent, tmp_path, holdWriteIndices=[0])
+    interrupts = len(agent.events("interrupt"))
+    propose = _cu16_tool_stream(
+        tool_name="propose_step_group",
+        tool_input={
+            "steps": [_cu16_step_input("set_value", role="AXTextField", name="Name", text="Alice")]
+        },
+    )
+    try:
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key="test-canary-key-HELD-8899",
+            enabled=True,
+            ax_nodes=[{"role": "AXTextField", "name": "Name", "value": ""}],
+            responses=[{"status": 200, "body_base64": _cu16_b64(propose)}],
+        )
+        agent.send("run", text="Set Name to Alice")
+        _wait(
+            lambda: agent.send("cu16AgentDirectState")["driver_write_count"] == 1,
+            "the held input",
+        )
+        agent.send("stop" if action == "stop" else "cu16AgentPause")
+        st = agent.send("cu16AgentDirectState")
+        assert (st["phase"], st["paused"], st["direct_run_active"]) == ("stopped", False, False)
+        assert st["message"].startswith("Stopped.")
+        assert ("can't be paused" in st["message"]) is (action == "pause")
+        assert st["request_count"] == 1
+    finally:
+        agent.send("cu16AgentResetDirect")
+    # The idle Claude Code session was not interrupted, so its next answer is not swallowed.
+    assert len(agent.events("interrupt")) == interrupts
+    state = agent.finish("ok next")
+    assert (state["phase"], state["message"]) == ("done", "Made the note.")
+
+
+@pytest.mark.macos
+def test_cu16_two_runs_reuse_planner_with_fresh_budget(agent: Agent, tmp_path: Path) -> None:
+    receipt_dir = _cu16_install_window(agent, tmp_path)
+    key = "test-canary-key-REUSE-7788"
+    fin1 = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "First done."},
+        fresh=0,
+        cache_write=20_000,
+        cache_read=0,
+        output=1_000,
+    )
+    fin2 = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "Second done."},
+        fresh=100,
+        cache_write=0,
+        cache_read=900,
+        output=20,
+    )
+    try:
+        # Cap of 4,000 micro-USD fits run 1's reservation (~1.7k) and actual cost (3,000 micro-USD:
+        # 20,000 * 0.125 + 1,000 * 0.50 = 3,000), but NOT run 1 actual + run 2 reservation (~4.7k).
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            cap_micro_usd=4_000,
+            ax_nodes=[{"role": "AXButton", "name": "Expand"}],
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(fin1), "connection_reused": False},
+                {"status": 200, "body_base64": _cu16_b64(fin2), "connection_reused": True},
+            ],
+        )
+        agent.send("run", text="First task")
+        st1 = _cu16_wait_agent_done(agent)
+        assert st1["phase"] == "done"
+        assert st1["planner_instance_count"] == 1
+        assert st1["request_count"] == 1
+        assert st1["budget"]["requests"] == 1
+        assert st1["budget"]["actual"] == 3_000
+
+        # Second run reuses the exact same planner instance with a fresh budget.
+        agent.send("run", text="Second task")
+        st2 = _cu16_wait_agent_done(agent)
+        assert st2["phase"] == "done"
+        assert st2["planner_instance_count"] == 1
+        assert st2["request_count"] == 2
+        assert st2["budget"]["requests"] == 1
+    finally:
+        agent.send("cu16AgentResetDirect")
+
+
+@pytest.mark.macos
+def test_cu16_stream_error_cancels_and_deadline_enforced(agent: Agent) -> None:
+    key = "test-canary-key-ERR-9900"
+    err_sse = (
+        _cu16_sse_frame(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_err",
+                    "model": "claude-haiku-5-5",
+                    "usage": {"input_tokens": 10, "output_tokens": 0},
+                },
+            },
+        )
+        + _cu16_sse_frame(
+            "error",
+            {"type": "error", "error": {"type": "overloaded_error", "message": key}},
+        )
+        + _cu16_sse_frame("ping", {"type": "ping"}) * 10
+    )
+    chunk_size = 24
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        responses=[{"status": 200, "body_base64": _cu16_b64(err_sse), "split_size": chunk_size}],
+    )
+    r_err = _cu16_wait_direct(agent)
+    assert r_err["result"]["ok"] is False
+    assert r_err["result"]["failure"]["kind"] == "stream_error"
+    assert r_err["completion_count"] == 1
+    assert r_err["cancel_count"] >= 1
+
+    # Total deadline timer enforces absoluteTimeoutSeconds across held requests.
+    agent.send(
+        "cu16RunDirectScenario",
+        api_key=key,
+        deadline_seconds=20.0,
+        responses=[
+            {
+                "status": 200,
+                "body_base64": _cu16_b64(err_sse),
+                "hold_before_response": True,
+            }
+        ],
+    )
+    assert agent.send("cu16TriggerDeadline")["triggered"] is True
+    r_to = _cu16_wait_direct(agent)
+    assert r_to["completion_count"] == 1
+    assert r_to["result"]["failure"]["kind"] == "timeout"
+    assert r_to["cancel_count"] >= 1
+    assert r_to["deadline_delays"] == [20.0]
+
+
+@pytest.mark.macos
+def test_cu16_default_off_cli_env_has_no_key_and_measures_honestly(agent: Agent) -> None:
+    start = agent.events("start")[0]
+    env = start["env"]
+    assert not any(k.upper().startswith("ANTHROPIC_") for k in env)
+    measured = agent.send("cu16CLISessionMeasure", cancelled=False)
+    assert measured["route"] == "cli"
+    assert measured["cost_basis"] == "subscription_estimate"
+    assert measured["timings"]["first_byte"] is None
+    assert measured["timings"]["first_verified_result"] is None
+    assert measured["timings"]["connection_reused"] is None
+    assert {"first_byte", "first_verified_result", "connection_reused"} <= set(
+        measured["timings"]["missing_fields"]
+    )
+    cancelled = agent.send("cu16CLISessionMeasure", cancelled=True)
+    assert cancelled["usage"]["usage_known"] is False
+    assert cancelled["usage"]["fresh_input_tokens"] is None

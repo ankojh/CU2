@@ -891,6 +891,292 @@ private func fixtureFoundationToJSONValue(_ raw: Any) -> JSONValue {
     return .null
 }
 
+// MARK: - CU-16 fake streaming HTTP transport
+
+private final class FakeDirectHTTPStreamTask: DirectHTTPStreamTask {
+    var onCancel: (() -> Void)?
+    private(set) var cancelled = false
+
+    func cancel() {
+        cancelled = true
+        onCancel?()
+    }
+}
+
+private struct FakeDirectScriptedResponse {
+    var statusCode: Int = 200
+    var headers: [String: String] = [:]
+    var connectionReused: Bool? = nil
+    var bodyBytes: Data = Data()
+    var errorBeforeOutput: Bool = false
+    var errorAfterOutput: Bool = false
+    var holdAfterFirstChunk: Bool = false
+    var holdBeforeResponse: Bool = false
+    var splitSize: Int = 0
+}
+
+private final class FakeDirectHTTPTransport: DirectHTTPTransport {
+    private let lock = NSLock()
+    var queue: [FakeDirectScriptedResponse] = []
+    private(set) var prepareCount = 0
+    private(set) var invalidateCount = 0
+    private(set) var cancelCount = 0
+    private(set) var requestCount = 0
+    private(set) var recordedRequests: [[String: Any]] = []
+    private(set) var rawRequestBodies: [Data] = []
+    private var heldOnResponse: ((Int, [String: String], Bool?) -> Void)?
+    private var heldOnData: ((Data) -> Void)?
+    private var heldOnComplete: ((Error?, Bool?) -> Void)?
+    private var heldRemaining: Data = Data()
+    private var heldReused: Bool?
+    private var heldStatus: Int = 200
+    private var heldHeaders: [String: String] = [:]
+    private var heldTask: FakeDirectHTTPStreamTask?
+    private var heldErrorAfter: Bool = false
+    private var heldNeedsResponse: Bool = false
+
+    func enqueue(_ response: FakeDirectScriptedResponse) {
+        lock.lock()
+        queue.append(response)
+        lock.unlock()
+    }
+
+    func prepareConnection(completion: @escaping (Result<Void, CloudPlannerFailure>) -> Void) {
+        lock.lock()
+        prepareCount += 1
+        lock.unlock()
+        completion(.success(()))
+    }
+
+    func invalidate() {
+        lock.lock()
+        invalidateCount += 1
+        heldOnResponse = nil
+        heldOnData = nil
+        heldOnComplete = nil
+        heldTask = nil
+        lock.unlock()
+    }
+
+    func releaseHeld(sendLateData: Data? = nil, error: Error? = nil) {
+        lock.lock()
+        let onResp = heldOnResponse
+        let onData = heldOnData
+        let onComplete = heldOnComplete
+        let remaining = heldRemaining
+        let reused = heldReused
+        let status = heldStatus
+        let headers = heldHeaders
+        let errAfter = heldErrorAfter
+        let needsResp = heldNeedsResponse
+        heldOnResponse = nil
+        heldOnData = nil
+        heldOnComplete = nil
+        heldTask = nil
+        heldRemaining = Data()
+        heldNeedsResponse = false
+        lock.unlock()
+
+        if needsResp { onResp?(status, headers, reused) }
+        if let sendLateData, !sendLateData.isEmpty {
+            onData?(sendLateData)
+        }
+        if !remaining.isEmpty {
+            onData?(remaining)
+        }
+        let finalError = error ?? (errAfter ? URLError(.networkConnectionLost) : nil)
+        onComplete?(finalError, reused)
+    }
+
+    func startStream(
+        request: URLRequest,
+        onResponse: @escaping (Int, [String: String], Bool?) -> Void,
+        onData: @escaping (Data) -> Void,
+        onComplete: @escaping (Error?, Bool?) -> Void
+    ) -> DirectHTTPStreamTask {
+        let task = FakeDirectHTTPStreamTask()
+        task.onCancel = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.cancelCount += 1
+            self.lock.unlock()
+        }
+        let body = request.httpBody ?? Data()
+        let headerMap = request.allHTTPHeaderFields ?? [:]
+        var lowerHeaderKeys: [String] = []
+        var hasAPIKey = false
+        for (k, v) in headerMap {
+            lowerHeaderKeys.append(k.lowercased())
+            if k.lowercased() == "x-api-key" && !v.isEmpty { hasAPIKey = true }
+        }
+        lock.lock()
+        requestCount += 1
+        rawRequestBodies.append(body)
+        recordedRequests.append([
+            "url": request.url?.absoluteString ?? "",
+            "method": request.httpMethod ?? "",
+            "header_keys": lowerHeaderKeys.sorted(),
+            "has_x_api_key": hasAPIKey,
+            "anthropic_version": headerMap["anthropic-version"] ?? "",
+            "body_bytes": body.count,
+            "body_utf8": String(decoding: body, as: UTF8.self),
+        ])
+        let script = queue.isEmpty ? FakeDirectScriptedResponse() : queue.removeFirst()
+        lock.unlock()
+
+        if script.holdBeforeResponse {
+            lock.lock()
+            heldTask = task
+            heldOnResponse = onResponse
+            heldOnData = onData
+            heldOnComplete = onComplete
+            heldRemaining = script.bodyBytes
+            heldReused = script.connectionReused
+            heldStatus = script.statusCode
+            heldHeaders = script.headers
+            heldErrorAfter = script.errorAfterOutput
+            heldNeedsResponse = true
+            lock.unlock()
+            return task
+        }
+
+        if script.errorBeforeOutput {
+            onComplete(URLError(.networkConnectionLost), script.connectionReused)
+            return task
+        }
+
+        onResponse(script.statusCode, script.headers, script.connectionReused)
+
+        if script.holdAfterFirstChunk {
+            let cut = min(script.bodyBytes.count, max(1, script.bodyBytes.count / 2))
+            let first = Data(script.bodyBytes.prefix(cut))
+            let rest = Data(script.bodyBytes.dropFirst(cut))
+            if !first.isEmpty { onData(first) }
+            lock.lock()
+            heldTask = task
+            heldOnData = onData
+            heldOnComplete = onComplete
+            heldRemaining = rest
+            heldReused = script.connectionReused
+            heldErrorAfter = script.errorAfterOutput
+            heldNeedsResponse = false
+            lock.unlock()
+            return task
+        }
+
+        if !script.bodyBytes.isEmpty {
+            let step = script.splitSize > 0 ? script.splitSize : script.bodyBytes.count
+            var offset = 0
+            while offset < script.bodyBytes.count {
+                if task.cancelled { break }
+                let end = min(offset + step, script.bodyBytes.count)
+                onData(Data(script.bodyBytes[offset..<end]))
+                offset = end
+            }
+        }
+
+        if task.cancelled {
+            return task
+        }
+
+        if script.errorAfterOutput {
+            onComplete(URLError(.networkConnectionLost), script.connectionReused)
+        } else {
+            onComplete(nil, script.connectionReused)
+        }
+        return task
+    }
+}
+
+private func fixtureParseScriptedResponse(_ dict: [String: Any]) -> FakeDirectScriptedResponse {
+    var body = Data()
+    if let b64 = dict["body_base64"] as? String, let decoded = Data(base64Encoded: b64) {
+        body = decoded
+    } else if let text = dict["body_utf8"] as? String {
+        body = Data(text.utf8)
+    }
+    var headers: [String: String] = [:]
+    if let rawHeaders = dict["headers"] as? [String: String] {
+        for (k, v) in rawHeaders { headers[k.lowercased()] = v }
+    }
+    return FakeDirectScriptedResponse(
+        statusCode: fixtureInt(dict["status"]) ?? 200,
+        headers: headers,
+        connectionReused: dict["connection_reused"] as? Bool,
+        bodyBytes: body,
+        errorBeforeOutput: (dict["error_before_output"] as? Bool) ?? false,
+        errorAfterOutput: (dict["error_after_output"] as? Bool) ?? false,
+        holdAfterFirstChunk: (dict["hold_after_first_chunk"] as? Bool) ?? false,
+        holdBeforeResponse: (dict["hold_before_response"] as? Bool) ?? false,
+        splitSize: fixtureInt(dict["split_size"]) ?? 0
+    )
+}
+
+private func fixtureParseAXNodes(_ raw: Any?) -> [DirectAXNode] {
+    guard let list = raw as? [[String: Any]] else { return [] }
+    return list.compactMap { item in
+        guard let role = item["role"] as? String,
+              let name = item["name"] as? String else { return nil }
+        let ancestors = (item["ancestor_names"] as? [String]) ?? []
+        let isSecure = (item["is_secure"] as? Bool) ?? false
+        let value = item["value"] as? String
+        return DirectAXNode(
+            role: role,
+            name: name,
+            ancestorNames: ancestors,
+            value: value,
+            isSecure: isSecure
+        )
+    }
+}
+
+private func fixturePlannerOutcomeDict(_ outcome: CloudPlannerOutcome) -> [String: Any] {
+    var resp: [String: Any] = [:]
+    switch outcome.response {
+    case .proposeStepGroup(let toolUseID, let proposal, let rawContent):
+        resp["kind"] = "propose_step_group"
+        resp["tool_use_id"] = toolUseID
+        resp["step_count"] = proposal.steps.count
+        resp["verbs"] = proposal.steps.map { $0.verb.rawValue }
+        resp["raw_block_types"] = rawContent.compactMap { block -> String? in
+            if case .object(let obj) = block, case .string(let t)? = obj["type"] { return t }
+            return nil
+        }
+    case .finalResponse(let text, let unsupported, let needsClarification, let rawContent):
+        resp["kind"] = "final_response"
+        resp["text"] = text
+        resp["unsupported"] = unsupported
+        resp["needs_clarification"] = needsClarification
+        resp["raw_block_types"] = rawContent.compactMap { block -> String? in
+            if case .object(let obj) = block, case .string(let t)? = obj["type"] { return t }
+            return nil
+        }
+    }
+    return [
+        "route": outcome.route.rawValue,
+        "response": resp,
+        "usage": outcome.usage.summaryDictionary(),
+        "timings": outcome.timings.summaryDictionary(),
+        "provider_request_id": outcome.providerRequestID ?? NSNull(),
+        "stop_reason": outcome.stopReason ?? NSNull(),
+        "attempts": outcome.attempts,
+    ]
+}
+
+private func fixturePlannerFailureDict(_ failure: CloudPlannerFailure) -> [String: Any] {
+    [
+        "kind": failure.kind.rawValue,
+        "status_code": failure.statusCode.map { $0 as Any } ?? NSNull(),
+        "retry_after_seconds": failure.retryAfterSeconds.map { $0 as Any } ?? NSNull(),
+        "error_type": failure.errorType ?? NSNull(),
+        "error_code": failure.errorCode ?? NSNull(),
+        "request_id": failure.requestID ?? NSNull(),
+        "message": failure.message,
+        "retryable": failure.retryable,
+        "description": failure.description,
+    ]
+}
+
 // MARK: - CU-13 stateful step-group fake app, driver & independent reader
 
 private struct FakeStepGroupElement {
@@ -2029,6 +2315,22 @@ enum Harness {
         var stepGroupDone = false
         var stepGroupCompletionCount = 0
         var cu14Source: FakeChangeSignalSource?
+        var cu16DirectTransport: FakeDirectHTTPTransport?
+        var cu16DirectPlanner: AnthropicDirectPlanner?
+        var cu16CredReadCount = 0
+        var cu16RetryDelays: [Double] = []
+        var cu16DeadlineDelays: [Double] = []
+        var cu16DeadlineAction: (() -> Void)?
+        var cu16LastResult: [String: Any]?
+        var cu16CompletionCount = 0
+        var cu16Done = false
+        var cu16PlannerInstanceCount = 0
+        var cu16AXReadCount = 0
+        var cu16AXNodes: [DirectAXNode] = []
+        var cu16AXPostWriteNodes: [DirectAXNode]? = nil
+        var cu16AXTruncated = false
+        var cu16AXPostWriteTruncated = false
+        var cu16AXWindowMatched = true
         var cu14Reader: FakeSignalStateReader?
         var cu14Relay: ChangeSignalRelay?
         var cu14HangSem: DispatchSemaphore?
@@ -5672,6 +5974,493 @@ enum Harness {
                     "dispatch_delay_ms": dispatchDelayMs,
                     "total_elapsed_ms": totalElapsedMs,
                     "source": cu14Source?.snapshot() ?? [:],
+                ]
+            case "cu16Pricing":
+                let table = CloudPlannerPricing.haiku55
+                var vectorResults: [[String: Any]] = []
+                if let vectors = command["vectors"] as? [[String: Any]] {
+                    for v in vectors {
+                        let model = (v["model"] as? String) ?? CloudPlannerPricing.haiku55Model
+                        let fresh = fixtureInt(v["fresh"]) ?? 0
+                        let write = fixtureInt(v["cache_write_5m"]) ?? 0
+                        let read = fixtureInt(v["cache_read"]) ?? 0
+                        let output = fixtureInt(v["output"]) ?? 0
+                        let cost = CloudPlannerPricing.computeCostMicroUSD(
+                            model: model,
+                            fresh: fresh,
+                            cacheWrite5m: write,
+                            cacheRead: read,
+                            output: output
+                        )
+                        let upper = CloudPlannerPricing.worstCaseReservationMicroUSD(
+                            model: model,
+                            estimatedInputTokens: fresh + write + read,
+                            maxOutputTokens: max(1, output)
+                        )
+                        vectorResults.append([
+                            "cost_micro_usd": cost.map { $0 as Any } ?? NSNull(),
+                            "upper_bound_micro_usd": upper.map { $0 as Any } ?? NSNull(),
+                        ])
+                    }
+                }
+                return [
+                    "ok": true,
+                    "model_id": table.modelID,
+                    "as_of": table.asOf,
+                    "rate_rev": table.rateRev,
+                    "fresh_input": NSDecimalNumber(decimal: table.freshInputUSDPerMillion).stringValue,
+                    "cache_write_5m": NSDecimalNumber(decimal: table.cacheWrite5mUSDPerMillion).stringValue,
+                    "cache_read": NSDecimalNumber(decimal: table.cacheReadUSDPerMillion).stringValue,
+                    "output": NSDecimalNumber(decimal: table.outputUSDPerMillion).stringValue,
+                    "long_prompt_threshold": table.longPromptThresholdTokens,
+                    "long_prompt_multiplier": table.longPromptMultiplier,
+                    "unknown_cost": CloudPlannerPricing.computeCostMicroUSD(
+                        model: "unknown-model-xyz", fresh: 10, cacheWrite5m: 0, cacheRead: 0, output: 10
+                    ).map { $0 as Any } ?? NSNull(),
+                    "vectors": vectorResults,
+                ]
+            case "cu16PrefixInfo":
+                let bytes = DirectPromptPrefix.canonicalPrefixBytes()
+                return [
+                    "ok": true,
+                    "prefix_bytes": bytes.count,
+                    "prefix_sha256": DirectPromptPrefix.prefixSHA256Hex(),
+                    "prefix_utf8": String(decoding: bytes, as: UTF8.self),
+                    "estimated_tokens": DirectPromptPrefix.estimatedPrefixTokens(),
+                    "min_cacheable_tokens": DirectPromptPrefix.minimumCacheableTokensHaiku55,
+                    "meets_min_estimate": DirectPromptPrefix.meetsMinimumCacheableEstimate(),
+                ]
+            case "cu16SettingsCheck":
+                let suiteName = "deskagent.cu16.test.\(UUID().uuidString)"
+                let defaults = UserDefaults(suiteName: suiteName)!
+                defer { defaults.removePersistentDomain(forName: suiteName) }
+                let mode = (command["mode"] as? String) ?? "missing"
+                switch mode {
+                case "missing": defaults.removeObject(forKey: CloudPlannerSettings.directAPIEnabledKey)
+                case "string_true": defaults.set("true", forKey: CloudPlannerSettings.directAPIEnabledKey)
+                case "int_one": defaults.set(1, forKey: CloudPlannerSettings.directAPIEnabledKey)
+                case "array": defaults.set(["true"], forKey: CloudPlannerSettings.directAPIEnabledKey)
+                case "dict": defaults.set(["enabled": true], forKey: CloudPlannerSettings.directAPIEnabledKey)
+                case "bool_false": defaults.set(false, forKey: CloudPlannerSettings.directAPIEnabledKey)
+                case "bool_true": defaults.set(true, forKey: CloudPlannerSettings.directAPIEnabledKey)
+                default: break
+                }
+                return ["ok": true, "enabled": CloudPlannerSettings.isDirectAPIEnabled(in: defaults)]
+            case "cu16SSEByteSplit":
+                guard let b64 = command["body_base64"] as? String,
+                      let raw = Data(base64Encoded: b64) else {
+                    return ["ok": false, "error": "missing body_base64"]
+                }
+                func runSplit(_ size: Int) -> Result<([AnthropicSSEEvent], CloudPlannerResponse, CloudPlannerUsage), CloudPlannerFailure> {
+                    let parser = AnthropicSSEParser()
+                    let acc = AnthropicStreamAccumulator(expectedModel: AnthropicDirectPlanner.model)
+                    var events: [AnthropicSSEEvent] = []
+                    let step = max(1, size)
+                    var offset = 0
+                    while offset < raw.count {
+                        let end = min(offset + step, raw.count)
+                        switch parser.feed(Data(raw[offset..<end])) {
+                        case .failure(let f): return .failure(f)
+                        case .success(let batch):
+                            for ev in batch {
+                                events.append(ev)
+                                if let f = acc.apply(ev) { return .failure(f) }
+                            }
+                        }
+                        offset = end
+                    }
+                    switch parser.finish() {
+                    case .failure(let f): return .failure(f)
+                    case .success(let rest):
+                        for ev in rest {
+                            events.append(ev)
+                            if let f = acc.apply(ev) { return .failure(f) }
+                        }
+                    }
+                    switch acc.finalize(fallbackUpperBoundMicroUSD: 1_000) {
+                    case .failure(let f): return .failure(f)
+                    case .success(let out): return .success((events, out.response, out.usage))
+                    }
+                }
+                let whole = runSplit(max(1, raw.count))
+                let byteByByte = runSplit(1)
+                let splitSizes = [1, 2, 3, 5, 7, 13]
+                var allMatch = true
+                for s in splitSizes {
+                    let res = runSplit(s)
+                    switch (whole, res) {
+                    case (.success(let a), .success(let b)):
+                        if a.0 != b.0 || a.1 != b.1 || a.2 != b.2 { allMatch = false }
+                    case (.failure(let a), .failure(let b)):
+                        if a != b { allMatch = false }
+                    default:
+                        allMatch = false
+                    }
+                }
+                switch (whole, byteByByte) {
+                case (.success(let a), .success(let b)):
+                    return [
+                        "ok": true,
+                        "all_match": allMatch,
+                        "event_count": a.0.count,
+                        "byte_event_count": b.0.count,
+                        "usage": a.2.summaryDictionary(),
+                    ]
+                case (.failure(let a), .failure(let b)):
+                    return [
+                        "ok": false,
+                        "all_match": allMatch,
+                        "error": fixturePlannerFailureDict(a),
+                        "byte_error": fixturePlannerFailureDict(b),
+                    ]
+                default:
+                    return ["ok": false, "all_match": false]
+                }
+            case "cu16RunDirectScenario":
+                let transport = FakeDirectHTTPTransport()
+                if let list = command["responses"] as? [[String: Any]] {
+                    for r in list { transport.enqueue(fixtureParseScriptedResponse(r)) }
+                }
+                let canaryKey = command["api_key"] as? String
+                let enabled = (command["enabled"] as? Bool) ?? true
+                let cap = fixtureInt(command["cap_micro_usd"]) ?? CloudPlannerBudget.defaultRunCapMicroUSD
+                let model = (command["model"] as? String) ?? AnthropicDirectPlanner.model
+                cu16CredReadCount = 0
+                cu16RetryDelays = []
+                cu16DeadlineDelays = []
+                cu16DeadlineAction = nil
+                cu16LastResult = nil
+                cu16CompletionCount = 0
+                cu16Done = false
+                let fireDeadline = (command["fire_deadline"] as? Bool) ?? false
+                let planner = AnthropicDirectPlanner(
+                    transport: transport,
+                    credentialProvider: {
+                        cu16CredReadCount += 1
+                        return canaryKey
+                    },
+                    isEnabled: { enabled },
+                    budget: CloudPlannerBudget(capMicroUSD: cap),
+                    model: model,
+                    retryScheduler: { delay, work in
+                        cu16RetryDelays.append(delay)
+                        work()
+                        return {}
+                    },
+                    deadlineScheduler: { delay, work in
+                        cu16DeadlineDelays.append(delay)
+                        if fireDeadline {
+                            work()
+                            return {}
+                        }
+                        cu16DeadlineAction = work
+                        return { cu16DeadlineAction = nil }
+                    }
+                )
+                cu16DirectTransport = transport
+                cu16DirectPlanner = planner
+                if (command["mode"] as? String) == "prepare" {
+                    planner.prepare { result in
+                        cu16CompletionCount += 1
+                        cu16Done = true
+                        switch result {
+                        case .success:
+                            cu16LastResult = ["ok": true]
+                        case .failure(let f):
+                            cu16LastResult = ["ok": false, "failure": fixturePlannerFailureDict(f)]
+                        }
+                    }
+                } else {
+                    let req = CloudPlannerRequest(
+                        requestID: (command["request_id"] as? String) ?? "cu16-req-1",
+                        userText: (command["user_text"] as? String) ?? "click Save",
+                        sceneText: (command["scene_text"] as? String) ?? "",
+                        notesText: (command["notes_text"] as? String) ?? "",
+                        deadlineSeconds: fixtureDouble(command["deadline_seconds"]) ?? 12.0
+                    )
+                    planner.propose(req) { result in
+                        cu16CompletionCount += 1
+                        cu16Done = true
+                        switch result {
+                        case .success(let outcome):
+                            cu16LastResult = ["ok": true, "outcome": fixturePlannerOutcomeDict(outcome)]
+                        case .failure(let f):
+                            cu16LastResult = ["ok": false, "failure": fixturePlannerFailureDict(f)]
+                        }
+                    }
+                }
+                return ["ok": true, "planner_description": planner.description]
+            case "cu16TriggerDeadline":
+                let action = cu16DeadlineAction
+                cu16DeadlineAction = nil
+                action?()
+                return ["ok": true, "triggered": action != nil]
+            case "cu16CancelDirect":
+                let lateB64 = command["late_body_base64"] as? String
+                cu16DirectPlanner?.cancel(reason: "stopped")
+                if let lateB64, let lateData = Data(base64Encoded: lateB64) {
+                    cu16DirectTransport?.releaseHeld(sendLateData: lateData)
+                } else if (command["release_held"] as? Bool) == true {
+                    cu16DirectTransport?.releaseHeld()
+                }
+                return ["ok": true]
+            case "cu16PollDirect":
+                let planner = cu16DirectPlanner
+                let transport = cu16DirectTransport
+                return [
+                    "ok": true,
+                    "done": cu16Done,
+                    "completion_count": cu16CompletionCount,
+                    "result": cu16LastResult ?? NSNull(),
+                    "last_usage": planner?.lastUsage?.summaryDictionary() ?? NSNull(),
+                    "last_timings": planner?.lastTimings?.summaryDictionary() ?? NSNull(),
+                    "cost_totals": planner?.costTotals.summaryDictionary() ?? NSNull(),
+                    "budget": [
+                        "cap": planner?.budget.capMicroUSD ?? 0,
+                        "committed": planner?.budget.committedMicroUSD ?? 0,
+                        "actual": planner?.budget.actualMicroUSD ?? 0,
+                        "estimated_unknown": planner?.budget.estimatedUnknownMicroUSD ?? 0,
+                        "remaining": planner?.budget.remainingMicroUSD ?? 0,
+                        "requests": planner?.budget.requestCount ?? 0,
+                    ],
+                    "request_count": transport?.requestCount ?? 0,
+                    "prepare_count": transport?.prepareCount ?? 0,
+                    "cancel_count": transport?.cancelCount ?? 0,
+                    "recorded_requests": transport?.recordedRequests ?? [],
+                    "credential_read_count": cu16CredReadCount,
+                    "retry_delays": cu16RetryDelays,
+                    "deadline_delays": cu16DeadlineDelays,
+                    "history_count": planner?.currentHistory.count ?? 0,
+                    "history_json": String(decoding: DeterministicJSON.encode(.array(planner?.currentHistory ?? [])) ?? Data("[]".utf8), as: UTF8.self),
+                ]
+            case "cu16AgentInstallDirect":
+                guard let dirPath = command["dir"] as? String else {
+                    return ["ok": false, "error": "missing dir"]
+                }
+                agent.invalidateDirectPlanner()
+                let transport = FakeDirectHTTPTransport()
+                if let list = command["responses"] as? [[String: Any]] {
+                    for r in list { transport.enqueue(fixtureParseScriptedResponse(r)) }
+                }
+                let keyStore = fixtureReceiptKeyStore(command)
+                let clockNs = fixtureMakeClock(command)
+                guard let store = try? FastPathReceiptStore(
+                    directoryURL: URL(fileURLWithPath: dirPath, isDirectory: true),
+                    keyStore: keyStore,
+                    monoNs: clockNs
+                ) else {
+                    return ["ok": false, "error": "store_init_failed"]
+                }
+                stepGroupStoreRef = store
+                cu16AXReadCount = 0
+                cu16AXNodes = fixtureParseAXNodes(command["ax_nodes"])
+                cu16AXPostWriteNodes = command["ax_post_write_nodes"] != nil
+                    ? fixtureParseAXNodes(command["ax_post_write_nodes"])
+                    : nil
+                cu16AXTruncated = (command["ax_truncated"] as? Bool) ?? false
+                cu16AXPostWriteTruncated = (command["ax_post_write_truncated"] as? Bool) ?? cu16AXTruncated
+                cu16AXWindowMatched = (command["ax_window_matched"] as? Bool) ?? true
+                let canaryKey = command["api_key"] as? String
+                let enabled = (command["enabled"] as? Bool) ?? true
+                cu16CredReadCount = 0
+                cu16PlannerInstanceCount = 0
+                cu16DirectTransport = transport
+                agent.directAPIEnabled = { enabled }
+                agent.directAXTreeReader = { _, _ in
+                    cu16AXReadCount += 1
+                    let wrote = (stepGroupDriver?.dispatchedCalls.isEmpty == false)
+                    if wrote, let post = cu16AXPostWriteNodes {
+                        return DirectAXTreeSnapshot(
+                            nodes: post,
+                            truncated: cu16AXPostWriteTruncated,
+                            windowMatched: cu16AXWindowMatched
+                        )
+                    }
+                    return DirectAXTreeSnapshot(
+                        nodes: cu16AXNodes,
+                        truncated: cu16AXTruncated,
+                        windowMatched: cu16AXWindowMatched
+                    )
+                }
+                agent.directAPIReceiptStore = store
+                agent.directAPIRunCapMicroUSD = fixtureInt(command["cap_micro_usd"]) ?? CloudPlannerBudget.defaultRunCapMicroUSD
+                agent.directAPIMaxPlanningTurns = fixtureInt(command["max_planning_turns"]) ?? 8
+                agent.directPlannerFactory = {
+                    cu16PlannerInstanceCount += 1
+                    let planner = AnthropicDirectPlanner(
+                        transport: transport,
+                        credentialProvider: {
+                            cu16CredReadCount += 1
+                            return canaryKey
+                        },
+                        isEnabled: { agent.directAPIEnabled() },
+                        budget: CloudPlannerBudget(capMicroUSD: agent.directAPIRunCapMicroUSD)
+                    )
+                    cu16DirectPlanner = planner
+                    return planner
+                }
+                return ["ok": true]
+            case "cu16AgentPushResponse":
+                guard let dict = command["response"] as? [String: Any] else {
+                    return ["ok": false, "error": "missing response"]
+                }
+                cu16DirectTransport?.enqueue(fixtureParseScriptedResponse(dict))
+                return ["ok": true]
+            case "cu16AgentReleaseStream":
+                if let b64 = command["late_body_base64"] as? String, let d = Data(base64Encoded: b64) {
+                    cu16DirectTransport?.releaseHeld(sendLateData: d)
+                } else {
+                    cu16DirectTransport?.releaseHeld()
+                }
+                return ["ok": true]
+            case "cu16AgentPause":
+                agent.pause()
+                return ["ok": true]
+            case "cu16AgentResume":
+                agent.resume()
+                return ["ok": true]
+            case "cu16SeedCarried":
+                let text = (command["text"] as? String) ?? "carried message"
+                agent.devSeedCarriedOwnerMessage(text)
+                return ["ok": true]
+            case "cu16AgentDirectState":
+                let stateCount = stepGroupDriver?.stateCalls.count ?? 0
+                let dispatched = stepGroupDriver?.dispatchedCalls ?? []
+                let tools = dispatched.compactMap { $0["tool"] as? String }
+                return [
+                    "ok": true,
+                    "phase": "\(agent.phase)",
+                    "paused": agent.paused,
+                    "message": agent.message,
+                    "steps": agent.steps.map(\.text),
+                    "direct_run_active": agent.directRunActive,
+                    "last_error": agent.lastDirectRunError.map(fixturePlannerFailureDict) ?? NSNull(),
+                    "cost_totals": agent.lastPlannerCostTotals.summaryDictionary(),
+                    "planner_instance_count": cu16PlannerInstanceCount,
+                    "request_count": cu16DirectTransport?.requestCount ?? 0,
+                    "cancel_count": cu16DirectTransport?.cancelCount ?? 0,
+                    "recorded_requests": cu16DirectTransport?.recordedRequests ?? [],
+                    "credential_read_count": cu16CredReadCount,
+                    "ax_read_count": cu16AXReadCount,
+                    "budget": [
+                        "cap": cu16DirectPlanner?.budget.capMicroUSD ?? 0,
+                        "committed": cu16DirectPlanner?.budget.committedMicroUSD ?? 0,
+                        "actual": cu16DirectPlanner?.budget.actualMicroUSD ?? 0,
+                        "remaining": cu16DirectPlanner?.budget.remainingMicroUSD ?? 0,
+                        "requests": cu16DirectPlanner?.budget.requestCount ?? 0,
+                    ],
+                    "driver_state_count": stateCount,
+                    "driver_write_count": dispatched.count,
+                    "driver_tools": tools,
+                ]
+            case "cu16DirectAXReaderCheck":
+                let nodes = fixtureParseAXNodes(command["nodes"])
+                let truncated = (command["truncated"] as? Bool) ?? false
+                let windowMatched = (command["window_matched"] as? Bool) ?? true
+                let modeRaw = (command["mode"] as? String) ?? "value_is"
+                let role = ControlGroundingNormalizer.normalizeRole((command["role"] as? String) ?? "AXTextField")
+                let name = ControlGroundingNormalizer.normalizeName((command["name"] as? String) ?? "Password")
+                let expected = (command["expected"] as? String) ?? ""
+                let baselineCount = fixtureInt(command["baseline_count"]) ?? 0
+                let mode: DirectAXStepReader.Mode
+                switch modeRaw {
+                case "present": mode = .present(role: role, name: name)
+                case "absent": mode = .absent(role: role, name: name)
+                case "type_text_increased":
+                    mode = .typeTextIncreased(
+                        role: role, name: name, ancestorName: nil, needle: expected, baselineCount: baselineCount
+                    )
+                default:
+                    mode = .valueIs(role: role, name: name, ancestorName: nil, expected: expected)
+                }
+                let reader = DirectAXStepReader(
+                    readerID: "direct_ax_1",
+                    supportedField: "state",
+                    targetPID: 100,
+                    targetBounds: CGRect(x: 120, y: 80, width: 600, height: 400),
+                    mode: mode,
+                    treeReader: { _, _ in
+                        DirectAXTreeSnapshot(nodes: nodes, truncated: truncated, windowMatched: windowMatched)
+                    },
+                    clockNs: { 100 }
+                )
+                let checkOp: VerificationCheckOp
+                switch modeRaw {
+                case "present": checkOp = .exists
+                case "absent": checkOp = .absent
+                case "type_text_increased": checkOp = .contains
+                default: checkOp = .eq
+                }
+                let check = VerificationCheck(
+                    readerKind: .ax,
+                    readerID: "direct_ax_1",
+                    subject: "step1",
+                    field: "state",
+                    op: checkOp
+                )
+                let verdict = reader.read(check: check, notBeforeNs: 0, deadlineNs: 1_000)
+                return [
+                    "ok": true,
+                    "state": verdict?.state.rawValue ?? "nil",
+                    "evidence_ref": verdict?.evidenceRef ?? NSNull(),
+                    "proven_absent": verdict?.provenAbsent ?? false,
+                ]
+            case "cu16AgentResetDirect":
+                agent.invalidateDirectPlanner()
+                agent.directAPIEnabled = { CloudPlannerSettings.isDirectAPIEnabled() }
+                agent.directPlannerFactory = nil
+                agent.directAXTreeReader = DirectAXPlanBuilder.liveReadTree
+                agent.directAPIReceiptStore = nil
+                cu16DirectTransport = nil
+                cu16DirectPlanner = nil
+                cu16AXNodes = []
+                cu16AXPostWriteNodes = nil
+                cu16AXTruncated = false
+                cu16AXPostWriteTruncated = false
+                cu16AXWindowMatched = true
+                cu16PlannerInstanceCount = 0
+                return ["ok": true]
+            case "cu16CLISessionMeasure":
+                var tick = 10.0
+                let adapter = CLIPlannerAdapter(clock: { tick })
+                adapter.beginTurn(sentAt: tick)
+                tick = 10.05
+                adapter.observeEvent(["type": "system", "model": "claude-haiku-5-5"], at: tick)
+                tick = 10.12
+                adapter.observeEvent([
+                    "type": "assistant",
+                    "message": [
+                        "model": "claude-haiku-5-5",
+                        "content": [["type": "tool_use", "id": "t1", "name": "mcp__cua__click", "input": [:]]],
+                    ],
+                ], at: tick)
+                tick = 10.14
+                adapter.noteDispatch(at: tick)
+                let cancelled = (command["cancelled"] as? Bool) ?? false
+                if cancelled {
+                    adapter.cancel(reason: "stopped")
+                } else {
+                    tick = 10.30
+                    adapter.observeEvent([
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": false,
+                        "usage": [
+                            "input_tokens": 120,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 900,
+                            "output_tokens": 45,
+                        ],
+                    ], at: tick)
+                }
+                return [
+                    "ok": true,
+                    "route": adapter.route.rawValue,
+                    "cost_basis": adapter.costBasis.rawValue,
+                    "outcome": adapter.lastOutcome,
+                    "timings": adapter.lastTimings?.summaryDictionary() ?? NSNull(),
+                    "usage": adapter.lastUsage?.summaryDictionary() ?? NSNull(),
+                    "cost_totals": adapter.costTotals.summaryDictionary(),
                 ]
             default: fatalError("unknown command")
             }

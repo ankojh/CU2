@@ -490,6 +490,40 @@ final class RunLog {
         }
     }
 
+    /// Content-free CU-16 planner telemetry for both CLI and direct API routes.
+    /// Never records prompts, screen text, headers, API keys, or tool arguments.
+    func plannerAttempt(
+        route: String,
+        costBasis: String,
+        timings: CloudPlannerTimings,
+        usage: CloudPlannerUsage,
+        outcome: String,
+        attempts: Int,
+        planningTurn: Int,
+        errorKind: String? = nil
+    ) {
+        let time = clock()
+        emit { run in
+            var entry: [String: Any] = [
+                "event": "planner_attempt",
+                "at": time,
+                "route": route,
+                "cost_basis": costBasis,
+                "outcome": outcome,
+                "attempts": max(0, attempts),
+                "planning_turn": max(1, planningTurn),
+            ]
+            for (key, value) in timings.summaryDictionary() {
+                entry[key] = value
+            }
+            for (key, value) in usage.summaryDictionary() {
+                entry[key] = value
+            }
+            if let errorKind { entry["error_kind"] = errorKind }
+            return run.timed(entry)
+        }
+    }
+
     /// Ends the active run and waits until its file is complete on disk.
     func endRun(outcome: String, ok: Bool, messageChars: Int, message: String? = nil) {
         let at = clock()

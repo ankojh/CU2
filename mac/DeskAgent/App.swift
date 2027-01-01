@@ -141,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var drawService: DrawService?
     private let hotKeys = GlobalHotKeys()
     private var modelMenuItems: [NSMenuItem] = []
+    private var directAPIMenuItem: NSMenuItem?
     /// Apps the worker has targeted in this session. Only their exit stops it.
     private var controlledPIDs = Set<pid_t>()
     private var bridge: StrictBridge?
@@ -320,6 +321,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return "unavailable" }
             return self.proposeFields(fields, source: .promptBar)
         }
+        promptAgent.directAPIEnabled = { CloudPlannerSettings.isDirectAPIEnabled() }
+        promptAgent.directPlannerFactory = { [weak self] in
+            guard let self else {
+                return AnthropicDirectPlanner(isEnabled: { false })
+            }
+            let keyStore = self.keyStore
+            return AnthropicDirectPlanner(
+                credentialProvider: { try keyStore.retrieve(keyId: SessionController.apiKeyID) },
+                isEnabled: { CloudPlannerSettings.isDirectAPIEnabled() },
+                budget: CloudPlannerBudget(capMicroUSD: self.promptAgent.directAPIRunCapMicroUSD)
+            )
+        }
         hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
             self?.promptBar.toggleSpeech()
         }
@@ -410,6 +423,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                keyEquivalent: "")
         notes.target = self
         menu.addItem(notes)
+        let directAPI = NSMenuItem(title: "Use Direct Anthropic API (Experimental)…",
+                                   action: #selector(directAPIMenuClicked),
+                                   keyEquivalent: "")
+        directAPI.target = self
+        directAPIMenuItem = directAPI
+        menu.addItem(directAPI)
         menu.addItem(.separator())
 
         if SpeechInput.isSupported {
@@ -507,6 +526,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for item in modelMenuItems {
             item.state = item.representedObject as? String == promptAgent.model ? .on : .off
             item.isEnabled = promptAgent.phase != .running
+        }
+        if let directAPIMenuItem {
+            directAPIMenuItem.state = CloudPlannerSettings.isDirectAPIEnabled() ? .on : .off
+            directAPIMenuItem.isEnabled = promptAgent.phase != .running
         }
         let busy = sessionStarted || promptAgent.phase == .running
         statusItem?.button?.title = busy ? "DA•" : "DA"
@@ -863,6 +886,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openNotesMenuClicked(_ sender: NSMenuItem) {
         AppNotes.openFolder()
+    }
+
+    @objc private func directAPIMenuClicked() {
+        guard promptAgent.phase != .running else { return }
+        if CloudPlannerSettings.isDirectAPIEnabled() {
+            CloudPlannerSettings.setDirectAPIEnabled(false)
+            promptAgent.invalidateDirectPlanner()
+            updateMenuPresentation()
+            return
+        }
+        guard let storedKey = try? keyStore.retrieve(keyId: SessionController.apiKeyID),
+              !storedKey.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "API key required"
+            alert.informativeText = "Direct Anthropic API mode requires an API key stored in Keychain first (Advanced → Store Provider Credential…). Claude Code's sign-in is never reused."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            updateMenuPresentation()
+            return
+        }
+        let capDollars = String(format: "$%.2f", Double(CloudPlannerBudget.defaultRunCapMicroUSD) / 1_000_000.0)
+        let alert = NSAlert()
+        alert.messageText = "Turn on Direct Anthropic API mode?"
+        alert.informativeText = "Requests and the selected window's text will be sent to Anthropic under your stored API key and billed separately from your Claude Code subscription. Spend cap: \(capDollars) per task. Only typed, complete Fast / Auto Haiku 5.5 tasks use this mode; Smart, speech, and drawing tasks stay on Claude Code."
+        let enable = alert.addButton(withTitle: "Turn On")
+        let cancel = alert.addButton(withTitle: "Cancel")
+        enable.keyEquivalent = ""
+        cancel.keyEquivalent = "\u{1b}"
+        if alert.runModal() == .alertFirstButtonReturn {
+            CloudPlannerSettings.setDirectAPIEnabled(true)
+        }
+        updateMenuPresentation()
     }
 
     @objc private func stopMenuClicked() {

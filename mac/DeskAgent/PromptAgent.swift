@@ -141,6 +141,7 @@ final class PromptAgent: ObservableObject {
         prompt = ""
         stoppedUnanswered = []
         inFlightApps = [:]
+        endDirectRun(reason: reason)
         resetTurn()
         turnID += 1
         fastPathGrants.revokeAll()
@@ -480,6 +481,33 @@ final class PromptAgent: ObservableObject {
     }
     var groundingDriverTimeout: TimeInterval = 4.0
     private var activeStepGroupSession: StepGroupSession?
+
+    // MARK: - Opt-in direct Anthropic API planner (CU-16, off by default)
+
+    /// Returns true only when the owner explicitly opted in and the stored
+    /// setting is a valid boolean. Defaults to false (signed-in CLI route).
+    var directAPIEnabled: () -> Bool = { CloudPlannerSettings.isDirectAPIEnabled() }
+    /// Constructs the direct planner lazily. Never called when mode is off.
+    var directPlannerFactory: (() -> AnthropicDirectPlanner)? = nil
+    /// Hard per-run cap in micro-USD for direct API calls ($0.05 default).
+    var directAPIRunCapMicroUSD: Int = CloudPlannerBudget.defaultRunCapMicroUSD
+    /// Maximum model planning turns allowed in one direct API run.
+    var directAPIMaxPlanningTurns: Int = 8
+    /// Accessibility tree reader used to build baseline and per-step checks.
+    /// Production uses live Accessibility; tests inject a fake tree.
+    var directAXTreeReader: DirectAXTreeReader = DirectAXPlanBuilder.liveReadTree
+    /// Optional receipt store override (production uses the Keychain store).
+    var directAPIReceiptStore: FastPathReceiptStore? = nil
+    /// Passive measuring adapter over existing CLI events; never alters flow.
+    let cliPlannerAdapter = CLIPlannerAdapter()
+    private(set) var activeDirectPlanner: AnthropicDirectPlanner? = nil
+    private(set) var directRunActive = false
+    private(set) var lastPlannerOutcome: CloudPlannerOutcome? = nil
+    private(set) var lastPlannerCostTotals = CloudPlannerCostTotals()
+    private(set) var lastDirectRunError: CloudPlannerFailure? = nil
+    private var directPlanningTurnCount = 0
+    private var directFirstDispatch: Double? = nil
+    private var directFirstVerifiedResult: Double? = nil
     /// Every message written for the current run (also after its echo), so a
     /// fresh engine can be given the request if the old one is lost.
     private var runSent: [Outgoing] = []
@@ -588,9 +616,17 @@ final class PromptAgent: ObservableObject {
         visualCropLedger.clear()
         drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
+        let wasDirectRun = endDirectRun(reason: "paused")
         if let active = activeStepGroupSession {
             activeStepGroupSession = nil
             active.cancel(code: "paused")
+        }
+        if wasDirectRun {
+            paused = false
+            turnLive = false
+            message = "Stopped. A direct API task can't be paused and continued. Type the request again to start over."
+            finishLog(outcome: "stopped", ok: false)
+            setPhase(.stopped)
         }
         if let relay = activeInstantSignalRelay {
             activeInstantSignalRelay = nil
@@ -765,6 +801,10 @@ final class PromptAgent: ObservableObject {
         if paused { paused = false }
         let ownerWords = LiveRequest.ownerText(text)
         if phase == .running {
+            if directRunActive {
+                message = "Finish or stop the current task first."
+                return
+            }
             if finishSpeechGeneration != nil { acceptSpeech() }
             cancelNoteLearning()
             if prompt.isEmpty && !ownerWords.isEmpty { prompt = ownerWords }
@@ -869,6 +909,22 @@ final class PromptAgent: ObservableObject {
         openedAppInRun = speechMessage && pendingInstantOpenSucceeded
         pendingInstantOpenSucceeded = false
         speakingDeniedInRun = false
+        let chosenRoute = ModelRouter.route(prompt, preference: model)
+        let eligibleForDirect = shouldUseDirectAPI(
+            for: chosenRoute,
+            isSpeech: speechMessage || finishSpeechGeneration != nil,
+            isContinuing: continuing,
+            involvesDrawing: ModelRouter.involvesDrawing(ownerWords) || ModelRouter.involvesDrawing(text),
+            hasCarriedMessages: !carriedOwnerMessages.isEmpty
+        )
+        if eligibleForDirect {
+            startDirectPlanningRun(
+                userText: content,
+                attachedNotes: attachedNotes,
+                generation: turnID
+            )
+            return
+        }
         let carried = carriedOwnerMessages
         carriedOwnerMessages = []
         var initialOutbox = carried
@@ -989,6 +1045,7 @@ final class PromptAgent: ObservableObject {
         groundingEvidenceStore.clear()
         visualCropStore.clear()
         visualCropLedger.clear()
+        let wasDirectRun = endDirectRun(reason: reason)
         if let active = activeStepGroupSession {
             activeStepGroupSession = nil
             active.cancel(code: "stopped")
@@ -1006,7 +1063,7 @@ final class PromptAgent: ObservableObject {
             finishLog(outcome: "stopped", ok: false)
             return
         }
-        _ = interruptTurn(reason: reason, ownerStop: true)
+        _ = interruptTurn(reason: reason, ownerStop: true, directRun: wasDirectRun)
     }
 
     /// Interrupts the current model turn. Owner Stop also cancels the spoken
@@ -1014,7 +1071,7 @@ final class PromptAgent: ObservableObject {
     /// (stuck step-up or giving up) leaves the live request, speech generation
     /// and speaking gate untouched and returns locally queued owner messages.
     @discardableResult
-    private func interruptTurn(reason: String, ownerStop: Bool) -> [Outgoing] {
+    private func interruptTurn(reason: String, ownerStop: Bool, directRun: Bool = false) -> [Outgoing] {
         guard phase == .running else {
             if ownerStop { finishLog(outcome: "stopped", ok: false) }
             return []
@@ -1069,7 +1126,9 @@ final class PromptAgent: ObservableObject {
         // 2. Stop an action still running in the driver, whatever tool it is.
         if acting { beginDriverReset() }
         // 3. Interrupt the turn. If no acknowledgement arrives in time, kill.
-        interruptCurrentTurn(ownerStop: ownerStop)
+        //    A direct API run has no CLI turn: an interrupt there would wait for
+        //    a result that never comes and swallow the next task's.
+        if !directRun { interruptCurrentTurn(ownerStop: ownerStop) }
         // 4. A model picked (or stepped up) during this run takes effect when
         //    the turn ends.
         if desiredModel != sessionModel, sessionReady {
@@ -1083,6 +1142,10 @@ final class PromptAgent: ObservableObject {
             })
         }
         log.interrupt(at: interruptedAt)
+        if cliPlannerAdapter.active {
+            cliPlannerAdapter.cancel(reason: reason)
+            cliPlannerAdapter.recordToLog(log, outcome: "cancelled")
+        }
         message = reason
         finishLog(outcome: "stopped", ok: false)
         setPhase(.stopped)
@@ -1139,6 +1202,7 @@ final class PromptAgent: ObservableObject {
         cancelPanelActions()
         denyHeldHooks(reason: "Stopped.")
         if let current = session { endSession(current) }
+        invalidateDirectPlanner()
         interruptKill?.cancel()
         interruptKill = nil
         interruptGeneration += 1
@@ -1187,6 +1251,7 @@ final class PromptAgent: ObservableObject {
         gateRunner.cancelAll(reason: "Stopped.")
         denyHeldHooks(reason: "Stopped.")
         if let current = session { endSession(current) }
+        invalidateDirectPlanner()
         interruptKill?.cancel()
         interruptKill = nil
         interruptGeneration += 1
@@ -1420,6 +1485,7 @@ final class PromptAgent: ObservableObject {
         sent.sentAt = log.now()
         pendingAcks.append(sent)
         runSent.append(sent)
+        cliPlannerAdapter.beginTurn(sentAt: sent.sentAt)
         log.messageSent(chars: sent.text.count, text: CloudPrivacy.logSafeText(sent.text))
         #if DESKAGENT_DEV_HARNESS
         onDevToolEvent?(["event": "message_sent", "uuid": sent.uuid, "chars": sent.text.count,
@@ -1780,6 +1846,7 @@ final class PromptAgent: ObservableObject {
 
     private func handle(_ event: [String: Any]) {
         let type = event["type"] as? String ?? ""
+        cliPlannerAdapter.observeEvent(event, at: log.now())
         if type == "system" || type == "assistant" {
             let raw = event["model"] as? String
                 ?? (event["message"] as? [String: Any])?["model"] as? String
@@ -1916,6 +1983,9 @@ final class PromptAgent: ObservableObject {
         }
         guard phase == .running else { return }
         if let usage = event["usage"] as? [String: Any] { log.usage(usage) }
+        if !cliPlannerAdapter.active {
+            cliPlannerAdapter.recordToLog(log)
+        }
         let subtype = event["subtype"] as? String ?? ""
         let text = (event["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isError = event["is_error"] as? Bool == true || subtype != "success"
@@ -3475,6 +3545,7 @@ final class PromptAgent: ObservableObject {
                     }
                     self.log.actionStart(id: toolUseID, tool: tool,
                                          app: RunLog.appName(tool: tool, input: result.arguments), gateAt: gateAt)
+                    self.cliPlannerAdapter.noteDispatch(at: gateAt)
                     current.replyHook(requestId: hook.requestId, decision: "allow",
                                       updatedInput: arguments)
                 } else {
@@ -3858,6 +3929,437 @@ final class PromptAgent: ObservableObject {
             NSWorkspace.shared.open(url)
         }
         startDrawAccessWatch()
+    }
+
+    // MARK: - Opt-in direct Anthropic API execution loop (CU-16)
+
+    /// Cancels the direct run's request and marks the run over. Call it before
+    /// cancelling its step group: that completes at once, and a run that is
+    /// still active would be settled there with the wrong message and phase.
+    @discardableResult
+    private func endDirectRun(reason: String) -> Bool {
+        guard directRunActive else { return false }
+        directRunActive = false
+        if let planner = activeDirectPlanner {
+            planner.cancel(reason: reason)
+            // Only a request that was still open changes the totals. Its cost is unknown, not zero.
+            if planner.costTotals != lastPlannerCostTotals {
+                lastPlannerCostTotals = planner.costTotals
+                log.plannerAttempt(
+                    route: planner.route.rawValue,
+                    costBasis: planner.costBasis.rawValue,
+                    timings: planner.lastTimings ?? CloudPlannerTimings(),
+                    usage: planner.lastUsage ?? CloudPlannerUsage.unknown(costBasis: planner.costBasis),
+                    outcome: "cancelled",
+                    attempts: 1,
+                    planningTurn: directPlanningTurnCount
+                )
+            }
+        }
+        return true
+    }
+
+    func invalidateDirectPlanner() {
+        directRunActive = false
+        let old = activeDirectPlanner
+        activeDirectPlanner = nil
+        old?.invalidate()
+    }
+
+    #if DESKAGENT_DEV_HARNESS
+    func devSeedCarriedOwnerMessage(_ text: String) {
+        carriedOwnerMessages.append(Outgoing(uuid: UUID().uuidString.lowercased(), text: text))
+    }
+    #endif
+
+    func shouldUseDirectAPI(
+        for route: ModelRoute,
+        isSpeech: Bool = false,
+        isContinuing: Bool = false,
+        involvesDrawing: Bool = false,
+        hasCarriedMessages: Bool = false
+    ) -> Bool {
+        guard directAPIEnabled(),
+              route.alias == ModelRouter.fast,
+              directPlannerFactory != nil,
+              !isSpeech,
+              !isContinuing,
+              !involvesDrawing,
+              !hasCarriedMessages else {
+            return false
+        }
+        return true
+    }
+
+    private func startDirectPlanningRun(
+        userText: String,
+        attachedNotes: String,
+        generation: Int
+    ) {
+        let targetWindow = windowGates.first?.windows().first(where: {
+            $0.layer == 0 && $0.isOnScreen && $0.pid != getpid()
+        })
+        guard let targetWindow else {
+            fail("There's no window to work in.")
+            return
+        }
+        let targetBundle = windowGates.first?.bundleID(forPid: targetWindow.pid)
+        guard let planner = activeDirectPlanner ?? directPlannerFactory?() else {
+            fail("Direct Anthropic API mode isn't available right now.")
+            return
+        }
+        activeDirectPlanner = planner
+        // Fresh budget per run while reusing the planner and its URLSession.
+        planner.resetRun(capMicroUSD: directAPIRunCapMicroUSD)
+        lastPlannerCostTotals = planner.costTotals
+        directRunActive = true
+        directPlanningTurnCount = 0
+        directFirstDispatch = nil
+        directFirstVerifiedResult = nil
+        lastDirectRunError = nil
+        turnLive = true
+        setPhase(.running)
+
+        let safeNotes: String
+        if awaitingFreshScope || attachedNotes.isEmpty {
+            safeNotes = ""
+        } else {
+            safeNotes = CloudPrivacy.validateNotesSection(attachedNotes) ?? ""
+        }
+
+        let dispatchInitial: (String) -> Void = { [weak self, weak planner] rawScene in
+            guard let self, let planner,
+                  self.directRunActive, self.phase == .running, self.turnID == generation else {
+                return
+            }
+            let safeScene = self.awaitingFreshScope ? "" : CloudPrivacy.validateSceneEnvelope(rawScene)
+            let req = CloudPlannerRequest(
+                requestID: "direct-\(generation)-\(UUID().uuidString.lowercased())",
+                userText: userText,
+                sceneText: safeScene,
+                notesText: safeNotes,
+                deadlineSeconds: AnthropicDirectPlanner.absoluteTimeoutSeconds
+            )
+            self.runDirectTurn(
+                planner: planner,
+                request: req,
+                targetWindow: targetWindow,
+                targetBundle: targetBundle,
+                generation: generation
+            )
+        }
+
+        if awaitingFreshScope || Self.performanceDisabled("scene") {
+            dispatchInitial("")
+            return
+        }
+        let sceneStart = log.now()
+        sceneReader.read(scope: allowedCloudScope) { [weak self] scene in
+            guard let self, self.directRunActive, self.phase == .running, self.turnID == generation else {
+                return
+            }
+            self.log.mark(.sceneReady, startedAt: sceneStart)
+            dispatchInitial(scene)
+        }
+    }
+
+    private func sendDirectPreflightResult(
+        planner: AnthropicDirectPlanner,
+        toolUseID: String,
+        code: String,
+        stoppedAtStep: Int,
+        planningTurn: Int,
+        timings: CloudPlannerTimings,
+        usage: CloudPlannerUsage,
+        attempts: Int,
+        targetWindow: FrontWindowInfo,
+        targetBundle: String?,
+        generation: Int
+    ) {
+        log.plannerAttempt(
+            route: planner.route.rawValue,
+            costBasis: planner.costBasis.rawValue,
+            timings: timings,
+            usage: usage,
+            outcome: code,
+            attempts: attempts,
+            planningTurn: planningTurn
+        )
+        let summary: [String: Any] = [
+            "ok": false,
+            "verified_prefix": [],
+            "stopped_at_step": stoppedAtStep,
+            "code": code,
+            "effect_known": true,
+            "review_required": false,
+            "planning_turns": planningTurn,
+            "driver_calls": 0,
+            "verified_steps": 0,
+        ]
+        let summaryBytes = DeterministicJSON.encodeAny(summary) ?? Data("{}".utf8)
+        let summaryJSON = String(decoding: summaryBytes, as: UTF8.self)
+        let nextWithScene: (String) -> Void = { [weak self, weak planner] rawScene in
+            guard let self, let planner,
+                  self.directRunActive, self.phase == .running, self.turnID == generation else {
+                return
+            }
+            let safeScene = self.awaitingFreshScope ? "" : CloudPrivacy.validateSceneEnvelope(rawScene)
+            let nextReq = CloudPlannerRequest(
+                requestID: "direct-\(generation)-\(UUID().uuidString.lowercased())",
+                userText: "",
+                sceneText: "",
+                notesText: "",
+                deadlineSeconds: AnthropicDirectPlanner.absoluteTimeoutSeconds,
+                toolResult: CloudPlannerToolResult(
+                    toolUseID: toolUseID,
+                    summaryJSON: summaryJSON,
+                    isError: true,
+                    freshScene: safeScene
+                )
+            )
+            self.runDirectTurn(
+                planner: planner,
+                request: nextReq,
+                targetWindow: targetWindow,
+                targetBundle: targetBundle,
+                generation: generation
+            )
+        }
+        if awaitingFreshScope || Self.performanceDisabled("scene") {
+            nextWithScene("")
+        } else {
+            sceneReader.read(scope: allowedCloudScope) { scene in
+                nextWithScene(scene)
+            }
+        }
+    }
+
+    private func showDirectStepLabels(for proposal: DirectStepGroupProposal) {
+        for step in proposal.steps {
+            var input: [String: Any] = ["name": step.target.name, "role": step.target.role]
+            if let text = step.text {
+                if step.verb == .setValue { input["value"] = text }
+                else if step.verb == .typeText { input["text"] = text }
+            }
+            for label in Self.describe(step.verb.rawValue, input) {
+                _ = appendStep(label)
+            }
+        }
+    }
+
+    private func runDirectTurn(
+        planner: AnthropicDirectPlanner,
+        request: CloudPlannerRequest,
+        targetWindow: FrontWindowInfo,
+        targetBundle: String?,
+        generation: Int
+    ) {
+        guard directRunActive, phase == .running, turnID == generation else { return }
+        if directPlanningTurnCount >= max(1, directAPIMaxPlanningTurns) {
+            directRunActive = false
+            turnLive = false
+            let failure = CloudPlannerFailure(
+                kind: .turnLimitExceeded,
+                message: "Stopped after reaching the planning turn limit for direct API mode."
+            )
+            lastDirectRunError = failure
+            lastPlannerCostTotals = planner.costTotals
+            log.plannerAttempt(
+                route: planner.route.rawValue,
+                costBasis: planner.costBasis.rawValue,
+                timings: planner.lastTimings ?? CloudPlannerTimings(),
+                usage: planner.lastUsage ?? CloudPlannerUsage.unknown(costBasis: planner.costBasis),
+                outcome: failure.kind.rawValue,
+                attempts: 0,
+                planningTurn: directPlanningTurnCount,
+                errorKind: failure.kind.rawValue
+            )
+            fail(failure.message)
+            return
+        }
+        directPlanningTurnCount += 1
+        let turnNumber = directPlanningTurnCount
+
+        planner.propose(request) { [weak self, weak planner] result in
+            guard let self, let planner else { return }
+            self.lastPlannerCostTotals = planner.costTotals
+            guard self.directRunActive, self.phase == .running, self.turnID == generation else {
+                return
+            }
+            switch result {
+            case .failure(let failure):
+                self.directRunActive = false
+                self.turnLive = false
+                self.lastDirectRunError = failure
+                let timings = planner.lastTimings ?? CloudPlannerTimings()
+                let usage = planner.lastUsage ?? CloudPlannerUsage.unknown(costBasis: planner.costBasis)
+                self.log.plannerAttempt(
+                    route: planner.route.rawValue,
+                    costBasis: planner.costBasis.rawValue,
+                    timings: timings,
+                    usage: usage,
+                    outcome: failure.kind.rawValue,
+                    attempts: 1,
+                    planningTurn: turnNumber,
+                    errorKind: failure.kind.rawValue
+                )
+                self.fail(failure.message)
+
+            case .success(let outcome):
+                self.lastPlannerOutcome = outcome
+                switch outcome.response {
+                case .finalResponse(let text, let unsupported, let needsClarification, _):
+                    self.directRunActive = false
+                    self.turnLive = false
+                    var timings = outcome.timings
+                    timings.firstDispatch = self.directFirstDispatch
+                    timings.firstVerifiedResult = self.directFirstVerifiedResult
+                    let outcomeLabel = unsupported ? "unsupported_in_this_mode" : (needsClarification ? "needs_clarification" : "done")
+                    self.log.plannerAttempt(
+                        route: planner.route.rawValue,
+                        costBasis: planner.costBasis.rawValue,
+                        timings: timings,
+                        usage: outcome.usage,
+                        outcome: outcomeLabel,
+                        attempts: outcome.attempts,
+                        planningTurn: turnNumber
+                    )
+                    self.message = text
+                    self.finishLog(outcome: outcomeLabel, ok: !unsupported)
+                    self.setPhase(unsupported ? .failed : .done)
+
+                case .proposeStepGroup(let toolUseID, let proposal, _):
+                    let hostRequestID = "d-\(generation)-\(turnNumber)"
+                    let hostIdemKey = "dk-\(generation)-\(turnNumber)-\(UUID().uuidString.lowercased().prefix(8))"
+                    // The window may have moved since the run started.
+                    let bounds = self.windowGates.first?.windows()
+                        .first(where: { $0.pid == targetWindow.pid && $0.windowID == targetWindow.windowID })?
+                        .bounds ?? targetWindow.bounds
+                    let built = DirectAXPlanBuilder.build(
+                        proposal: proposal,
+                        targetPID: targetWindow.pid,
+                        targetWindowID: targetWindow.windowID,
+                        targetBundleID: targetBundle,
+                        targetBounds: bounds,
+                        requestID: hostRequestID,
+                        idempotencyKey: hostIdemKey,
+                        deadlineMs: 5_000,
+                        planningTurn: turnNumber,
+                        treeReader: self.directAXTreeReader,
+                        clockNs: self.instantClockNs
+                    )
+                    let plan: StepGroupPlan
+                    let readers: [String: IndependentStateReader]
+                    switch built {
+                    case .preflightRejected(let code, let stoppedAtStep):
+                        self.sendDirectPreflightResult(
+                            planner: planner,
+                            toolUseID: toolUseID,
+                            code: code,
+                            stoppedAtStep: stoppedAtStep,
+                            planningTurn: turnNumber,
+                            timings: outcome.timings,
+                            usage: outcome.usage,
+                            attempts: outcome.attempts,
+                            targetWindow: targetWindow,
+                            targetBundle: targetBundle,
+                            generation: generation
+                        )
+                        return
+                    case .ready(let builtPlan, let builtReaders):
+                        plan = builtPlan
+                        readers = builtReaders
+                    }
+
+                    self.showDirectStepLabels(for: proposal)
+                    let dispatchAttemptedAt = self.log.now()
+                    self.runStepGroup(
+                        plan,
+                        readers: readers,
+                        receiptStore: self.directAPIReceiptStore
+                    ) { [weak self, weak planner] stepResult in
+                        guard let self, let planner else { return }
+                        if (stepResult.metrics.driverCalls > 0 || stepResult.metrics.writeCalls > 0),
+                           self.directFirstDispatch == nil {
+                            self.directFirstDispatch = dispatchAttemptedAt
+                        }
+                        if stepResult.metrics.verifiedSteps > 0,
+                           self.directFirstVerifiedResult == nil {
+                            self.directFirstVerifiedResult = self.log.now()
+                        }
+                        var timings = outcome.timings
+                        timings.firstDispatch = self.directFirstDispatch
+                        timings.firstVerifiedResult = self.directFirstVerifiedResult
+                        self.log.plannerAttempt(
+                            route: planner.route.rawValue,
+                            costBasis: planner.costBasis.rawValue,
+                            timings: timings,
+                            usage: outcome.usage,
+                            outcome: stepResult.code,
+                            attempts: outcome.attempts,
+                            planningTurn: turnNumber
+                        )
+                        guard self.directRunActive, self.phase == .running, self.turnID == generation else {
+                            return
+                        }
+                        // Unknown write outcome: NEVER ask the model again.
+                        if !stepResult.effectKnown {
+                            self.directRunActive = false
+                            self.turnLive = false
+                            self.message = "A step may already have happened and its outcome is unknown, so I stopped without repeating it."
+                            self.finishLog(outcome: "unresolved", ok: false)
+                            self.setPhase(.failed)
+                            return
+                        }
+                        if stepResult.stoppedAtStep != nil
+                            && ["stopped", "paused", "turn_changed"].contains(stepResult.code) {
+                            self.directRunActive = false
+                            self.turnLive = false
+                            self.message = stepResult.code == "paused" ? "Paused." : "Stopped."
+                            self.finishLog(outcome: stepResult.code, ok: false)
+                            self.setPhase(.stopped)
+                            return
+                        }
+                        let summaryBytes = DeterministicJSON.encodeAny(stepResult.replanSummary()) ?? Data("{}".utf8)
+                        let summaryJSON = String(decoding: summaryBytes, as: UTF8.self)
+                        let nextWithScene: (String) -> Void = { [weak self, weak planner] rawScene in
+                            guard let self, let planner,
+                                  self.directRunActive, self.phase == .running, self.turnID == generation else {
+                                return
+                            }
+                            let safeScene = self.awaitingFreshScope ? "" : CloudPrivacy.validateSceneEnvelope(rawScene)
+                            let nextReq = CloudPlannerRequest(
+                                requestID: "direct-\(generation)-\(UUID().uuidString.lowercased())",
+                                userText: "",
+                                sceneText: "",
+                                notesText: "",
+                                deadlineSeconds: AnthropicDirectPlanner.absoluteTimeoutSeconds,
+                                toolResult: CloudPlannerToolResult(
+                                    toolUseID: toolUseID,
+                                    summaryJSON: summaryJSON,
+                                    isError: !stepResult.ok,
+                                    freshScene: safeScene
+                                )
+                            )
+                            self.runDirectTurn(
+                                planner: planner,
+                                request: nextReq,
+                                targetWindow: targetWindow,
+                                targetBundle: targetBundle,
+                                generation: generation
+                            )
+                        }
+                        if self.awaitingFreshScope || Self.performanceDisabled("scene") {
+                            nextWithScene("")
+                        } else {
+                            self.sceneReader.read(scope: self.allowedCloudScope) { scene in
+                                nextWithScene(scene)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     static func claudePath() -> String? {
