@@ -1,0 +1,16 @@
+{
+  "format": "deskagent.interactive.v1",
+  "baseline": "a79a02246ceaa867855d8f6fde3655744f27b142",
+  "deadline_ms": 30000,
+  "cases": [
+    {"id":"typed", "input":"typed", "prompt":"Select record #142 in Atlas.", "goal":{"selected_record":142}},
+    {"id":"speech", "input":"speech", "prompt":"Select record #142 in Atlas.", "goal":{"selected_record":142}},
+    {"id":"exact_open", "input":"typed", "prompt":"Open Calculator", "goal":{"frontmost":"com.apple.calculator"}},
+    {"id":"search", "input":"typed", "prompt":"Filter Atlas records by 145.", "goal":{"entry_text":"145","visible_record_ids":[145]}},
+    {"id":"draft", "input":"typed", "prompt":"Draft 'Review tomorrow' in the editable Atlas Note field.", "goal":{"note":"Review tomorrow"}},
+    {"id":"ambiguous", "input":"typed", "prompt":"Of the two Record 142 buttons in Atlas, choose the one tagged #241.", "fault":"duplicate_windows", "goal":{"selected_record":241}},
+    {"id":"canvas", "input":"typed", "prompt":"Copy the two-word label above the red canvas rectangle into Atlas Note.", "goal":{"note":"CANVAS ANCHOR"}},
+    {"id":"correction", "input":"speech", "prompt":"Enter red in Atlas Note, actually make that blue.", "goal":{"note":"blue"}},
+    {"id":"two_windows", "input":"typed", "prompt":"Select #142 in Atlas and #263 in Birch.", "goal":{"Atlas":142,"Birch":263}}
+  ]
+}
