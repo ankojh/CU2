@@ -601,6 +601,28 @@ private final class SceneReadFixture {
 }
 
 
+private func mirrorArrayCount(_ object: Any, label: String) -> Int {
+    guard let value = Mirror(reflecting: object).children.first(where: { $0.label == label })?.value else {
+        return -1
+    }
+    return Mirror(reflecting: value).children.count
+}
+
+private func contextSwitchState(_ agent: PromptAgent) -> [String: Any] {
+    [
+        "phase": "\(agent.phase)",
+        "activeProvider": agent.activeProvider,
+        "activeUserID": agent.activeUserID,
+        "activeTaskID": agent.activeTaskID,
+        "awaitingFreshScope": agent.awaitingFreshScope,
+        "allowedCloudScope": agent.allowedCloudScope,
+        "outboxCount": mirrorArrayCount(agent, label: "outbox"),
+        "sceneOutboxCount": mirrorArrayCount(agent, label: "sceneOutbox"),
+        "pendingAcksCount": mirrorArrayCount(agent, label: "pendingAcks"),
+        "runSentCount": mirrorArrayCount(agent, label: "runSent"),
+    ]
+}
+
 /// Deterministic fake environment for testing SceneReader scoping, coalescing,
 /// invalidation, timeout, and Stop without touching the live desktop.
 private final class SceneScopeFixture {
@@ -629,8 +651,12 @@ private final class SceneScopeFixture {
     ]
     var scale: Double = 2.0
     var excluded = false
+    var bundleID = ""
+    var bundlePath = ""
+    var controls: [[String: String]] = []
     var nextCaptureText = ""
     var captureCount = 0
+    var useAssembledScene = false
     var nextWorkID = 0
     var nextTimeoutID = 0
     var work: [WorkItem] = []
@@ -653,6 +679,22 @@ private final class SceneScopeFixture {
                 guard let self else { return "" }
                 self.captureCount += 1
                 if !self.nextCaptureText.isEmpty { return self.nextCaptureText }
+                if self.useAssembledScene {
+                    return SceneReader.assembleScene(
+                        app: snapshot.name,
+                        pid: snapshot.pid,
+                        front: snapshot.window,
+                        otherWindows: snapshot.windows,
+                        scale: CGFloat(snapshot.displayScale),
+                        controls: self.controls,
+                        processStartNs: snapshot.processStartNs,
+                        context: snapshot.context,
+                        previousControls: snapshot.previousControls,
+                        siblingProcessStarts: snapshot.siblingProcessStarts,
+                        bundleID: self.bundleID,
+                        bundlePath: self.bundlePath
+                    )
+                }
                 return "SCENE:\(snapshot.pid):\(snapshot.processStartNs):\(snapshot.window.windowID):\(Int(snapshot.displayScale))"
             },
             runAsync: { [weak self] block in
@@ -720,6 +762,14 @@ private final class SceneScopeFixture {
         return true
     }
 
+    func setContext(taskID: String, provider: String, userID: String) {
+        reader.setContext(taskID: taskID, provider: provider, userID: userID)
+    }
+
+    func grantScope(provider: String, scope: String) -> Bool {
+        reader.grantScope(provider: provider, scope: scope)
+    }
+
     func state() -> [String: Any] {
         [
             "events": events,
@@ -730,6 +780,7 @@ private final class SceneScopeFixture {
             "cacheCount": reader.cacheCount,
             "inFlightKeyCount": reader.inFlightKeyCount,
             "inFlightWaiterCount": reader.inFlightWaiterCount,
+            "needsFreshScope": reader.needsFreshScope,
         ]
     }
 }
@@ -792,6 +843,10 @@ enum Harness {
         var sceneScope = SceneScopeFixture()
         var pendingOpens: [(String, (Bool) -> Void)] = []
         var openCalls: [String] = []
+        var devEvents: [[String: Any]] = []
+        #if DESKAGENT_DEV_HARNESS
+        agent.onDevToolEvent = { row in devEvents.append(row) }
+        #endif
 
         func installGates(_ specs: [[String: Any]]) {
             gateCalls = []
@@ -1253,7 +1308,32 @@ enum Harness {
                     }
                     if let scale = command["scale"] as? Double { sceneScope.scale = scale }
                     if let excluded = command["excluded"] as? Bool { sceneScope.excluded = excluded }
+                    if let bundleID = command["bundleID"] as? String { sceneScope.bundleID = bundleID }
+                    if let bundlePath = command["bundlePath"] as? String { sceneScope.bundlePath = bundlePath }
+                    if let rawControls = command["controls"] as? [[String: Any]] {
+                        sceneScope.controls = rawControls.map { item in
+                            var out: [String: String] = [:]
+                            for (key, value) in item { out[key] = value as? String ?? "" }
+                            return out
+                        }
+                    }
+                    if let useAssembled = command["useAssembledScene"] as? Bool {
+                        sceneScope.useAssembledScene = useAssembled
+                    }
                     return sceneScope.state()
+                case "setContext":
+                    sceneScope.setContext(
+                        taskID: command["taskID"] as? String ?? "",
+                        provider: command["provider"] as? String ?? "",
+                        userID: command["userID"] as? String ?? SceneContextScope.defaultUserID)
+                    return sceneScope.state()
+                case "grantScope":
+                    let ok = sceneScope.grantScope(
+                        provider: command["provider"] as? String ?? "",
+                        scope: command["scope"] as? String ?? "")
+                    var out = sceneScope.state()
+                    out["ok"] = ok
+                    return out
                 case "read":
                     let waiter = command["waiter"] as? String ?? "w"
                     let scope = command["scope"] as? String ?? SceneReader.defaultScope
@@ -1327,14 +1407,110 @@ enum Harness {
                     for (key, value) in item { out[key] = value as? String ?? "" }
                     return out
                 }
+                var contextScope: SceneContextScope?
+                if let rawCtx = command["context"] as? [String: Any],
+                   let taskID = rawCtx["taskID"] as? String,
+                   let provider = rawCtx["provider"] as? String,
+                   let userID = rawCtx["userID"] as? String {
+                    contextScope = SceneContextScope(taskID: taskID, provider: provider, userID: userID)
+                }
+                let prevControls: [[String: String]]? = (command["previousControls"] as? [[String: Any]])?.map { item in
+                    var out: [String: String] = [:]
+                    for (key, value) in item { out[key] = value as? String ?? "" }
+                    return out
+                }
+                var siblingStarts: [pid_t: Int] = [:]
+                if let rawStarts = command["siblingProcessStarts"] as? [String: Any] {
+                    for (k, v) in rawStarts {
+                        if let pid = Int32(k), let ns = fixtureInt(v) { siblingStarts[pid] = ns }
+                    }
+                }
                 let text = SceneReader.assembleScene(
                     app: command["app"] as? String ?? "",
                     pid: pid_t(fixtureInt(command["pid"]) ?? 0),
                     front: front,
                     otherWindows: others,
                     scale: command["scale"] as? Double ?? 1,
-                    controls: controls)
+                    controls: controls,
+                    processStartNs: fixtureInt(command["processStartNs"]) ?? 0,
+                    context: contextScope,
+                    previousControls: prevControls,
+                    siblingProcessStarts: siblingStarts,
+                    bundleID: command["bundleID"] as? String ?? "",
+                    bundlePath: command["bundlePath"] as? String ?? "")
                 return ["ok": true, "text": text]
+            case "devEvents":
+                return ["events": devEvents]
+            case "devEventsClear":
+                devEvents = []
+                return ["ok": true]
+            case "captureScene":
+                agent.captureScene()
+                return contextSwitchState(agent)
+            case "setProvider":
+                agent.setProvider(command["provider"] as? String ?? "")
+                return contextSwitchState(agent)
+            case "setUser":
+                agent.setUser(command["userID"] as? String ?? "")
+                return contextSwitchState(agent)
+            case "grantScope":
+                let ok = agent.grantScope(
+                    command["scope"] as? String ?? "",
+                    forProvider: command["provider"] as? String)
+                return [
+                    "ok": ok,
+                    "activeProvider": agent.activeProvider,
+                    "awaitingFreshScope": agent.awaitingFreshScope,
+                    "allowedCloudScope": agent.allowedCloudScope,
+                ]
+            case "cloudPrivacy":
+                let op = command["op"] as? String ?? ""
+                let text = command["text"] as? String ?? ""
+                switch op {
+                case "registerSecret":
+                    CloudPrivacy.registerSecret(text)
+                    return ["ok": true]
+                case "clearSecrets":
+                    CloudPrivacy.clearSecrets()
+                    return ["ok": true]
+                case "redactOrDrop":
+                    return ["text": CloudPrivacy.redactOrDrop(text).map { $0 as Any } ?? NSNull()]
+                case "safeControlLabel":
+                    return ["text": CloudPrivacy.safeControlLabel(text).map { $0 as Any } ?? NSNull()]
+                case "scrubNotesText":
+                    return ["text": CloudPrivacy.scrubNotesText(text).map { $0 as Any } ?? NSNull()]
+                case "validateNotesSection":
+                    return ["text": CloudPrivacy.validateNotesSection(text).map { $0 as Any } ?? NSNull()]
+                case "validateSceneEnvelope":
+                    return ["text": CloudPrivacy.validateSceneEnvelope(text)]
+                case "scrubOutboundSections":
+                    return ["text": CloudPrivacy.scrubOutboundSections(text)]
+                case "logSafeText":
+                    return ["text": CloudPrivacy.logSafeText(text).map { $0 as Any } ?? NSNull()]
+                case "isExcludedTarget":
+                    return ["excluded": SceneReader.isExcludedTarget(
+                        pid: pid_t(fixtureInt(command["pid"]) ?? 0),
+                        name: command["name"] as? String ?? "",
+                        bundleID: command["bundleID"] as? String ?? "",
+                        bundlePath: command["bundlePath"] as? String ?? "")]
+                case "boundedDiff":
+                    let prev: [[String: String]] = (command["previous"] as? [[String: Any]] ?? []).map { item in
+                        var out: [String: String] = [:]
+                        for (k, v) in item { out[k] = v as? String ?? "" }
+                        return out
+                    }
+                    let curr: [[String: String]] = (command["current"] as? [[String: Any]] ?? []).map { item in
+                        var out: [String: String] = [:]
+                        for (k, v) in item { out[k] = v as? String ?? "" }
+                        return out
+                    }
+                    return SceneReader.boundedDiff(
+                        previous: prev,
+                        current: curr,
+                        targetID: command["targetID"] as? String ?? "t_test")
+                default:
+                    return ["ok": false, "error": "unknown cloudPrivacy op"]
+                }
             case "sceneCapture":
                 let windows = (command["windows"] as? [[String: Any]] ?? []).compactMap(fixtureWindow)
                 let rawPid = command["pid"]

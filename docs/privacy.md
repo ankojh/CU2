@@ -50,6 +50,55 @@ provider calls by default.
   calls and no API key: browser orders loopback search and scoped workspace
   draft stay local. Only the explicitly granted loopback origin or workspace
   root is in scope.
+- macOS prompt-bar scene and note context (CU-06) enforces target-scoped privacy
+  before collecting text or pixels:
+  - Exclusions run before AX traversal or note loading using bundle IDs,
+    normalized bundle paths (case-insensitive, trailing slashes stripped), and
+    app names when no bundle ID is available. `AXSecureTextField` subtrees,
+    protected system prompts, password managers, and DeskAgent itself are
+    skipped before reading labels, notes, or pixels. No clipboard reads
+    (`NSPasteboard` / `clipboard_read`) occur on the prompt path.
+  - `other_visible_windows` omits unrelated window titles and app names,
+    emitting only opaque target IDs (`t_...`) and frames for non-excluded
+    windows. Target IDs are salted by task, provider, and user and use the
+    window's `processStartNs` for both the selected target and siblings, so a
+    window keeps the same opaque ID whether focused or in the background.
+    Controls carry opaque IDs (`c_...`), bounded labels (up to 200 chars), and
+    bounded diffs (`added`/`removed`, up to 20 entries per side) computed from
+    the previous successful capture of the same window in the same task,
+    provider, user, and scope. The diff baseline is kept across `.mutation`,
+    `.move`, and `.displayChange` invalidations and cleared on context change,
+    scope grant, exclusion, stop, takeover, focus change, wake, and space
+    change. Scene and note content are placed in explicit untrusted-data
+    envelopes (`<desktop_scene_data>` and `<notes>`).
+  - Scene and prompt context are separated by task, provider, and user. The
+    first switch to a non-default provider or any later provider change clears
+    carried state, settles any active run (`.stopped`), clears queued outbound
+    state (`outbox`, `sceneOutbox`, `pendingAcks`, `runSent`), ends active and
+    spare sessions, and requires a fresh allowed scope before scene or note
+    context is attached again. Once a scope is granted (or while waiting for a
+    fresh grant), `SceneReader.read(scope:)` enforces an exact match against
+    that granted scope and provider. Switching users likewise settles the active
+    run, clears queues and carried state, and rotates the task context.
+  - Redaction fails closed on decoded JSON field values rather than raw JSON
+    syntax, so ordinary UI labels such as `"Password:"`, `"API key:"`, and
+    `"Token:"` and app names such as `"Google Chrome Canary"` stay intact. An
+    unsafe control or diff entry (secrets, incomplete redactions, envelope
+    breakouts, or instruction-like labels) is dropped individually without
+    discarding the scene; malformed envelopes, nested tag breakouts, or unsafe
+    selected-target metadata drop the scene. Logs strip untrusted envelopes and
+    reduce URL queries first, and drop text containing secrets or incomplete
+    redactions (even with `DESKAGENT_LOG_TEXT=1`).
+  - Owner words are kept separate from generated `<notes>` and
+    `<desktop_scene_data>` blocks: literal unclosed tags in an owner message are
+    not truncated during outbound scrubbing, and the owner's request text is
+    preserved across model step-ups, unfinished-request continuations, stop
+    interruptions, and carried task summaries while screen-, tool-, and
+    model-derived text is scrubbed. Debug `message_sent` events report the
+    validated `notes_chars` and `scene_chars` actually sent.
+  - The existing single-task path remains intact; hosted inference is used only
+    in the new mode. Persistent raw screenshots, microphone capture, and
+    automatic provider failover are outside scope.
 - Natural-language planning uses exactly one pinned Anthropic Haiku planner
   (`claude-haiku-5-5`) and the fixed standard endpoint. The trusted goal
   (secret-masked, up to 2048 chars), task and trusted-check metadata,

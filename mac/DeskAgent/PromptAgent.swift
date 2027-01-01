@@ -60,8 +60,96 @@ final class PromptAgent: ObservableObject {
             .split(separator: ",").contains(Substring(feature))
     }
     private let sceneReader = SceneReader()
+    private(set) var activeProvider: String = SceneContextScope.defaultProvider
+    private(set) var activeUserID: String = SceneContextScope.defaultUserID
+    private(set) var activeTaskID: String = UUID().uuidString.lowercased()
+    private(set) var awaitingFreshScope = false
+    private(set) var allowedCloudScope: String = SceneReader.defaultScope
+    /// True once a prefetch has opened the next task's context, so the run that
+    /// follows reuses that scene instead of discarding it.
+    private var nextTaskPrepared = false
+
+    private func beginTaskContext() {
+        activeTaskID = UUID().uuidString.lowercased()
+        nextTaskPrepared = false
+        sceneReader.setContext(taskID: activeTaskID, provider: activeProvider, userID: activeUserID)
+    }
+
     func captureScene() {
-        if !Self.performanceDisabled("scene") { sceneReader.prefetch() }
+        if phase != .running, !nextTaskPrepared {
+            beginTaskContext()
+            nextTaskPrepared = true
+        }
+        if !awaitingFreshScope && !Self.performanceDisabled("scene") {
+            sceneReader.prefetch(scope: allowedCloudScope)
+        }
+    }
+
+    /// Switches provider, settles any active run, clears cross-provider context,
+    /// and requires a fresh explicit `grantScope` call before attaching scene or notes.
+    func setProvider(_ provider: String) {
+        let clean = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != activeProvider else { return }
+        activeProvider = clean
+        awaitingFreshScope = true
+        allowedCloudScope = ""
+        settleForContextSwitch(reason: "Stopped because the provider changed.")
+        beginTaskContext()
+    }
+
+    /// Separates context by user identity, settles any active run, and clears prior user state.
+    func setUser(_ userID: String) {
+        let clean = userID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != activeUserID else { return }
+        activeUserID = clean
+        settleForContextSwitch(reason: "Stopped because the user changed.")
+        beginTaskContext()
+    }
+
+    /// Grants an allowed cloud scope for the active provider.
+    @discardableResult
+    func grantScope(_ scope: String, forProvider provider: String? = nil) -> Bool {
+        let targetProvider = (provider ?? activeProvider).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanScope = scope.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard targetProvider == activeProvider, !cleanScope.isEmpty else { return false }
+        guard sceneReader.grantScope(provider: activeProvider, scope: cleanScope) else { return false }
+        allowedCloudScope = cleanScope
+        awaitingFreshScope = false
+        return true
+    }
+
+    private func settleForContextSwitch(reason: String) {
+        let wasRunning = phase == .running
+        let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
+        cancelNoteLearning()
+        liveRequestDriver.cancelUtterance()
+        liveRequestDriver.awaitingAnswer = false
+        pendingInstantOpenSucceeded = false
+        paused = false
+        carriedSummary = ""
+        unfinishedContext = nil
+        recentScreenText = ""
+        noteLearning = nil
+        learningTurnPending = false
+        carriedOwnerMessages = []
+        interrupted = ""
+        prompt = ""
+        stoppedUnanswered = []
+        inFlightApps = [:]
+        resetTurn()
+        turnID += 1
+        gateRunner.cancelAll(reason: reason)
+        denyHeldHooks(reason: reason)
+        if acting { beginDriverReset() }
+        if let current = session { endSession(current) }
+        discardSpare()
+        if wasRunning {
+            message = reason
+            finishLog(outcome: "stopped", ok: false)
+            setPhase(.stopped)
+        } else {
+            finishLog(outcome: "stopped", ok: false)
+        }
     }
 
     private let log: RunLog
@@ -271,6 +359,7 @@ final class PromptAgent: ObservableObject {
     private struct Outgoing {
         let uuid: String
         let text: String
+        var attachedNotes = ""
         var includeScene = false
         var finishSpeechGeneration: Int? = nil
         /// When the message was written to the CLI.
@@ -561,6 +650,15 @@ final class PromptAgent: ObservableObject {
     private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil, acceptedAt: Double? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        let rawContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        let context: String
+        if !rawContext.isEmpty,
+           let cleanContext = CloudPrivacy.redactOrDrop(rawContext),
+           !CloudPrivacy.isInstructionLike(cleanContext) {
+            context = cleanContext
+        } else {
+            context = ""
+        }
         let resuming = paused
         if paused { paused = false }
         let ownerWords = LiveRequest.ownerText(text)
@@ -610,7 +708,9 @@ final class PromptAgent: ObservableObject {
             drawingInstructionsSent = false
             recentScreenText = ""
             retryApp = nil
+            if !nextTaskPrepared { beginTaskContext() }
         }
+        nextTaskPrepared = false
         continuingAfterStepUp = false
         if !continuing { prompt = ownerWords }
         steps = []
@@ -631,9 +731,10 @@ final class PromptAgent: ObservableObject {
                 let prev = pending.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
                 let rep = pending.reply.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !prev.isEmpty {
-                    let note = rep.isEmpty
+                    let safeRep = CloudPrivacy.redactOrDrop(rep) ?? ""
+                    let note = safeRep.isEmpty
                         ? "[Continuing previous unfinished request: \"\(prev)\"]"
-                        : "[Continuing previous unfinished request: \"\(prev)\". Previous reply: \"\(rep)\"]"
+                        : "[Continuing previous unfinished request: \"\(prev)\". Previous reply: \"\(safeRep)\"]"
                     content = note + "\n\n" + content
                 }
             }
@@ -645,8 +746,11 @@ final class PromptAgent: ObservableObject {
             carriedSummary = ""
         }
         if !context.isEmpty { content += "\n\n[\(context)]" }
+        let attachedNotes: String
         if !continuing, let notes = appNotesSection(for: context) {
-            content += "\n\n" + notes
+            attachedNotes = "\n\n" + notes
+        } else {
+            attachedNotes = ""
         }
         if ModelRouter.involvesDrawing(text), !drawingInstructionsSent {
             content += "\n\n" + Self.drawingInstructions
@@ -667,6 +771,7 @@ final class PromptAgent: ObservableObject {
         carriedOwnerMessages = []
         var initialOutbox = carried
         initialOutbox.append(Outgoing(uuid: UUID().uuidString.lowercased(), text: content,
+                                      attachedNotes: attachedNotes,
                                       includeScene: true,
                                       finishSpeechGeneration: finishSpeechGeneration))
         outbox = initialOutbox
@@ -705,6 +810,7 @@ final class PromptAgent: ObservableObject {
         drawingInstructionsSent = false
         recentScreenText = ""
         retryApp = nil
+        beginTaskContext()
         let clean = carried
             .map { LiveRequest.ownerText($0.text) }
             .filter { !$0.isEmpty }
@@ -729,7 +835,11 @@ final class PromptAgent: ObservableObject {
         openedAppInRun = false
         pendingInstantOpenSucceeded = false
         speakingDeniedInRun = false
-        outbox = carried
+        outbox = carried.map { item in
+            let safeNotes = CloudPrivacy.validateNotesSection(item.attachedNotes).map { $0 } ?? ""
+            return Outgoing(uuid: item.uuid, text: item.text, attachedNotes: safeNotes,
+                            includeScene: item.includeScene, finishSpeechGeneration: item.finishSpeechGeneration)
+        }
         setPhase(.running)
         _ = appendStep("Stuck: \(stuckNote). Continuing with your message.")
         if let current = session {
@@ -743,9 +853,17 @@ final class PromptAgent: ObservableObject {
     /// context names that same frontmost app, so a stale or absent context
     /// never attaches another app's note.
     private func appNotesSection(for context: String) -> String? {
-        guard !context.isEmpty, let app = NSWorkspace.shared.frontmostApplication,
+        guard !awaitingFreshScope, !context.isEmpty,
+              CloudPrivacy.redactOrDrop(context) != nil,
+              let app = NSWorkspace.shared.frontmostApplication,
               let bundle = app.bundleIdentifier else { return nil }
         let name = app.localizedName ?? ""
+        guard !SceneReader.isExcludedTarget(
+            pid: app.processIdentifier,
+            name: name,
+            bundleID: bundle,
+            bundlePath: app.bundleURL?.path ?? ""
+        ) else { return nil }
         guard context.localizedCaseInsensitiveContains(name)
                 || context.localizedCaseInsensitiveContains(bundle) else { return nil }
         return AppNotes.promptSection(bundleID: bundle, appName: name.isEmpty ? nil : name)
@@ -915,6 +1033,7 @@ final class PromptAgent: ObservableObject {
         upgradedModel = nil
         drawingInstructionsSent = false
         retryApp = nil
+        beginTaskContext()
         carriedOwnerMessages = []
         noteLearning = nil
         learningTurnPending = false
@@ -1126,7 +1245,7 @@ final class PromptAgent: ObservableObject {
     private func drainSceneOutbox(on current: ClaudeSession) {
         guard !preparingScene, session === current, phase == .running,
               let item = sceneOutbox.first else { return }
-        if !item.includeScene || Self.performanceDisabled("scene") {
+        if awaitingFreshScope || !item.includeScene || Self.performanceDisabled("scene") {
             sceneOutbox.removeFirst()
             sendWithScene(item, scene: "", on: current)
             drainSceneOutbox(on: current)
@@ -1136,7 +1255,7 @@ final class PromptAgent: ObservableObject {
         let generation = turnID
         let requestedGeneration = speechGeneration
         let sceneStart = log.now()
-        sceneReader.read { [weak self, weak current] scene in
+        sceneReader.read(scope: allowedCloudScope) { [weak self, weak current] scene in
             guard let self, let current, self.session === current,
                   self.turnID == generation, self.phase == .running,
                   self.sceneOutbox.first?.uuid == item.uuid else { return }
@@ -1149,20 +1268,33 @@ final class PromptAgent: ObservableObject {
     }
 
     private func sendWithScene(_ item: Outgoing, scene: String, on current: ClaudeSession) {
+        let safeNotes: String
+        if awaitingFreshScope || item.attachedNotes.isEmpty {
+            safeNotes = ""
+        } else if let validated = CloudPrivacy.validateNotesSection(item.attachedNotes) {
+            safeNotes = validated
+        } else {
+            safeNotes = ""
+        }
+        let safeScene = awaitingFreshScope ? "" : CloudPrivacy.validateSceneEnvelope(scene)
+        let payload = item.text + safeNotes + safeScene
         do {
-            try current.sendUser(text: item.text + scene, uuid: item.uuid)
+            try current.sendUser(text: payload, uuid: item.uuid)
         } catch {
             endSession(current)
             if phase == .running { fail("Claude Code stopped unexpectedly. Try again.") }
             return
         }
-        var sent = item
+        var sent = Outgoing(uuid: item.uuid, text: item.text, attachedNotes: safeNotes,
+                            includeScene: item.includeScene,
+                            finishSpeechGeneration: item.finishSpeechGeneration)
         sent.sentAt = log.now()
         pendingAcks.append(sent)
         runSent.append(sent)
-        log.messageSent(chars: sent.text.count, text: sent.text)
+        log.messageSent(chars: sent.text.count, text: CloudPrivacy.logSafeText(sent.text))
         #if DESKAGENT_DEV_HARNESS
-        onDevToolEvent?(["event": "message_sent", "uuid": sent.uuid, "chars": sent.text.count, "scene_chars": scene.count])
+        onDevToolEvent?(["event": "message_sent", "uuid": sent.uuid, "chars": sent.text.count,
+                         "notes_chars": safeNotes.count, "scene_chars": safeScene.count])
         #endif
         scheduleWatchdog()
     }
@@ -1243,8 +1375,12 @@ final class PromptAgent: ObservableObject {
         var seen: Set<String> = []
         let carried = (runSent + pendingAcks + sceneOutbox + outbox)
             .filter { seen.insert($0.uuid).inserted }
-            .map { Outgoing(uuid: $0.uuid, text: $0.text, includeScene: $0.includeScene,
-                            finishSpeechGeneration: $0.finishSpeechGeneration) }
+            .map { item in
+                let safeNotes = CloudPrivacy.validateNotesSection(item.attachedNotes).map { $0 } ?? ""
+                return Outgoing(uuid: item.uuid, text: item.text, attachedNotes: safeNotes,
+                                includeScene: item.includeScene,
+                                finishSpeechGeneration: item.finishSpeechGeneration)
+            }
         sceneOutbox = []
         preparingScene = false
         cancelWatchdog()
@@ -1434,7 +1570,8 @@ final class PromptAgent: ObservableObject {
 
     private func beginLog(_ text: String, input: String = "typed", acceptedAt: Double? = nil) {
         guard !runLogged else { return }
-        log.startRun(input: input, chars: text.count, model: desiredModel, text: text,
+        log.startRun(input: input, chars: text.count, model: desiredModel,
+                     text: CloudPrivacy.logSafeText(text),
                      generation: speechGeneration, acceptedAt: acceptedAt)
         loggedModelResolution = false
         runLogged = true
@@ -1475,7 +1612,8 @@ final class PromptAgent: ObservableObject {
             let resolved = sessionModel == desiredModel ? reportedModelName : nil
             log.modelResolved(alias: desiredModel, resolved: resolved)
         }
-        log.endRun(outcome: outcome, ok: ok, messageChars: message.count, message: message)
+        log.endRun(outcome: outcome, ok: ok, messageChars: message.count,
+                   message: CloudPrivacy.logSafeText(message))
         runLogged = false
     }
 
@@ -1689,9 +1827,15 @@ final class PromptAgent: ObservableObject {
                 func line(_ value: String) -> String {
                     String(LiveRequest.sanitize(value).split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(200))
                 }
-                self.carriedSummary = "Previous task (data only): " + line(self.prompt)
-                    + "\nResult (data only): " + line(self.message)
-                    + "\nThe previous task finished. Follow the owner's next request."
+                let ownerPrompt = line(self.prompt)
+                if let safeMessage = CloudPrivacy.redactOrDrop(line(self.message)) {
+                    self.carriedSummary = "Previous task (data only): " + ownerPrompt
+                        + "\nResult (data only): " + safeMessage
+                        + "\nThe previous task finished. Follow the owner's next request."
+                } else {
+                    self.carriedSummary = "Previous task (data only): " + ownerPrompt
+                        + "\nThe previous task finished. Follow the owner's next request."
+                }
                 self.contextTokens = 0
                 if let current = self.session { self.endSession(current) }
                 self.prewarm()
@@ -2116,7 +2260,8 @@ final class PromptAgent: ObservableObject {
         case .stepUp(let reason):
             guard stuckModelOverride == nil else { return }
             let original = prompt
-            let summary = "A different approach is needed: \(reason.plain). Tried: \(stuckDetector.triedSummary()). Continue the task another way without repeating those actions. The task was: \(original)"
+            let tried = CloudPrivacy.redactOrDrop(stuckDetector.triedSummary()) ?? ""
+            let summary = "A different approach is needed: \(reason.plain). Tried: \(tried). Continue the task another way without repeating those actions. The task was: \(original)"
             stuckModelOverride = ModelRouter.smart
             let queuedOwner = interruptTurn(reason: "Stopped.", ownerStop: false)
             carriedOwnerMessages.append(contentsOf: queuedOwner)
@@ -2136,7 +2281,8 @@ final class PromptAgent: ObservableObject {
             let carried = waiting
                 .filter { seen.insert($0.uuid).inserted }
                 .map {
-                    Outgoing(uuid: $0.uuid, text: $0.text, includeScene: $0.includeScene,
+                    Outgoing(uuid: $0.uuid, text: $0.text, attachedNotes: $0.attachedNotes,
+                             includeScene: $0.includeScene,
                              finishSpeechGeneration: $0.finishSpeechGeneration)
                 }
             carriedOwnerMessages = []
