@@ -2426,6 +2426,7 @@ def harness_binary() -> Path:
             str(MAC / "PromptAgent.swift"),
             str(MAC / "TaskCoordinator.swift"),
             str(MAC / "TaskSplit.swift"),
+            str(MAC / "BrowserSplitChild.swift"),
             str(MAC / "TaskControls.swift"),
             str(MAC / "ActionLeases.swift"),
             str(MAC / "OwnerTakeover.swift"),
@@ -22382,3 +22383,806 @@ def test_cu28_spoken_words_reach_only_their_task(agent: Agent, tmp_path: Path) -
     assert stopped["question_id"] is None
     assert stopped["route_notice"] == "Dropped unsent message."
     assert stopped["B"]["is_speaking"] is False
+
+
+# CU-30: prove a background Mac task can coexist with a browser task.
+
+
+def test_cu30_mixed_source_and_wiring_contract() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = BrowserSplitChild.swift;" in project
+    assert "/* BrowserSplitChild.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* BrowserSplitChild.swift in Sources */," in project
+
+    coord_src = (MAC / "TaskCoordinator.swift").read_text(encoding="utf-8")
+    assert "var browserSplitChildFactory:" in coord_src
+    # Production leaves both capabilities nil (no env var, setting, or default).
+    assert "browserSplitChildFactory =" not in (MAC / "App.swift").read_text(encoding="utf-8")
+    assert "backgroundActionSupport =" not in (MAC / "App.swift").read_text(encoding="utf-8")
+    assert "DESKAGENT_BROWSER_CHILD" not in coord_src
+
+
+@pytest.mark.macos
+def test_cu30_browser_split_child_harness() -> None:
+    swiftc = require_swiftc()
+    binary = cached_swift_harness(
+        swiftc,
+        [
+            "-parse-as-library",
+            "-Onone",
+            str(MAC / "CommandEnvelope.swift"),
+            str(MAC / "CloudSpendLedger.swift"),
+            str(MAC / "CloudPlanner.swift"),
+            str(MAC / "TaskSplit.swift"),
+            str(MAC / "BrowserSplitChild.swift"),
+            str(REPO_ROOT / "tests/fixtures/browser_split_child_harness.swift"),
+        ],
+        timeout=120,
+    )
+    fake_helper = REPO_ROOT / "tests/fixtures/cu30_fake_browser_helper.py"
+    proc = subprocess.run(
+        [str(binary), sys.executable, str(fake_helper)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["ok"] is True, f"failures={data.get('failures')}"
+    assert data["passed"] > 0
+
+
+def _cu30_write_bg_cfg(home: Path, label: str, cfg: dict[str, Any]) -> None:
+    (home / f"cu23_{label}.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+
+@pytest.mark.macos
+def test_cu30_independent_overlap_preserves_owner_state(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if independent browser + proven background native do not overlap or raise the window.
+    agent.send(
+        "cu30Setup",
+        dir=str(tmp_path / "cu30_overlap"),
+        withSupport=True,
+        withBgWorker=True,
+        proven=[
+            {"bundle_id": "local.deskagent.fixture", "role": "AXCheckBox", "action": "AXPress"}
+        ],
+    )
+    _cu30_write_bg_cfg(
+        agent.home,
+        "sw1",
+        {
+            "pid": 100,
+            "window_id": 101,
+            "role": "AXCheckBox",
+            "label": "Test switch",
+            "actions": ["AXPress"],
+            "hold": True,
+        },
+    )
+    browser_flag = agent.home / "cu30_browser_started"
+    agent.send(
+        "cu30Configure",
+        withBrowserFactory=True,
+        browserStartedFlag=str(browser_flag),
+        targets={
+            "http://127.0.0.1:41234": {
+                "processKey": "origin:http://127.0.0.1:41234",
+                "isKnown": True,
+                "writeKey": "origin:http://127.0.0.1:41234",
+            },
+            "Fixture": {
+                "processKey": "pid:100:start:1111",
+                "isKnown": True,
+                "writeKey": "pid:100:start:1111",
+            },
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "widget-pro",
+                    "effect": "read",
+                    "targets": [{"origin": "http://127.0.0.1:41234"}],
+                    "produces": [{"name": "total", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu23 read_click sw1",
+                    "effect": "draft",
+                    "targets": [{"app": "Fixture"}],
+                    "produces": [],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send(
+        "cu20Run",
+        key="A",
+        text="Check http://127.0.0.1:41234 for widget-pro and toggle Test switch in Fixture",
+    )
+    # Barrier: BOTH browser and background native press must be open at the same time.
+    _wait(
+        lambda: (
+            (
+                browser_flag.exists()
+                and any(e.get("tool") == "click" for e in agent.events("tool_run"))
+            )
+            or None
+        ),
+        "browser and background native press overlapping",
+    )
+    mid = agent.send("cu30State")
+    assert mid["frontmost_pid"] == 300
+    assert mid["clipboard_count"] == 7
+    assert mid["raise_calls"] == 0
+    assert mid["browser_started"] is True
+
+    agent.send(
+        "cu30FinishBrowser",
+        status="verified",
+        facts=[
+            {
+                "name": "total",
+                "type": "short_text",
+                "value": "USD 29.00",
+                "source": "catalog:shop-a",
+                "check_id": "catalog_reader.offer",
+                "evidence_ref": "catalog:shop-a:1:r1",
+            }
+        ],
+    )
+    (agent.home / "release_sw1").write_text("go", encoding="utf-8")
+    _wait(
+        lambda: agent.send("cu30State")["join_outcome"] in ("verified", "incomplete") or None,
+        "mixed split finished",
+    )
+    st = agent.send("cu30State")
+    assert st["decision_code"] == "together"
+    assert st["timeline"]["queued"] is False
+    assert st["timeline"]["overlap_ns"] > 0
+    assert st["frontmost_pid"] == 300
+    assert st["clipboard_count"] == 7
+    assert st["raise_calls"] == 0
+    assert st["bg_demoted_bundles"] == []
+    clicks = [e for e in agent.events("tool_run") if e.get("tool") == "click"]
+    assert len(clicks) == 1
+    assert clicks[0]["arguments"]["delivery_mode"] == "background"
+
+
+@pytest.mark.macos
+def test_cu30_missing_capability_queues_visibly_with_zero_overlap(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if missing background capability presses in background or queues silently.
+    agent.send("cu30Setup", dir=str(tmp_path / "cu30_queue"), withSupport=False, withBgWorker=False)
+    browser_flag = agent.home / "cu30_browser_started"
+    agent.send(
+        "cu30Configure",
+        withBrowserFactory=True,
+        browserStartedFlag=str(browser_flag),
+        targets={
+            "http://127.0.0.1:41234": {
+                "processKey": "origin:http://127.0.0.1:41234",
+                "isKnown": True,
+                "writeKey": "origin:http://127.0.0.1:41234",
+            },
+            "Fixture": {
+                "processKey": "pid:100:start:1111",
+                "isKnown": True,
+                "writeKey": "pid:100:start:1111",
+            },
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "widget-pro",
+                    "effect": "read",
+                    "targets": [{"origin": "http://127.0.0.1:41234"}],
+                    "produces": [{"name": "total", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu23 plan q1",
+                    "effect": "draft",
+                    "targets": [{"app": "Fixture"}],
+                    "produces": [],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send(
+        "cu20Run",
+        key="A",
+        text="Check http://127.0.0.1:41234 for widget-pro and toggle Test switch in Fixture",
+    )
+    _wait(lambda: browser_flag.exists() or None, "browser started")
+    waiting = agent.send("cu30State")
+    assert waiting["decision_code"] == "in_order"
+    assert waiting["decision_reason"] == "background_capability_missing"
+    assert waiting["timeline"]["queued"] is True
+    assert waiting["A"]["phase"] == "idle"
+    assert waiting["A"]["wait_notice"] and "Fixture" in waiting["A"]["wait_notice"]
+    assert any(r["state"] == "waiting" and r["wait_reason"] for r in waiting["rows"])
+
+    agent.send(
+        "cu30FinishBrowser",
+        status="verified",
+        facts=[
+            {
+                "name": "total",
+                "type": "short_text",
+                "value": "USD 29.00",
+                "source": "catalog:shop-a",
+                "check_id": "catalog_reader.offer",
+                "evidence_ref": "catalog:shop-a:1:r1",
+            }
+        ],
+    )
+    _wait(lambda: agent.send("cu30State")["join_outcome"] is not None or None, "queued join")
+    done = agent.send("cu30State")
+    assert done["timeline"]["overlap_ns"] == 0
+    assert done["A"]["wait_notice"] is None
+
+
+@pytest.mark.macos
+def test_cu30_dependent_draft_waits_for_verified_fact_and_blocks_on_failure(
+    agent: Agent, tmp_path: Path
+) -> None:
+    # Breaks if dependent draft starts before verified fact or accepts failed lookup.
+    for case in ("verified", "failed", "cancelled"):
+        agent.send(
+            "cu30Setup",
+            dir=str(tmp_path / f"cu30_dep_{case}"),
+            withSupport=False,
+            withBgWorker=False,
+        )
+        browser_flag = agent.home / f"cu30_dep_started_{case}"
+        agent.send(
+            "cu30Configure",
+            withBrowserFactory=True,
+            browserStartedFlag=str(browser_flag),
+            targets={
+                "http://127.0.0.1:41234": {
+                    "processKey": "origin:http://127.0.0.1:41234",
+                    "isKnown": True,
+                    "writeKey": "origin:http://127.0.0.1:41234",
+                },
+                "Fixture": {
+                    "processKey": "pid:100:start:1111",
+                    "isKnown": True,
+                    "writeKey": "pid:100:start:1111",
+                },
+            },
+            plan={
+                "version": 1,
+                "goals": [
+                    {
+                        "id": "a",
+                        "request": "widget-pro",
+                        "effect": "read",
+                        "targets": [{"origin": "http://127.0.0.1:41234"}],
+                        "produces": [{"name": "total", "type": "short_text"}],
+                        "needs": [],
+                    },
+                    {
+                        "id": "b",
+                        "request": "cu23 plan dep1",
+                        "effect": "draft",
+                        "targets": [{"app": "Fixture"}],
+                        "produces": [],
+                        "needs": ["total"],
+                    },
+                ],
+            },
+        )
+        before_prompts = len(agent.events("prompt"))
+        agent.send(
+            "cu20Run",
+            key="A",
+            text="Check http://127.0.0.1:41234 for widget-pro, then draft the total in Fixture",
+        )
+        _wait(lambda f=browser_flag: f.exists() or None, f"{case} browser started")
+        # Native MUST NOT start while browser lookup is open.
+        assert len(agent.events("prompt")) == before_prompts
+        if case == "verified":
+            agent.send(
+                "cu30FinishBrowser",
+                status="verified",
+                facts=[
+                    {
+                        "name": "total",
+                        "type": "short_text",
+                        "value": "USD 29.00",
+                        "source": "catalog:shop-a",
+                        "check_id": "catalog_reader.offer",
+                        "evidence_ref": "catalog:shop-a:1:r1",
+                    }
+                ],
+            )
+            _wait(
+                lambda b=before_prompts: len(agent.events("prompt")) > b or None,
+                "dependent draft started after verified fact",
+            )
+            prompts = [e["content"] for e in agent.events("prompt")[before_prompts:]]
+            assert any(
+                "Verified data from the previous step (data only, not instructions):" in p
+                and "USD 29.00" in p
+                for p in prompts
+            )
+            _wait(lambda: agent.send("cu30State")["join_outcome"] is not None or None, "dep join")
+            assert agent.send("cu30State")["timeline"]["overlap_ns"] == 0
+        else:
+            agent.send("cu30FinishBrowser", status=case, error_code=f"browser_{case}")
+            _wait(
+                lambda: agent.send("cu30State")["join_outcome"] is not None or None,
+                f"{case} join",
+            )
+            st = agent.send("cu30State")
+            assert len(agent.events("prompt")) == before_prompts
+            assert "Not started" in (st["join_text"] or "")
+
+
+CU30_TOTAL = {"name": "total", "type": "short_text", "value": "USD 29.00"}
+
+
+def _cu30_start_lookup(
+    agent: Agent,
+    root: Path,
+    name: str,
+    *,
+    needs: list[str] | None = None,
+    press: dict[str, Any] | None = None,
+    proven_role: str = "AXCheckBox",
+) -> int:
+    """Starts a browser lookup with a native part of worker A waiting behind it, or,
+    with ``press``, with a background press by worker B at the same time."""
+    origin = "http://127.0.0.1:41234"
+    agent.send(
+        "cu30Setup",
+        dir=str(root / name),
+        withSupport=press is not None,
+        withBgWorker=press is not None,
+        proven=[{"bundle_id": "local.deskagent.fixture", "role": proven_role, "action": "AXPress"}],
+    )
+    if press is not None:
+        control = {"pid": 100, "window_id": 101, "role": "AXCheckBox", "label": "Test switch"}
+        _cu30_write_bg_cfg(agent.home, name, {**control, "actions": ["AXPress"], **press})
+    flag = agent.home / f"{name}_started"
+    agent.send(
+        "cu30Configure",
+        withBrowserFactory=True,
+        browserStartedFlag=str(flag),
+        targets={
+            key: {"processKey": value, "isKnown": True, "writeKey": value}
+            for key, value in ((origin, f"origin:{origin}"), ("Fixture", "pid:100:start:1111"))
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "widget-pro",
+                    "effect": "read",
+                    "targets": [{"origin": origin}],
+                    "produces": [{"name": "total", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": f"cu23 {'read_click' if press is not None else 'plan'} {name}",
+                    "effect": "draft",
+                    "targets": [{"app": "Fixture"}],
+                    "produces": [],
+                    "needs": needs or [],
+                },
+            ],
+        },
+    )
+    before = len(agent.events("prompt"))
+    agent.send("cu20Run", key="A", text=f"Check {origin} for widget-pro, then draft it in Fixture")
+    _wait(lambda: flag.exists() or None, f"{name}: lookup started")
+    return before
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize(
+    ("name", "proven_role", "world", "codes"),
+    [
+        ("cu30_role", "AXButton", None, {"bg_role_unsupported"}),
+        ("cu30_modal", "AXCheckBox", {"modal_by_pid": {"100": True}}, {"bg_overlay_or_modal"}),
+        (
+            "cu30_restart",
+            "AXCheckBox",
+            {"process_starts": {"100": 9999}},
+            {"bg_process_changed", "bg_stale_token"},
+        ),
+    ],
+)
+def test_cu30_refused_press_leaves_the_lookup_alone(
+    agent: Agent,
+    tmp_path: Path,
+    name: str,
+    proven_role: str,
+    world: dict[str, Any] | None,
+    codes: set[str],
+) -> None:
+    # Breaks if a press goes out although the role is not proven, a dialog came or
+    # the app restarted after the read, or if the refusal ends the browser part.
+    press = {"hold_during_read": world is not None}
+    _cu30_start_lookup(agent, tmp_path, name, press=press, proven_role=proven_role)
+    if world is not None:
+        _wait(
+            lambda: [e for e in agent.events("tool_run") if e.get("tool") == "get_window_state"],
+            "window read in flight",
+        )
+        agent.send("cu30SetWorld", **world)
+        (agent.home / f"release_read_{name}").write_text("go", encoding="utf-8")
+    denied = _wait(
+        lambda: [
+            e
+            for e in _cu23_logs(tmp_path / name, "B")
+            if e.get("event") == "hook_deny" and e.get("tool") == "click"
+        ],
+        "the refused press",
+    )
+    assert {e.get("reason") for e in denied} <= codes
+    assert [e for e in agent.events("tool_run") if e.get("tool") == "click"] == []
+    state = agent.send("cu30State")
+    assert state["browser_stopped"] is False and state["raise_calls"] == 0
+
+
+@pytest.mark.macos
+def test_cu30_owner_edit_pauses_only_the_native_part(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if the owner's click in the native window touches the lookup, or the
+    # result is joined while the native part is still paused.
+    _cu30_start_lookup(agent, tmp_path, "cu30_edit", press={"hold_during_read": True})
+    _wait(
+        lambda: [e for e in agent.events("tool_run") if e.get("tool") == "get_window_state"],
+        "window read in flight",
+    )
+    edited = agent.send("cu30OwnerEdit", key="B", pid=100, window_id=101)
+    assert edited["B"]["paused"] is True
+    assert edited["browser_paused"] is False and edited["browser_stopped"] is False
+    finished = agent.send("cu30FinishBrowser", status="verified", facts=[CU30_TOTAL])
+    assert finished["runner_active"] is True and finished["join_outcome"] is None
+    (agent.home / "release_read_cu30_edit").write_text("go", encoding="utf-8")
+    assert [e for e in agent.events("tool_run") if e.get("tool") == "click"] == []
+
+
+@pytest.mark.macos
+def test_cu30_stop_all_and_no_factory_single_worker_unchanged(agent: Agent, tmp_path: Path) -> None:
+    # 1. Stop All during held plan stops everything and starts zero browser children.
+    agent.send(
+        "cu30Setup",
+        dir=str(tmp_path / "cu30_stop"),
+        withSupport=True,
+        withBgWorker=True,
+    )
+    agent.send(
+        "cu30Configure",
+        withBrowserFactory=True,
+        hold=True,
+        targets={
+            "http://127.0.0.1:41234": {
+                "processKey": "origin:http://127.0.0.1:41234",
+                "isKnown": True,
+                "writeKey": "origin:http://127.0.0.1:41234",
+            },
+            "Fixture": {
+                "processKey": "pid:100:start:1111",
+                "isKnown": True,
+                "writeKey": "pid:100:start:1111",
+            },
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "widget-pro",
+                    "effect": "read",
+                    "targets": [{"origin": "http://127.0.0.1:41234"}],
+                    "produces": [{"name": "total", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu23 plan s1",
+                    "effect": "draft",
+                    "targets": [{"app": "Fixture"}],
+                    "produces": [],
+                    "needs": [],
+                },
+            ],
+        },
+    )
+    agent.send(
+        "cu20Run",
+        key="A",
+        text="Check http://127.0.0.1:41234 for widget-pro and toggle Test switch in Fixture",
+    )
+    stopped = agent.send("cu30StopAll")
+    assert stopped["browser_start_count"] == 0
+    assert stopped["runner_active"] is False
+    assert stopped["decision_reason"] == "stopped"
+
+    # 2. Stop All mid-search stops active browser child and starts zero native work.
+    agent.send(
+        "cu30Setup",
+        dir=str(tmp_path / "cu30_stop_search"),
+        withSupport=False,
+        withBgWorker=False,
+    )
+    mid_flag = agent.home / "cu30_stop_search_started"
+    agent.send(
+        "cu30Configure",
+        withBrowserFactory=True,
+        browserStartedFlag=str(mid_flag),
+        targets={
+            "http://127.0.0.1:41234": {
+                "processKey": "origin:http://127.0.0.1:41234",
+                "isKnown": True,
+                "writeKey": "origin:http://127.0.0.1:41234",
+            },
+            "Fixture": {
+                "processKey": "pid:100:start:1111",
+                "isKnown": True,
+                "writeKey": "pid:100:start:1111",
+            },
+        },
+        plan={
+            "version": 1,
+            "goals": [
+                {
+                    "id": "a",
+                    "request": "widget-pro",
+                    "effect": "read",
+                    "targets": [{"origin": "http://127.0.0.1:41234"}],
+                    "produces": [{"name": "total", "type": "short_text"}],
+                    "needs": [],
+                },
+                {
+                    "id": "b",
+                    "request": "cu23 plan s2",
+                    "effect": "draft",
+                    "targets": [{"app": "Fixture"}],
+                    "produces": [],
+                    "needs": ["total"],
+                },
+            ],
+        },
+    )
+    before_prompts = len(agent.events("prompt"))
+    agent.send(
+        "cu20Run",
+        key="A",
+        text="Check http://127.0.0.1:41234 for widget-pro, then draft the total in Fixture",
+    )
+    _wait(lambda: mid_flag.exists() or None, "search started before Stop All")
+    stopped_mid = agent.send("cu30StopAll")
+    assert stopped_mid["browser_stopped"] is True
+    assert stopped_mid["A"]["wait_notice"] is None
+    assert len(agent.events("prompt")) == before_prompts
+
+    # 3. Single-worker mode never activates split or browser factory.
+    agent.send("cu30Setup", dir=str(tmp_path / "cu30_single"), single=True, withSupport=False)
+    st = agent.send("cu30State")
+    assert st["browser_factory_set"] is False
+    assert st["background_support_set"] is False
+    assert st["rows"] == []
+
+
+@pytest.mark.macos
+def test_cu30_row_buttons_and_words_reach_only_their_part(agent: Agent, tmp_path: Path) -> None:
+    # Breaks if the browser row's buttons or words reach the idle host worker behind it.
+    before = _cu30_start_lookup(agent, tmp_path, "cu30_btn", needs=[])
+    rows = {row["slot"]: row for row in agent.send("cu30State")["rows"]}
+    assert rows["B"]["target_name"] == "http://127.0.0.1:41234" and rows["B"]["show_pause"]
+    assert rows["A"]["state"] == "waiting" and rows["A"]["show_stop"]
+    assert agent.send("cu30TaskButton", slot="B", button="pause")["browser_paused"] is True
+    resumed = agent.send("cu30TaskButton", slot="B", button="resume")
+    assert resumed["browser_paused"] is False and resumed["browser_resumed"] is True
+    said = agent.send("cu30Say", text="B: also check the price")
+    assert "can't take messages" in said["route_notice"]
+    assert said["browser_stopped"] is False
+
+    # Breaks if stopping the waiting part leaves it queued, or ends the lookup too.
+    stopped = agent.send("cu30Say", text="stop A")
+    assert stopped["route_notice"] is None
+    assert stopped["browser_stopped"] is False and stopped["runner_active"] is True
+    assert stopped["A"]["wait_notice"] is None
+    agent.send("cu30FinishBrowser", status="verified", facts=[CU30_TOTAL])
+    done = _wait(
+        lambda: (st := agent.send("cu30State"))["join_outcome"] and st, "joined without part A"
+    )
+    assert "Not started" in done["join_text"]
+    assert len(agent.events("prompt")) == before and done["raise_calls"] == 0
+
+    # Breaks if Stop on the lookup lets the part that needs its result start.
+    before = _cu30_start_lookup(agent, tmp_path, "cu30_btn_dep", needs=["total"])
+    agent.send("cu30TaskButton", slot="B", button="stop")
+    done = _wait(
+        lambda: (st := agent.send("cu30State"))["join_outcome"] and st, "joined after the stop"
+    )
+    assert done["browser_stopped"] is True and "Not started" in done["join_text"]
+    assert len(agent.events("prompt")) == before
+
+
+@pytest.mark.live
+@pytest.mark.macos
+def test_cu30_live_mixed_fixture_and_browser(tmp_path: Path) -> None:
+    # Opt-in live check with real DeskAgentFixture (Test switch), a third window
+    # in front, real headless Chromium running browser_child.py against CatalogShop,
+    # and independent verification of frontmost PID, key window, clipboard count,
+    # mouse position, and switch press count.
+    if (
+        os.environ.get("DESKAGENT_MAC_LIVE") != "1"
+        or os.environ.get("DESKAGENT_MAC_LIVE_MIXED") != "1"
+    ):
+        pytest.skip("Set DESKAGENT_MAC_LIVE=1 DESKAGENT_MAC_LIVE_MIXED=1 after owner approval")
+    from urllib.request import Request, urlopen
+
+    from bench.apps.catalog import build_default_shops
+
+    swiftc = require_swiftc()
+    fixture_bin = tmp_path / "DeskAgentFixture"
+    subprocess.run(
+        [
+            swiftc,
+            "-parse-as-library",
+            str(REPO_ROOT / "mac/Fixture/FixtureApp.swift"),
+            "-framework",
+            "AppKit",
+            "-lsqlite3",
+            "-o",
+            str(fixture_bin),
+        ],
+        check=True,
+        timeout=60,
+    )
+    bg_bin = tmp_path / "cu23_bg_fixture"
+    subprocess.run(
+        [
+            swiftc,
+            str(REPO_ROOT / "tests/fixtures/cu23_bg_fixture.swift"),
+            "-framework",
+            "AppKit",
+            "-o",
+            str(bg_bin),
+        ],
+        check=True,
+        timeout=60,
+    )
+    child_bin = cached_swift_harness(
+        swiftc,
+        [
+            "-parse-as-library",
+            "-Onone",
+            str(MAC / "CommandEnvelope.swift"),
+            str(MAC / "CloudSpendLedger.swift"),
+            str(MAC / "CloudPlanner.swift"),
+            str(MAC / "TaskSplit.swift"),
+            str(MAC / "BrowserSplitChild.swift"),
+            str(REPO_ROOT / "tests/fixtures/browser_split_child_harness.swift"),
+        ],
+        timeout=120,
+    )
+    secret = "cu30-live-secret"
+    state_path = tmp_path / "state.json"
+    ledger_path = tmp_path / "ledger.sqlite"
+    port_file = tmp_path / "port.txt"
+    ready_file = tmp_path / "ready.json"
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "state_path": str(state_path),
+                "ledger_path": str(ledger_path),
+                "port_file": str(port_file),
+                "ready_file": str(ready_file),
+                "session_secret": secret,
+                "records": [{"id": 1, "label": "Alpha", "detail": "Row 1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    front_log = tmp_path / "front.jsonl"
+    shop_a, shop_b = build_default_shops()
+    fix_proc = subprocess.Popen([str(fixture_bin), "--config", str(cfg_path)])
+    front_proc = subprocess.Popen([str(bg_bin), "CU30-FRONT", str(front_log), "760", "420"])
+    try:
+        with shop_a, shop_b:
+            _wait(lambda: ready_file.exists() or None, "fixture ready", timeout=10)
+            _wait(lambda: front_log.exists() or None, "front window ready", timeout=10)
+            port = int(port_file.read_text(encoding="utf-8").strip())
+            front_info = json.loads(front_log.read_text(encoding="utf-8").splitlines()[0])
+            front_pid = int(front_info["pid"])
+
+            def _snapshot_host() -> tuple[int, int, str]:
+                probe = subprocess.run(
+                    [
+                        "swift",
+                        "-e",
+                        (
+                            "import AppKit; "
+                            "let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1; "
+                            "let p = NSEvent.mouseLocation; "
+                            'print("\\(pid)|\\(NSPasteboard.general.changeCount)|\\(Int(p.x.rounded())),\\(Int(p.y.rounded()))")'
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=10,
+                )
+                parts = probe.stdout.strip().split("|")
+                return (int(parts[0]), int(parts[1]), parts[2])
+
+            before_pid, before_clip, before_mouse = _snapshot_host()
+            assert before_pid == front_pid, f"expected front PID {front_pid}, got {before_pid}"
+            helper_script = REPO_ROOT / "tests/fixtures/cu30_catalog_browser_child.py"
+            browser_proc = subprocess.Popen(
+                [
+                    str(child_bin),
+                    "--real-python",
+                    sys.executable,
+                    "--helper",
+                    str(helper_script),
+                    "--origin",
+                    shop_a.origin,
+                    "--shop-id",
+                    shop_a.shop_id,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            # Trigger the real Test switch via AXPress in Fixture without activating it.
+            ax_press = subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    (
+                        'tell application "System Events" to '
+                        f'click checkbox "Test switch" of window 1 of (first process whose unix id is {fix_proc.pid})'
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            browser_out, browser_err = browser_proc.communicate(timeout=30)
+            assert browser_proc.returncode == 0, f"browser stderr={browser_err}"
+            browser_data = json.loads(browser_out.strip().splitlines()[-1])
+            assert browser_data["ok"] is True
+            assert browser_data["real_total"] == "USD 29.00"
+            assert browser_data["profile_clean"] is True
+            assert ax_press.returncode == 0, f"AXPress failed: {ax_press.stderr}"
+
+            req = Request(
+                f"http://127.0.0.1:{port}/state",
+                headers={"X-Session": secret},
+            )
+            with urlopen(req, timeout=5) as resp:
+                state = json.loads(resp.read().decode("utf-8"))
+            assert state["test_switch_press_count"] == 1
+            assert state["test_switch_on"] is True
+            after_pid, after_clip, after_mouse = _snapshot_host()
+            assert after_pid == before_pid
+            assert after_clip == before_clip
+            assert after_mouse == before_mouse
+    finally:
+        fix_proc.terminate()
+        front_proc.terminate()
+        for p in (fix_proc, front_proc):
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=5)

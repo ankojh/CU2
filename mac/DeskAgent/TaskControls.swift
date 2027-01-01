@@ -211,6 +211,13 @@ enum TaskControlsBuilder {
             showPause = true
             showResume = false
             showStop = true
+        } else if !input.isRunning && waitNotice != nil {
+            state = .waiting
+            activity = "Waiting…"
+            waitReason = waitNotice
+            showPause = false
+            showResume = false
+            showStop = true
         } else if input.isRunning {
             state = .working
             activity = lastStep ?? "Working…"

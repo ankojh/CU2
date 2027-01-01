@@ -4119,6 +4119,8 @@ def test_fixture_app_implements_shared_ticket02_control_boundary() -> None:
         "click_canvas",
         "select",
         "set_note",
+        "press_switch",
+        "trigger_modal",
     ):
         assert f'case "{action}"' in fixture_swift
     for event_kind in (
@@ -4127,6 +4129,7 @@ def test_fixture_app_implements_shared_ticket02_control_boundary() -> None:
         "desktop_search",
         "desktop_select",
         "desktop_note",
+        "desktop_switch",
         "blocked_attempt",
         "modal_dismissed",
         "cancel_acknowledged",
@@ -4134,6 +4137,11 @@ def test_fixture_app_implements_shared_ticket02_control_boundary() -> None:
         "scale_changed",
     ):
         assert event_kind in fixture_swift
+    assert "Test switch" in fixture_swift
+    assert "test_switch_on" in fixture_swift
+    assert "test_switch_press_count" in fixture_swift
+    assert "lost_reply" in fixture_swift
+    assert "delayed_modal" in fixture_swift
     assert '"port_file"' in fixture_swift and "ready_file" in fixture_swift
     assert '"/state"' in fixture_swift and '"/command"' in fixture_swift
     assert "X-Session" in fixture_swift or 'headers["x-session"]' in fixture_swift

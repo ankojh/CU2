@@ -2590,6 +2590,131 @@ enum Harness {
         var cu27LastDecision: TaskSplitDecision?
         var cu27Ledger: CloudSpendLedger?
 
+        final class CU30FakeBrowserChild: TaskSplitChild {
+            let childID = "cu30-fake-browser"
+            var isPaused = false
+            var startCount = 0
+            var started = false
+            var stopped = false
+            var stopReason: String?
+            var resumed = false
+            var goal: TaskSplitGoal?
+            var requestText: String?
+            var onStarted: (() -> Void)?
+            private var completion: ((TaskSplitChildOutcome) -> Void)?
+            private var finished = false
+
+            func start(
+                goal: TaskSplitGoal,
+                requestText: String,
+                budget: TaskSplitChildBudget?,
+                onFinished: @escaping (TaskSplitChildOutcome) -> Void
+            ) {
+                _ = budget
+                startCount += 1
+                started = true
+                self.goal = goal
+                self.requestText = requestText
+                self.completion = onFinished
+                onStarted?()
+            }
+
+            func finish(outcome: TaskSplitChildOutcome) {
+                guard !finished else { return }
+                finished = true
+                isPaused = false
+                let cb = completion
+                completion = nil
+                cb?(outcome)
+            }
+
+            func stop(reason: String) {
+                stopped = true
+                stopReason = reason
+                finish(outcome: TaskSplitChildOutcome(state: .stopped(reason: reason)))
+            }
+
+            func pause() {
+                guard started && !finished else { return }
+                isPaused = true
+            }
+
+            func resume() {
+                guard started && !finished && isPaused else { return }
+                isPaused = false
+                resumed = true
+            }
+        }
+
+        var cu30BrowserChild: CU30FakeBrowserChild?
+        var cu30BrowserFactoryInstalled = false
+        var cu30BrowserStartedFlagPath: String?
+
+        func cu30StateSnapshot() -> [String: Any] {
+            let coord = cu20Coordinator
+            let runner = coord?.activeSplitRunner
+            let join = runner?.joinResult ?? coord?.lastSplitJoin
+            let dec = runner?.decision ?? coord?.lastSplitDecision
+            let tl = coord?.lastMixedSplitTimeline
+            let timelineDict: Any
+            if let tl {
+                timelineDict = [
+                    "browser_goal_id": tl.browserGoalID,
+                    "native_goal_id": tl.nativeGoalID,
+                    "queued": tl.queued,
+                    "browser_started_ns": tl.browserStartedNs as Any? ?? NSNull(),
+                    "browser_ended_ns": tl.browserEndedNs as Any? ?? NSNull(),
+                    "native_started_ns": tl.nativeStartedNs as Any? ?? NSNull(),
+                    "native_ended_ns": tl.nativeEndedNs as Any? ?? NSNull(),
+                    "overlap_ns": tl.overlapNs,
+                    "overlap_ms": tl.overlapMs,
+                ]
+            } else {
+                timelineDict = NSNull()
+            }
+            let rowInputs = coord?.taskRowInputs() ?? []
+            let rowModels = TaskControlsBuilder.buildRows(rowInputs).map { row -> [String: Any] in
+                [
+                    "slot": row.slot.rawValue,
+                    "target_name": row.targetName,
+                    "state": row.state.rawValue,
+                    "activity": row.activity,
+                    "wait_reason": row.waitReason as Any? ?? NSNull(),
+                    "show_pause": row.showPause,
+                    "show_resume": row.showResume,
+                    "show_stop": row.showStop,
+                ]
+            }
+            let bgDemoted = cu20Workers["B"]?.backgroundWindowGate?.demotedBundles.sorted() ?? []
+            return [
+                "ok": true,
+                "browser_factory_set": coord?.browserSplitChildFactory != nil,
+                "background_support_set": coord?.backgroundActionSupport != nil,
+                "browser_start_count": cu30BrowserChild?.startCount ?? 0,
+                "browser_started": cu30BrowserChild?.started ?? false,
+                "browser_stopped": cu30BrowserChild?.stopped ?? false,
+                "browser_stop_reason": cu30BrowserChild?.stopReason as Any? ?? NSNull(),
+                "browser_paused": cu30BrowserChild?.isPaused ?? false,
+                "browser_resumed": cu30BrowserChild?.resumed ?? false,
+                "decision_code": dec?.code ?? NSNull(),
+                "decision_reason": dec?.reason.rawValue ?? NSNull(),
+                "join_outcome": join?.outcomeCode ?? NSNull(),
+                "join_all_verified": join?.allVerified ?? false,
+                "join_text": join?.text ?? NSNull(),
+                "runner_active": runner?.isActive ?? false,
+                "runner_stopped": runner?.stopped ?? false,
+                "plan_calls": cu27Planner?.calls ?? 0,
+                "timeline": timelineDict,
+                "rows": rowModels,
+                "frontmost_pid": Int(cu23FrontPid),
+                "clipboard_count": cu23ClipboardCount,
+                "raise_calls": cu23RaiseCalls,
+                "bg_demoted_bundles": bgDemoted,
+                "A": cu20WorkerState("A"),
+                "B": cu20WorkerState("B"),
+            ]
+        }
+
         func cu27LogEvents() -> [[String: Any]] {
             guard let dir = cu20LogDirs["A"],
                   let files = try? FileManager.default.contentsOfDirectory(
@@ -9030,6 +9155,359 @@ enum Harness {
                 snap["decision"] = cu28DecisionString(decision)
                 snap["typed_only_available"] = TypedOnlySpeechSource().providerDisplayName == nil
                 return snap
+            case "cu30Setup":
+                cu20Coordinator?.shutdown()
+                cu20Workers.removeAll()
+                cu20LogDirs.removeAll()
+                cu20Phases.removeAll()
+                cu20Steps.removeAll()
+                cu20DevEvents.removeAll()
+                cu20FrontGates.removeAll()
+                cu20ClickGates.removeAll()
+                cu20SpeakingGates.removeAll()
+                cu20DocGates.removeAll()
+                cu30BrowserChild = nil
+                cu30BrowserFactoryInstalled = false
+                cu30BrowserStartedFlagPath = nil
+                cu23FrontPid = 300
+                cu23ClipboardCount = 7
+                cu23RaiseCalls = 0
+                cu23Clock = 100.0
+                cu23OverlayAvailable = true
+                cu23ModalByPid = [100: false, 200: false, 300: false]
+                cu23ProcessStarts = [100: 1111, 200: 2222, 300: 3333]
+                cu23Bundles = [100: "local.deskagent.fixture", 200: "com.example.AppB", 300: "com.example.AppC"]
+                cu23Names = [100: "Fixture", 200: "AppB", 300: "AppC"]
+                cu23OnScreenWindows = [
+                    FrontWindowInfo(windowID: 301, pid: 300, layer: 0,
+                                    bounds: CGRect(x: 900, y: 0, width: 400, height: 300),
+                                    isOnScreen: true, ownerName: "AppC", title: "Owner C", zIndex: 0),
+                    FrontWindowInfo(windowID: 101, pid: 100, layer: 0,
+                                    bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+                                    isOnScreen: true, ownerName: "Fixture", title: "Records", zIndex: 1),
+                    FrontWindowInfo(windowID: 201, pid: 200, layer: 0,
+                                    bounds: CGRect(x: 620, y: 0, width: 260, height: 400),
+                                    isOnScreen: true, ownerName: "AppB", title: "Doc B", zIndex: 2),
+                ]
+                cu23AllWindows = cu23OnScreenWindows
+                let basePath = (command["dir"] as? String) ?? NSTemporaryDirectory()
+                let baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
+                let single = (command["single"] as? Bool) ?? false
+                let withSupport = (command["withSupport"] as? Bool) ?? false
+                let withBgWorker = (command["withBgWorker"] as? Bool) ?? true
+                let coord = single
+                    ? TaskCoordinator()
+                    : TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+                coord.clock = { cu23Clock }
+                if withSupport {
+                    let proven: [ProvenBackgroundAction]
+                    if let raw = command["proven"] as? [[String: Any]] {
+                        proven = raw.compactMap { entry in
+                            guard let b = entry["bundle_id"] as? String,
+                                  let r = entry["role"] as? String,
+                                  let a = entry["action"] as? String else { return nil }
+                            return ProvenBackgroundAction(bundleID: b, role: r, action: a)
+                        }
+                    } else {
+                        proven = [ProvenBackgroundAction(bundleID: "local.deskagent.fixture", role: "AXCheckBox", action: "AXPress")]
+                    }
+                    let sup = CU23FakeBackgroundSupport(proven)
+                    cu23Support = sup
+                    coord.backgroundActionSupport = sup
+                } else {
+                    cu23Support = nil
+                }
+                coord.splitNativeBundleIDResolver = { name in
+                    let lower = name.lowercased()
+                    for (pid, appName) in cu23Names where appName.lowercased() == lower {
+                        return cu23Bundles[pid]
+                    }
+                    return nil
+                }
+                final class CU30CountingRaiser: WindowRaising {
+                    var listFn: () -> [FrontWindowInfo] = { [] }
+                    var onRaise: (Int) -> Void = { _ in }
+                    func bringToFront(pid: Int, windowID: Int, completion: @escaping (Bool) -> Void) {
+                        _ = windowID
+                        onRaise(pid)
+                        completion(true)
+                    }
+                    func listWindows(pid: Int?, completion: @escaping ([FrontWindowInfo]) -> Void) {
+                        let list = listFn()
+                        completion(pid.map { p in list.filter { Int($0.pid) == p } } ?? list)
+                    }
+                }
+                let raiser = CU30CountingRaiser()
+                raiser.listFn = { cu23AllWindows }
+                raiser.onRaise = { pid in
+                    cu23RaiseCalls += 1
+                    cu23FrontPid = pid_t(pid)
+                }
+                cu20Coordinator = coord
+
+                func attachWorker(key: String, mode: WorkerActionMode) -> PromptAgent? {
+                    let suffix = key == "A" ? nil : "worker-\(key)"
+                    let logDir = baseURL.appendingPathComponent("runs-\(key)", isDirectory: true)
+                    cu20LogDirs[key] = logDir
+                    let log = RunLog(directory: logDir, stateFileSuffix: suffix, workerID: suffix)
+                    guard let w = try? coord.createWorker(runLog: log, gates: nil, actionMode: mode) else {
+                        return nil
+                    }
+                    cu20Workers[key] = w
+                    cu20Phases[key] = []
+                    cu20Steps[key] = []
+                    cu20DevEvents[key] = []
+                    w.onPhaseChanged = { p in cu20Phases[key]?.append("\(p)") }
+                    w.onStep = { s in cu20Steps[key]?.append(s) }
+                    #if DESKAGENT_DEV_HARNESS
+                    w.onDevToolEvent = { row in cu20DevEvents[key]?.append(row) }
+                    #endif
+                    w.groundingProcessStartNs = { pid in cu23ProcessStarts[pid] ?? 0 }
+                    w.groundingAppIdentity = { pid in
+                        guard let b = cu23Bundles[pid] else { return nil }
+                        return PromptAgent.GroundingAppIdentity(name: cu23Names[pid] ?? "", bundleID: b, bundlePath: "")
+                    }
+                    if let bg = w.backgroundWindowGate {
+                        bg.frontmostPid = { cu23FrontPid }
+                        bg.windows = { cu23OnScreenWindows }
+                        bg.allWindows = { cu23AllWindows }
+                        bg.processStartNs = { pid in cu23ProcessStarts[pid] ?? 0 }
+                        bg.bundleIDForPid = { pid in cu23Bundles[pid] }
+                        bg.appNameForPid = { pid in cu23Names[pid] }
+                        bg.clipboardChangeCount = { cu23ClipboardCount }
+                        bg.modalState = { pid in cu23ModalByPid[pid] ?? false }
+                        bg.overlayCheckAvailable = { cu23OverlayAvailable }
+                        bg.clock = { cu23Clock }
+                        bg.frontGate.frontmostPid = { cu23FrontPid }
+                        bg.frontGate.windows = { cu23OnScreenWindows }
+                        bg.frontGate.allWindows = { cu23AllWindows }
+                        bg.frontGate.runningApps = {
+                            cu23Bundles.map { pid, bid in
+                                FrontRunningApp(pid: pid, name: cu23Names[pid] ?? "", bundleID: bid)
+                            }
+                        }
+                        bg.frontGate.raiser = raiser
+                        bg.frontGate.appNameForPid = { pid in cu23Names[pid] }
+                        bg.clickGate.windows = { cu23OnScreenWindows }
+                        bg.clickGate.allWindows = { cu23AllWindows }
+                        cu20FrontGates[key] = bg.frontGate
+                        cu20ClickGates[key] = bg.clickGate
+                    } else if let fg = w.gates.compactMap({ $0 as? FrontWindowGate }).first {
+                        fg.frontmostPid = { cu23FrontPid }
+                        fg.windows = { cu23OnScreenWindows }
+                        fg.allWindows = { cu23AllWindows }
+                        fg.runningApps = {
+                            cu23Bundles.map { pid, bid in
+                                FrontRunningApp(pid: pid, name: cu23Names[pid] ?? "", bundleID: bid)
+                            }
+                        }
+                        fg.raiser = raiser
+                        fg.appNameForPid = { pid in cu23Names[pid] }
+                        cu20FrontGates[key] = fg
+                    }
+                    if let cg = w.gates.compactMap({ $0 as? PanelClickGate }).first {
+                        cg.windows = { cu23OnScreenWindows }
+                        cg.allWindows = { cu23AllWindows }
+                        cu20ClickGates[key] = cg
+                    }
+                    cu20SpeakingGates[key] = w.speakingGate
+                    if let dg = w.gates.compactMap({ $0 as? DocumentGuard }).first {
+                        cu20DocGates[key] = dg
+                        dg.isDocument = { args in (args["bundle_id"] as? String) == "com.apple.TextEdit" }
+                        dg.hasText = { _, _ in true }
+                    }
+                    return w
+                }
+
+                if let workerA = attachWorker(key: "A", mode: .foreground) {
+                    coord.setFocusedWorker(workerA)
+                }
+                if !single && withBgWorker && withSupport {
+                    _ = attachWorker(key: "B", mode: .background)
+                }
+                return cu30StateSnapshot()
+            case "cu30Configure":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                let planner = CU27FakeSplitPlanner()
+                planner.hold = (command["hold"] as? Bool) ?? false
+                if let planObj = command["plan"],
+                   let data = try? JSONSerialization.data(withJSONObject: planObj) {
+                    planner.queuedPlanData = data
+                }
+                cu27Planner = planner
+                coord.splitPlanner = planner
+                if let qTimeout = (command["queueTimeout"] as? NSNumber)?.doubleValue {
+                    coord.mixedQueueWaitTimeout = qTimeout
+                }
+                if let targetMap = command["targets"] as? [String: [String: Any]] {
+                    coord.splitTargetResolver = { target in
+                        let key = target.app ?? target.origin ?? ""
+                        guard let spec = targetMap[key] else {
+                            return TaskSplitTargetResolution(processKey: nil, isKnown: false)
+                        }
+                        return TaskSplitTargetResolution(
+                            processKey: spec["processKey"] as? String,
+                            isKnown: (spec["isKnown"] as? Bool) ?? false,
+                            writeKey: spec["writeKey"] as? String
+                        )
+                    }
+                }
+                let withFactory = (command["withBrowserFactory"] as? Bool) ?? true
+                cu30BrowserFactoryInstalled = withFactory
+                if let flagPath = command["browserStartedFlag"] as? String {
+                    cu30BrowserStartedFlagPath = flagPath
+                } else {
+                    cu30BrowserStartedFlagPath = nil
+                }
+                if withFactory {
+                    let fakeBrowser = CU30FakeBrowserChild()
+                    fakeBrowser.onStarted = {
+                        if let path = cu30BrowserStartedFlagPath {
+                            try? "ok".write(toFile: path, atomically: true, encoding: .utf8)
+                        }
+                    }
+                    cu30BrowserChild = fakeBrowser
+                    coord.browserSplitChildFactory = { _ in fakeBrowser }
+                } else {
+                    cu30BrowserChild = nil
+                    coord.browserSplitChildFactory = nil
+                }
+                if let workerA = cu20Workers["A"] {
+                    coord.setFocusedWorker(workerA)
+                }
+                return cu30StateSnapshot()
+            case "cu30FinishBrowser":
+                guard let browser = cu30BrowserChild, let goal = browser.goal else {
+                    return ["ok": false]
+                }
+                let status = (command["status"] as? String) ?? "verified"
+                let code = command["error_code"] as? String
+                let outcome: TaskSplitChildOutcome
+                switch status {
+                case "verified":
+                    let targetOrigin = goal.targets.compactMap(\.origin).first ?? "http://127.0.0.1:41234"
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    var facts: [TaskSplitFact] = []
+                    if let rawFacts = command["facts"] as? [[String: Any]] {
+                        for item in rawFacts {
+                            guard let name = item["name"] as? String,
+                                  let typeRaw = item["type"] as? String,
+                                  let ftype = TaskSplitFactType(rawValue: typeRaw),
+                                  let val = item["value"] as? String else { continue }
+                            let src = (item["source"] as? String) ?? targetOrigin
+                            let checkID = (item["check_id"] as? String) ?? "catalog_reader.offer"
+                            let ref = (item["evidence_ref"] as? String) ?? "catalog:shop-a:1:r1"
+                            let ev = TaskSplitFactEvidence(
+                                checkID: checkID,
+                                evidenceRef: ref,
+                                runID: "cu30-browser",
+                                childID: goal.id,
+                                targetID: targetOrigin,
+                                observedNs: nowNs,
+                                lastChangeNs: 0
+                            )
+                            if let fact = TaskSplitFactValidator.validate(
+                                name: name,
+                                type: ftype,
+                                rawValue: val,
+                                source: src,
+                                evidence: ev,
+                                expectedRunID: "cu30-browser",
+                                expectedChildID: goal.id,
+                                allowedTargets: [targetOrigin]
+                            ) {
+                                facts.append(fact)
+                            }
+                        }
+                    }
+                    let req = Set(goal.produces.map(\.name))
+                    let got = Set(facts.map(\.name))
+                    if req.isSubset(of: got) {
+                        outcome = TaskSplitChildOutcome(state: .verified, verifiedFacts: facts, independentlyVerified: true)
+                    } else {
+                        outcome = TaskSplitChildOutcome(state: .failed(code: "missing_fact"))
+                    }
+                case "cancelled":
+                    outcome = TaskSplitChildOutcome(state: .stopped(reason: code ?? "cancelled"))
+                default:
+                    outcome = TaskSplitChildOutcome(state: .failed(code: code ?? "failed"))
+                }
+                browser.finish(outcome: outcome)
+                return cu30StateSnapshot()
+            case "cu30StopBrowser":
+                cu30BrowserChild?.stop(reason: (command["reason"] as? String) ?? "Stopped.")
+                return cu30StateSnapshot()
+            case "cu30PauseBrowser":
+                cu30BrowserChild?.pause()
+                return cu30StateSnapshot()
+            case "cu30ResumeBrowser":
+                cu30BrowserChild?.resume()
+                return cu30StateSnapshot()
+            case "cu30SetWorld":
+                if let fpid = fixtureInt(command["frontmost_pid"]) {
+                    cu23FrontPid = pid_t(fpid)
+                }
+                if let clip = fixtureInt(command["clipboard_count"]) {
+                    cu23ClipboardCount = clip
+                }
+                if let modalMap = command["modal_by_pid"] as? [String: Bool] {
+                    for (k, v) in modalMap {
+                        if let pid = Int32(k) { cu23ModalByPid[pid] = v }
+                    }
+                }
+                if let startsMap = command["process_starts"] as? [String: Any] {
+                    for (k, v) in startsMap {
+                        if let pid = Int32(k), let start = fixtureInt(v) {
+                            cu23ProcessStarts[pid] = start
+                        }
+                    }
+                }
+                if let rawWins = command["windows"] as? [[String: Any]] {
+                    cu23OnScreenWindows = cu23ParseWindows(rawWins)
+                    cu23AllWindows = cu23OnScreenWindows
+                }
+                return cu30StateSnapshot()
+            case "cu30TaskButton":
+                // The same calls the row buttons of the panel make.
+                guard let coord = cu20Coordinator,
+                      let slot = TaskSlot(rawValue: command["slot"] as! String) else { return ["ok": false] }
+                switch command["button"] as! String {
+                case "pause": coord.pauseTask(in: slot)
+                case "resume": coord.resumeTask(in: slot)
+                default: coord.stopTask(in: slot)
+                }
+                return cu30StateSnapshot()
+            case "cu30Say":
+                guard let coord = cu20Coordinator, let source = cu20Workers["A"] else { return ["ok": false] }
+                coord.routeAndDispatch(text: command["text"] as! String, from: source, isSpeech: false)
+                var snapshot = cu30StateSnapshot()
+                snapshot["route_notice"] = coord.routeNotice as Any? ?? NSNull()
+                return snapshot
+            case "cu30StopAll":
+                cu20Coordinator?.stopAll()
+                return cu30StateSnapshot()
+            case "cu30OwnerEdit":
+                let key = (command["key"] as? String) ?? "B"
+                let pid = fixtureInt(command["pid"]) ?? 100
+                let wid = fixtureInt(command["window_id"]) ?? 101
+                let start = cu23ProcessStarts[pid_t(pid)] ?? 1111
+                let winKey = OwnerTakeoverWindowKey(pid: pid_t(pid), processStartNs: start, windowID: wid)
+                cu20Coordinator?.ownerWindowRevisions.bumpWindow(winKey)
+                cu20Coordinator?.leases.markOwnerInput(
+                    app: LeaseAppKey(pid: pid_t(pid), processStartNs: start),
+                    displayLabel: cu23Names[pid_t(pid)] ?? "Fixture"
+                )
+                cu20Workers[key]?.pauseForOwnerInput(
+                    reason: "Paused: you used Fixture.",
+                    reasonCode: .ownerWindowHit,
+                    window: winKey,
+                    appName: "Fixture",
+                    eventKind: "click",
+                    forPauseAll: false
+                )
+                return cu30StateSnapshot()
+            case "cu30State":
+                return cu30StateSnapshot()
             default: fatalError("unknown command")
             }
             return state()

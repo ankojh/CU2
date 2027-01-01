@@ -165,6 +165,13 @@ final class TaskCoordinator {
     /// Optional background-action capability (always nil in production until CU-04 proves it).
     /// No setting, environment variable, or default may populate this.
     var backgroundActionSupport: BackgroundActionSupport?
+    /// Optional factory for browser split children (always nil in production).
+    /// No setting, environment variable, or default may populate this.
+    var browserSplitChildFactory: ((_ goal: TaskSplitGoal) -> TaskSplitChild?)?
+    /// Optional bundle-ID lookup for mixed split native targets (tests only; nil uses NSWorkspace).
+    var splitNativeBundleIDResolver: ((String) -> String?)?
+    /// Maximum wait time for a native part visibly queued behind a browser part (never endless).
+    var mixedQueueWaitTimeout: TimeInterval = 30.0
     /// Invoked once by `stopAll` on the main thread (used by `App.swift` to invalidate local approvals).
     var onEmergencyStop: (() -> Void)?
 
@@ -191,10 +198,50 @@ final class TaskCoordinator {
         remainingRetries: CloudSpendLimits.defaultMaxRetriesPerRun,
         remainingTokens: CloudSpendLimits.defaultMaxTokensPerRun
     )
+    /// Single-clock timeline of the most recent mixed browser+native split (CU-30).
+    struct MixedSplitTimeline: Equatable {
+        let browserGoalID: String
+        let nativeGoalID: String
+        let queued: Bool
+        var browserStartedNs: UInt64?
+        var browserEndedNs: UInt64?
+        var nativeStartedNs: UInt64?
+        var nativeEndedNs: UInt64?
+
+        var overlapNs: UInt64 {
+            guard let bs = browserStartedNs, let be = browserEndedNs,
+                  let ns = nativeStartedNs, let ne = nativeEndedNs else {
+                return 0
+            }
+            let lo = max(bs, ns)
+            let hi = min(be, ne)
+            return hi > lo ? (hi - lo) : 0
+        }
+
+        var overlapMs: Double {
+            Double(overlapNs) / 1_000_000.0
+        }
+    }
+
+    private struct ActiveBrowserSplit {
+        let goal: TaskSplitGoal
+        let child: TaskSplitChild
+        let slot: TaskSlot
+        var started = false
+        var state: TaskRowState
+        var waitReason: String?
+
+        var targetLabel: String { goal.targets.first?.origin ?? "Browser" }
+    }
+
     /// Coordinator-owned active split runner (one at a time; always nil with one worker).
     private(set) var activeSplitRunner: TaskSplitRunner?
     private(set) var lastSplitJoin: TaskSplitJoinResult?
     private(set) var lastSplitDecision: TaskSplitDecision?
+    private(set) var lastMixedSplitTimeline: MixedSplitTimeline?
+    private var activeBrowserSplit: ActiveBrowserSplit?
+    private var mixedQueueWaitTimer: DispatchWorkItem?
+    private weak var queuedNativeWorker: PromptAgent?
     private var activeSplitParentRunID: String?
     private weak var activeSplitFocusedWorker: PromptAgent?
 
@@ -451,7 +498,74 @@ final class TaskCoordinator {
     }
 
     var hasAnyActiveWorker: Bool {
-        activeWorkers().contains { $0.phase == .running || $0.paused }
+        activeWorkers().contains { $0.phase == .running || $0.paused } || activeBrowserSplit?.state.isActive == true
+    }
+
+    /// The slot the browser part of a split is shown in and addressed by: a slot
+    /// without a host task, else that of an idle one. Rows, buttons, typed and
+    /// spoken words all use this one answer.
+    private func browserRowSlot() -> TaskSlot? {
+        guard !isSingleWorker, let browser = activeBrowserSplit else { return nil }
+        var hosts: [TaskSlot: PromptAgent] = [:]
+        for worker in activeWorkers() {
+            if let slot = assignSlotIfNeeded(for: worker) { hosts[slot] = worker }
+        }
+        let order: [TaskSlot] = browser.slot == .a ? [.a, .b] : [.b, .a]
+        return order.first { hosts[$0] == nil } ?? order.first { slot in
+            guard let host = hosts[slot] else { return true }
+            return host.phase != .running && !host.paused && host.waitNotice == nil
+                && !hasPendingApproval(for: host)
+        }
+    }
+
+    /// The browser part when `slot` stands for it and it has not ended.
+    private func activeBrowserPart(in slot: TaskSlot) -> ActiveBrowserSplit? {
+        guard let browser = activeBrowserSplit, browser.state.isActive, browserRowSlot() == slot else { return nil }
+        return browser
+    }
+
+    func pauseTask(in slot: TaskSlot) {
+        if let browser = activeBrowserPart(in: slot) {
+            if browser.started { browser.child.pause() }
+            return
+        }
+        worker(for: slot)?.pause()
+    }
+
+    func resumeTask(in slot: TaskSlot) {
+        if let browser = activeBrowserPart(in: slot) {
+            if browser.started { browser.child.resume() }
+            return
+        }
+        worker(for: slot)?.resume()
+    }
+
+    /// Stops only the task in `slot`. A part that still waits for its turn never
+    /// starts. Returns false when there is nothing to stop.
+    @discardableResult
+    func stopTask(in slot: TaskSlot) -> Bool {
+        if let browser = activeBrowserPart(in: slot) {
+            if browser.started {
+                browser.child.stop(reason: "Stopped.")
+                return true
+            }
+            guard activeSplitRunner?.dropWaitingPart(goalID: browser.goal.id) == true else { return false }
+            activeBrowserSplit = nil
+            notifyTaskControlsChanged()
+            return true
+        }
+        guard let target = worker(for: slot) else { return false }
+        if target.phase == .running || target.paused {
+            target.stop()
+            return true
+        }
+        guard target === queuedNativeWorker,
+              let goalID = lastMixedSplitTimeline?.nativeGoalID,
+              activeSplitRunner?.dropWaitingPart(goalID: goalID) == true else { return false }
+        cancelMixedQueueWaitTimer()
+        queuedNativeWorker = nil
+        target.setWaitNotice(nil)
+        return true
     }
 
     func notifyTaskControlsChanged() {
@@ -461,7 +575,7 @@ final class TaskCoordinator {
 
     func taskRowInputs() -> [TaskRowInput] {
         guard !isSingleWorker else { return [] }
-        return activeWorkers().compactMap { worker -> TaskRowInput? in
+        var rows = activeWorkers().compactMap { worker -> TaskRowInput? in
             guard let slot = assignSlotIfNeeded(for: worker) else { return nil }
             let terminal: TaskRowState?
             switch worker.phase {
@@ -485,12 +599,34 @@ final class TaskCoordinator {
                 message: worker.message.isEmpty ? nil : worker.message,
                 terminalState: terminal
             )
-        }.sorted { $0.slot < $1.slot }
+        }
+        if let browser = activeBrowserSplit, let browserSlot = browserRowSlot() {
+            // The browser part takes the place of an idle host row.
+            rows.removeAll { $0.slot == browserSlot }
+            let waiting = browser.state == .waiting
+            let paused = browser.state == .paused
+            rows.append(
+                TaskRowInput(
+                    slot: browserSlot,
+                    targetName: browser.targetLabel,
+                    isRunning: browser.started && browser.state.isActive,
+                    isPaused: paused,
+                    hasPendingApproval: false,
+                    lastStep: "Browser lookup",
+                    waitNotice: waiting ? (browser.waitReason ?? "Waiting…") : nil,
+                    pauseReason: paused ? "Paused" : nil,
+                    approvalReason: nil,
+                    message: nil,
+                    terminalState: browser.state.isActive ? nil : browser.state
+                )
+            )
+        }
+        return rows.sorted { $0.slot < $1.slot }
     }
 
     func routeTargets() -> [TaskRouteTarget] {
         guard !isSingleWorker else { return [] }
-        return activeWorkers().compactMap { worker -> TaskRouteTarget? in
+        var targets = activeWorkers().compactMap { worker -> TaskRouteTarget? in
             guard let slot = assignSlotIfNeeded(for: worker) else { return nil }
             let hasApproval = hasPendingApproval(for: worker)
             return TaskRouteTarget(
@@ -500,7 +636,19 @@ final class TaskCoordinator {
                 isPaused: worker.paused,
                 hasPendingApproval: hasApproval
             )
-        }.sorted { $0.slot < $1.slot }
+        }
+        if let browser = activeBrowserSplit, browser.state.isActive, let browserSlot = browserRowSlot() {
+            targets.removeAll { $0.slot == browserSlot }
+            targets.append(
+                TaskRouteTarget(
+                    slot: browserSlot,
+                    targetName: browser.targetLabel,
+                    isBusy: true,
+                    isPaused: browser.state == .paused
+                )
+            )
+        }
+        return targets.sorted { $0.slot < $1.slot }
     }
 
     /// While true, spoken words are held until the utterance is complete and its
@@ -707,16 +855,13 @@ final class TaskCoordinator {
             stopAll()
         case .stopTask(let slot):
             logTaskControl(code: slot == .a ? "stop_task_a" : "stop_task_b", reason: origin, on: source)
-            if let target = worker(for: slot), target.phase == .running || target.paused {
-                routeNotice = nil
-                target.stop()
-            } else {
-                routeNotice = "\(slot.displayName) is not running."
-            }
+            routeNotice = stopTask(in: slot) ? nil : "\(slot.displayName) is not running."
             onTaskControlsChanged?()
         case .task(let slot, let routedText, _):
             logTaskControl(code: slot == .a ? "route_task_a" : "route_task_b", reason: origin, on: source)
-            if let target = worker(for: slot) {
+            if refusesForBrowserPart(slot) {
+                // The words reached nobody; the notice says so.
+            } else if let target = worker(for: slot) {
                 routeNotice = nil
                 if dispatch(
                     text: routedText,
@@ -768,6 +913,14 @@ final class TaskCoordinator {
         return Self.nonConfirmingWords.contains(stripped)
     }
 
+    /// A browser lookup takes no messages. Without this the words would start a
+    /// new task on the idle host worker behind that row.
+    private func refusesForBrowserPart(_ slot: TaskSlot) -> Bool {
+        guard activeBrowserPart(in: slot) != nil else { return false }
+        routeNotice = "\(slot.displayName) is a browser lookup and can't take messages. Stop it or wait for it to finish."
+        return true
+    }
+
     /// Returns false when the words were refused and reached nobody.
     @discardableResult
     private func dispatch(
@@ -810,7 +963,7 @@ final class TaskCoordinator {
         case .sent(let chosen, let text, let pendingInterrupt):
             routeNotice = nil
             logTaskControl(code: chosen == .a ? "route_answered_a" : "route_answered_b", reason: "question")
-            if let target = worker(for: chosen) {
+            if !refusesForBrowserPart(chosen), let target = worker(for: chosen) {
                 dispatch(
                     text: text,
                     to: target,
@@ -1582,6 +1735,14 @@ final class TaskCoordinator {
                 return true
             },
             resolveTarget: resolver,
+            preparePlan: { [weak self, weak focusedWorker] decision in
+                guard let self, let focusedWorker else { return nil }
+                return self.prepareMixedSplitPlan(
+                    decision: decision,
+                    focusedWorker: focusedWorker,
+                    context: context
+                )
+            },
             fallbackSingle: { [weak self] in
                 guard let self, self.activeSplitRunner === runner else { return }
                 self.lastSplitDecision = runner.decision
@@ -1626,6 +1787,291 @@ final class TaskCoordinator {
             }
         )
         return true
+    }
+
+    private static func isBrowserOnlyGoal(_ goal: TaskSplitGoal) -> Bool {
+        !goal.targets.isEmpty && goal.targets.allSatisfy {
+            guard let origin = $0.origin, !origin.isEmpty else { return false }
+            return $0.app == nil || $0.app?.isEmpty == true
+        }
+    }
+
+    private static func isNativeGoal(_ goal: TaskSplitGoal) -> Bool {
+        !goal.targets.isEmpty && goal.targets.contains {
+            guard let app = $0.app, !app.isEmpty else { return false }
+            return true
+        }
+    }
+
+    private func resolveNativeBundleID(for appName: String) -> String? {
+        if let resolver = splitNativeBundleIDResolver {
+            return resolver(appName)
+        }
+        let lower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        let matches = NSWorkspace.shared.runningApplications.filter {
+            $0.localizedName?.lowercased() == lower || $0.bundleIdentifier?.lowercased() == lower
+        }
+        guard matches.count == 1 else { return nil }
+        return matches[0].bundleIdentifier
+    }
+
+    private func cancelMixedQueueWaitTimer() {
+        mixedQueueWaitTimer?.cancel()
+        mixedQueueWaitTimer = nil
+    }
+
+    private func clearActiveBrowserSplit() {
+        cancelMixedQueueWaitTimer()
+        queuedNativeWorker?.setWaitNotice(nil)
+        queuedNativeWorker = nil
+        activeBrowserSplit = nil
+        onTaskControlsChanged?()
+    }
+
+    private func selectIdleWorker(
+        actionMode: WorkerActionMode,
+        preferring focusedWorker: PromptAgent
+    ) -> PromptAgent? {
+        if focusedWorker.actionMode == actionMode,
+           focusedWorker.phase != .running,
+           !focusedWorker.paused,
+           !focusedWorker.isShuttingDown {
+            return focusedWorker
+        }
+        if let existing = activeWorkers().first(where: {
+            $0.actionMode == actionMode
+                && $0.phase != .running
+                && !$0.paused
+                && !$0.isShuttingDown
+        }) {
+            return existing
+        }
+        return try? createWorker(actionMode: actionMode)
+    }
+
+    /// Builds an execution plan when `browserSplitChildFactory` is installed and
+    /// the validated split pairs one origin-only browser goal with one native goal.
+    /// Returns `nil` when `browserSplitChildFactory == nil` or for non-mixed pairs.
+    private func prepareMixedSplitPlan(
+        decision: TaskSplitDecision,
+        focusedWorker: PromptAgent,
+        context: String
+    ) -> TaskSplitRunnerPlan? {
+        guard let browserFactory = browserSplitChildFactory else { return nil }
+        let goalA: TaskSplitGoal
+        let goalB: TaskSplitGoal
+        switch decision {
+        case .together(let first, let second, _),
+             .inOrder(let first, let second, _):
+            goalA = first
+            goalB = second
+        case .single:
+            return nil
+        }
+
+        let browserGoal: TaskSplitGoal
+        let nativeGoal: TaskSplitGoal
+        if Self.isBrowserOnlyGoal(goalA) && Self.isNativeGoal(goalB) {
+            browserGoal = goalA
+            nativeGoal = goalB
+        } else if Self.isBrowserOnlyGoal(goalB) && Self.isNativeGoal(goalA) {
+            browserGoal = goalB
+            nativeGoal = goalA
+        } else {
+            return nil
+        }
+
+        guard let browserChild = browserFactory(browserGoal) else { return nil }
+        let appLabel = nativeGoal.targets.compactMap(\.app).first ?? "that app"
+        let nativeSlot = slot(for: focusedWorker) ?? .a
+        let browserSlot: TaskSlot = nativeSlot == .a ? .b : .a
+
+        let isIndependent: Bool
+        if case .together = decision,
+           browserGoal.needs.isEmpty,
+           nativeGoal.needs.isEmpty,
+           browserGoal.effect != .commit,
+           nativeGoal.effect != .commit {
+            isIndependent = true
+        } else {
+            isIndependent = false
+        }
+
+        // Only allow background mode when independent AND app is proven in capability list.
+        var backgroundWorker: PromptAgent?
+        if isIndependent,
+           let support = backgroundActionSupport,
+           let bundleID = resolveNativeBundleID(for: appLabel),
+           support.hasProvenActions(forBundleID: bundleID) {
+            backgroundWorker = selectIdleWorker(actionMode: .background, preferring: focusedWorker)
+        }
+
+        let queued = isIndependent && backgroundWorker == nil
+        lastMixedSplitTimeline = MixedSplitTimeline(
+            browserGoalID: browserGoal.id,
+            nativeGoalID: nativeGoal.id,
+            queued: queued,
+            browserStartedNs: nil,
+            browserEndedNs: nil,
+            nativeStartedNs: nil,
+            nativeEndedNs: nil
+        )
+
+        activeBrowserSplit = ActiveBrowserSplit(
+            goal: browserGoal,
+            child: browserChild,
+            slot: browserSlot,
+            state: .waiting,
+            waitReason: "Waiting for the first part to finish."
+        )
+
+        if let realBrowser = browserChild as? BrowserSplitChild {
+            let existing = realBrowser.onLifecycleEvent
+            realBrowser.onLifecycleEvent = { [weak self, weak realBrowser] event in
+                existing?(event)
+                guard let self else { return }
+                switch event {
+                case .started:
+                    self.activeBrowserSplit?.state = .working
+                    self.activeBrowserSplit?.waitReason = nil
+                    let ts = realBrowser?.startedNs ?? DispatchTime.now().uptimeNanoseconds
+                    if self.lastMixedSplitTimeline?.browserStartedNs == nil {
+                        self.lastMixedSplitTimeline?.browserStartedNs = ts
+                    }
+                case .waiting(let reason):
+                    self.activeBrowserSplit?.state = .waiting
+                    self.activeBrowserSplit?.waitReason = reason
+                case .paused:
+                    self.activeBrowserSplit?.state = .paused
+                    self.activeBrowserSplit?.waitReason = "Paused"
+                case .finished:
+                    let ts = realBrowser?.endedNs ?? DispatchTime.now().uptimeNanoseconds
+                    self.lastMixedSplitTimeline?.browserEndedNs = ts
+                }
+                self.notifyTaskControlsChanged()
+            }
+        }
+
+        let recordStart: (String) -> Void = { [weak self] goalID in
+            guard let self else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if goalID == browserGoal.id {
+                if self.lastMixedSplitTimeline?.browserStartedNs == nil {
+                    self.lastMixedSplitTimeline?.browserStartedNs = now
+                }
+                self.activeBrowserSplit?.started = true
+                self.activeBrowserSplit?.state = .working
+                self.activeBrowserSplit?.waitReason = nil
+                self.notifyTaskControlsChanged()
+            } else if goalID == nativeGoal.id {
+                if self.lastMixedSplitTimeline?.nativeStartedNs == nil {
+                    self.lastMixedSplitTimeline?.nativeStartedNs = now
+                }
+            }
+        }
+        let recordEnd: (String, TaskSplitChildOutcome) -> Void = { [weak self] goalID, outcome in
+            guard let self else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if goalID == browserGoal.id {
+                let realEnd = (browserChild as? BrowserSplitChild)?.endedNs
+                self.lastMixedSplitTimeline?.browserEndedNs = realEnd ?? now
+                switch outcome.state {
+                case .verified: self.activeBrowserSplit?.state = .done
+                case .stopped: self.activeBrowserSplit?.state = .stopped
+                default: self.activeBrowserSplit?.state = .failed
+                }
+                self.notifyTaskControlsChanged()
+            } else if goalID == nativeGoal.id {
+                self.lastMixedSplitTimeline?.nativeEndedNs = now
+            }
+        }
+
+        // Case 1: Independent + proven background -> overlap both simultaneously.
+        if let bgWorker = backgroundWorker {
+            let nativeChild = PromptAgentSplitChild(bgWorker, context: context)
+            let togetherFirst: TaskSplitChild = goalA.id == browserGoal.id ? browserChild : nativeChild
+            let togetherSecond: TaskSplitChild = goalA.id == browserGoal.id ? nativeChild : browserChild
+            notifyTaskControlsChanged()
+            return TaskSplitRunnerPlan(
+                decision: .together(first: goalA, second: goalB, reason: .independentTargets),
+                firstChild: togetherFirst,
+                secondChild: togetherSecond,
+                allowSecondAfterFirstFailure: false,
+                onChildStarted: recordStart,
+                onChildEnded: recordEnd,
+                onEnded: { [weak self] in
+                    self?.clearActiveBrowserSplit()
+                }
+            )
+        }
+
+        // Case 2: Ordered (either visibly queued because background capability is
+        // missing, OR dependent where native waits for verified browser facts).
+        let nativeFirst = !isIndependent && goalA.id == nativeGoal.id
+        if nativeFirst {
+            guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
+                clearActiveBrowserSplit()
+                return nil
+            }
+            let nativeChild = PromptAgentSplitChild(fgWorker, context: context)
+            notifyTaskControlsChanged()
+            return TaskSplitRunnerPlan(
+                decision: decision,
+                firstChild: nativeChild,
+                secondChild: browserChild,
+                allowSecondAfterFirstFailure: false,
+                onChildStarted: recordStart,
+                onChildEnded: recordEnd,
+                onEnded: { [weak self] in
+                    self?.clearActiveBrowserSplit()
+                }
+            )
+        }
+
+        guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
+            clearActiveBrowserSplit()
+            return nil
+        }
+        let nativeChild = PromptAgentSplitChild(fgWorker, context: context)
+        let waitReason = isIndependent
+            ? "Waiting for the browser lookup to finish before bringing \(appLabel) forward."
+            : "Waiting for the browser lookup to verify its result before drafting in \(appLabel)."
+        queuedNativeWorker = fgWorker
+        fgWorker.setWaitNotice(waitReason)
+
+        // Bounded queue wait: never silent, never endless.
+        cancelMixedQueueWaitTimer()
+        let limit = max(0.1, mixedQueueWaitTimeout)
+        let timer = DispatchWorkItem { [weak self, weak browserChild] in
+            guard let self, self.activeBrowserSplit != nil else { return }
+            browserChild?.stop(reason: "queue_wait_timeout")
+        }
+        mixedQueueWaitTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: timer)
+
+        let effectiveDecision: TaskSplitDecision = isIndependent
+            ? .inOrder(first: browserGoal, second: nativeGoal, reason: .backgroundCapabilityMissing)
+            : .inOrder(first: browserGoal, second: nativeGoal, reason: .dependencyOrder)
+        notifyTaskControlsChanged()
+        return TaskSplitRunnerPlan(
+            decision: effectiveDecision,
+            firstChild: browserChild,
+            secondChild: nativeChild,
+            allowSecondAfterFirstFailure: isIndependent,
+            onChildStarted: recordStart,
+            onChildEnded: recordEnd,
+            onBeforeSecondStart: { [weak self] in
+                self?.cancelMixedQueueWaitTimer()
+                self?.queuedNativeWorker?.setWaitNotice(nil)
+                self?.queuedNativeWorker = nil
+                self?.activeBrowserSplit = nil
+                self?.notifyTaskControlsChanged()
+            },
+            onEnded: { [weak self] in
+                self?.clearActiveBrowserSplit()
+            }
+        )
     }
 
     private func defaultResolveSplitTarget(_ target: TaskSplitTarget) -> TaskSplitTargetResolution {
@@ -1678,11 +2124,19 @@ final class TaskCoordinator {
         // workers and are stopped with all others below.
         let splitRunner = isSingleWorker ? nil : activeSplitRunner
         splitRunner?.latchStop()
+        let browserChild = isSingleWorker ? nil : activeBrowserSplit?.child
+        if !isSingleWorker {
+            cancelMixedQueueWaitTimer()
+            queuedNativeWorker?.setWaitNotice(nil)
+            queuedNativeWorker = nil
+            activeBrowserSplit = nil
+        }
 
         let targets = activeWorkers()
         // Phase 1: synchronous revocation across all workers.
         let stops = targets.map { $0.revokeForOwnerStop(reason: reason, forStopAll: true) }
         leases.revokeAll(outcome: .stopped, now: clock())
+        browserChild?.stop(reason: reason)
         ownerIsSpeaking = false
         // Closes the guarded session's sheet, which answers for itself.
         onEmergencyStop?()
@@ -1717,6 +2171,11 @@ final class TaskCoordinator {
             activeSplitParentRunID = nil
             activeSplitFocusedWorker = nil
             runner.latchStop()
+        }
+        if !isSingleWorker {
+            let browserChild = activeBrowserSplit?.child
+            clearActiveBrowserSplit()
+            browserChild?.stop(reason: "Shutting down.")
         }
         removeEnvironmentObservers()
         discardSpare()

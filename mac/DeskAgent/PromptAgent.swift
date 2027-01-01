@@ -5374,7 +5374,20 @@ final class PromptAgent: ObservableObject {
         splitVerifiedFacts.removeAll()
         splitIndependentlyVerifiedInRun = false
         splitLastChangeNs = 0
+        if waitNotice != nil {
+            waitNotice = nil
+            if !coordinator.isSingleWorker {
+                coordinator.notifyTaskControlsChanged()
+            }
+        }
         enqueue(requestText, context: context, skipSplit: true)
+    }
+
+    func setWaitNotice(_ notice: String?) {
+        waitNotice = notice
+        if !coordinator.isSingleWorker {
+            coordinator.notifyTaskControlsChanged()
+        }
     }
 
     /// Shows the joined result. A worker that is busy with a newer request of

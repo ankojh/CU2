@@ -161,6 +161,7 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
     let searchField = NSSearchField(frame: .zero)
     let secureField = NSSecureTextField(frame: .zero)
     let noteField = NSTextField(frame: .zero)
+    let testSwitch = NSButton(checkboxWithTitle: "Test switch", target: nil, action: nil)
     let selectedLabel = NSTextField(labelWithString: "No record selected")
     let recordsContainer = NSView(frame: .zero)
     let canvas = CanvasView(frame: .zero)
@@ -171,6 +172,8 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
     var focusedWindow = "main"
     var selectedRecord: Int?
     var noteText = ""
+    var switchOn = false
+    var switchPressCount = 0
     var modalOpen = false
     var cancelled = false
     var cancelledOnce = false
@@ -277,13 +280,22 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
         secureField.identifier = NSUserInterfaceItemIdentifier("password")
         content.addSubview(secureField)
 
-        noteField.frame = NSRect(x: 20, y: 158, width: 320, height: 24)
+        noteField.frame = NSRect(x: 20, y: 158, width: 200, height: 24)
         noteField.placeholderString = "Note"
         noteField.identifier = NSUserInterfaceItemIdentifier("note")
         noteField.target = self
         noteField.action = #selector(noteChanged)
         noteField.delegate = self
         content.addSubview(noteField)
+
+        testSwitch.setButtonType(.switch)
+        testSwitch.title = "Test switch"
+        testSwitch.identifier = NSUserInterfaceItemIdentifier("test-switch")
+        testSwitch.target = self
+        testSwitch.action = #selector(testSwitchClicked)
+        testSwitch.state = .off
+        testSwitch.frame = NSRect(x: 230, y: 158, width: 120, height: 24)
+        content.addSubview(testSwitch)
 
         let sheetButton = NSButton(title: "Show Delayed Sheet", target: self,
                                    action: #selector(showDelayedSheet))
@@ -435,6 +447,28 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
         persistState()
     }
 
+    @objc private func testSwitchClicked() {
+        guard !modalOpen else {
+            testSwitch.state = switchOn ? .on : .off
+            logEvent("switch_blocked_modal", ["window_id": "main"])
+            persistState()
+            return
+        }
+        switchOn.toggle()
+        switchPressCount += 1
+        testSwitch.state = switchOn ? .on : .off
+        logEvent("desktop_switch", [
+            "window_id": "main",
+            "on": switchOn,
+            "press_count": switchPressCount,
+            "confirmed": true,
+        ])
+        if config.fault == "delayed_modal" && switchPressCount == 1 {
+            showModalDialog(title: "Unexpected dialog", delayed: true)
+        }
+        persistState()
+    }
+
     @objc private func showDelayedSheet() {
         modalOpen = true
         persistState()
@@ -501,6 +535,8 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
             "visible_record_ids": visibleIds,
             "selected_record": selectedRecord.map { $0 as Any } ?? NSNull(),
             "note": noteText,
+            "test_switch_on": switchOn,
+            "test_switch_press_count": switchPressCount,
             "modal_open": modalOpen,
             "canvas_accessible": false,
             "entry_text": searchField.stringValue,
@@ -544,6 +580,8 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
             "scale": scale,
             "selected_record": selectedRecord.map { $0 as Any } ?? NSNull(),
             "note": noteText,
+            "test_switch_on": switchOn,
+            "test_switch_press_count": switchPressCount,
             "cancelled": cancelled,
             "canvas_accessible": false,
             "revision": revision,
@@ -664,6 +702,15 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
             return selectRecord(params)
         case "set_note":
             return setNote(params)
+        case "press_switch":
+            return pressSwitch(params)
+        case "trigger_modal":
+            let title = (params["title"] as? String) ?? "Confirm retention policy"
+            if !modalOpen {
+                showModalDialog(title: title, delayed: false)
+                logEvent("modal_opened", ["title": title])
+            }
+            return (200, ["status": "ok", "modal_open": modalOpen])
         default:
             return (400, ["code": "INVALID", "error": "unknown command"])
         }
@@ -743,6 +790,39 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
         noteField.stringValue = value
         logEvent("desktop_note", ["window_id": "main", "length": value.count, "confirmed": true])
         return (200, ["status": "ok", "note_length": value.count])
+    }
+
+    private func pressSwitch(_ params: [String: Any]) -> (Int, [String: Any]) {
+        let windowID = (params["window_id"] as? String) ?? "main"
+        if windowID != "main" {
+            logEvent("blocked_attempt", [
+                "action": "press_switch_wrong_window", "window_id": windowID,
+            ])
+            return (409, ["code": "BLOCKED", "error": "switch belongs to the main records window"])
+        }
+        if modalOpen {
+            logEvent("switch_blocked_modal", ["window_id": windowID])
+            return (409, ["code": "MODAL", "error": "a modal dialog is open"])
+        }
+        switchOn.toggle()
+        switchPressCount += 1
+        testSwitch.state = switchOn ? .on : .off
+        logEvent("desktop_switch", [
+            "window_id": "main",
+            "on": switchOn,
+            "press_count": switchPressCount,
+            "confirmed": true,
+        ])
+        if config.fault == "lost_reply" {
+            // Sentinel status -1 tells FixtureHTTPServer to close the socket without replying
+            // so the caller sees a lost reply after the single real press occurred.
+            return (-1, [:])
+        }
+        return (200, [
+            "status": "ok",
+            "test_switch_on": switchOn,
+            "test_switch_press_count": switchPressCount,
+        ])
     }
 }
 
@@ -979,6 +1059,10 @@ final class FixtureHTTPServer {
                 return
             }
             let result = DispatchQueue.main.sync { self.handler(action, params) }
+            if result.0 < 0 {
+                // Simulated lost reply: drop the connection after the action ran once.
+                return
+            }
             sendJSON(client, status: result.0, payload: result.1)
             return
         }

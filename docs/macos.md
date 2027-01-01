@@ -167,9 +167,58 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   drops the plan and runs the first request as one task; Escape or Stop ends it.
 - **Direct API route:** a part uses it only when the front window belongs to
   the app of that part.
-- **Browser children (Python):** `TaskSplitChild` is defined independently of
-  `PromptAgent` and AppKit so Python's `BrowserPair` / `BrowserSearchWorker`
-  can plug in later; it is **not connected** yet.
+- **Browser children (Python):** `BrowserSplitChild.swift` implements
+  `TaskSplitChild` over a strict version-1 JSON-lines stdio pipe to
+  `src/deskagent/operator/browser_child.py` (which runs exactly one
+  `BrowserSearchWorker`). It is **off in production**
+  (`TaskCoordinator.browserSplitChildFactory == nil`, with an empty
+  `DEFAULT_BROWSER_CHILD_REGISTRY`). No setting, environment variable, or
+  default enables it.
+
+## Browser part beside a Mac part (two workers, off in production)
+
+- **Protocol (`BrowserSplitChild.swift`, `browser_child.py`):** the host sends
+  one closed `job` line (version, goal id, normalized origin, query, wanted
+  fact names/types) and optional `pause`, `resume`, and `stop` commands. The
+  helper emits `started`, `waiting`, `paused`, and exactly one `finished`
+  event. Unknown versions/keys, duplicate keys or jobs, lines over 16 KiB,
+  invalid JSON, mismatched goal ids, premature EOF, crashes, and stop timeouts
+  all end the part as failed/stopped through one path (bounded terminate, then
+  `SIGKILL` by the child's own handle). Page text, titles, and URLs with query
+  strings are never logged, and helper stderr is read and dropped.
+- **Endings:** a helper may run for 60 s at most, pauses included; then the
+  part fails with `timeout`. After the owner stops the part it counts as
+  stopped, even if the helper still reports a verified result. A helper that
+  has to be killed takes Chromium with it but leaves its empty-session folder
+  (`deskagent-browser-*`) in the temporary directory.
+- **Its row:** the browser part is shown in a free or idle task slot. Pause,
+  Resume and Stop on that row, and "stop B", reach only the browser part. It
+  takes no messages: words sent to it are refused with a notice. Stop on a part
+  that still waits for its turn means it never starts; the other part goes on.
+- **Trusted facts and profiles:** the helper chooses its site profile, policy
+  profile, and reader only from an in-code registry keyed by exact normalized
+  origin (never from request text); unregistered origins are refused without
+  launching Chromium. Returned facts are accepted only when the reader gave a
+  passing verdict with `check_id`, `evidence_ref`, and timestamp, and Swift
+  re-validates them with `TaskSplitFactValidator` against the goal's declared
+  `produces`.
+- **Independent vs queued vs dependent:**
+  - When the native goal is independent and its app is proven in
+    `backgroundActionSupport`, the browser child and a `.background`
+    `PromptAgent` (guarded by `BackgroundWindowGate`) run at the same time.
+  - When background capability is missing, the native part is **not** pressed
+    in the background; it waits visibly behind the browser part (task row
+    state **Waiting**, plain reason, bounded wait timer) and runs in front as
+    an ordinary worker after the browser part ends (overlap is 0).
+  - When a native draft needs a verified browser fact, the browser lookup runs
+    first; the draft runs only after verification, with the fact appended via
+    `TaskSplitFactFormatter` as quoted data. Failed, stopped, or unverified
+    lookups keep the draft **not started**.
+- **Locating Python (not built yet):** `browser_child.py` ships inside the
+  `deskagent` package alongside `browser_pair.py`. The app does not bundle or
+  discover Python for the prompt bar yet; a future production wiring would
+  reuse the signed app's bundled arm64 Python 3.12 runtime (same minimal
+  allowlist environment as `Bridge.swift`), never an arbitrary `PATH` lookup.
 
 ## Task rows, routing and approval cards (two workers)
 

@@ -95,16 +95,16 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
                     self.agent.coordinator.stopAll()
                 },
                 pauseTask: { [weak self] slot in
-                    self?.agent.coordinator.worker(for: slot)?.pause()
+                    self?.agent.coordinator.pauseTask(in: slot)
                 },
                 resumeTask: { [weak self] slot in
-                    self?.agent.coordinator.worker(for: slot)?.resume()
+                    self?.agent.coordinator.resumeTask(in: slot)
                 },
                 stopTask: { [weak self] slot in
                     guard let self else { return }
                     let code = slot == .a ? "stop_task_a" : "stop_task_b"
                     self.agent.coordinator.logTaskControl(code: code, reason: "typed", on: self.agent)
-                    self.agent.coordinator.worker(for: slot)?.stop()
+                    self.agent.coordinator.stopTask(in: slot)
                 },
                 approveCard: { [weak self] cardID, source in
                     guard let self,

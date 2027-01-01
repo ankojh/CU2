@@ -164,6 +164,7 @@ enum TaskSplitReason: String, Error, Equatable, CaseIterable {
     case dependencyOrder = "dependency_order"
     case commitSerialized = "commit_serialized"
     case sameAppSerialized = "same_app_serialized"
+    case backgroundCapabilityMissing = "background_capability_missing"
     case invalidJSON = "invalid_json"
     case unknownVersion = "unknown_version"
     case unknownKey = "unknown_key"
@@ -1628,6 +1629,43 @@ protocol TaskSplitChild: AnyObject {
 
 // MARK: - Coordinator-owned split runner (main thread only, one at a time)
 
+/// Optional execution plan override supplied by `TaskCoordinator` for mixed
+/// browser+native splits.  Non-mixed splits return `nil` and take the exact
+/// existing native path.
+struct TaskSplitRunnerPlan {
+    let decision: TaskSplitDecision
+    let firstChild: TaskSplitChild
+    let secondChild: TaskSplitChild?
+    let makeSecondChild: (() -> TaskSplitChild?)?
+    let allowSecondAfterFirstFailure: Bool
+    let onChildStarted: ((_ goalID: String) -> Void)?
+    let onChildEnded: ((_ goalID: String, _ outcome: TaskSplitChildOutcome) -> Void)?
+    let onBeforeSecondStart: (() -> Void)?
+    let onEnded: (() -> Void)?
+
+    init(
+        decision: TaskSplitDecision,
+        firstChild: TaskSplitChild,
+        secondChild: TaskSplitChild? = nil,
+        makeSecondChild: (() -> TaskSplitChild?)? = nil,
+        allowSecondAfterFirstFailure: Bool = false,
+        onChildStarted: ((_ goalID: String) -> Void)? = nil,
+        onChildEnded: ((_ goalID: String, _ outcome: TaskSplitChildOutcome) -> Void)? = nil,
+        onBeforeSecondStart: (() -> Void)? = nil,
+        onEnded: (() -> Void)? = nil
+    ) {
+        self.decision = decision
+        self.firstChild = firstChild
+        self.secondChild = secondChild
+        self.makeSecondChild = makeSecondChild
+        self.allowSecondAfterFirstFailure = allowSecondAfterFirstFailure
+        self.onChildStarted = onChildStarted
+        self.onChildEnded = onChildEnded
+        self.onBeforeSecondStart = onBeforeSecondStart
+        self.onEnded = onEnded
+    }
+}
+
 final class TaskSplitRunner {
     enum State: Equatable {
         case idle
@@ -1663,6 +1701,8 @@ final class TaskSplitRunner {
     private var focusedChild: TaskSplitChild?
     private var budgetProvider: (() -> (parentRunID: String, budget: TaskSplitBudget)?)?
     private var reserveBudgets: ((TaskSplitChildBudget, TaskSplitChildBudget) -> Bool)?
+    private var preparePlan: ((TaskSplitDecision) -> TaskSplitRunnerPlan?)?
+    private var activePlan: TaskSplitRunnerPlan?
 
     var isActive: Bool {
         switch state {
@@ -1688,6 +1728,7 @@ final class TaskSplitRunner {
         budgetProvider: @escaping () -> (parentRunID: String, budget: TaskSplitBudget)?,
         reserveBudgets: @escaping (TaskSplitChildBudget, TaskSplitChildBudget) -> Bool,
         resolveTarget: @escaping (TaskSplitTarget) -> TaskSplitTargetResolution,
+        preparePlan: ((TaskSplitDecision) -> TaskSplitRunnerPlan?)? = nil,
         fallbackSingle: @escaping () -> Void,
         onJoined: @escaping (TaskSplitJoinResult, TaskSplitDecision) -> Void,
         onLog: @escaping (TaskSplitDecision, TaskSplitJoinResult) -> Void
@@ -1717,6 +1758,8 @@ final class TaskSplitRunner {
         self.makeSecondChild = makeSecondChild
         self.budgetProvider = budgetProvider
         self.reserveBudgets = reserveBudgets
+        self.preparePlan = preparePlan
+        self.activePlan = nil
         self.fallbackSingle = fallbackSingle
         self.onJoined = onJoined
         self.onLog = onLog
@@ -1757,23 +1800,36 @@ final class TaskSplitRunner {
         )
         decision = validated
 
-        switch validated {
+        let effectivePlan = preparePlan?(validated)
+        let effectiveDecision = effectivePlan?.decision ?? validated
+        if let effectivePlan {
+            activePlan = effectivePlan
+            decision = effectiveDecision
+        }
+
+        switch effectiveDecision {
         case .single(let reason):
             finishAsSingle(reason: reason)
 
         case .together(let first, let second, _):
-            guard let secondWorker = makeSecondChild?() else {
+            let firstWorker = effectivePlan?.firstChild ?? focusedChild
+            let secondWorker = effectivePlan?.secondChild ?? makeSecondChild?()
+            guard let firstWorker else {
+                finishAsSingle(reason: .insufficientBudget)
+                return
+            }
+            guard let secondWorker else {
                 // Second worker unavailable: run in order if valid (no cycle, known targets,
                 // not duplicate write — already verified by validator!), else single.
                 decision = .inOrder(first: first, second: second, reason: .sameAppSerialized)
-                startInOrder(first: first, second: second, budgetInfo: budgetInfo, generation: gen)
+                startInOrder(first: first, second: second, firstOverride: firstWorker, budgetInfo: budgetInfo, generation: gen)
                 return
             }
             guard let pair = allocatePairBudgets(first: first, second: second, budgetInfo: budgetInfo) else {
                 finishAsSingle(reason: .insufficientBudget)
                 return
             }
-            guard !stopped, generation == gen, let firstWorker = focusedChild else { return }
+            guard !stopped, generation == gen else { return }
             goalFirst = first
             goalSecond = second
             childA = firstWorker
@@ -1783,26 +1839,35 @@ final class TaskSplitRunner {
             state = .runningTogether
 
             // Start both children synchronously in the same main-thread step.
+            activePlan?.onChildStarted?(first.id)
             firstWorker.start(goal: first, requestText: first.request, budget: pair.0) { [weak self] outcome in
                 self?.childFinished(goal: first, outcome: outcome, isFirst: true, generation: gen)
             }
             guard !stopped, generation == gen else { return }
+            activePlan?.onChildStarted?(second.id)
             secondWorker.start(goal: second, requestText: second.request, budget: pair.1) { [weak self] outcome in
                 self?.childFinished(goal: second, outcome: outcome, isFirst: false, generation: gen)
             }
 
         case .inOrder(let first, let second, _):
-            startInOrder(first: first, second: second, budgetInfo: budgetInfo, generation: gen)
+            startInOrder(
+                first: first,
+                second: second,
+                firstOverride: effectivePlan?.firstChild,
+                budgetInfo: budgetInfo,
+                generation: gen
+            )
         }
     }
 
     private func startInOrder(
         first: TaskSplitGoal,
         second: TaskSplitGoal,
+        firstOverride: TaskSplitChild? = nil,
         budgetInfo: (parentRunID: String, budget: TaskSplitBudget)?,
         generation gen: UInt64
     ) {
-        guard !stopped, generation == gen, let firstWorker = focusedChild else { return }
+        guard !stopped, generation == gen, let firstWorker = firstOverride ?? focusedChild else { return }
         guard let pair = allocatePairBudgets(first: first, second: second, budgetInfo: budgetInfo) else {
             finishAsSingle(reason: .insufficientBudget)
             return
@@ -1814,6 +1879,7 @@ final class TaskSplitRunner {
         childBudgetB = pair.1
         state = .runningInOrderFirst
 
+        activePlan?.onChildStarted?(first.id)
         firstWorker.start(goal: first, requestText: first.request, budget: pair.0) { [weak self] outcome in
             self?.childFinished(goal: first, outcome: outcome, isFirst: true, generation: gen)
         }
@@ -1877,6 +1943,15 @@ final class TaskSplitRunner {
         }
     }
 
+    /// The owner stopped the part that still waits for its turn: it never starts.
+    /// The part that is running goes on. Returns false when nothing waits.
+    func dropWaitingPart(goalID: String) -> Bool {
+        guard state == .runningInOrderFirst, !stopped,
+              let second = goalSecond, second.id == goalID, resultSecond == nil else { return false }
+        resultSecond = TaskSplitGoalResult(goalID: second.id, state: .notStarted(reason: "stopped"), verifiedFacts: [])
+        return true
+    }
+
     private func childFinished(
         goal: TaskSplitGoal,
         outcome: TaskSplitChildOutcome,
@@ -1899,6 +1974,7 @@ final class TaskSplitRunner {
         } else {
             resultSecond = goalResult
         }
+        activePlan?.onChildEnded?(goal.id, outcome)
 
         switch state {
         case .runningTogether:
@@ -1908,6 +1984,10 @@ final class TaskSplitRunner {
 
         case .runningInOrderFirst:
             guard isFirst, let second = goalSecond else { return }
+            if resultSecond != nil {
+                emitJoin()
+                return
+            }
             if stopped {
                 resultSecond = TaskSplitGoalResult(goalID: second.id, state: .notStarted(reason: "stopped"), verifiedFacts: [])
                 emitJoin()
@@ -1918,7 +1998,8 @@ final class TaskSplitRunner {
                 emitJoin()
                 return
             }
-            if case .failed = outcome.state {
+            let allowAfterFailure = (activePlan?.allowSecondAfterFirstFailure ?? false) && second.needs.isEmpty
+            if case .failed = outcome.state, !allowAfterFailure {
                 resultSecond = TaskSplitGoalResult(goalID: second.id, state: .notStarted(reason: "previous part failed"), verifiedFacts: [])
                 emitJoin()
                 return
@@ -1945,13 +2026,14 @@ final class TaskSplitRunner {
                 emitJoin()
                 return
             }
+            activePlan?.onBeforeSecondStart?()
             let secondText = TaskSplitFactFormatter.appendVerifiedFacts(
                 to: second,
                 facts: outcome.verifiedFacts,
                 ownerRequest: ownerRequest,
                 observedTexts: observedTexts
             )
-            guard let runner = makeSecondChild?() ?? focusedChild else {
+            guard let runner = activePlan?.makeSecondChild?() ?? activePlan?.secondChild ?? makeSecondChild?() ?? focusedChild else {
                 resultSecond = TaskSplitGoalResult(
                     goalID: second.id,
                     state: .notStarted(reason: "worker unavailable"),
@@ -1962,6 +2044,7 @@ final class TaskSplitRunner {
             }
             childB = runner
             state = .runningInOrderSecond
+            activePlan?.onChildStarted?(second.id)
             runner.start(goal: second, requestText: secondText, budget: childBudgetB) { [weak self] secondOutcome in
                 self?.childFinished(goal: second, outcome: secondOutcome, isFirst: false, generation: gen)
             }
@@ -2092,6 +2175,9 @@ final class TaskSplitRunner {
     }
 
     private func clearCallbacks() {
+        let ended = activePlan?.onEnded
+        activePlan = nil
+        preparePlan = nil
         activePlannerCancel = nil
         fallbackSingle = nil
         onJoined = nil
@@ -2099,5 +2185,6 @@ final class TaskSplitRunner {
         makeSecondChild = nil
         budgetProvider = nil
         reserveBudgets = nil
+        ended?()
     }
 }
