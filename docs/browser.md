@@ -212,7 +212,9 @@ prompt bar or single-task `OperatorSession`.
   existing `event` notification using Playwright's element bounding box (and,
   only when headed, CDP `window_rect`, `browser_pid` from
   `SystemInfo.getProcessInfo`, and `viewport_size` from `Page.getLayoutMetrics`,
-  all three together or omitted together; headless events stay unchanged), with
+  all three together or omitted together; headless events stay unchanged; the
+  toolbar's real height is measured once on the blank page before a site loads,
+  because Playwright's own window size is a few points off), with
   no page text, label, URL or query. Reporting stays inside the existing time
   limit and errors never stop or delay a search. On macOS,
   `BrowserTargetBoundsStore` in `mac/DeskAgent/Bridge.swift` validates these

@@ -1331,6 +1331,11 @@ async def test_headed_bounds_emit_all_three_keys_and_cache_browser_pid() -> None
         assert item["browser_pid"] == fake_pid
         assert item["viewport_size"] == {"width": 1280.0, "height": 820.0}
 
+    # Playwright's guess for the toolbar is some points off: a measured page top wins.
+    session._page_top = 87.0
+    await driver._emit_target_bounds(FakeTarget(), remaining_ms=5000)
+    assert emitted[-1]["viewport_size"] == {"width": 1280.0, "height": 813.0}
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

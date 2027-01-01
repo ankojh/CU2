@@ -1159,7 +1159,13 @@ _BROWSER_ARGS = (
     "--disable-default-apps",
     "--disable-domain-reliability",
     "--disable-client-side-phishing-detection",
-    "--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions",
+    # This replaces Playwright's own list, because Chromium keeps only the last
+    # one. The second line names the features with which a full Chromium contacts
+    # Google or retries over HTTPS by itself. The proxy refuses those requests,
+    # and navigate() would take the refusal for a page that left its origins.
+    "--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,"
+    "AimEnabled,AutofillServerCommunication,HttpsFirstBalancedModeAutoEnable,HttpsUpgrades,"
+    "LensOverlay,NetworkTimeServiceQuerying,PreconnectToSearch",
     "--disable-breakpad",
     "--disable-crash-reporter",
     "--disable-notifications",
@@ -1254,6 +1260,11 @@ class BrowserSession:
         self._closed_pages = 0
         self._browser_env_snapshot: dict[str, str | float | bool] = {}
         self._launch_args = tuple(_BROWSER_ARGS)
+        # Set by a driver that reports target bounds; only then is the page's
+        # place inside its window measured.
+        self.measure_page_top = False
+        self._page_top: float | None = None
+        self._window_height: float | None = None
 
     def _resolve_initial_url(self) -> str | None:
         if self.config.start_url is not None:
@@ -1513,8 +1524,29 @@ class BrowserSession:
         self._clear_search_capture()
         self._attach_page(page)
         self._context.on("page", self._on_context_page)
+        if self.measure_page_top and not self.config.headless:
+            await self._measure_page_top(page)
         if self._initial_url is not None:
             await self.navigate(self._initial_url)
+
+    async def _measure_page_top(self, page: Page) -> None:
+        """Measure how far below the window's top edge the page begins.
+
+        Playwright sizes the window with a guess for the browser's toolbar, so
+        window height minus viewport height is some points off. This runs on the
+        new blank page, before any site is loaded.
+        """
+        self._page_top = None
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(1.0):
+                await page.evaluate(
+                    "addEventListener('mousemove', e => {"
+                    " window.pageTop = e.screenY - e.clientY - window.screenY; }, {once: true})"
+                )
+                await page.mouse.move(0, 0)
+                top = await page.evaluate("window.pageTop")
+            if type(top) in (int, float) and 0 <= top <= 300:
+                self._page_top = float(top)
 
     def _attach_page(self, page: Page) -> None:
         page.on("dialog", self._on_dialog)
@@ -2411,6 +2443,7 @@ class BrowserSession:
             or fh > 100_000
         ):
             return None
+        self._window_height = fh
         return {"x": fx, "y": fy, "width": fw, "height": fh}
 
     async def browser_pid(self, *, timeout_ms: int = 150) -> int | None:
@@ -2458,7 +2491,8 @@ class BrowserSession:
         """Return the visible page size in CSS pixels from CDP when headed, else None.
 
         Uses ``Page.getLayoutMetrics`` (``cssVisualViewport``) on the session's
-        private page CDP session. Never called in headless mode.
+        private page CDP session. Never called in headless mode. With a measured
+        page top, the height is the part of the window that the page really has.
         """
         if self.config.headless or self._closed or self._context is None or self._page is None:
             return None
@@ -2484,6 +2518,8 @@ class BrowserSession:
         ):
             return None
         fw, fh = float(raw_width), float(raw_height)
+        if self._page_top is not None and self._window_height is not None:
+            fh = self._window_height - self._page_top
         if not (math.isfinite(fw) and math.isfinite(fh)):
             return None
         if fw <= 0 or fh <= 0 or fw > 100_000 or fh > 100_000:

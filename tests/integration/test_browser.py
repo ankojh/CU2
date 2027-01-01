@@ -1681,6 +1681,45 @@ async def test_blocked_redirect_to_sentinel_origin_never_reaches_sentinel() -> N
 
 
 @pytest.mark.asyncio
+async def test_full_chromium_sends_no_requests_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Visible runs use the full Chromium, the other tests the small headless build.
+
+    A request that the browser makes by itself is refused by the proxy, and
+    ``navigate`` then reports an allowed page as blocked.
+    """
+    from playwright.async_api import BrowserType
+    from playwright.async_api import Error as PlaywrightError
+
+    launch = BrowserType.launch
+
+    async def launch_full(self: Any, **kwargs: Any) -> Any:
+        # The same program as a visible run, without opening a window.
+        kwargs.update(headless=True, channel="chromium")
+        try:
+            return await launch(self, **kwargs)
+        except PlaywrightError as exc:
+            pytest.skip(f"the full Chromium does not start here: {str(exc).splitlines()[0]}")
+
+    monkeypatch.setattr(BrowserType, "launch", launch_full)
+    with _LoopbackSite(lambda *_: _html("<!doctype html><input aria-label='Query'>")) as main:
+        session = BrowserSession(
+            BrowserSessionConfig(
+                origins=(main.origin,), headless=False, start_url=main.origin + "/"
+            )
+        )
+        try:
+            await session.start()
+            await asyncio.sleep(1.5)
+            await session.navigate(main.origin + "/again")
+            assert session._proxy is not None
+            assert session._proxy.blocked_requests == ()
+        finally:
+            await session.close()
+
+
+@pytest.mark.asyncio
 async def test_off_scope_requests_and_websocket_never_reach_sentinel() -> None:
     sentinel = _LoopbackSite()
     main = _LoopbackSite()

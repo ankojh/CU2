@@ -616,6 +616,7 @@ class BrowserDriver:
                 upstream_overrides=self._upstream_overrides,
             )
             session = BrowserSession(config)
+            session.measure_page_top = self._on_target_bounds is not None
             self._last_session = session
             await session.start()
             self._session = session
