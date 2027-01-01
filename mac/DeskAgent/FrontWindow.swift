@@ -480,6 +480,7 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
     /// non-target window of the same app came to the front. The app stops the
     /// driver and tells the model it must look again.
     var onInterruptBatch: (() -> Void)?
+    var onFocusChange: (() -> Void)?
     var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var schedule: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay), execute: work)
@@ -554,6 +555,7 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
         if pid == getpid() { lastFrontPid = pid; return }
         if lastFrontPid == pid { return }
         lastFrontPid = pid
+        onFocusChange?()
         ownerSwitches.removeAll { now - $0 > switchWindow }
         if pid == targetPid {
             // Our bring, the driver briefly fronting the target for a foreground
@@ -813,8 +815,10 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
             }
             return
         }
+        let previousTarget = activeTarget
         setTarget(target.pid)
         activeTarget = target
+        if let previousTarget, previousTarget != target { onFocusChange?() }
         if let id = state.toolUseID {
             if recentTargets.count > 200 { recentTargets.removeAll() }
             recentTargets[id] = target

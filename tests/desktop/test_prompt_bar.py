@@ -6658,6 +6658,291 @@ def test_scene_pending_late_result_cannot_finish_or_drop_midturn_sentences(
 
 
 @pytest.mark.macos
+def test_scene_scope_window_switch_and_key_dimensions(make_agent: Callable[..., Agent]) -> None:
+    harness = make_agent()
+    scope = functools.partial(harness.send, "sceneScope")
+    assert scope(op="reset")["ok"] is True
+
+    # Initial read on window 101 populates cache under key A.
+    state = scope(op="read", waiter="a1")
+    assert state["workCount"] == 1
+    assert state["inFlightWaiterCount"] == 1
+    state = scope(op="complete", index=0, text="SCENE_A")
+    assert state["events"] == [{"waiter": "a1", "text": "SCENE_A", "seq": 0}]
+    assert state["cacheCount"] == 1
+    assert state["revision"] == 0
+
+    # Switch to window 102 of the SAME app inside 1 second: must not reuse A.
+    scope(op="set", clock=1.2, windows=[_window(102, 100, owner="Notes", title="B")])
+    state = scope(op="read", waiter="b1")
+    assert state["workCount"] == 2
+    assert state["revision"] == 1
+    assert state["cacheCount"] == 0
+    state = scope(op="complete", index=1, text="SCENE_B")
+    assert state["events"][-1] == {"waiter": "b1", "text": "SCENE_B", "seq": 1}
+
+    # Same PID and window ID, different process launch time (PID reuse).
+    scope(op="set", clock=1.3, processStarts={"100": 6_000_000})
+    state = scope(op="read", waiter="pid_reuse")
+    assert state["workCount"] == 3
+    assert state["revision"] == 2
+    state = scope(op="complete", index=2, text="SCENE_REUSED_PID")
+    assert state["events"][-1]["text"] == "SCENE_REUSED_PID"
+
+    # Window move / geometry change invalidates cache and bumps revision.
+    scope(op="set", clock=1.4, windows=[_window(102, 100, x=40, owner="Notes", title="B")])
+    state = scope(op="read", waiter="moved")
+    assert state["workCount"] == 4
+    assert state["revision"] == 3
+    state = scope(op="complete", index=3, text="SCENE_MOVED")
+    assert state["events"][-1]["text"] == "SCENE_MOVED"
+
+    # Display scale change invalidates cache and bumps revision.
+    scope(op="set", clock=1.5, scale=1.0)
+    state = scope(op="read", waiter="scale1x")
+    assert state["workCount"] == 5
+    assert state["revision"] == 4
+    state = scope(op="complete", index=4, text="SCENE_1X")
+    assert state["events"][-1]["text"] == "SCENE_1X"
+
+    # Different scope on unchanged window does not invalidate or reuse other scope.
+    before_rev = state["revision"]
+    scope(op="set", clock=1.6)
+    state = scope(op="read", waiter="compact1", scope="compact")
+    assert state["revision"] == before_rev
+    assert state["workCount"] == 6
+    state = scope(op="complete", index=5, text="SCENE_COMPACT")
+    assert state["events"][-1] == {"waiter": "compact1", "text": "SCENE_COMPACT", "seq": 5}
+    assert state["cacheCount"] == 2
+
+    # Every invalidation reason bumps revision and clears cached entries.
+    expected_rev = state["revision"]
+    for reason in (
+        "focus_change",
+        "move",
+        "mutation",
+        "exclusion",
+        "wake",
+        "takeover",
+        "stop",
+        "display_change",
+        "space_change",
+    ):
+        state = scope(op="invalidate", reason=reason)
+        assert state["ok"] is True
+        expected_rev += 1
+        assert state["revision"] == expected_rev
+        assert state["cacheCount"] == 0
+
+    # Excluded target returns empty immediately and never populates cache.
+    scope(op="set", excluded=True)
+    state = scope(op="read", waiter="excluded")
+    assert state["events"][-1]["text"] == ""
+    assert state["cacheCount"] == 0
+    assert state["workCount"] == 6
+
+    # Unknown process lifetime fails closed (never cached or coalesced).
+    scope(op="set", excluded=False, processStarts={})
+    state = scope(op="read", waiter="no_start")
+    assert state["events"][-1]["text"] == ""
+    assert state["cacheCount"] == 0
+    assert state["workCount"] == 6
+
+
+@pytest.mark.macos
+def test_scene_scope_coalescing_late_callback_and_timeout_stop_order(
+    make_agent: Callable[..., Agent],
+) -> None:
+    harness = make_agent()
+    scope = functools.partial(harness.send, "sceneScope")
+
+    # Repeated reads of one unchanged target share one traversal and preserve FIFO order.
+    assert scope(op="reset")["ok"] is True
+    scope(op="read", waiter="w1")
+    state = scope(op="read", waiter="w2")
+    assert state["workCount"] == 1
+    assert state["inFlightKeyCount"] == 1
+    assert state["inFlightWaiterCount"] == 2
+    state = scope(op="complete", index=0, text="SCENE_SHARED")
+    assert state["events"] == [
+        {"waiter": "w1", "text": "SCENE_SHARED", "seq": 0},
+        {"waiter": "w2", "text": "SCENE_SHARED", "seq": 1},
+    ]
+    assert state["captureCount"] == 1
+    # Warm hit within maxAge (1s) reuses cache without another traversal.
+    scope(op="set", clock=1.5)
+    state = scope(op="read", waiter="w3")
+    assert state["workCount"] == 1
+    assert state["captureCount"] == 1
+    assert state["events"][-1] == {"waiter": "w3", "text": "SCENE_SHARED", "seq": 2}
+    # After maxAge expires, a fresh traversal runs.
+    scope(op="set", clock=2.5)
+    state = scope(op="read", waiter="w4")
+    assert state["workCount"] == 2
+
+    # Late A callback cannot fulfill B.
+    assert scope(op="reset")["ok"] is True
+    scope(op="read", waiter="a1")
+    scope(op="set", windows=[_window(102, 100, owner="Notes", title="B")])
+    state = scope(op="read", waiter="b1")
+    assert state["workCount"] == 2
+    assert state["events"] == [{"waiter": "a1", "text": "", "seq": 0}]
+    state = scope(op="complete", index=1, text="SCENE_B")
+    assert state["events"] == [
+        {"waiter": "a1", "text": "", "seq": 0},
+        {"waiter": "b1", "text": "SCENE_B", "seq": 1},
+    ]
+    state = scope(op="complete", index=0, text="SCENE_A_LATE")
+    assert state["events"] == [
+        {"waiter": "a1", "text": "", "seq": 0},
+        {"waiter": "b1", "text": "SCENE_B", "seq": 1},
+    ]
+    assert state["cacheCount"] == 1
+
+    # Switch during held A capture (without read B yet) discards A.
+    assert scope(op="reset")["ok"] is True
+    scope(op="read", waiter="a_only")
+    scope(op="set", windows=[_window(102, 100, owner="Notes", title="B")])
+    state = scope(op="complete", index=0, text="SCENE_A_STALE")
+    assert state["events"] == [{"waiter": "a_only", "text": "", "seq": 0}]
+    assert state["cacheCount"] == 0
+    assert state["revision"] == 1
+
+    # Concurrent distinct scopes on one unchanged window do not coalesce or cross-fulfill.
+    assert scope(op="reset")["ok"] is True
+    scope(op="read", waiter="full", scope="front_window")
+    state = scope(op="read", waiter="compact", scope="compact")
+    assert state["workCount"] == 2
+    assert state["inFlightKeyCount"] == 2
+    scope(op="complete", index=1, text="SCENE_COMPACT")
+    state = scope(op="complete", index=0, text="SCENE_FULL")
+    assert state["events"] == [
+        {"waiter": "compact", "text": "SCENE_COMPACT", "seq": 0},
+        {"waiter": "full", "text": "SCENE_FULL", "seq": 1},
+    ]
+    assert state["cacheCount"] == 2
+
+    # Timeout releases coalesced waiters once in FIFO order; late capture is ignored.
+    assert scope(op="reset")["ok"] is True
+    scope(op="read", waiter="t1")
+    scope(op="read", waiter="t2")
+    state = scope(op="read", waiter="t3")
+    assert state["workCount"] == 1
+    assert state["inFlightWaiterCount"] == 3
+    state = scope(op="timeout", index=0)
+    assert state["events"] == [
+        {"waiter": "t1", "text": "", "seq": 0},
+        {"waiter": "t2", "text": "", "seq": 1},
+        {"waiter": "t3", "text": "", "seq": 2},
+    ]
+    assert state["inFlightWaiterCount"] == 0
+    assert state["cacheCount"] == 0
+    state = scope(op="complete", index=0, text="SCENE_AFTER_TIMEOUT")
+    assert len(state["events"]) == 3
+    assert state["cacheCount"] == 0
+
+    # Stop releases coalesced waiters once in FIFO order and cancels timeout.
+    assert scope(op="reset")["ok"] is True
+    scope(op="read", waiter="s1")
+    scope(op="read", waiter="s2")
+    state = scope(op="read", waiter="s3")
+    assert state["workCount"] == 1
+    state = scope(op="invalidate", reason="stop")
+    assert state["events"] == [
+        {"waiter": "s1", "text": "", "seq": 0},
+        {"waiter": "s2", "text": "", "seq": 1},
+        {"waiter": "s3", "text": "", "seq": 2},
+    ]
+    assert state["inFlightWaiterCount"] == 0
+    assert state["cacheCount"] == 0
+    assert state["timeouts"][0]["cancelled"] is True
+    scope(op="complete", index=0, text="SCENE_AFTER_STOP")
+    state = scope(op="timeout", index=0)
+    assert len(state["events"]) == 3
+    assert state["cacheCount"] == 0
+
+
+@pytest.mark.macos
+def test_scene_stop_drops_late_callback_and_preserves_next_turn_order(
+    agent: Agent,
+) -> None:
+    assert agent.send("sceneHold")["ok"] is True
+    agent.send("run", text="ok first")
+    _wait(lambda: agent.send("sceneReadState")["pending"] == 1, "first held scene read")
+    assert agent.send("add", text="first followup")["phase"] == "running"
+    assert agent.send("stop")["phase"] == "stopped"
+    assert agent.send("sceneRelease", text="STALE_SCENE")["ok"] is True
+    time.sleep(0.05)
+    assert agent.events("prompt") == []
+
+    # Next turn uses empty fallback (timeout semantics) and preserves exact order.
+    assert agent.send("sceneHold")["ok"] is True
+    agent.send("run", text="ok next")
+    _wait(lambda: agent.send("sceneReadState")["reads"] == 1, "second held scene read")
+    assert agent.send("add", text="after second sentence [still speaking]")["phase"] == "running"
+    assert agent.send("add", text="after third sentence")["phase"] == "running"
+    assert agent.send("sceneRelease", text="")["ok"] is True
+    state = agent.until(lambda s: s["phase"] != "running", "second turn to complete")
+    assert state["phase"] == "done"
+    prompts = [p["content"] for p in agent.events("prompt")]
+    assert prompts == [
+        "[The owner stopped your previous task part way: ok first]\n\nok next",
+        "after second sentence",
+        "after third sentence",
+    ]
+
+
+def test_scene_scope_static_contract() -> None:
+    scene_src = (MAC / "SceneReader.swift").read_text(encoding="utf-8")
+    scene_code = "\n".join(
+        line for line in scene_src.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "kAXValueAttribute" not in scene_code
+    assert "AXValue" not in scene_code
+    for field in (
+        "let pid: pid_t",
+        "let processStartNs: Int",
+        "let windowID: Int",
+        "let geometry: SceneGeometry",
+        "let displayScale: Double",
+        "let scope: String",
+        "let revision: UInt64",
+    ):
+        assert field in scene_src, f"missing SceneKey field: {field}"
+    for reason in (
+        "case focusChange",
+        "case move",
+        "case mutation",
+        "case exclusion",
+        "case wake",
+        "case takeover",
+        "case stop",
+        "case displayChange",
+        "case spaceChange",
+    ):
+        assert reason in scene_src, f"missing invalidation reason: {reason}"
+
+    front_src = (MAC / "FrontWindow.swift").read_text(encoding="utf-8")
+    assert "var onFocusChange: (() -> Void)?" in front_src
+    assert "onFocusChange?()" in front_src
+
+    agent_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    for call in (
+        "sceneReader.invalidate(reason: .focusChange)",
+        "sceneReader.invalidate(reason: .wake)",
+        "sceneReader.invalidate(reason: .spaceChange)",
+        "sceneReader.invalidate(reason: .displayChange)",
+        "sceneReader.invalidate(reason: .takeover)",
+        "sceneReader.invalidate(reason: .stop)",
+        "sceneReader.invalidate(reason: .mutation)",
+        "sceneReader.invalidate(reason: .exclusion)",
+    ):
+        assert call in agent_src, f"missing PromptAgent invalidation hook: {call}"
+    assert "activeSpaceDidChangeNotification" in agent_src
+    assert "didChangeScreenParametersNotification" in agent_src
+
+
+@pytest.mark.macos
 def test_delayed_typed_open_queues_owner_requests_until_launch_completes(
     agent: Agent,
 ) -> None:

@@ -600,6 +600,140 @@ private final class SceneReadFixture {
     }
 }
 
+
+/// Deterministic fake environment for testing SceneReader scoping, coalescing,
+/// invalidation, timeout, and Stop without touching the live desktop.
+private final class SceneScopeFixture {
+    struct WorkItem {
+        let id: Int
+        let windowID: Int
+        let pid: pid_t
+        let processStartNs: Int
+        let run: () -> Void
+    }
+
+    struct TimeoutItem {
+        let id: Int
+        var cancelled: Bool
+        let fire: () -> Void
+    }
+
+    var clock: TimeInterval = 1.0
+    var frontPid: pid_t = 100
+    var frontName = "Notes"
+    var processStarts: [pid_t: Int] = [100: 5_000_000]
+    var windows: [FrontWindowInfo] = [
+        FrontWindowInfo(windowID: 101, pid: 100, layer: 0,
+                        bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                        isOnScreen: true, ownerName: "Notes", title: "A", zIndex: 0)
+    ]
+    var scale: Double = 2.0
+    var excluded = false
+    var nextCaptureText = ""
+    var captureCount = 0
+    var nextWorkID = 0
+    var nextTimeoutID = 0
+    var work: [WorkItem] = []
+    var timeouts: [TimeoutItem] = []
+    var events: [[String: Any]] = []
+    private var reader: SceneReader!
+
+    init() {
+        let env = SceneEnvironment(
+            now: { [weak self] in self?.clock ?? 0 },
+            frontmostApp: { [weak self] in
+                guard let self, self.frontPid > 0 else { return nil }
+                return (self.frontPid, self.frontName)
+            },
+            processStartNs: { [weak self] pid in self?.processStarts[pid] ?? 0 },
+            windows: { [weak self] in self?.windows ?? [] },
+            displayScale: { [weak self] _ in self?.scale ?? 1.0 },
+            isExcluded: { [weak self] _ in self?.excluded ?? false },
+            capture: { [weak self] snapshot, _ in
+                guard let self else { return "" }
+                self.captureCount += 1
+                if !self.nextCaptureText.isEmpty { return self.nextCaptureText }
+                return "SCENE:\(snapshot.pid):\(snapshot.processStartNs):\(snapshot.window.windowID):\(Int(snapshot.displayScale))"
+            },
+            runAsync: { [weak self] block in
+                guard let self else { return }
+                let front = self.windows.first(where: { $0.pid == self.frontPid && $0.layer == 0 })
+                let id = self.nextWorkID
+                self.nextWorkID += 1
+                self.work.append(WorkItem(
+                    id: id,
+                    windowID: front?.windowID ?? 0,
+                    pid: self.frontPid,
+                    processStartNs: self.processStarts[self.frontPid] ?? 0,
+                    run: block
+                ))
+            },
+            deliverMain: { block in block() },
+            scheduleTimeout: { [weak self] _, block in
+                guard let self else { return {} }
+                let id = self.nextTimeoutID
+                self.nextTimeoutID += 1
+                self.timeouts.append(TimeoutItem(id: id, cancelled: false, fire: block))
+                return { [weak self] in
+                    guard let self, let idx = self.timeouts.firstIndex(where: { $0.id == id }) else { return }
+                    self.timeouts[idx].cancelled = true
+                }
+            }
+        )
+        reader = SceneReader(environment: env)
+    }
+
+    func read(waiter: String, scope: String) {
+        let savedRead = SceneReader.testRead
+        let savedCapture = SceneReader.testCapture
+        SceneReader.testRead = nil
+        SceneReader.testCapture = nil
+        defer {
+            SceneReader.testRead = savedRead
+            SceneReader.testCapture = savedCapture
+        }
+        reader.read(scope: scope) { [weak self] text in
+            guard let self else { return }
+            self.events.append(["waiter": waiter, "text": text, "seq": self.events.count])
+        }
+    }
+
+    func complete(index: Int, text: String) -> Bool {
+        guard work.indices.contains(index) else { return false }
+        let item = work[index]
+        nextCaptureText = text
+        item.run()
+        nextCaptureText = ""
+        return true
+    }
+
+    func fireTimeout(index: Int) -> Bool {
+        guard timeouts.indices.contains(index) else { return false }
+        let item = timeouts[index]
+        item.fire()
+        return true
+    }
+
+    func invalidate(_ raw: String) -> Bool {
+        guard let reason = SceneInvalidationReason(rawValue: raw) else { return false }
+        reader.invalidate(reason: reason)
+        return true
+    }
+
+    func state() -> [String: Any] {
+        [
+            "events": events,
+            "captureCount": captureCount,
+            "workCount": work.count,
+            "timeouts": timeouts.map { ["id": $0.id, "cancelled": $0.cancelled] },
+            "revision": Int(reader.revision),
+            "cacheCount": reader.cacheCount,
+            "inFlightKeyCount": reader.inFlightKeyCount,
+            "inFlightWaiterCount": reader.inFlightWaiterCount,
+        ]
+    }
+}
+
 private func fixtureWaitRecorderKind(_ path: String, kind: String, timeout: TimeInterval) -> Bool {
     let needle = "\"kind\":\"\(kind)\""
     let deadline = Date().addingTimeInterval(timeout)
@@ -655,6 +789,7 @@ enum Harness {
         var clickGate: PanelClickGate?
         var gateCalls: [[String: Any]] = []
         let sceneReads = SceneReadFixture()
+        var sceneScope = SceneScopeFixture()
         var pendingOpens: [(String, (Bool) -> Void)] = []
         var openCalls: [String] = []
 
@@ -1096,6 +1231,56 @@ enum Harness {
             case "sceneAuto":
                 sceneReads.reset()
                 return ["ok": true]
+            case "sceneScope":
+                let op = command["op"] as? String ?? "state"
+                switch op {
+                case "reset":
+                    sceneScope = SceneScopeFixture()
+                    return ["ok": true]
+                case "set":
+                    if let clock = command["clock"] as? Double { sceneScope.clock = clock }
+                    if let pid = fixtureInt(command["pid"]) { sceneScope.frontPid = pid_t(pid) }
+                    if let name = command["name"] as? String { sceneScope.frontName = name }
+                    if let starts = command["processStarts"] as? [String: Any] {
+                        var parsed: [pid_t: Int] = [:]
+                        for (k, v) in starts {
+                            if let pid = Int32(k), let ns = fixtureInt(v) { parsed[pid] = ns }
+                        }
+                        sceneScope.processStarts = parsed
+                    }
+                    if let rawWindows = command["windows"] as? [[String: Any]] {
+                        sceneScope.windows = rawWindows.compactMap(fixtureWindow)
+                    }
+                    if let scale = command["scale"] as? Double { sceneScope.scale = scale }
+                    if let excluded = command["excluded"] as? Bool { sceneScope.excluded = excluded }
+                    return sceneScope.state()
+                case "read":
+                    let waiter = command["waiter"] as? String ?? "w"
+                    let scope = command["scope"] as? String ?? SceneReader.defaultScope
+                    sceneScope.read(waiter: waiter, scope: scope)
+                    return sceneScope.state()
+                case "complete":
+                    let ok = sceneScope.complete(
+                        index: fixtureInt(command["index"]) ?? 0,
+                        text: command["text"] as? String ?? "")
+                    var out = sceneScope.state()
+                    out["ok"] = ok
+                    return out
+                case "timeout":
+                    let ok = sceneScope.fireTimeout(index: fixtureInt(command["index"]) ?? 0)
+                    var out = sceneScope.state()
+                    out["ok"] = ok
+                    return out
+                case "invalidate":
+                    let ok = sceneScope.invalidate(command["reason"] as? String ?? "stop")
+                    var out = sceneScope.state()
+                    out["ok"] = ok
+                    return out
+                case "state":
+                    return sceneScope.state()
+                default:
+                    return ["ok": false, "error": "unknown sceneScope op"]
+                }
             case "sceneInfo":
                 return [
                     "maxControls": SceneReader.maxControls,

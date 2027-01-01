@@ -93,6 +93,7 @@ final class PromptAgent: ObservableObject {
         gate.onPause = { [weak self] in self?.pause() }
         gate.isPaused = { [weak self] in self?.paused ?? false }
         gate.onInterruptBatch = { [weak self] in self?.batchWasInterrupted() }
+        gate.onFocusChange = { [weak self] in self?.sceneReader.invalidate(reason: .focusChange) }
         gate.panel = { [weak self] in self?.panelKeyboard }
         gate.gateLimit = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
         gate.appNameForPid = { pid in
@@ -292,6 +293,8 @@ final class PromptAgent: ObservableObject {
     private var spareReady = false
     private var spareModel: String?
     private var wakeObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
+    private var displayObserver: NSObjectProtocol?
     private var shuttingDown = false
     private var contextTokens = 0
     private var carriedSummary = ""
@@ -399,8 +402,23 @@ final class PromptAgent: ObservableObject {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
             ) { [weak self] _ in
+                self?.sceneReader.invalidate(reason: .wake)
                 self?.discardSpare()
                 self?.prewarm()
+            }
+        }
+        if spaceObserver == nil {
+            spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.sceneReader.invalidate(reason: .spaceChange)
+            }
+        }
+        if displayObserver == nil {
+            displayObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.sceneReader.invalidate(reason: .displayChange)
             }
         }
         if spareSession != nil, spareModel != desiredModel { discardSpare() }
@@ -417,6 +435,7 @@ final class PromptAgent: ObservableObject {
     func pause() {
         guard phase == .running, !paused else { return }
         paused = true
+        sceneReader.invalidate(reason: .takeover)
         drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
     }
@@ -797,6 +816,7 @@ final class PromptAgent: ObservableObject {
         runSent = []
         cancelWatchdog()
         turnID += 1
+        sceneReader.invalidate(reason: ownerStop ? .stop : .takeover)
         cancelPanelActions()
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
         inFlightActions = [:]
@@ -912,8 +932,7 @@ final class PromptAgent: ObservableObject {
         shuttingDown = true
         heardNotSentTimer?.cancel()
         heardNotSentTimer = nil
-        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
-        wakeObserver = nil
+        removeEnvironmentObservers()
         discardSpare()
         accessTimer?.invalidate()
         drawAccessTimer?.invalidate()
@@ -1204,6 +1223,7 @@ final class PromptAgent: ObservableObject {
     /// and tell the model to look again before its next action.
     func batchWasInterrupted() {
         guard phase == .running else { return }
+        sceneReader.invalidate(reason: .focusChange)
         drawPermits?.removeAll()
         beginDriverReset()
         add("[DeskAgent stopped that batch because another window of the same app came to the front. Look at the window again before the next action.]")
@@ -1239,6 +1259,7 @@ final class PromptAgent: ObservableObject {
         stepByTool = [:]
         message = ""
         turnID += 1
+        sceneReader.invalidate(reason: .stop)
         guard !carried.isEmpty else {
             fail("Claude Code stopped unexpectedly. Try again.")
             return
@@ -1257,6 +1278,7 @@ final class PromptAgent: ObservableObject {
         driverResetActive = true
         driverResetGeneration += 1
         let generation = driverResetGeneration
+        sceneReader.invalidate(reason: .takeover)
         for gate in windowGates { gate.driverDidReset() }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let stop = Process()
@@ -1434,6 +1456,19 @@ final class PromptAgent: ObservableObject {
         }
     }
 
+    deinit {
+        removeEnvironmentObservers()
+    }
+
+    private func removeEnvironmentObservers() {
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
+        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        spaceObserver = nil
+        if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
+        displayObserver = nil
+    }
+
     private func finishLog(outcome: String, ok: Bool) {
         guard runLogged else { return }
         if !loggedModelResolution {
@@ -1456,6 +1491,7 @@ final class PromptAgent: ObservableObject {
         lastTurnEndedAt = nil
         turnLive = false
         inFlightActions = [:]
+        sceneReader.invalidate(reason: .stop)
         cancelPanelActions()
         for gate in windowGates {
             gate.cancelWatchers()
@@ -1775,6 +1811,7 @@ final class PromptAgent: ObservableObject {
             session?.replyPostHook(requestId: hook.requestId)
             return
         }
+        if !Self.readOnlyTools.contains(tool) { sceneReader.invalidate(reason: .mutation) }
         speakingGate.observe(tool: tool, input: hook.input, response: hook.toolResponse)
         for documents in gates.compactMap({ $0 as? DocumentGuard }) {
             documents.observe(tool: tool, input: hook.input, response: hook.toolResponse)
@@ -1874,6 +1911,7 @@ final class PromptAgent: ObservableObject {
                     }
                     self.allowedInRun = true
                     if !Self.readOnlyTools.contains(tool) {
+                        self.sceneReader.invalidate(reason: .mutation)
                         if Self.appOpenTools.contains(tool) {
                             self.openedAppInRun = true
                         } else {
@@ -1903,6 +1941,14 @@ final class PromptAgent: ObservableObject {
                                       updatedInput: arguments)
                 } else {
                     let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
+                    if !result.allowed {
+                        if ["paused", "owner_typing", "panel_keyboard"].contains(result.code) {
+                            self.sceneReader.invalidate(reason: .takeover)
+                        } else if ["own_panel", "desktop_scope", "background_tab", "look_again"].contains(result.code)
+                            || result.reason == DocumentGuard.reason {
+                            self.sceneReader.invalidate(reason: .exclusion)
+                        }
+                    }
                     current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
                     self.panelActionEnded(toolUseID: toolUseID)
                     if !result.allowed, reason == SpeakingGate.holdReason {
