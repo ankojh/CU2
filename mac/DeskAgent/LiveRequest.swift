@@ -25,6 +25,11 @@ struct LiveRequest {
     /// True briefly after an unfinished turn or question so short follow-ups
     /// and answers (e.g. "to Sam", "yes, that one", "the first one") are not dropped.
     var followUpPending = false
+    /// Cloud mode: partials may only prepare (warm, inspectFront, hold risky
+    /// steps via SpeakingGate) or trigger a partial "stop" (which removes
+    /// effects). They never open an app or send text to a model; only an
+    /// accepted final does that. On-device mode leaves this `false`.
+    var partialsPrepareOnly = false
     var needsTimer: Bool { active || suppressUtterance }
     private let installedApps: [String]
     private let now: () -> TimeInterval
@@ -339,11 +344,13 @@ struct LiveRequest {
             let answeringExpiry = awaitingAnswerExpiresAt
             let running = taskActive
             let followingUp = followUpPending
+            let prepareOnly = partialsPrepareOnly
             self = LiveRequest(installedApps: installedApps, now: now)
             awaitingAnswer = answering
             awaitingAnswerExpiresAt = answering ? answeringExpiry : nil
             taskActive = running
             followUpPending = followingUp
+            partialsPrepareOnly = prepareOnly
             return [.warm, .inspectFront]
         case .level(let level):
             if activityGate.isVoice(level, at: now()), active || suppressUtterance, now() - (lastChanged ?? now()) < 3 {
@@ -358,10 +365,18 @@ struct LiveRequest {
                     cancelUtterance()
                     return [.stop, .speaking(false)]
                 }
+                if partialsPrepareOnly && active && !phrases.values.allSatisfy({ $0.final }) {
+                    // Turning the mic off never turns half-recognized words into a command.
+                    finishedThrough = phrases.values.map(\.end).max() ?? finishedThrough
+                    active = false; phrases = [:]
+                    return [.dropped, .speaking(false)]
+                }
                 return finish()
             }
             let wasActive = active
+            let prepareOnly = partialsPrepareOnly
             self = LiveRequest(installedApps: installedApps, now: now)
+            partialsPrepareOnly = prepareOnly
             return wasActive ? [.stop, .speaking(false)] : []
         case .partial(let text, let start, let end): return update(text, start: start, end: end, final: false)
         case .final(let text, let start, let end): return update(text, start: start, end: end, final: true)
@@ -379,6 +394,14 @@ struct LiveRequest {
         if end <= cancelledThrough || (!active && start < cancelledThrough) { return [] }
         let text = Self.sanitize(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         let n = Self.normalized(text)
+        if partialsPrepareOnly, final, active, text.isEmpty {
+            // The service withdrew a guess: nothing was said after all.
+            for (key, phrase) in phrases where (key < end && start < phrase.end) || abs(key - start) < 0.001 { phrases.removeValue(forKey: key) }
+            stopCandidate = nil
+            guard phrases.isEmpty else { return [] }
+            active = false
+            return [.speaking(false)]
+        }
         guard !text.isEmpty else { return [] }
         if end <= finishedThrough || (!active && start < finishedThrough) {
             guard final else { return [] }
@@ -419,11 +442,21 @@ struct LiveRequest {
         let correctionInNewWords = correctionCount(currentWords) > correctionCount(priorWords)
         previous = normalized
         let shortAnswer = awaitingAnswerActive && Self.words(text).count == 1
+        if partialsPrepareOnly && !final {
+            // In cloud mode, partials prepare only (speaking(true), warm,
+            // inspectFront, and SpeakingGate hold). They never interrupt,
+            // open an app, or send text to a model. Partial "stop" was already
+            // recorded above so stopping still removes effects.
+            return commands
+        }
         if !sent.isEmpty && !shortAnswer && ((!existingPhrase && correction(text)) || correctionInNewWords) && interruptedText != n {
             commands.append(.interrupt); interruptedText = n
         }
         requested = requested || isRequest(full) || isRequest(text)
-        guard requested else { return commands }
+        // Cloud mode: a short pause already produces a final. tick() waits for the
+        // same quiet period as on-device speech, so "open Notes, no, open Mail"
+        // stays one request.
+        guard requested, !partialsPrepareOnly else { return commands }
         let w = requestWords(full)
         var openedPrefixEnd: Int?
         // A negated open is never an instant action. App aliases must resolve uniquely.
@@ -545,6 +578,11 @@ struct LiveRequest {
             active = false; phrases = [:]; stopCandidate = nil; firstBurstPending = false; firstBurstSince = nil
             suppressUtterance = true
             return [.stop, .speaking(false)]
+        }
+        if partialsPrepareOnly {
+            // Cloud mode never promotes a partial to a command: every phrase must be final.
+            guard phrases.values.allSatisfy({ $0.final }) else { return [] }
+            return noiseLimitReached || now() - lastAudio + 0.000001 >= 1.2 ? finish() : []
         }
         let finalGrace: TimeInterval = phrases.values.allSatisfy({ $0.final }) ? 0 : 0.4
         if noiseLimitReached || now() - lastAudio + 0.000001 >= 1.2 + finalGrace { return finish() }

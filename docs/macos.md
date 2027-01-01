@@ -67,14 +67,29 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   `draw` results and coordinates. Network use and account handling belong to
   Claude Code; sign out or remove its credentials with Claude Code's own
   tools.
-- **Audio does not leave the Mac and is not saved.** The microphone stream is
-  converted and transcribed on this Mac by Apple's on-device Speech framework
-  (`SpeechInput.swift`). Only in-memory buffers are used (bounded, newest 32
-  buffers); no audio file is written. Only the recognised words become prompt
-  text and are sent like typed words. The local context hints (names of
-  running and installed apps and the front window title) are given only to the
-  on-device recogniser to improve accuracy; they are not written to the run
-  log.
+- **Audio in On-Device mode (default) does not leave the Mac and is not saved.**
+  The microphone stream is converted and transcribed on this Mac by Apple's
+  on-device Speech framework (`SpeechInput.swift`). Only in-memory buffers are
+  used (bounded, newest 32 buffers); no audio file is written. Only the
+  recognised words become prompt text and are sent like typed words. The local
+  context hints (names of running and installed apps and the front window title)
+  are given only to the on-device recogniser to improve accuracy; they are not
+  written to the run log.
+- **Audio in Cloud mode (opt-in, off by default) leaves the Mac only while the
+  mic is on and only after explicit consent for one named provider** (OpenAI
+  Realtime `api.openai.com` or Gemini Live `generativelanguage.googleapis.com`,
+  configured under **DA > Speech Mode**). In Cloud and Typed Only modes nothing
+  from Apple's Speech framework is created, asked for or downloaded, and there
+  is no fallback to on-device speech. Cloud mode requires its own Keychain API
+  key (**DA > Advanced > Store Cloud Speech Key…**), shows the provider name in
+  distinct `Connecting`, `Listening`, `Sending` and `Lost` states, buffers at
+  most 2 seconds in memory while connecting (never written to disk), stops
+  after 30 seconds of silence or 120 seconds total, and shares the CU-17 daily
+  spend limit (`CloudSpendLedger`). Partials only prepare the scene; only an
+  accepted final starts work (a partial "stop" still stops). If cloud speech
+  fails or disconnects, the mic stops and typing stays available.
+- **Typed Only mode** disables the microphone completely; neither Apple Speech
+  nor any cloud speech provider is used.
 - Nothing about your screen or requests is sent by DeskAgent to any other
   service. The run log stays on this Mac (next section).
 
@@ -188,6 +203,9 @@ appear as you speak; Stop always works).
   `SpeechTranscriber` on macOS 26+; `DeskAgent --transcribe <file>` feeds an
   audio file through the same path for tests. Ticket 07 adds
   `LiveRequest.swift`, `LiveRequestDriver.swift` and `SpeakingGate.swift`.
+  CU-19 adds opt-in cloud speech in `CloudSpeech.swift`,
+  `CloudSpeechAdapters.swift` and `CloudSpeechSource.swift` (none import
+  `Speech`).
 - **Development build and install (your Mac):** `dev_identity.sh` creates the
   local `DeskAgent Local Signing` identity once in its own keychain under
   `~/Library/Application Support/DeskAgent/signing` (never the login keychain

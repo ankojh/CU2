@@ -31,9 +31,21 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     /// placement never follows whatever app happens to be in front.
     private var placementTarget: CGRect?
 
-    init(agent: PromptAgent, speech: SpeechSource = SpeechInput.make()) {
+    init(agent: PromptAgent, speech: SpeechSource? = nil) {
         self.agent = agent
-        self.voice = PanelVoice(speechSource: speech)
+        let initial: SpeechSource
+        if let speech {
+            initial = speech
+        } else {
+            let mode = CloudSpeechSettings.mode()
+            initial = SpeechModeFactory.make(
+                mode: mode,
+                onDeviceFactory: { SpeechInput.make() },
+                // Upgraded immediately by AppDelegate.configureSpeechMode() with KeyStore + Ledger.
+                cloudFactory: { TypedOnlySpeechSource() }
+            )
+        }
+        self.voice = PanelVoice(speechSource: initial)
         panel = SidePanelWindow(
             contentRect: NSRect(x: 0, y: 0, width: PanelMetrics.width,
                                 height: PanelMetrics.collapsedSize.height),

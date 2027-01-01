@@ -13,6 +13,20 @@ enum SpeechEndReason: String, Equatable {
     case stopped, silence, locked, sleep, quit, denied, unavailable, deviceLost, failed
 }
 
+protocol SpeechStatusSource: AnyObject { var onStatus: ((String?) -> Void)? { get set } }
+
+/// Optional state reporting for cloud speech sources so the panel can show
+/// connecting, listening, sending, lost and stopped states distinctly without
+/// linking cloud-only files into on-device test harnesses.
+enum SpeechSourceState: String, Equatable {
+    case idle, connecting, listening, sending, lost, stopped
+}
+
+protocol SpeechStateSource: AnyObject {
+    var onState: ((SpeechSourceState) -> Void)? { get set }
+    var providerDisplayName: String? { get }
+}
+
 /// Turns speech into events. All calls and callbacks are on the main thread.
 protocol SpeechSource: AnyObject {
     var isListening: Bool { get }

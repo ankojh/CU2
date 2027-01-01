@@ -1,0 +1,69 @@
+{
+  "provider": "openai",
+  "model": "gpt-live-transcribe",
+  "source_url": "https://developers.openai.com/api/docs/guides/realtime-transcription",
+  "pricing_url": "https://developers.openai.com/api/docs/pricing",
+  "doc_date": "2026-12-31",
+  "note": "Shapes from the OpenAI Realtime transcription guide and server event reference. The reference does not say which usage shape gpt-live-transcribe returns; duration is assumed because it is priced per minute.",
+  "events": [
+    {
+      "type": "session.created",
+      "session": {
+        "id": "sess_fixture_1",
+        "type": "transcription"
+      }
+    },
+    {
+      "type": "session.updated",
+      "session": {
+        "id": "sess_fixture_1",
+        "type": "transcription"
+      }
+    },
+    {
+      "type": "conversation.item.input_audio_transcription.delta",
+      "item_id": "item_1",
+      "content_index": 0,
+      "delta": "open "
+    },
+    {
+      "type": "conversation.item.input_audio_transcription.delta",
+      "item_id": "item_1",
+      "content_index": 0,
+      "delta": "Notes"
+    },
+    {
+      "type": "conversation.item.input_audio_transcription.completed",
+      "item_id": "item_1",
+      "content_index": 0,
+      "transcript": "open Notes",
+      "usage": {
+        "type": "duration",
+        "seconds": 1.0
+      }
+    },
+    {
+      "type": "some.future.unknown_event",
+      "payload": {
+        "ignored": true
+      }
+    },
+    {
+      "type": "error",
+      "error": {
+        "type": "invalid_request_error",
+        "code": "rate_limit_exceeded",
+        "message": "Simulated error body must never leak keys"
+      }
+    }
+  ],
+  "tool_call_event": {
+    "type": "response.function_call_arguments.done",
+    "call_id": "call_1",
+    "arguments": "{}"
+  },
+  "dropped_output_event": {
+    "type": "response.output_audio.delta",
+    "delta": "AAAA"
+  }
+}

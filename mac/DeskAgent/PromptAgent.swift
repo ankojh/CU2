@@ -781,6 +781,10 @@ final class PromptAgent: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: item)
     }
 
+    func recordCloudSpeech(_ fields: [String: Any]) {
+        log.recordCloudSpeech(fields)
+    }
+
     func interruptSpeechBatch() {
         guard phase == .running else { return }
         log.interrupt()

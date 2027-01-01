@@ -59,6 +59,9 @@
 		A10000000000000000000041 /* AnthropicDirectPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000041 /* AnthropicDirectPlanner.swift */; };
 		A10000000000000000000042 /* CloudSpendLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000042 /* CloudSpendLedger.swift */; };
 		A10000000000000000000043 /* TaskEscalation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000043 /* TaskEscalation.swift */; };
+		A10000000000000000000044 /* CloudSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000044 /* CloudSpeech.swift */; };
+		A10000000000000000000045 /* CloudSpeechAdapters.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000045 /* CloudSpeechAdapters.swift */; };
+		A10000000000000000000046 /* CloudSpeechSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000046 /* CloudSpeechSource.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -119,6 +122,9 @@
 		B10000000000000000000041 /* AnthropicDirectPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnthropicDirectPlanner.swift; sourceTree = "<group>"; };
 		B10000000000000000000042 /* CloudSpendLedger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSpendLedger.swift; sourceTree = "<group>"; };
 		B10000000000000000000043 /* TaskEscalation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskEscalation.swift; sourceTree = "<group>"; };
+		B10000000000000000000044 /* CloudSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSpeech.swift; sourceTree = "<group>"; };
+		B10000000000000000000045 /* CloudSpeechAdapters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSpeechAdapters.swift; sourceTree = "<group>"; };
+		B10000000000000000000046 /* CloudSpeechSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSpeechSource.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -185,6 +191,9 @@
 				B10000000000000000000041 /* AnthropicDirectPlanner.swift */,
 				B10000000000000000000042 /* CloudSpendLedger.swift */,
 				B10000000000000000000043 /* TaskEscalation.swift */,
+				B10000000000000000000044 /* CloudSpeech.swift */,
+				B10000000000000000000045 /* CloudSpeechAdapters.swift */,
+				B10000000000000000000046 /* CloudSpeechSource.swift */,
 				B10000000000000000000035 /* DevSpeechFile.swift */,
 				B10000000000000000000034 /* SpeechActivityGate.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
@@ -356,6 +365,9 @@
 				A10000000000000000000041 /* AnthropicDirectPlanner.swift in Sources */,
 				A10000000000000000000042 /* CloudSpendLedger.swift in Sources */,
 				A10000000000000000000043 /* TaskEscalation.swift in Sources */,
+				A10000000000000000000044 /* CloudSpeech.swift in Sources */,
+				A10000000000000000000045 /* CloudSpeechAdapters.swift in Sources */,
+				A10000000000000000000046 /* CloudSpeechSource.swift in Sources */,
 				A10000000000000000000035 /* DevSpeechFile.swift in Sources */,
 				A10000000000000000000034 /* SpeechActivityGate.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,

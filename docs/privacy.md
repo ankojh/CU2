@@ -115,8 +115,35 @@ provider calls by default.
     logs record only outcome, code, byte count, pixel size, mask count, and
     duration.
   - The existing single-task path remains intact; hosted inference is used only
-    in the new mode. Persistent raw screenshots, microphone capture, and
-    automatic provider failover are outside scope.
+    in the new mode. Persistent raw screenshots, wake words, and automatic
+    provider failover are outside scope.
+- Speech input has three modes (`On-Device` by default, `Cloud`, and `Typed
+  Only`):
+  - **On-Device (default):** audio does not leave the Mac and is not saved.
+    Apple's on-device Speech framework transcribes in memory; only recognised
+    words become prompt text.
+  - **Cloud (opt-in, off by default):** nothing from Apple's Speech framework
+    is created, asked for, or downloaded, and there is no fallback to on-device
+    speech. Before any microphone capture or WebSocket connection opens, the
+    owner must store a separate Keychain API key for that provider
+    (`deskagent.openai.realtime.api_key.v1` or
+    `deskagent.gemini.live.api_key.v1`) and explicitly consent in a dialog that
+    names the provider, states that microphone audio leaves the Mac while the
+    mic is on, and states the shared daily spend limit. Consent belongs to one
+    provider: switching provider asks again and turning cloud mode off
+    withdraws it. Audio is buffered only in bounded memory (2 s while
+    connecting, never written to disk) and cleared on Stop, lock, sleep, quit,
+    device change, overflow, or loss. API keys are sent only in WebSocket
+    headers (`Authorization: Bearer` for OpenAI Realtime; `x-goog-api-key` for
+    Gemini Live), never in URLs, logs, errors, or transcripts. Both providers
+    only transcribe (`gpt-live-transcribe`, `gemini-transcribe-live-1`). With an
+    unpaid Google key, Google may use the audio to improve its products and
+    people may review it (https://aistudio.google.com/docs/terms). Only final
+    accepted transcripts authorize actions; partials only prepare the scene.
+    Spend is reserved in bounded 1-minute slices through the shared CU-17
+    `CloudSpendLedger`, and unknown usage is charged at its upper bound.
+  - **Typed Only:** the microphone is disabled and neither on-device nor cloud
+    speech runs.
 - Natural-language planning uses exactly one pinned Anthropic Haiku planner
   (`claude-haiku-5-5`) and the fixed standard endpoint. The trusted goal
   (secret-masked, up to 2048 chars), task and trusted-check metadata,

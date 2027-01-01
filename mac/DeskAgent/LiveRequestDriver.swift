@@ -15,6 +15,10 @@ final class LiveRequestDriver {
         get { request.awaitingAnswerActive }
         set { request.awaitingAnswer = newValue }
     }
+    var partialsPrepareOnly: Bool {
+        get { request.partialsPrepareOnly }
+        set { request.partialsPrepareOnly = newValue }
+    }
     var onFinishedSpeech: ((TimeInterval) -> Void)?
     private var lastRecognizedWords = ""
     private var latestAudioEnd: TimeInterval = 0

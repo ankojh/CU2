@@ -135,6 +135,8 @@ struct PanelPresentation: Equatable {
     var inputActive = false
     var speechStatus: String?
     var speechDenied = false
+    var speechSourceState: SpeechSourceState = .idle
+    var cloudProviderName: String?
     var micAvailable = true
     var micOn = false
     var listening = false
@@ -151,26 +153,30 @@ extension PanelPresentation {
         p.micAvailable = voice.isAvailable
         p.speechStatus = voice.status
         p.speechDenied = voice.permissionDenied
+        p.speechSourceState = voice.sourceState
+        p.cloudProviderName = voice.providerDisplayName
         p.listening = voice.isListening
         p.heardNotSent = agent.heardNotSent
         if !voice.transcript.isEmpty { p.transcript = voice.transcript }
+        let cloudActive = voice.sourceState == .connecting || voice.sourceState == .sending
         switch state {
         case .collapsed(let on):
-            p.micOn = on
+            p.micOn = on || cloudActive
         case .listening, .workingWhileListening, .paused:
-            p.micOn = voice.isListening
+            p.micOn = voice.isListening || cloudActive
         case .holdingRiskyStep:
             p.micOn = true
         default:
-            p.micOn = false
+            p.micOn = cloudActive
         }
 
         switch state {
         case .ready:
             p.placeholder = "Speak or type"
         case .listening:
+            let waiting = voice.providerDisplayName.map { "Listening (\($0)) — speak now…" } ?? "Listening — speak now…"
             p.transcript = voice.transcript.isEmpty
-                ? SpeechTranscript(guess: "Listening — speak now…")
+                ? SpeechTranscript(guess: waiting)
                 : voice.transcript
             p.placeholder = "Speak or type"
         case .working:
@@ -382,9 +388,15 @@ struct PanelCardView: View {
         }
     }
 
+    private var showRecordingBanner: Bool {
+        presentation.listening
+            || presentation.speechSourceState == .connecting
+            || presentation.speechSourceState == .sending
+    }
+
     private var expandedBody: some View {
         VStack(alignment: .leading, spacing: 7) {
-            if presentation.listening {
+            if showRecordingBanner {
                 listeningBanner
             }
             HStack(alignment: .center, spacing: 9) {
@@ -452,11 +464,29 @@ struct PanelCardView: View {
     }
 
     private var listeningBanner: some View {
-        HStack(spacing: 6) {
+        let bannerText: String
+        let bannerColor: Color
+        if let provider = presentation.cloudProviderName {
+            switch presentation.speechSourceState {
+            case .connecting:
+                bannerText = "Connecting to \(provider)…"
+                bannerColor = Color.orange.opacity(0.92)
+            case .sending:
+                bannerText = "Sending audio to \(provider)…"
+                bannerColor = PanelMetrics.listening
+            default:
+                bannerText = "Listening — audio sent to \(provider)"
+                bannerColor = PanelMetrics.listening
+            }
+        } else {
+            bannerText = "Listening — speech goes to DeskAgent"
+            bannerColor = PanelMetrics.listening
+        }
+        return HStack(spacing: 6) {
             Circle()
                 .fill(Color.white)
                 .frame(width: 7, height: 7)
-            Text("Listening — speech goes to DeskAgent")
+            Text(bannerText)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
@@ -467,10 +497,10 @@ struct PanelCardView: View {
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(PanelMetrics.listening)
+                .fill(bannerColor)
         )
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("DeskAgent microphone is listening. Speech is sent to DeskAgent.")
+        .accessibilityLabel(bannerText)
     }
 
     @ViewBuilder private var mainArea: some View {

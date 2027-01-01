@@ -141,6 +141,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var drawService: DrawService?
     private let hotKeys = GlobalHotKeys()
     private var modelMenuItems: [NSMenuItem] = []
+    private var speechModeMenuItems: [NSMenuItem] = []
+    private var speechLanguageMenuItem: NSMenuItem?
     private var directAPIMenuItem: NSMenuItem?
     /// Apps the worker has targeted in this session. Only their exit stops it.
     private var controlledPIDs = Set<pid_t>()
@@ -357,6 +359,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ledger: ledger
             )
         }
+        #if DESKAGENT_DEV_HARNESS
+        if devSpeechFile == nil {
+            configureSpeechMode()
+        }
+        #else
+        configureSpeechMode()
+        #endif
         hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
             self?.promptBar.toggleSpeech()
         }
@@ -455,6 +464,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(directAPI)
         menu.addItem(.separator())
 
+        let speechMode = NSMenuItem(title: "Speech Mode", action: nil, keyEquivalent: "")
+        let speechModeChoices = NSMenu()
+        for (title, tag) in [
+            ("On-Device (Mac only)", "on_device"),
+            ("Cloud: OpenAI Realtime…", "cloud:openai"),
+            ("Cloud: Gemini Live…", "cloud:gemini"),
+            ("Typed Only (Mic Off)", "typed_only"),
+        ] {
+            let item = NSMenuItem(title: title, action: #selector(speechModeClicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = tag
+            speechModeMenuItems.append(item)
+            speechModeChoices.addItem(item)
+        }
+        speechMode.submenu = speechModeChoices
+        menu.addItem(speechMode)
         if SpeechInput.isSupported {
             let language = NSMenuItem(title: "Speech Language", action: nil, keyEquivalent: "")
             let choices = NSMenu()
@@ -466,9 +491,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 choices.addItem(item)
             }
             language.submenu = choices
+            speechLanguageMenuItem = language
             menu.addItem(language)
-            menu.addItem(.separator())
         }
+        menu.addItem(.separator())
 
         // The approval-based worker session, kept apart from everyday use.
         let advanced = NSMenu()
@@ -531,6 +557,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let deleteCredential = NSMenuItem(title: "Delete Provider Credential…", action: #selector(deleteCredentialMenuClicked), keyEquivalent: "")
         deleteCredential.target = self
         advanced.addItem(deleteCredential)
+        let storeSpeechCredential = NSMenuItem(title: "Store Cloud Speech Key…", action: #selector(storeSpeechCredentialMenuClicked), keyEquivalent: "")
+        storeSpeechCredential.target = self
+        advanced.addItem(storeSpeechCredential)
+        let deleteSpeechCredential = NSMenuItem(title: "Delete Cloud Speech Key…", action: #selector(deleteSpeechCredentialMenuClicked), keyEquivalent: "")
+        deleteSpeechCredential.target = self
+        advanced.addItem(deleteSpeechCredential)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit DeskAgent", action: #selector(quitMenuClicked), keyEquivalent: "q")
         quit.target = self
@@ -555,6 +587,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             directAPIMenuItem.state = CloudPlannerSettings.isDirectAPIEnabled() ? .on : .off
             directAPIMenuItem.isEnabled = promptAgent.phase != .running
         }
+        let currentSpeechMode = CloudSpeechSettings.mode()
+        let currentSpeechProvider = CloudSpeechSettings.provider()
+        let activeSpeechTag: String
+        switch currentSpeechMode {
+        case .onDevice: activeSpeechTag = "on_device"
+        case .typedOnly: activeSpeechTag = "typed_only"
+        case .cloud: activeSpeechTag = "cloud:\(currentSpeechProvider?.rawValue ?? "")"
+        }
+        for item in speechModeMenuItems {
+            item.state = (item.representedObject as? String) == activeSpeechTag ? .on : .off
+        }
+        speechLanguageMenuItem?.isHidden = (currentSpeechMode != .onDevice)
         let busy = sessionStarted || promptAgent.phase == .running
         statusItem?.button?.title = busy ? "DA•" : "DA"
     }
@@ -896,6 +940,148 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if identifier.isEmpty { UserDefaults.standard.removeObject(forKey: "speechLocale") }
         else { SpeechInput.localeIdentifier = identifier }
         sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
+    }
+
+    private func configureSpeechMode() {
+        let mode = CloudSpeechSettings.mode()
+        promptAgent.liveRequestDriver.partialsPrepareOnly = (mode == .cloud)
+        switch mode {
+        case .onDevice:
+            promptBar.voice.replaceSource(SpeechInput.make(), silenceTimeout: 120)
+        case .typedOnly:
+            promptBar.voice.replaceSource(TypedOnlySpeechSource(), isAvailable: false, silenceTimeout: 120)
+        case .cloud:
+            guard let provider = CloudSpeechSettings.provider() else {
+                promptBar.voice.replaceSource(TypedOnlySpeechSource(), isAvailable: false, silenceTimeout: 120)
+                return
+            }
+            let cloud = makeCloudSpeechSource(provider: provider)
+            promptBar.voice.replaceSource(cloud, isAvailable: true, silenceTimeout: provider.silenceTimeoutSeconds)
+        }
+    }
+
+    private func makeCloudSpeechSource(provider: CloudSpeechProvider) -> CloudSpeechSource {
+        let dailyCap: Int
+        if case .valid(let stored) = CloudPlannerSettings.dailyCapMicroUSD() {
+            dailyCap = stored
+        } else {
+            dailyCap = CloudSpendLimits.defaultDailyCapMicroUSD
+        }
+        let ledger = sharedDirectSpendLedger(dailyCapMicroUSD: dailyCap)
+        let keyStore = self.keyStore
+        let source = CloudSpeechSource(
+            provider: provider,
+            credentialProvider: { try? keyStore.retrieve(keyId: provider.keyID) },
+            consentChecker: { CloudSpeechSettings.hasConsent(for: provider) },
+            ledger: ledger
+        )
+        source.onLog = { [weak self] entry in
+            self?.promptAgent.recordCloudSpeech(entry.dictionary())
+        }
+        return source
+    }
+
+    @objc private func speechModeClicked(_ sender: NSMenuItem) {
+        guard let tag = sender.representedObject as? String else { return }
+        promptBar.voice.stopListening()
+        switch tag {
+        case "on_device":
+            CloudSpeechSettings.setMode(.onDevice)
+            configureSpeechMode()
+        case "typed_only":
+            CloudSpeechSettings.setMode(.typedOnly)
+            configureSpeechMode()
+        case "cloud:openai", "cloud:gemini":
+            let provider: CloudSpeechProvider = tag == "cloud:openai" ? .openai : .gemini
+            guard let storedKey = try? keyStore.retrieve(keyId: provider.keyID),
+                  !storedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                let alert = NSAlert()
+                alert.messageText = "API key required"
+                alert.informativeText = "Store a \(provider.displayName) API key in Keychain first (Advanced → Store Cloud Speech Key…)."
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+                updateMenuPresentation()
+                return
+            }
+            let dailyCap: Int
+            if case .valid(let stored) = CloudPlannerSettings.dailyCapMicroUSD() {
+                dailyCap = stored
+            } else {
+                dailyCap = CloudSpendLimits.defaultDailyCapMicroUSD
+            }
+            let alert = NSAlert()
+            alert.messageText = CloudSpeechSettings.consentDialogTitle(for: provider)
+            alert.informativeText = CloudSpeechSettings.consentDialogMessage(for: provider, dailyCapMicroUSD: dailyCap)
+            let enable = alert.addButton(withTitle: "Turn On")
+            let cancel = alert.addButton(withTitle: "Cancel")
+            enable.keyEquivalent = ""
+            cancel.keyEquivalent = "\u{1b}"
+            if alert.runModal() == .alertFirstButtonReturn {
+                CloudSpeechSettings.setProvider(provider)
+                CloudSpeechSettings.grantConsent(for: provider)
+                CloudSpeechSettings.setMode(.cloud)
+                configureSpeechMode()
+            }
+        default:
+            break
+        }
+        updateMenuPresentation()
+    }
+
+    private func pickSpeechProvider(title: String) -> CloudSpeechProvider? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = "Choose which cloud speech provider's Keychain API key to manage."
+        alert.addButton(withTitle: CloudSpeechProvider.openai.displayName)
+        alert.addButton(withTitle: CloudSpeechProvider.gemini.displayName)
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn { return .openai }
+        if response == .alertSecondButtonReturn { return .gemini }
+        return nil
+    }
+
+    @objc private func storeSpeechCredentialMenuClicked() {
+        guard let provider = pickSpeechProvider(title: "Store Cloud Speech API Key") else { return }
+        let alert = NSAlert()
+        alert.messageText = "Store API key for \(provider.displayName)"
+        alert.informativeText = "Stored only in macOS Keychain under \(provider.keyID). Separate from Anthropic's API key."
+        let input = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        alert.accessoryView = input
+        let save = alert.addButton(withTitle: "Save")
+        let cancel = alert.addButton(withTitle: "Cancel")
+        save.keyEquivalent = ""
+        cancel.keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let secret = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !secret.isEmpty else { return }
+        do {
+            try keyStore.store(keyId: provider.keyID, secret: secret)
+            statusText = "Stored Keychain key for \(provider.displayName)"
+        } catch {
+            statusText = "Failed to store Keychain key for \(provider.displayName)"
+        }
+        updateMenuPresentation()
+    }
+
+    @objc private func deleteSpeechCredentialMenuClicked() {
+        guard let provider = pickSpeechProvider(title: "Delete Cloud Speech API Key") else { return }
+        if CloudSpeechSettings.provider() == provider {
+            promptBar.voice.stopListening()
+            CloudSpeechSettings.revokeConsent()
+            if CloudSpeechSettings.mode() == .cloud {
+                CloudSpeechSettings.setMode(.typedOnly)
+                configureSpeechMode()
+            }
+        }
+        do {
+            try keyStore.delete(keyId: provider.keyID)
+            statusText = "Deleted Keychain key for \(provider.displayName)"
+        } catch {
+            statusText = "Failed to delete Keychain key for \(provider.displayName)"
+        }
+        updateMenuPresentation()
     }
 
     @objc private func askMenuClicked() {

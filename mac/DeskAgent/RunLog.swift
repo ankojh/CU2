@@ -633,6 +633,22 @@ final class RunLog {
         queue.sync {}
     }
 
+    /// Writes a content-free cloud speech lifecycle event (provider, state,
+    /// durations, byte count, error code, endpoint delay). Never includes
+    /// transcript words, audio bytes, or API keys.
+    func recordCloudSpeech(_ fields: [String: Any]) {
+        let allowed: Set<String> = [
+            "event", "provider", "state", "session_generation",
+            "utterance_generation", "byte_count", "duration_ms",
+            "error_code", "endpoint_delay_ms",
+        ]
+        var safe: [String: Any] = ["at": clock()]
+        for (key, value) in fields where allowed.contains(key) {
+            safe[key] = value
+        }
+        emit { run in run.timed(safe) }
+    }
+
     /// Waits for queued writes. Call when the app is about to quit.
     func flush() {
         queue.sync {}

@@ -56,7 +56,9 @@ final class PanelVoice: ObservableObject {
     @Published private(set) var transcript = SpeechTranscript()
     @Published private(set) var status: String?
     @Published private(set) var permissionDenied = false
-    let isAvailable: Bool
+    @Published private(set) var isAvailable: Bool
+    @Published private(set) var sourceState: SpeechSourceState = .idle
+    @Published private(set) var providerDisplayName: String?
     var onEvent: ((SpeechEvent) -> Void)?
     private var listeners: [UUID: (SpeechEvent) -> Void] = [:]
     private var source: SpeechSource?
@@ -68,7 +70,9 @@ final class PanelVoice: ObservableObject {
 
     private var activityGate = SpeechActivityGate()
     private let clock: () -> TimeInterval
+    private var silenceTimeout: TimeInterval
     private var lastActivity: TimeInterval = 0
+    private var lastSourceStatus: String?
     private var stoppingReason: SpeechEndReason?
     private var ended = true
     private var timer: Timer?
@@ -78,23 +82,74 @@ final class PanelVoice: ObservableObject {
     init(source: PanelSpeechSource) {
         legacy = source
         clock = { ProcessInfo.processInfo.systemUptime }
+        silenceTimeout = 120
         isAvailable = true
         source.onChange = { [weak self] in self?.refresh() }
         refresh()
     }
     init(speechSource: SpeechSource, observeSystem: Bool = true,
+         silenceTimeout: TimeInterval = 120,
+         isAvailable available: Bool? = nil,
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         source = speechSource
         self.clock = clock
-        isAvailable = SpeechInput.isSupported
-        speechSource.onEvent = { [weak self] in self?.receive($0) }
-        (speechSource as? SpeechStatusSource)?.onStatus = { [weak self] text in self?.status = text }
+        self.silenceTimeout = silenceTimeout
+        if let available {
+            isAvailable = available
+        } else if let stateSource = speechSource as? SpeechStateSource {
+            isAvailable = stateSource.providerDisplayName != nil
+        } else {
+            isAvailable = SpeechInput.isSupported
+        }
+        providerDisplayName = (speechSource as? SpeechStateSource)?.providerDisplayName
+        bindSourceCallbacks(speechSource)
         if observeSystem {
             observe(NSWorkspace.shared.notificationCenter, NSWorkspace.willSleepNotification, .sleep)
             observe(NSWorkspace.shared.notificationCenter, NSWorkspace.sessionDidResignActiveNotification, .locked)
             observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked"), .locked)
             observe(NotificationCenter.default, NSApplication.willTerminateNotification, .quit)
         }
+    }
+    private func bindSourceCallbacks(_ speechSource: SpeechSource) {
+        speechSource.onEvent = { [weak self] in self?.receive($0) }
+        (speechSource as? SpeechStatusSource)?.onStatus = { [weak self] text in
+            guard let self else { return }
+            self.lastSourceStatus = text
+            self.status = text
+        }
+        (speechSource as? SpeechStateSource)?.onState = { [weak self] state in
+            self?.sourceState = state
+        }
+    }
+    /// Replaces the active speech source cleanly (e.g. on mode or provider switch).
+    /// Always stops the previous source and clears prior transcript/state first.
+    func replaceSource(_ newSource: SpeechSource, isAvailable available: Bool? = nil,
+                       silenceTimeout: TimeInterval = 120) {
+        stopListening(reason: .stopped)
+        if let old = source {
+            old.onEvent = nil
+            (old as? SpeechStatusSource)?.onStatus = nil
+            (old as? SpeechStateSource)?.onState = nil
+        }
+        legacy = nil
+        source = newSource
+        self.silenceTimeout = silenceTimeout
+        if let available {
+            isAvailable = available
+        } else if let stateSource = newSource as? SpeechStateSource {
+            isAvailable = stateSource.providerDisplayName != nil
+        } else {
+            isAvailable = SpeechInput.isSupported
+        }
+        providerDisplayName = (newSource as? SpeechStateSource)?.providerDisplayName
+        status = nil
+        lastSourceStatus = nil
+        permissionDenied = false
+        sourceState = .idle
+        assembler = SpeechTranscriptAssembler()
+        transcript = SpeechTranscript()
+        nextTranscriptAfter = nil
+        bindSourceCallbacks(newSource)
     }
     deinit {
         source?.onEvent = nil
@@ -123,6 +178,7 @@ final class PanelVoice: ObservableObject {
         ended = false
         permissionDenied = false
         status = nil
+        lastSourceStatus = nil
         lastActivity = clock()
         source?.start()
         guard !ended else { return }
@@ -139,7 +195,7 @@ final class PanelVoice: ObservableObject {
         stoppingReason = nil
     }
     func checkSilence() {
-        if !ended && clock() - lastActivity >= 120 { stopListening(reason: .silence) }
+        if !ended && clock() - lastActivity >= silenceTimeout { stopListening(reason: .silence) }
     }
     private func receive(_ incoming: SpeechEvent) {
         var event = incoming
@@ -149,15 +205,36 @@ final class PanelVoice: ObservableObject {
             ended = true
             isListening = false
             timer?.invalidate(); timer = nil
-            if case .ended(reason: .denied) = event {
-                permissionDenied = true; status = "Microphone access is off."
-            } else if case .ended(reason: .unavailable) = event {
-                status = "Speech is unavailable for this language."
-            } else if case .ended(reason: .deviceLost) = event {
-                status = "Microphone changed. Tap the mic to resume."
-            } else if case .ended(reason: .failed) = event {
-                status = "Speech stopped. Tap the mic to try again."
-            } else { status = nil }
+            let isCloudSource = source is SpeechStateSource
+            if isCloudSource {
+                if case .ended(reason: .denied) = event {
+                    permissionDenied = true
+                    status = lastSourceStatus ?? "Microphone access is off."
+                } else if case .ended(reason: .unavailable) = event {
+                    status = lastSourceStatus ?? "Cloud speech is unavailable. Typing still works."
+                } else if case .ended(reason: .deviceLost) = event {
+                    status = lastSourceStatus ?? "Microphone changed. Tap the mic to resume."
+                } else if case .ended(reason: .failed) = event {
+                    status = lastSourceStatus ?? "Speech stopped. Tap the mic to try again."
+                } else if case .ended(reason: .silence) = event {
+                    status = lastSourceStatus ?? "Stopped after silence."
+                } else {
+                    status = lastSourceStatus
+                }
+                if case .ended(reason: .stopped) = event, lastSourceStatus == nil {
+                    sourceState = .stopped
+                }
+            } else {
+                if case .ended(reason: .denied) = event {
+                    permissionDenied = true; status = "Microphone access is off."
+                } else if case .ended(reason: .unavailable) = event {
+                    status = "Speech is unavailable for this language."
+                } else if case .ended(reason: .deviceLost) = event {
+                    status = "Microphone changed. Tap the mic to resume."
+                } else if case .ended(reason: .failed) = event {
+                    status = "Speech stopped. Tap the mic to try again."
+                } else { status = nil }
+            }
         } else {
             guard !ended else { return }
             switch event {

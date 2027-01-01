@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>NSMicrophoneUsageDescription</key>
-    <string>DeskAgent uses the microphone when you turn on speech input. Speech is transcribed on this Mac.</string>
+    <string>DeskAgent uses the microphone when you turn on speech input. In On-Device mode speech is transcribed on this Mac. In Cloud mode, only after you opt in and consent for a named provider, microphone audio is streamed to that provider.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>DeskAgent transcribes your speech on this Mac so you can speak your requests.</string>
+    <string>DeskAgent uses Apple's on-device speech recognition in On-Device mode to transcribe your requests on this Mac. It is not used in Cloud or Typed Only mode.</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>

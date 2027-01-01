@@ -1,0 +1,109 @@
+{
+  "provider": "gemini",
+  "model": "models/gemini-transcribe-live-1",
+  "source_url": "https://aistudio.google.com/docs/live-api/live-transcribe",
+  "pricing_url": "https://aistudio.google.com/docs/pricing",
+  "doc_date": "2026-12-31",
+  "note": "Shapes reconstructed from the Live Transcription guide and the Live API reference; the guide prints no raw server message. Real messages remain a live check.",
+  "events": [
+    {
+      "setupComplete": {}
+    },
+    {
+      "serverContent": {
+        "interimInputTranscription": {
+          "text": "open"
+        }
+      }
+    },
+    {
+      "serverContent": {
+        "interimInputTranscription": {
+          "text": "open Notes"
+        }
+      }
+    },
+    {
+      "serverContent": {
+        "modelTurn": {
+          "parts": [
+            {
+              "text": "IGNORED_MODEL_OUTPUT"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "serverContent": {
+        "outputTranscription": {
+          "text": "IGNORED_OUTPUT_TRANSCRIPT"
+        }
+      }
+    },
+    {
+      "serverContent": {
+        "turnComplete": true
+      }
+    },
+    {
+      "serverContent": {
+        "inputTranscription": {
+          "text": "open Notes",
+          "languageCode": "en-US"
+        }
+      }
+    },
+    {
+      "serverContent": {
+        "interimInputTranscription": {
+          "text": "open"
+        }
+      }
+    },
+    {
+      "usageMetadata": {
+        "promptTokenCount": 25,
+        "responseTokenCount": 2,
+        "totalTokenCount": 27,
+        "promptTokensDetails": [
+          {
+            "modality": "AUDIO",
+            "tokenCount": 25
+          }
+        ],
+        "responseTokensDetails": [
+          {
+            "modality": "TEXT",
+            "tokenCount": 2
+          }
+        ]
+      }
+    },
+    {
+      "unknownFutureField": {
+        "ignored": true
+      }
+    },
+    {
+      "error": {
+        "code": 429,
+        "status": "RESOURCE_EXHAUSTED",
+        "message": "Simulated error body must never leak keys"
+      }
+    }
+  ],
+  "tool_call_event": {
+    "toolCall": {
+      "functionCalls": [
+        {
+          "id": "fc_1",
+          "name": "open_app",
+          "args": {
+            "name": "Terminal"
+          }
+        }
+      ]
+    }
+  }
+}

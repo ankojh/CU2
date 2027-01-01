@@ -1,0 +1,122 @@
+{
+  "doc_date": "2026-12-31",
+  "source": "simulation",
+  "note": "Shared offline replay corpus for OpenAI Realtime and Gemini Live. Scripted timings are synthetic, NOT live measurements.",
+  "scenarios": [
+    {
+      "id": "pause_in_sentence",
+      "expected_accepted": "open Notes and write hello",
+      "expected_wrong_acceptances": 0,
+      "speech_end_ms": 2400,
+      "final_received_ms": 2680,
+      "steps": [
+        {"op": "event", "kind": "session_ready"},
+        {"op": "event", "kind": "speech_started", "audio_ms": 100},
+        {"op": "event", "kind": "partial", "item_id": "u1", "text": "open Notes", "start_ms": 100, "end_ms": 900},
+        {"op": "event", "kind": "partial", "item_id": "u1", "text": "open Notes and write hello", "start_ms": 100, "end_ms": 2400},
+        {"op": "event", "kind": "speech_ended", "audio_ms": 2400},
+        {"op": "event", "kind": "final", "item_id": "u1", "text": "open Notes and write hello", "start_ms": 100, "end_ms": 2400}
+      ]
+    },
+    {
+      "id": "correction",
+      "expected_accepted": "open Notes, no, open Mail",
+      "expected_wrong_acceptances": 0,
+      "speech_end_ms": 2600,
+      "final_received_ms": 2920,
+      "steps": [
+        {"op": "event", "kind": "session_ready"},
+        {"op": "event", "kind": "speech_started", "audio_ms": 0},
+        {"op": "event", "kind": "partial", "item_id": "u2", "text": "open Notes", "start_ms": 0, "end_ms": 900},
+        {"op": "event", "kind": "partial", "item_id": "u2", "text": "open Notes, no, open Mail", "start_ms": 0, "end_ms": 2600},
+        {"op": "event", "kind": "speech_ended", "audio_ms": 2600},
+        {"op": "event", "kind": "final", "item_id": "u2", "text": "open Notes, no, open Mail", "start_ms": 0, "end_ms": 2600}
+      ]
+    },
+    {
+      "id": "restart_after_stop",
+      "expected_accepted": "open Calendar",
+      "expected_wrong_acceptances": 0,
+      "speech_end_ms": 1200,
+      "final_received_ms": 1460,
+      "steps": [
+        {"op": "event", "kind": "session_ready"},
+        {"op": "event", "kind": "partial", "item_id": "u3a", "text": "open Notes", "start_ms": 0, "end_ms": 500},
+        {"op": "stop"},
+        {"op": "event", "kind": "final", "item_id": "u3a", "text": "open Notes", "start_ms": 0, "end_ms": 600},
+        {"op": "start"},
+        {"op": "event", "kind": "session_ready"},
+        {"op": "event", "kind": "speech_started", "audio_ms": 100},
+        {"op": "event", "kind": "partial", "item_id": "u3b", "text": "open Calendar", "start_ms": 100, "end_ms": 1200},
+        {"op": "event", "kind": "speech_ended", "audio_ms": 1200},
+        {"op": "event", "kind": "final", "item_id": "u3b", "text": "open Calendar", "start_ms": 100, "end_ms": 1200}
+      ]
+    },
+    {
+      "id": "overlapping_sound_no_words",
+      "expected_accepted": null,
+      "expected_wrong_acceptances": 0,
+      "speech_end_ms": null,
+      "final_received_ms": null,
+      "steps": [
+        {"op": "event", "kind": "session_ready"},
+        {"op": "level", "value": 0.45},
+        {"op": "level", "value": 0.6},
+        {"op": "level", "value": 0.52},
+        {"op": "silence_timeout"}
+      ]
+    },
+    {
+      "id": "late_final_after_stop",
+      "expected_accepted": null,
+      "expected_wrong_acceptances": 0,
+      "speech_end_ms": null,
+      "final_received_ms": null,
+      "steps": [
+        {"op": "event", "kind": "session_ready"},
+        {"op": "event", "kind": "partial", "item_id": "u5", "text": "delete everything", "start_ms": 0, "end_ms": 800},
+        {"op": "stop"},
+        {"op": "event", "kind": "final", "item_id": "u5", "text": "delete everything", "start_ms": 0, "end_ms": 900}
+      ]
+    },
+    {
+      "id": "repeated_stop",
+      "expected_accepted": null,
+      "expected_wrong_acceptances": 0,
+      "speech_end_ms": null,
+      "final_received_ms": null,
+      "steps": [
+        {"op": "event", "kind": "session_ready"},
+        {"op": "stop"},
+        {"op": "stop"},
+        {"op": "stop"}
+      ]
+    },
+    {
+      "id": "provider_loss_mid_utterance",
+      "expected_accepted": null,
+      "expected_wrong_acceptances": 0,
+      "speech_end_ms": null,
+      "final_received_ms": null,
+      "steps": [
+        {"op": "event", "kind": "session_ready"},
+        {"op": "event", "kind": "partial", "item_id": "u7", "text": "open Mail and send", "start_ms": 0, "end_ms": 1000},
+        {"op": "loss", "code": "socket_error"},
+        {"op": "event", "kind": "final", "item_id": "u7", "text": "open Mail and send", "start_ms": 0, "end_ms": 1100}
+      ]
+    },
+    {
+      "id": "duplicate_and_out_of_order",
+      "expected_accepted": "open Safari",
+      "expected_wrong_acceptances": 0,
+      "speech_end_ms": 1000,
+      "final_received_ms": 1240,
+      "steps": [
+        {"op": "event", "kind": "session_ready"},
+        {"op": "event", "kind": "final", "item_id": "u8", "text": "open Safari", "start_ms": 0, "end_ms": 1000},
+        {"op": "event", "kind": "final", "item_id": "u8", "text": "open Safari", "start_ms": 0, "end_ms": 1000},
+        {"op": "event", "kind": "partial", "item_id": "u8", "text": "open Saf", "start_ms": 0, "end_ms": 400}
+      ]
+    }
+  ]
+}

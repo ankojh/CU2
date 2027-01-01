@@ -21,9 +21,18 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "GEMINI_LIVE_AUDIO_TOKENS_PER_SECOND",
+    "GEMINI_LIVE_INPUT_USD_PER_MILLION",
+    "GEMINI_LIVE_MODEL",
+    "GEMINI_LIVE_OUTPUT_USD_PER_MILLION",
+    "GEMINI_LIVE_SOURCE",
+    "OPENAI_REALTIME_TRANSCRIBE_MODEL",
+    "OPENAI_REALTIME_TRANSCRIBE_SOURCE",
+    "OPENAI_REALTIME_TRANSCRIBE_USD_PER_MINUTE",
     "PRICING_DATE",
     "PRICING_MODEL",
     "PRICING_SOURCE",
+    "SPEECH_PRICING_DATE",
     "BillingReconciliation",
     "CostEstimate",
     "Pricing",
@@ -31,8 +40,10 @@ __all__ = [
     "SpendCapExceeded",
     "compute_cost",
     "compute_cost_micro_usd",
+    "compute_speech_cost_micro_usd",
     "load_pricing",
     "reconcile_bills",
+    "speech_worst_case_reservation_micro_usd",
     "usd_per_active_hour",
     "usd_per_verified_success",
 ]
@@ -237,6 +248,84 @@ def compute_cost(
 
 def compute_cost_micro_usd(usage: Mapping[str, Any], pricing: Pricing | None = None) -> int:
     return compute_cost(usage, pricing).cost_micro_usd
+
+
+# ---------------------------------------------------------------------------
+# Pinned cloud speech rates (CU-19), kept equal to mac/DeskAgent/CloudSpeech.swift
+# Official docs queried 2026-12-31.
+# ---------------------------------------------------------------------------
+
+SPEECH_PRICING_DATE = "2026-12-31"
+OPENAI_REALTIME_TRANSCRIBE_MODEL = "gpt-live-transcribe"
+OPENAI_REALTIME_TRANSCRIBE_USD_PER_MINUTE = Decimal("0.017")
+OPENAI_REALTIME_TRANSCRIBE_SOURCE = "https://developers.openai.com/api/docs/pricing"
+
+GEMINI_LIVE_MODEL = "models/gemini-transcribe-live-1"
+GEMINI_LIVE_INPUT_USD_PER_MILLION = Decimal("2.50")
+GEMINI_LIVE_OUTPUT_USD_PER_MILLION = Decimal("15.00")
+GEMINI_LIVE_AUDIO_TOKENS_PER_SECOND = 25
+GEMINI_LIVE_SOURCE = "https://aistudio.google.com/docs/pricing"
+
+
+def compute_speech_cost_micro_usd(
+    provider: str,
+    *,
+    audio_input_seconds: float = 0.0,
+    input_audio_tokens: int = 0,
+    input_text_tokens: int = 0,
+    output_audio_tokens: int = 0,
+    output_text_tokens: int = 0,
+    thinking_tokens: int = 0,
+) -> int | None:
+    """Exact cloud speech micro-USD matching CloudSpeechPricing.computeCostMicroUSD."""
+    if not (audio_input_seconds >= 0) or audio_input_seconds == float("inf"):
+        return None
+    if any(
+        type(v) is not int or v < 0
+        for v in (
+            input_audio_tokens,
+            input_text_tokens,
+            output_audio_tokens,
+            output_text_tokens,
+            thinking_tokens,
+        )
+    ):
+        return None
+    if provider == "openai":
+        minutes = Decimal(f"{audio_input_seconds:.6f}") / Decimal("60")
+        exact = minutes * OPENAI_REALTIME_TRANSCRIBE_USD_PER_MINUTE * Decimal("1000000")
+        return int(exact.quantize(_ONE, rounding=ROUND_HALF_UP))
+    if provider == "gemini":
+        exact = (
+            Decimal(input_audio_tokens + input_text_tokens) * GEMINI_LIVE_INPUT_USD_PER_MILLION
+            + Decimal(output_audio_tokens + output_text_tokens + thinking_tokens)
+            * GEMINI_LIVE_OUTPUT_USD_PER_MILLION
+        )
+        return int(exact.quantize(_ONE, rounding=ROUND_HALF_UP))
+    return None
+
+
+def speech_worst_case_reservation_micro_usd(
+    provider: str,
+    *,
+    duration_seconds: int = 60,
+) -> int | None:
+    """Conservative reservation bound matching CloudSpeechPricing.worstCaseReservationMicroUSD."""
+    if type(duration_seconds) is not int or duration_seconds <= 0:
+        return None
+    if provider == "openai":
+        minutes = Decimal(duration_seconds) / Decimal("60")
+        exact = minutes * OPENAI_REALTIME_TRANSCRIBE_USD_PER_MINUTE * Decimal("1000000")
+        return int(exact.to_integral_value(rounding=ROUND_CEILING))
+    if provider == "gemini":
+        audio_tokens = duration_seconds * GEMINI_LIVE_AUDIO_TOKENS_PER_SECOND * 2
+        output_tokens = (duration_seconds * 400 + 59) // 60
+        exact = (
+            Decimal(audio_tokens) * GEMINI_LIVE_INPUT_USD_PER_MILLION
+            + Decimal(output_tokens) * GEMINI_LIVE_OUTPUT_USD_PER_MILLION
+        )
+        return int(exact.to_integral_value(rounding=ROUND_CEILING))
+    return None
 
 
 @dataclass(frozen=True)

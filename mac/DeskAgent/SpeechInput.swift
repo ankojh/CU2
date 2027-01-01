@@ -3,8 +3,6 @@ import AVFoundation
 import CoreMedia
 import Speech
 
-protocol SpeechStatusSource: AnyObject { var onStatus: ((String?) -> Void)? { get set } }
-
 enum SpeechInput {
     static var isSupported: Bool { if #available(macOS 26, *) { return true }; return false }
     /// Read-only: never prompts; reports DeskAgent's own microphone authorization.
