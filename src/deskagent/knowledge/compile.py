@@ -54,6 +54,7 @@ from ..contracts.types import (
     VerdictState,
     is_opaque_id,
     is_resource_ref,
+    strict_json_loads,
 )
 from ..resources import resource_path
 from ..safety import (
@@ -112,10 +113,18 @@ from .validate import (
 )
 
 __all__ = [
+    "DRIFT_REASONS",
+    "MAX_REMAINING_GOAL_BYTES",
+    "MAX_REMAINING_GOAL_POST_CHECKS",
+    "MAX_REMAINING_GOAL_STEPS",
+    "REMAINING_GOAL_STEP_OPS",
     "MatchSnapshot",
     "ReconcileConfirmation",
     "ReconciliationConfirmation",
     "ReconciliationResult",
+    "RemainingGoal",
+    "RemainingGoalError",
+    "RemainingStep",
     "RunStatus",
     "SkillDiagnostic",
     "SkillExecutor",
@@ -124,14 +133,52 @@ __all__ = [
     "StepReceipt",
     "Template",
     "TemplateTransition",
+    "VerifiedStepRef",
     "compile",
     "compile_templates",
+    "parse_remaining_goal",
     "run_skill",
 ]
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_BODY_BYTES = 4096
 _UI_OPS = frozenset({StepOp.CLICK, StepOp.FILL, StepOp.PRESS, StepOp.SCROLL, StepOp.INSPECT})
+
+DRIFT_REASONS: frozenset[str] = frozenset(
+    {
+        "missing_anchor",
+        "duplicate_anchor",
+        "disabled_anchor",
+        "hidden_anchor",
+        "ancestor_mismatch",
+        "entry_mismatch",
+        "entry_not_matched",
+        "anchor_set_mismatch",
+    }
+)
+REMAINING_GOAL_STEP_OPS: frozenset[str] = frozenset(
+    {"click", "fill", "press", "scroll", "invoke", "inspect"}
+)
+MAX_REMAINING_GOAL_STEPS = 12
+MAX_REMAINING_GOAL_POST_CHECKS = 16
+MAX_REMAINING_GOAL_BYTES = 4096
+_REMAINING_GOAL_KEYS: frozenset[str] = frozenset(
+    {
+        "v",
+        "skill_name",
+        "version",
+        "digest",
+        "scope_hash",
+        "next_step_index",
+        "reason",
+        "verified_steps",
+        "remaining_steps",
+        "post_checks",
+    }
+)
+_VERIFIED_STEP_KEYS: frozenset[str] = frozenset({"step_index", "check_id"})
+_REMAINING_STEP_KEYS: frozenset[str] = frozenset({"step_index", "op", "anchor_id", "check_id"})
 
 
 @dataclass(frozen=True)
@@ -501,6 +548,368 @@ class StepReceipt:
     journal_receipt_id: str | None
 
 
+class RemainingGoalError(KnowledgeValidationError):
+    """Strict validation error for a serialized RemainingGoal payload."""
+
+    def __init__(self, message: str, *, error_code: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+def _require_rg_int(
+    value: Any, *, label: str, minimum: int, maximum: int, error_code: str = "invalid_type"
+) -> int:
+    if type(value) is not int:
+        raise RemainingGoalError(f"{label} must be an integer", error_code="invalid_type")
+    if value < minimum or value > maximum:
+        raise RemainingGoalError(f"{label} is out of range", error_code=error_code)
+    return value
+
+
+def _require_rg_id(value: Any, *, label: str) -> str:
+    if not isinstance(value, str):
+        raise RemainingGoalError(f"{label} must be a string", error_code="invalid_type")
+    if not is_opaque_id(value):
+        raise RemainingGoalError(f"{label} must be a safe opaque id", error_code="invalid_id")
+    return value
+
+
+def _require_rg_hex64(value: Any, *, label: str) -> str:
+    if not isinstance(value, str):
+        raise RemainingGoalError(f"{label} must be a string", error_code="invalid_type")
+    if _HEX64_RE.fullmatch(value) is None:
+        raise RemainingGoalError(
+            f"{label} must be 64 lowercase hex characters", error_code="invalid_digest"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class VerifiedStepRef:
+    """Index and check id of one already-verified step in a reviewed skill."""
+
+    step_index: int
+    check_id: str
+
+    def __post_init__(self) -> None:
+        _require_rg_int(
+            self.step_index,
+            label="verified_step.step_index",
+            minimum=0,
+            maximum=MAX_REMAINING_GOAL_STEPS - 1,
+            error_code="invalid_steps",
+        )
+        _require_rg_id(self.check_id, label="verified_step.check_id")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_index": self.step_index,
+            "check_id": self.check_id,
+        }
+
+
+@dataclass(frozen=True)
+class RemainingStep:
+    """One unfinished reviewed skill step (ids only, never slot values or labels)."""
+
+    step_index: int
+    op: str
+    anchor_id: str
+    check_id: str
+
+    def __post_init__(self) -> None:
+        _require_rg_int(
+            self.step_index,
+            label="remaining_step.step_index",
+            minimum=0,
+            maximum=MAX_REMAINING_GOAL_STEPS - 1,
+            error_code="invalid_steps",
+        )
+        if not isinstance(self.op, str):
+            raise RemainingGoalError(
+                "remaining_step.op must be a string", error_code="invalid_type"
+            )
+        if self.op not in REMAINING_GOAL_STEP_OPS:
+            raise RemainingGoalError("remaining_step.op is not allowed", error_code="invalid_op")
+        _require_rg_id(self.anchor_id, label="remaining_step.anchor_id")
+        _require_rg_id(self.check_id, label="remaining_step.check_id")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_index": self.step_index,
+            "op": self.op,
+            "anchor_id": self.anchor_id,
+            "check_id": self.check_id,
+        }
+
+
+@dataclass(frozen=True)
+class RemainingGoal:
+    """Sanitized continuation descriptor emitted only on clean pre-dispatch UI drift."""
+
+    v: int
+    skill_name: str
+    version: int
+    digest: str
+    scope_hash: str
+    next_step_index: int
+    reason: str
+    verified_steps: tuple[VerifiedStepRef, ...]
+    remaining_steps: tuple[RemainingStep, ...]
+    post_checks: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.v) is not int:
+            raise RemainingGoalError("v must be an integer", error_code="invalid_type")
+        if self.v != 1:
+            raise RemainingGoalError(
+                "unsupported RemainingGoal version", error_code="unknown_version"
+            )
+        _require_rg_id(self.skill_name, label="skill_name")
+        _require_rg_int(
+            self.version, label="version", minimum=1, maximum=1_000_000, error_code="invalid_steps"
+        )
+        _require_rg_hex64(self.digest, label="digest")
+        _require_rg_hex64(self.scope_hash, label="scope_hash")
+        _require_rg_int(
+            self.next_step_index,
+            label="next_step_index",
+            minimum=0,
+            maximum=MAX_REMAINING_GOAL_STEPS - 1,
+            error_code="invalid_steps",
+        )
+        if not isinstance(self.reason, str):
+            raise RemainingGoalError("reason must be a string", error_code="invalid_type")
+        if self.reason not in DRIFT_REASONS:
+            raise RemainingGoalError(
+                "reason is not an allowlisted drift code", error_code="invalid_reason"
+            )
+        if not isinstance(self.verified_steps, tuple) or not all(
+            isinstance(item, VerifiedStepRef) for item in self.verified_steps
+        ):
+            raise RemainingGoalError(
+                "verified_steps must be VerifiedStepRef items", error_code="invalid_type"
+            )
+        if not isinstance(self.remaining_steps, tuple) or not all(
+            isinstance(item, RemainingStep) for item in self.remaining_steps
+        ):
+            raise RemainingGoalError(
+                "remaining_steps must be RemainingStep items", error_code="invalid_type"
+            )
+        if not isinstance(self.post_checks, tuple):
+            raise RemainingGoalError(
+                "post_checks must be a tuple of check ids", error_code="invalid_type"
+            )
+        if len(self.verified_steps) > MAX_REMAINING_GOAL_STEPS:
+            raise RemainingGoalError("too many verified_steps", error_code="too_many_items")
+        if len(self.remaining_steps) > MAX_REMAINING_GOAL_STEPS:
+            raise RemainingGoalError("too many remaining_steps", error_code="too_many_items")
+        if len(self.post_checks) > MAX_REMAINING_GOAL_POST_CHECKS:
+            raise RemainingGoalError("too many post_checks", error_code="too_many_items")
+        if len(self.verified_steps) != self.next_step_index:
+            raise RemainingGoalError(
+                "verified_steps length must match next_step_index", error_code="invalid_steps"
+            )
+        for index, verified in enumerate(self.verified_steps):
+            if verified.step_index != index:
+                raise RemainingGoalError(
+                    "verified_steps indices must be contiguous from 0", error_code="invalid_steps"
+                )
+        if not self.remaining_steps:
+            raise RemainingGoalError(
+                "remaining_steps must be non-empty", error_code="invalid_steps"
+            )
+        if len(self.verified_steps) + len(self.remaining_steps) > MAX_REMAINING_GOAL_STEPS:
+            raise RemainingGoalError(
+                "total steps exceed maximum allowed", error_code="too_many_items"
+            )
+        for offset, remaining in enumerate(self.remaining_steps):
+            if remaining.step_index != self.next_step_index + offset:
+                raise RemainingGoalError(
+                    "remaining_steps indices must be contiguous from next_step_index",
+                    error_code="invalid_steps",
+                )
+        seen_post: set[str] = set()
+        for check_id in self.post_checks:
+            _require_rg_id(check_id, label="post_checks[]")
+            if check_id in seen_post:
+                raise RemainingGoalError("post_checks must be unique", error_code="invalid_steps")
+            seen_post.add(check_id)
+        encoded = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > MAX_REMAINING_GOAL_BYTES:
+            raise RemainingGoalError(
+                "RemainingGoal exceeds byte limit", error_code="payload_too_large"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "v": self.v,
+            "skill_name": self.skill_name,
+            "version": self.version,
+            "digest": self.digest,
+            "scope_hash": self.scope_hash,
+            "next_step_index": self.next_step_index,
+            "reason": self.reason,
+            "verified_steps": [item.to_dict() for item in self.verified_steps],
+            "remaining_steps": [item.to_dict() for item in self.remaining_steps],
+            "post_checks": list(self.post_checks),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> RemainingGoal:
+        if not isinstance(raw, Mapping):
+            raise RemainingGoalError("RemainingGoal must be an object", error_code="invalid_type")
+        keys = set(raw.keys())
+        unknown = keys - _REMAINING_GOAL_KEYS
+        if unknown:
+            raise RemainingGoalError(
+                "RemainingGoal contains unknown keys", error_code="unknown_key"
+            )
+        missing = _REMAINING_GOAL_KEYS - keys
+        if missing:
+            raise RemainingGoalError(
+                "RemainingGoal is missing required keys", error_code="missing_key"
+            )
+        raw_verified = raw["verified_steps"]
+        raw_remaining = raw["remaining_steps"]
+        raw_post = raw["post_checks"]
+        if not isinstance(raw_verified, list):
+            raise RemainingGoalError("verified_steps must be a list", error_code="invalid_type")
+        if not isinstance(raw_remaining, list):
+            raise RemainingGoalError("remaining_steps must be a list", error_code="invalid_type")
+        if not isinstance(raw_post, list):
+            raise RemainingGoalError("post_checks must be a list", error_code="invalid_type")
+        if len(raw_verified) > MAX_REMAINING_GOAL_STEPS:
+            raise RemainingGoalError("too many verified_steps", error_code="too_many_items")
+        if len(raw_remaining) > MAX_REMAINING_GOAL_STEPS:
+            raise RemainingGoalError("too many remaining_steps", error_code="too_many_items")
+        if len(raw_post) > MAX_REMAINING_GOAL_POST_CHECKS:
+            raise RemainingGoalError("too many post_checks", error_code="too_many_items")
+        verified_items: list[VerifiedStepRef] = []
+        for item in raw_verified:
+            if not isinstance(item, Mapping):
+                raise RemainingGoalError(
+                    "verified_step must be an object", error_code="invalid_type"
+                )
+            item_keys = set(item.keys())
+            if item_keys - _VERIFIED_STEP_KEYS:
+                raise RemainingGoalError("verified_step has unknown keys", error_code="unknown_key")
+            if _VERIFIED_STEP_KEYS - item_keys:
+                raise RemainingGoalError("verified_step is missing keys", error_code="missing_key")
+            verified_items.append(
+                VerifiedStepRef(step_index=item["step_index"], check_id=item["check_id"])
+            )
+        remaining_items: list[RemainingStep] = []
+        for item in raw_remaining:
+            if not isinstance(item, Mapping):
+                raise RemainingGoalError(
+                    "remaining_step must be an object", error_code="invalid_type"
+                )
+            item_keys = set(item.keys())
+            if item_keys - _REMAINING_STEP_KEYS:
+                raise RemainingGoalError(
+                    "remaining_step has unknown keys", error_code="unknown_key"
+                )
+            if _REMAINING_STEP_KEYS - item_keys:
+                raise RemainingGoalError("remaining_step is missing keys", error_code="missing_key")
+            remaining_items.append(
+                RemainingStep(
+                    step_index=item["step_index"],
+                    op=item["op"],
+                    anchor_id=item["anchor_id"],
+                    check_id=item["check_id"],
+                )
+            )
+        return cls(
+            v=raw["v"],
+            skill_name=raw["skill_name"],
+            version=raw["version"],
+            digest=raw["digest"],
+            scope_hash=raw["scope_hash"],
+            next_step_index=raw["next_step_index"],
+            reason=raw["reason"],
+            verified_steps=tuple(verified_items),
+            remaining_steps=tuple(remaining_items),
+            post_checks=tuple(raw_post),
+        )
+
+
+def parse_remaining_goal(payload: str | bytes | bytearray) -> RemainingGoal:
+    """Strictly parse a raw UTF-8 JSON RemainingGoal payload."""
+    if isinstance(payload, str):
+        raw_bytes = payload.encode("utf-8")
+    elif isinstance(payload, (bytes, bytearray)):
+        raw_bytes = bytes(payload)
+    else:
+        raise RemainingGoalError("payload must be JSON bytes or text", error_code="invalid_type")
+    if len(raw_bytes) > MAX_REMAINING_GOAL_BYTES:
+        raise RemainingGoalError("RemainingGoal exceeds byte limit", error_code="payload_too_large")
+    if b"\x00" in raw_bytes:
+        raise RemainingGoalError("RemainingGoal must not contain NUL", error_code="null_byte")
+    try:
+        decoded = strict_json_loads(raw_bytes)
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "duplicate" in msg:
+            raise RemainingGoalError("duplicate JSON key", error_code="duplicate_key") from exc
+        if "nul" in msg:
+            raise RemainingGoalError(
+                "RemainingGoal must not contain NUL", error_code="null_byte"
+            ) from exc
+        raise RemainingGoalError("invalid JSON payload", error_code="invalid_json") from exc
+    return RemainingGoal.from_dict(decoded)
+
+
+def _build_remaining_goal(
+    *,
+    bundle: LoadedBundle,
+    scope_hash_value: str,
+    templates: tuple[Template, ...],
+    receipts: list[StepReceipt],
+    dispatched: int,
+    step_index: int,
+    reason: str,
+) -> RemainingGoal | None:
+    if reason not in DRIFT_REASONS:
+        return None
+    if not templates or step_index < 0 or step_index >= len(templates):
+        return None
+    if dispatched != step_index or len(receipts) != step_index:
+        return None
+    for index, receipt in enumerate(receipts):
+        if receipt.step_index != index or receipt.state != "VERIFIED":
+            return None
+    try:
+        verified_steps = tuple(
+            VerifiedStepRef(step_index=tmpl.step_index, check_id=tmpl.check_name)
+            for tmpl in templates[:step_index]
+        )
+        remaining_steps = tuple(
+            RemainingStep(
+                step_index=tmpl.step_index,
+                op=tmpl.op.value,
+                anchor_id=tmpl.anchor.id,
+                check_id=tmpl.check_name,
+            )
+            for tmpl in templates[step_index:]
+        )
+        post_checks = tuple(name for name, _check in templates[-1].final_post_checks)
+        return RemainingGoal(
+            v=1,
+            skill_name=bundle.name,
+            version=bundle.version,
+            digest=bundle.digest,
+            scope_hash=scope_hash_value,
+            next_step_index=step_index,
+            reason=reason,
+            verified_steps=verified_steps,
+            remaining_steps=remaining_steps,
+            post_checks=post_checks,
+        )
+    except RemainingGoalError:
+        return None
+
+
 @dataclass(frozen=True)
 class SkillRunResult:
     status: RunStatus
@@ -514,6 +923,7 @@ class SkillRunResult:
     planner_fallback_allowed: bool = False
     reconciled: bool = False
     dispatched: int = 0
+    remaining_goal: RemainingGoal | None = None
 
 
 @dataclass(frozen=True)
@@ -1293,6 +1703,7 @@ class SkillExecutor:
         dispatched: int = 0,
         reconciled: bool = False,
         planner_fallback_allowed: bool = False,
+        remaining_goal: RemainingGoal | None = None,
     ) -> SkillRunResult:
         return SkillRunResult(
             status=status,
@@ -1306,6 +1717,7 @@ class SkillExecutor:
             planner_fallback_allowed=planner_fallback_allowed,
             reconciled=reconciled,
             dispatched=dispatched,
+            remaining_goal=remaining_goal,
         )
 
     def _diag(
@@ -1595,18 +2007,18 @@ class SkillExecutor:
                                 code="BLOCKED",
                                 digest=bundle.digest,
                             ),
+                            remaining_goal=_build_remaining_goal(
+                                bundle=bundle,
+                                scope_hash_value=scope_hash_value,
+                                templates=templates,
+                                receipts=[],
+                                dispatched=0,
+                                step_index=0,
+                                reason="entry_mismatch",
+                            ),
                         )
                 except KnowledgeMatchError as inner:
-                    if inner.reason in (
-                        "missing_anchor",
-                        "duplicate_anchor",
-                        "disabled_anchor",
-                        "hidden_anchor",
-                        "ancestor_mismatch",
-                        "entry_mismatch",
-                        "entry_not_matched",
-                        "anchor_set_mismatch",
-                    ):
+                    if inner.reason in DRIFT_REASONS:
                         with contextlib.suppress(KnowledgeError):
                             self.registry.disable(
                                 bundle.digest,
@@ -1624,6 +2036,15 @@ class SkillExecutor:
                                 reason="missing_precondition",
                                 code="BLOCKED",
                                 digest=bundle.digest,
+                            ),
+                            remaining_goal=_build_remaining_goal(
+                                bundle=bundle,
+                                scope_hash_value=scope_hash_value,
+                                templates=templates,
+                                receipts=[],
+                                dispatched=0,
+                                step_index=0,
+                                reason=inner.reason,
                             ),
                         )
             return self._result(
@@ -1669,6 +2090,7 @@ class SkillExecutor:
             code: str,
             step_index: int | None = None,
             reconciliation_required: bool = False,
+            remaining_goal: RemainingGoal | None = None,
         ) -> SkillRunResult:
             return self._result(
                 status=status,
@@ -1686,6 +2108,7 @@ class SkillExecutor:
                 reconciliation_required=reconciliation_required,
                 dispatched=dispatched,
                 planner_fallback_allowed=False,
+                remaining_goal=remaining_goal,
             )
 
         def fail_gate(reason: str, template: Template, step_index: int) -> SkillRunResult:
@@ -1930,16 +2353,7 @@ class SkillExecutor:
                     raise KnowledgeMatchError("required anchor missing", reason="missing_anchor")
                 step = template.to_step(screen_match)
             except KnowledgeMatchError as exc:
-                if exc.reason in (
-                    "missing_anchor",
-                    "duplicate_anchor",
-                    "disabled_anchor",
-                    "hidden_anchor",
-                    "ancestor_mismatch",
-                    "entry_mismatch",
-                    "entry_not_matched",
-                    "anchor_set_mismatch",
-                ):
+                if exc.reason in DRIFT_REASONS:
                     with contextlib.suppress(KnowledgeError):
                         self.registry.disable(
                             bundle.digest,
@@ -1953,6 +2367,15 @@ class SkillExecutor:
                         reason="missing_precondition",
                         code="BLOCKED",
                         step_index=step_index,
+                        remaining_goal=_build_remaining_goal(
+                            bundle=bundle,
+                            scope_hash_value=scope_hash_value,
+                            templates=templates,
+                            receipts=receipts,
+                            dispatched=dispatched,
+                            step_index=step_index,
+                            reason=exc.reason,
+                        ),
                     )
                 return fail_with(
                     RunStatus.REFUSED,

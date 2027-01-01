@@ -2057,6 +2057,12 @@ enum Harness {
         var sceneScope = SceneScopeFixture()
         var pendingOpens: [(String, (Bool) -> Void)] = []
         var openCalls: [String] = []
+        var skillProposals: [[String: String]] = []
+        var skillProposalOutcome = "review_pending"
+        agent.onSkillProposal = { fields in
+            skillProposals.append(fields)
+            return skillProposalOutcome
+        }
         var devEvents: [[String: Any]] = []
         var streamSession: ClaudeSession?
         var streamBuffer = LineBuffer()
@@ -2452,6 +2458,36 @@ enum Harness {
             case "refreshAccess": agent.refreshAccess()
             case "run": agent.run(command["text"] as! String, context: command["context"] as? String ?? "")
             case "add": agent.add(command["text"] as! String, context: command["context"] as? String ?? "")
+            case "skillProposalOutcome":
+                skillProposalOutcome = command["outcome"] as? String ?? "review_pending"
+                return ["ok": true, "outcome": skillProposalOutcome]
+            case "skillProposals":
+                return ["proposals": skillProposals]
+            case "parseRemainingGoal":
+                let raw = command["raw_json"] as? String ?? ""
+                do {
+                    let goal = try RemainingGoalParser.parseJSON(Data(raw.utf8))
+                    return [
+                        "ok": true,
+                        "skill_name": goal.skillName,
+                        "next_step_index": goal.nextStepIndex,
+                        "verified_count": goal.verifiedSteps.count,
+                        "remaining_count": goal.remainingSteps.count,
+                        "plain_sentence": goal.plainSentence,
+                    ]
+                } catch let err as RemainingGoalError {
+                    return [
+                        "ok": false,
+                        "error_code": err.code.rawValue,
+                        "message": err.message,
+                    ]
+                } catch {
+                    return [
+                        "ok": false,
+                        "error_code": "invalid_json",
+                        "message": "\(error)",
+                    ]
+                }
             case "addLive": agent.addLiveMessage(command["text"] as! String)
             case "typedOpenHold":
                 LiveRequestDriver.enableTypedOpen = true

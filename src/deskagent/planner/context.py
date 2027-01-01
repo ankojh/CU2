@@ -29,6 +29,7 @@ from ..contracts.types import (
     is_opaque_id,
     is_resource_ref,
 )
+from ..knowledge.compile import RemainingGoal
 from ..safety.redact import SafeObservation, mask_text
 from .prompt import PlannerError
 
@@ -253,6 +254,7 @@ class PlannerContext:
     repair_trigger: str | None = None
     verified_checkpoint: bool = False
     epoch: int | None = None
+    remaining_goal: RemainingGoal | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.task, Task):
@@ -321,6 +323,21 @@ class PlannerContext:
 
         normalized_receipts = tuple(sanitize_receipt(item) for item in self.receipts)
         object.__setattr__(self, "receipts", normalized_receipts[-3:])
+
+        if self.remaining_goal is not None:
+            if not isinstance(self.remaining_goal, RemainingGoal):
+                raise PlannerContextError("remaining_goal must be a RemainingGoal or null")
+            rg = self.remaining_goal
+            for rg_id in (
+                rg.skill_name,
+                rg.reason,
+                *(v.check_id for v in rg.verified_steps),
+                *(r.anchor_id for r in rg.remaining_steps),
+                *(r.check_id for r in rg.remaining_steps),
+                *rg.post_checks,
+            ):
+                if _looks_secret(rg_id):
+                    raise PlannerContextError("remaining_goal contains disallowed identifier")
 
 
 @dataclass(frozen=True)
@@ -444,6 +461,9 @@ def _trusted_payload(
         "allowed_operations": list(context.allowed_operations),
         "skill_ids": list(context.skill_ids),
         "recent_receipts": receipts,
+        "remaining_goal": (
+            None if context.remaining_goal is None else context.remaining_goal.to_dict()
+        ),
         "focus_ref": context.focus_ref,
         "previous_failure": (
             None if context.previous_failure is None else context.previous_failure.to_dict()

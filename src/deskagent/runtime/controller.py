@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from ..contracts.actions import (
+    ACT_OPS,
     Effect,
     Intent,
     Proposal,
@@ -56,7 +57,7 @@ from ..knowledge import (
     SkillRuntimeContext,
 )
 from ..knowledge import RunStatus as SkillRunStatus
-from ..knowledge.compile import SkillRunResult
+from ..knowledge.compile import RemainingGoal, SkillRunResult
 from ..knowledge.match import KnowledgeMatcher, MatchContext
 from ..knowledge.registry import KnowledgeRegistry
 from ..planner import PlannerContext, PlannerPausedError, PlannerRefusalError
@@ -187,6 +188,7 @@ class RunReport:
     skill: str | None = None
     issues: tuple[Issue, ...] = ()
     guard_trace: tuple[str, ...] = ()
+    remaining_goal: RemainingGoal | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -221,6 +223,9 @@ class RunReport:
             "skill": self.skill,
             "issues": [issue.to_dict() for issue in self.issues],
             "guard_trace": list(self.guard_trace),
+            "remaining_goal": (
+                None if self.remaining_goal is None else self.remaining_goal.to_dict()
+            ),
         }
 
 
@@ -654,6 +659,16 @@ def _receipt_summaries(receipts: Sequence[Receipt]) -> tuple[ReceiptSummary, ...
     return tuple(summaries)
 
 
+@dataclass(frozen=True)
+class _VerifiedEffect:
+    """Verified effect identity used to prevent replaying completed steps."""
+
+    op: str
+    target: str
+    role: str | None = None
+    label: str | None = None
+
+
 @dataclass
 class _RunState:
     task: Task
@@ -683,6 +698,9 @@ class _RunState:
     finish_repair_used: bool = False
     repeat_failures: dict[tuple[str, str, str, str], int] = field(default_factory=dict)
     offered_skills: list[Any] = field(default_factory=list)
+    remaining_goal: RemainingGoal | None = None
+    disabled_skill_digests: set[str] = field(default_factory=set)
+    verified_effects: list[_VerifiedEffect] = field(default_factory=list)
     terminal_status: TerminalStatus | None = None
     terminal_code: str | None = None
     terminal_run_state: str | None = None
@@ -725,6 +743,7 @@ class _SkillGuardDriver:
         self._last_observation: Observation | None = None
         self._last_driver: Any = underlying
         self._intent_credit_at_resolve: dict[str, int] = {}
+        self._resolved_effects: dict[str, _VerifiedEffect] = {}
         journal = _driver_getattr(underlying, "journal")
         if journal is not None:
             self.journal = journal
@@ -783,6 +802,23 @@ class _SkillGuardDriver:
             raise _ConfigError("skill driver observation scope mismatch")
         return cast(Observation, observation)
 
+    def _record_resolved_effect(self, action_id: str, step: Step, obs: Observation) -> None:
+        if step.op not in ACT_OPS:
+            return
+        role: str | None = None
+        label: str | None = None
+        for node in obs.nodes:
+            if node.ref == step.target:
+                role = node.role
+                label = node.label
+                break
+        self._resolved_effects[action_id] = _VerifiedEffect(
+            op=step.op.value,
+            target=step.target,
+            role=role,
+            label=label,
+        )
+
     def resolve(self, step: Step, obs: Observation, task: Task) -> Any:
         self._state.controller.require_active(self._state.controller.epoch)
         self._last_task = task
@@ -796,11 +832,13 @@ class _SkillGuardDriver:
                     self._intent_credit_at_resolve[resolved.action_id] = (
                         self._state.skill_wait_credit_ns
                     )
+                    self._record_resolved_effect(resolved.action_id, step, obs)
                 return resolved
 
             return _await_resolve()
         if isinstance(raw, Intent):
             self._intent_credit_at_resolve[raw.action_id] = self._state.skill_wait_credit_ns
+            self._record_resolved_effect(raw.action_id, step, obs)
         return raw
 
     async def _fresh_read_or_refuse(self, intent: Intent) -> Result | None:
@@ -1391,6 +1429,7 @@ def _report_from_state(
     clarification: str | None = None,
     skill: str | None = None,
     issues: Sequence[Issue] = (),
+    remaining_goal: RemainingGoal | None = None,
 ) -> RunReport:
     if state.wall_expired:
         status = TerminalStatus.CANCELLED
@@ -1457,6 +1496,7 @@ def _report_from_state(
         skill=skill,
         issues=tuple(issues),
         guard_trace=tuple(state.guard_trace),
+        remaining_goal=remaining_goal,
     )
     if status == TerminalStatus.VERIFIED:
         _emit_capture_event(state, report)
@@ -1654,7 +1694,15 @@ def _make_planner_context(
         try:
             context = _match_context_for_runtime(runtime)
             matcher = KnowledgeMatcher(knowledge, scope=state.scope, context=context)
-            offered = matcher.offer(state.task, observation, context=context, limit=3)
+            offered = [
+                candidate
+                for candidate in matcher.offer(state.task, observation, context=context, limit=3)
+                if candidate.digest not in state.disabled_skill_digests
+            ]
+            if state.verified_effects:
+                # A skill always starts at its first step, so offering one now
+                # could repeat an effect this run has already verified.
+                offered = []
         except Exception:
             offered = []
     state.offered_skills = offered
@@ -1677,6 +1725,7 @@ def _make_planner_context(
         repair_trigger=repair_trigger,
         verified_checkpoint=bool(state.verdicts and state.previous_failure is None),
         epoch=state.controller.epoch,
+        remaining_goal=state.remaining_goal,
     )
 
 
@@ -2459,6 +2508,10 @@ async def _run_skill(
                 receipt_state = durable.state.value
                 evidence_ref = durable.check_ref or evidence_ref
                 check_ref = durable.check_ref or check_ref
+        if receipt_state == "VERIFIED":
+            verified_effect = guard_driver._resolved_effects.get(step_receipt.action_id)
+            if verified_effect is not None and verified_effect not in state.verified_effects:
+                state.verified_effects.append(verified_effect)
         state.receipts.append(
             Receipt(
                 action_id=step_receipt.action_id,
@@ -2507,12 +2560,40 @@ def _find_offered_candidate(state: _RunState, target_name: str) -> Any | None:
     return matches[0]
 
 
+def _repeats_verified_effect(
+    state: _RunState,
+    step: Step,
+    observation: Observation,
+) -> bool:
+    if not state.verified_effects or step.op not in ACT_OPS:
+        return False
+    node_role: str | None = None
+    node_label: str | None = None
+    for node in observation.nodes:
+        if node.ref == step.target:
+            node_role = node.role
+            node_label = node.label
+            break
+    for effect in state.verified_effects:
+        if step.op.value != effect.op:
+            continue
+        # Node refs are reissued per observation, so a named control is compared
+        # by what it is. The ref decides only when either side has no name.
+        if effect.label and node_label:
+            if node_role == effect.role and node_label == effect.label:
+                return True
+        elif step.target == effect.target:
+            return True
+    return False
+
+
 async def _route_skill_result(
     state: _RunState,
     result: Any,
     *,
     before_skill_ns: int,
     skill_name: str,
+    allow_replan: bool = False,
 ) -> tuple[TerminalStatus, str, tuple[str, ...], tuple[Verdict, ...]] | None:
     status = getattr(result, "status", None)
     if state.wall_expired:
@@ -2586,7 +2667,28 @@ async def _route_skill_result(
     )
     if status == SkillRunStatus.TIMEOUT:
         return TerminalStatus.BLOCKED, "skill_timeout", (), ()
-    if status in (SkillRunStatus.DISABLED, SkillRunStatus.BLOCKED):
+    if status == SkillRunStatus.DISABLED:
+        result_digest = getattr(result, "digest", None)
+        if isinstance(result_digest, str) and result_digest:
+            state.disabled_skill_digests.add(result_digest)
+        remaining = getattr(result, "remaining_goal", None)
+        if allow_replan and isinstance(remaining, RemainingGoal):
+            repeated = _record_failure(
+                state,
+                surface="skill",
+                operation="run_skill",
+                target=remaining.digest,
+                check=remaining.reason,
+                code=ErrorCode.STALE,
+                reason=remaining.reason,
+            )
+            if repeated:
+                return TerminalStatus.BLOCKED, "paused_repeated_failure", (), ()
+            state.remaining_goal = remaining
+            state.repair_trigger = "ambiguous_evidence"
+            return None
+        return TerminalStatus.BLOCKED, reason, (), ()
+    if status == SkillRunStatus.BLOCKED:
         return TerminalStatus.BLOCKED, reason, (), ()
     return TerminalStatus.BLOCKED, reason, (), ()
 
@@ -2930,8 +3032,9 @@ async def _run_planner_loop(
         if mode.value == "skill":
             step = proposal.steps[0]
             candidate = _find_offered_candidate(state, step.target)
-            if candidate is None:
-                # Direct explicit skill target must be offered by trusted matching.
+            if candidate is None or candidate.digest in state.disabled_skill_digests:
+                # Direct explicit skill target must be offered by trusted matching
+                # and must not reuse a digest already disabled in this run.
                 repeated = _record_failure(
                     state,
                     surface=observation.surface,
@@ -2967,7 +3070,11 @@ async def _run_planner_loop(
             except Exception:
                 return TerminalStatus.FAILED, "skill_execution_failed", (), (), None, None
             routed = await _route_skill_result(
-                state, result, before_skill_ns=before_skill, skill_name=candidate.name
+                state,
+                result,
+                before_skill_ns=before_skill,
+                skill_name=candidate.name,
+                allow_replan=True,
             )
             if routed is None:
                 _capture_mark_ineligible(state, "skill_not_verified")
@@ -2977,6 +3084,35 @@ async def _run_planner_loop(
                 _capture_mark_ineligible(state, "skill_not_verified")
             return status, reason, refs, verdicts, None, result
         if mode.value == "act":
+            repeated_step = next(
+                (
+                    step
+                    for step in proposal.steps
+                    if _repeats_verified_effect(state, step, observation)
+                ),
+                None,
+            )
+            if repeated_step is not None:
+                repeated = _record_failure(
+                    state,
+                    surface=observation.surface,
+                    operation=repeated_step.op.value,
+                    target=repeated_step.target,
+                    check="duplicate_verified_effect",
+                    code=ErrorCode.REFUSAL,
+                    reason="duplicate_verified_effect",
+                )
+                if repeated:
+                    return (
+                        TerminalStatus.BLOCKED,
+                        "paused_repeated_failure",
+                        (),
+                        tuple(state.verdicts),
+                        None,
+                        None,
+                    )
+                state.repair_trigger = None
+                continue
             templates = [
                 ExecutionTemplate(
                     step=step,
@@ -3039,7 +3175,11 @@ async def _run_explicit_skill_route(
     except StopRequested:
         return TerminalStatus.CANCELLED, "stop_latched", (), (), None
     routed = await _route_skill_result(
-        state, result, before_skill_ns=before_skill, skill_name=command.skill_name
+        state,
+        result,
+        before_skill_ns=before_skill,
+        skill_name=command.skill_name,
+        allow_replan=False,
     )
     if routed is None:
         return TerminalStatus.NEEDS_REVIEW, "skill_reconciliation_required", (), (), result
@@ -3364,6 +3504,11 @@ async def run(task: Task, ports: RuntimePorts, stop: Any | None = None) -> RunRe
             status, reason, refs, verdicts, skill_result = await _run_explicit_skill_route(
                 state, explicit
             )
+            remaining_goal = (
+                getattr(skill_result, "remaining_goal", None)
+                if isinstance(getattr(skill_result, "remaining_goal", None), RemainingGoal)
+                else None
+            )
             return _report_from_state(
                 state,
                 status=status,
@@ -3371,6 +3516,7 @@ async def run(task: Task, ports: RuntimePorts, stop: Any | None = None) -> RunRe
                 evidence_refs=refs,
                 verdicts=verdicts,
                 skill=explicit.skill_name,
+                remaining_goal=remaining_goal,
             )
         if explicit is not None:
             return _report_from_state(
@@ -3385,6 +3531,12 @@ async def run(task: Task, ports: RuntimePorts, stop: Any | None = None) -> RunRe
             skill_result,
         ) = await _run_planner_loop(state)
         skill_name = getattr(skill_result, "skill_name", None) if skill_result is not None else None
+        planner_remaining = (
+            getattr(skill_result, "remaining_goal", None)
+            if status != TerminalStatus.VERIFIED
+            and isinstance(getattr(skill_result, "remaining_goal", None), RemainingGoal)
+            else None
+        )
         return _report_from_state(
             state,
             status=status,
@@ -3393,6 +3545,7 @@ async def run(task: Task, ports: RuntimePorts, stop: Any | None = None) -> RunRe
             verdicts=verdicts,
             clarification=clarification,
             skill=skill_name if isinstance(skill_name, str) else None,
+            remaining_goal=planner_remaining,
         )
     except DeadlineExceeded as exc:
         if state is not None:

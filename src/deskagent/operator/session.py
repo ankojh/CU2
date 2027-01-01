@@ -1779,6 +1779,14 @@ class OperatorSession:
             "estimated_cost_micro_usd": report.get("estimated_cost_micro_usd", 0),
             "confirmed_cost_micro_usd": report.get("confirmed_cost_micro_usd", 0),
         }
+        raw_remaining = report.get("remaining_goal")
+        if raw_remaining is not None:
+            try:
+                from ..knowledge.compile import RemainingGoal
+
+                event["remaining_goal"] = RemainingGoal.from_dict(raw_remaining).to_dict()
+            except Exception:
+                pass
         with contextlib.suppress(Exception):
             self.notify_host("event", event)
 

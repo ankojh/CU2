@@ -30,6 +30,9 @@ final class PromptAgent: ObservableObject {
 
     var onPhaseChanged: ((Phase) -> Void)?
     var onStep: ((String) -> Void)?
+    /// Routes strict `"run skill ..."` prompt-bar commands into the existing
+    /// `SessionController.propose` validation and review-window path.
+    var onSkillProposal: (([String: String]) -> String)?
 
     /// The prompt bar, so the gate can see when DeskAgent's panel has the keyboard
     /// and hand it back before typing.
@@ -609,6 +612,30 @@ final class PromptAgent: ObservableObject {
         let acceptedAt = log.now()
         cancelNoteLearning()
         let clean = LiveRequest.sanitize(text)
+        let skillCommand = SkillCommandParser.parse(clean)
+        if skillCommand != .notSkillCommand {
+            // A running or paused task keeps the desktop; never start a second one.
+            guard phase != .running else {
+                message = SkillCommandParser.statusMessage(for: "task_running")
+                return
+            }
+            var succeeded = false
+            switch skillCommand {
+            case .invalid(let localMessage):
+                message = localMessage
+            case .valid(let fields):
+                let outcome = onSkillProposal?(fields) ?? "unavailable"
+                message = SkillCommandParser.statusMessage(for: outcome)
+                succeeded = outcome == "review_pending"
+            case .notSkillCommand:
+                break
+            }
+            prompt = clean
+            steps = []
+            stepByTool = [:]
+            setPhase(succeeded ? .done : .failed)
+            return
+        }
         if phase != .running, !Self.performanceDisabled("instant"),
            let app = liveRequestDriver.typedOpenApp(clean) {
             let commandAt = log.now()

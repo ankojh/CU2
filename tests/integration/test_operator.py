@@ -4484,3 +4484,72 @@ def test_scope_store_persistence_and_import_side_effects(tmp_path: Path) -> None
             parse_worker_intent(bad)
     with pytest.raises(OperatorUsageError):
         parse_worker_intent(b"x" * 9000)
+
+
+def test_cu15_safe_run_event_forwards_valid_remaining_goal_and_drops_invalid() -> None:
+    import importlib.util
+    from types import SimpleNamespace
+
+    worker_path = REPO_ROOT / "packaging" / "macos" / "worker_entry.py"
+    spec = importlib.util.spec_from_file_location("deskagent_worker_entry_cu15", worker_path)
+    assert spec is not None and spec.loader is not None
+    worker_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker_mod)
+
+    valid_rg = {
+        "v": 1,
+        "skill_name": "orders.search",
+        "version": 1,
+        "digest": "a" * 64,
+        "scope_hash": "b" * 64,
+        "next_step_index": 1,
+        "reason": "missing_anchor",
+        "verified_steps": [{"step_index": 0, "check_id": "filter_matches"}],
+        "remaining_steps": [
+            {
+                "step_index": 1,
+                "op": "click",
+                "anchor_id": "search",
+                "check_id": "results_loaded",
+            }
+        ],
+        "post_checks": ["search_results_match"],
+    }
+    outcome = SimpleNamespace(
+        status="BLOCKED",
+        exit_code=3,
+        reason="missing_precondition",
+        run_id="run-1",
+        profile="orders",
+        scope_id="scope-1",
+        payload={
+            "state": "blocked",
+            "verdicts": [],
+            "outstanding_actions": [],
+            "estimated_cost_micro_usd": 0,
+            "confirmed_cost_micro_usd": 0,
+            "remaining_goal": valid_rg,
+        },
+    )
+    event = worker_mod._safe_run_event(outcome)
+    assert event["remaining_goal"] == valid_rg
+
+    bad_outcome = SimpleNamespace(
+        status="BLOCKED",
+        exit_code=3,
+        reason="missing_precondition",
+        run_id="run-2",
+        profile="orders",
+        scope_id="scope-1",
+        payload={
+            "state": "blocked",
+            "verdicts": [],
+            "outstanding_actions": [],
+            "estimated_cost_micro_usd": 0,
+            "confirmed_cost_micro_usd": 0,
+            "remaining_goal": {**valid_rg, "query": "CANARY_SECRET_123"},
+        },
+    )
+    bad_event = worker_mod._safe_run_event(bad_outcome)
+    assert "remaining_goal" not in bad_event
+    assert "CANARY_SECRET_123" not in json.dumps(bad_event)

@@ -8409,3 +8409,431 @@ async def test_unknown_readback_never_marks_draft_or_unproven_read_verified(
             report.reason,
             states,
         )
+
+
+class _CU15OrdersDriver:
+    """Minimal orders.search driver whose second control changes after step 0."""
+
+    def __init__(self, scope: Scope, clock: FakeClock, *, controller: StopController) -> None:
+        from deskagent.contracts.ports import RegisteredSpec
+        from deskagent.safety import WatchdogHealth
+        from deskagent.safety.policy import Surface, TargetSpec, load_profile
+
+        self._scope = scope
+        self._clock = clock
+        self._controller = controller
+        self._authority = PermitAuthority(controller, clock=clock)
+        self.authority = self._authority
+        self.controller = controller
+        self.run_id = new_uuid4()
+        self.revision = 1
+        self.drifted = False
+        self.results_loaded = False
+        self.filter_dispatches = 0
+        self.search_dispatches = 0
+        self.sent: list[Intent] = []
+        self._last_obs: Observation | None = None
+        self._policy = load_profile(Path("profiles/orders.json"))
+        self._TargetSpec = TargetSpec
+        self._Surface = Surface
+        self._WatchdogHealth = WatchdogHealth
+        self.registry = FakeRegistry()
+        self.registry.register_reader(
+            "orders_reader", fields=("selected", "record_id", "tenant", "confirmed")
+        )
+        self.registry.register_reader(
+            "orders_search_reader", fields=("query", "result_ids", "result_id")
+        )
+        self.registry.register_skill("orders.search")
+        self._RegisteredSpec = RegisteredSpec
+
+    async def observe(self, scope: Scope, deadline: int) -> Observation:
+        del scope, deadline
+        search_label = "Find" if self.drifted else "Search"
+        obs = Observation(
+            v=1,
+            id=new_uuid4(),
+            run_id=self.run_id,
+            lane=Lane.BROWSER,
+            scope_id=self._scope.id,
+            surface="orders.list",
+            revision=self.revision,
+            observed_ns=self._clock.now_ns(),
+            frame_id=None,
+            nodes=[
+                Node(
+                    ref=f"q{self.revision}",
+                    role="textbox",
+                    label="Search orders",
+                    enabled=True,
+                    visible=True,
+                    bounds=None,
+                    actions=["fill", "press"],
+                ),
+                Node(
+                    ref=f"s{self.revision}",
+                    role="button",
+                    label=search_label,
+                    enabled=True,
+                    visible=True,
+                    bounds=None,
+                    actions=["click"],
+                ),
+            ],
+            facts={"query_ready": True, "screen": "orders.list"},
+        )
+        self._last_obs = obs
+        return obs
+
+    def policy_surface(self, obs: Observation, scope: Scope, intent: Intent, task: Task) -> Any:
+        from deskagent.safety.policy import OperationSpec
+
+        del scope, task
+        targets = {
+            node.ref: self._TargetSpec(
+                ref=node.ref,
+                role=node.role,
+                label=node.label,
+                display_target=node.label,
+                visible=node.visible,
+                enabled=node.enabled,
+                field_kind="search" if node.role == "textbox" else None,
+                effect=Effect.DRAFT if node.role == "textbox" else Effect.READ,
+                click_effect=Effect.READ if node.role == "button" else None,
+                reversible=node.role == "textbox",
+                tags=frozenset({"search", "reversible_draft"})
+                if node.role == "textbox"
+                else frozenset({"search", "read_only"}),
+            )
+            for node in obs.nodes
+        }
+        is_fill = intent.op == StepOp.FILL
+        op_spec = OperationSpec(
+            id=f"browser.{intent.op.value}",
+            effect=Effect.DRAFT if is_fill else Effect.READ,
+            reversible=is_fill,
+            known_effect=True,
+        )
+        return self._Surface(
+            scope=self._scope,
+            account=self._scope.account,
+            lane=Lane.BROWSER,
+            surface=obs.surface,
+            profile=self._policy,
+            profile_path=Path("profiles/orders.json"),
+            targets=targets,
+            operation=op_spec,
+            operations={intent.target: op_spec},
+            origin=self._scope.origins[0],
+            controller=self._controller,
+            authority=self._authority,
+            watchdog=self._WatchdogHealth(
+                healthy=True,
+                mode="managed",
+                interception_reliable=True,
+                device_hotplug_ok=True,
+                input_origin_known=True,
+                foreground_terminal=True,
+                sigint_handler=True,
+                local_stop_command=True,
+            ),
+            attended=True,
+        )
+
+    def resolve(self, step: Step, obs: Observation, task: Task) -> Intent:
+        return resolve_intent(
+            step,
+            obs,
+            task,
+            registry=self.registry,
+            epoch=self._controller.epoch,
+            action_id=new_uuid4(),
+            deadline_ns=self._clock.now_ns() + task.deadline_ms * 1_000_000,
+            effect=Effect.DRAFT if step.op == StepOp.FILL else Effect.READ,
+        )
+
+    async def dispatch(self, intent: Intent, permit: Any) -> Result:
+        del permit
+        self.sent.append(intent)
+        if intent.op == StepOp.FILL:
+            self.filter_dispatches += 1
+            self.drifted = True
+            self.revision += 1
+        elif intent.op == StepOp.CLICK:
+            self.search_dispatches += 1
+            self.results_loaded = True
+            self.revision += 1
+        return Result(
+            action_id=intent.action_id,
+            status=ResultStatus.OK,
+            code=ErrorCode.OK,
+            effect=ResultEffect.NONE,
+            evidence_ref="ev:ok",
+        )
+
+    async def read(self, check: Check, deadline: int) -> Verdict:
+        del deadline
+        check_id = f"{check.reader}.{check.field}"
+        state = VerdictState.PASS if self.results_loaded else VerdictState.FAIL
+        return Verdict(
+            state=state,
+            check_id=check_id,
+            evidence_ref="ev:read",
+            observed_ns=self._clock.now_ns(),
+        )
+
+    async def close(self) -> None:
+        return None
+
+
+def _cu15_orders_setup(
+    tmp_path: Path, query: str
+) -> tuple[Scope, Task, KnowledgeRegistry, Any, SkillRuntimeContext]:
+    from deskagent.knowledge import Grant, KnowledgeRegistry, local_operator
+
+    scope = Scope(
+        v=1,
+        id=new_uuid4(),
+        account="tenant-orders-cu15",
+        roots=[],
+        origins=["http://127.0.0.1:43115"],
+        windows=[],
+        policy_rev=1,
+    )
+    reg = _CU15OrdersDriver(scope, FakeClock(CLOCK_START), controller=StopController()).registry
+    knowledge = KnowledgeRegistry(
+        tmp_path / "knowledge",
+        clock=lambda: datetime.datetime(2026, 4, 21, 12, 0, tzinfo=datetime.UTC),
+    )
+    bundle = knowledge.install_builtin(
+        "orders.search",
+        scope=scope,
+        operator=local_operator(),
+        activate=True,
+        contract_registry=reg,
+    )
+    task = Task(
+        v=1,
+        id=new_uuid4(),
+        profile="orders.search",
+        goal="Search orders for the query",
+        scope_id=scope.id,
+        slots={
+            "query": Slot(kind=SlotKind.TEXT, value=query, origin=SlotOrigin.USER),
+        },
+        checks=[
+            Check(
+                reader="orders_reader",
+                subject="orders:selection",
+                field="selected",
+                op=CheckOp.EXISTS,
+                expected_slot=None,
+            )
+        ],
+        allow=["orders.search", "orders.select"],
+        deadline_ms=15_000,
+    )
+    runtime = SkillRuntimeContext(
+        scope=scope,
+        profile_version="orders.search@1",
+        locale="en-US",
+        origin=scope.origins[0],
+        grant=Grant(profile="orders.search", account_scope=scope.account),
+        now_utc=lambda: datetime.datetime(2026, 4, 21, 12, 0, tzinfo=datetime.UTC),
+    )
+    return scope, task, knowledge, bundle, runtime
+
+
+@pytest.mark.asyncio
+async def test_cu15_planner_route_drift_replans_only_remaining_step_and_blocks_repeat(
+    tmp_path: Path,
+) -> None:
+    from deskagent.knowledge import BundleStatus, RemainingGoal
+    from deskagent.planner.context import build_user_blocks
+
+    canary = "CU15_PLANNER_CANARY_424242"
+    scope, task, knowledge, bundle, runtime = _cu15_orders_setup(tmp_path, canary)
+    clock = FakeClock(CLOCK_START)
+    controller = StopController(clock=clock)
+    driver = _CU15OrdersDriver(scope, clock, controller=controller)
+    seen_contexts: list[PlannerContext] = []
+
+    class _CU15Planner:
+        async def decide(self, context: PlannerContext, deadline_ns: int) -> Proposal:
+            del deadline_ns
+            seen_contexts.append(context)
+            turn = len(seen_contexts)
+            if turn == 1:
+                assert "orders.search" in context.skill_ids
+                assert context.remaining_goal is None
+                return Proposal(
+                    v=1,
+                    observation=context.safe_observation.id,
+                    mode=Mode.SKILL,
+                    steps=[
+                        Step(op=StepOp.RUN_SKILL, target="orders.search", args=[], x=None, y=None)
+                    ],
+                    message=None,
+                )
+            if turn == 2:
+                rg = context.remaining_goal
+                assert isinstance(rg, RemainingGoal)
+                assert rg.digest == bundle.digest
+                assert rg.next_step_index == 1
+                assert rg.reason == "missing_anchor"
+                assert [(v.step_index, v.check_id) for v in rg.verified_steps] == [
+                    (0, "filter_matches")
+                ]
+                assert [
+                    (r.step_index, r.op, r.anchor_id, r.check_id) for r in rg.remaining_steps
+                ] == [(1, "click", "search", "results_loaded")]
+                # Disabled skill digest must not be offered again in this run.
+                assert "orders.search" not in context.skill_ids
+                # Canary never appears in remaining_goal payload.
+                built = build_user_blocks(context)
+                rg_json = json.dumps(built.trusted_payload["remaining_goal"], sort_keys=True)
+                assert canary not in rg_json
+                assert "Search orders" not in rg_json
+                assert "127.0.0.1" not in rg_json
+                # Attempt to repeat step 0 (fill filter) with the freshly issued ref!
+                textbox = next(n for n in context.safe_observation.nodes if n.role == "textbox")
+                return Proposal(
+                    v=1,
+                    observation=context.safe_observation.id,
+                    mode=Mode.ACT,
+                    steps=[
+                        Step(
+                            op=StepOp.FILL,
+                            target=textbox.ref,
+                            args=[StepArg(name="value", slot="query")],
+                            x=None,
+                            y=None,
+                        )
+                    ],
+                    message=None,
+                )
+            if turn == 3:
+                assert context.previous_failure is not None
+                assert context.previous_failure.reason == "duplicate_verified_effect"
+                assert "orders.search" not in context.skill_ids
+                button = next(n for n in context.safe_observation.nodes if n.role == "button")
+                return Proposal(
+                    v=1,
+                    observation=context.safe_observation.id,
+                    mode=Mode.ACT,
+                    steps=[Step(op=StepOp.CLICK, target=button.ref, args=[], x=None, y=None)],
+                    message=None,
+                )
+            return Proposal(
+                v=1,
+                observation=context.safe_observation.id,
+                mode=Mode.FINISH,
+                steps=[],
+                message=None,
+            )
+
+    try:
+        report = await run(
+            task,
+            RuntimePorts(
+                scope=scope,
+                driver=driver,
+                registry=driver.registry,
+                planner=_CU15Planner(),
+                knowledge=knowledge,
+                skill_runtime=runtime,
+                surface_provider=lambda intent, obs, task: driver.policy_surface(
+                    obs, scope, intent, task
+                ),
+                profile_check=lambda t: t.profile == "orders.search",
+                clock=clock,
+                controller=controller,
+                authority=driver.authority,
+                lease_path=_lock_path(tmp_path, "cu15-planner.lock"),
+                sleep=_no_sleep,
+            ),
+            controller,
+        )
+        assert report.status == TerminalStatus.VERIFIED, (report.status, report.reason)
+        assert driver.filter_dispatches == 1, "first verified write must not be repeated"
+        assert driver.search_dispatches == 1
+        assert len(seen_contexts) == 4
+        assert knowledge.status(bundle.digest, scope) == BundleStatus.DISABLED
+    finally:
+        knowledge.close()
+
+
+@pytest.mark.asyncio
+async def test_cu15_explicit_local_route_drift_no_planner_carries_remaining_goal(
+    tmp_path: Path,
+) -> None:
+    from deskagent.knowledge import BundleStatus, ExplicitSkillCommand, RemainingGoal
+
+    canary = "CU15_LOCAL_CANARY_888888"
+    scope, task, knowledge, bundle, runtime = _cu15_orders_setup(tmp_path, canary)
+    clock = FakeClock(CLOCK_START)
+    controller = StopController(clock=clock)
+    driver = _CU15OrdersDriver(scope, clock, controller=controller)
+    planner = _ScriptedPlanner()
+
+    try:
+        report = await run(
+            task,
+            RuntimePorts(
+                scope=scope,
+                driver=driver,
+                registry=driver.registry,
+                planner=planner,
+                knowledge=knowledge,
+                skill_runtime=runtime,
+                explicit_skill=ExplicitSkillCommand(
+                    task_id=task.id, scope_id=scope.id, skill_name="orders.search"
+                ),
+                surface_provider=lambda intent, obs, task: driver.policy_surface(
+                    obs, scope, intent, task
+                ),
+                profile_check=lambda t: t.profile == "orders.search",
+                clock=clock,
+                controller=controller,
+                authority=driver.authority,
+                lease_path=_lock_path(tmp_path, "cu15-local.lock"),
+                sleep=_no_sleep,
+            ),
+            controller,
+        )
+        assert report.status == TerminalStatus.BLOCKED
+        assert report.reason == "missing_precondition"
+        assert report.planner_calls == 0
+        assert planner.calls == 0
+        assert driver.filter_dispatches == 1
+        assert driver.search_dispatches == 0
+        assert isinstance(report.remaining_goal, RemainingGoal)
+        assert report.remaining_goal.next_step_index == 1
+        assert report.remaining_goal.reason == "missing_anchor"
+        assert canary not in json.dumps(report.remaining_goal.to_dict(), sort_keys=True)
+        assert knowledge.status(bundle.digest, scope) == BundleStatus.DISABLED
+    finally:
+        knowledge.close()
+
+
+def test_cu15_repeat_guard_compares_controls_not_reissued_refs() -> None:
+    from types import SimpleNamespace
+
+    from deskagent.runtime.controller import _repeats_verified_effect, _VerifiedEffect
+
+    def repeats(effect: _VerifiedEffect, ref: str, label: str) -> bool:
+        nodes = [SimpleNamespace(ref=ref, role="textbox", label=label)]
+        args = [StepArg(name="value", slot="query")]
+        step = Step(op=StepOp.FILL, target=ref, args=args, x=None, y=None)
+        return _repeats_verified_effect(
+            cast(Any, SimpleNamespace(verified_effects=[effect])),
+            step,
+            cast(Any, SimpleNamespace(nodes=nodes)),
+        )
+
+    named = _VerifiedEffect(op="fill", target="n3", role="textbox", label="Filter")
+    assert repeats(named, "n4", "Filter") is True
+    assert repeats(named, "n3", "Notes") is False
+    unnamed = _VerifiedEffect(op="fill", target="n3", role="textbox", label="")
+    assert repeats(unnamed, "n3", "") is True
+    assert repeats(unnamed, "n4", "") is False

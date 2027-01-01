@@ -53,6 +53,8 @@ final class SessionController {
     private var lastOutstanding: [String] = []
     private var lastEstimatedCost: Int = 0
     private var lastActualCost: Int = 0
+    private var lastRemainingGoal: RemainingGoal?
+    private var lastRemainingGoalMessage = ""
     private var runPromptWindow: NSWindow?
     private var previewWindow: NSWindow?
     private var pendingIntent: [String: Any]?
@@ -175,6 +177,8 @@ final class SessionController {
         lastOutstanding = []
         lastEstimatedCost = 0
         lastActualCost = 0
+        lastRemainingGoal = nil
+        lastRemainingGoalMessage = ""
         statusTextValue = "Starting secure session"
         operationTextValue = "Idle"
         lock.unlock()
@@ -324,6 +328,16 @@ final class SessionController {
             }
             let estimated = (body["estimated_cost_micro_usd"] as? NSNumber)?.intValue ?? 0
             let confirmed = (body["confirmed_cost_micro_usd"] as? NSNumber)?.intValue ?? 0
+            var parsedRemaining: RemainingGoal?
+            var remainingSummary = ""
+            if let rawRemaining = body["remaining_goal"], !(rawRemaining is NSNull) {
+                if let validRemaining = RemainingGoalParser.parseObject(rawRemaining) {
+                    parsedRemaining = validRemaining
+                    remainingSummary = validRemaining.plainSentence
+                } else {
+                    remainingSummary = "Remaining workflow details were rejected because they failed validation."
+                }
+            }
             lock.lock()
             if stopLatchedValue && status != "CANCELLED" {
                 // Never let a late completion revive an old stopped run.
@@ -340,9 +354,13 @@ final class SessionController {
             lastOutstanding = outstanding
             lastEstimatedCost = estimated
             lastActualCost = confirmed
+            lastRemainingGoal = parsedRemaining
+            lastRemainingGoalMessage = remainingSummary
             let label = SessionController.label(forStatus: status)
             operationTextValue = "Result: \(label) (\(status))"
-            statusTextValue = "Completed: \(label); exit \(exitCode)"
+            statusTextValue = remainingSummary.isEmpty
+                ? "Completed: \(label); exit \(exitCode)"
+                : remainingSummary
             lock.unlock()
             publish()
             return
@@ -646,9 +664,12 @@ final class SessionController {
         return lines
     }
 
-    // Local MCP clients may only propose one of the reviewed skills.
+    enum ProposalSource { case mcp, promptBar }
+
+    // Local MCP clients and the prompt bar may only propose one of the reviewed skills.
     // Validate here even if the caller bypasses the Python adapter.
-    func propose(_ fields: [String: String], ready: Bool, stopped: Bool, idle: Bool) -> String {
+    func propose(_ fields: [String: String], ready: Bool, stopped: Bool, idle: Bool,
+                 source: ProposalSource = .mcp) -> String {
         guard let action = fields["action"] else { return "invalid" }
         let state = stopped || isStopLatched ? "stopped" : (ready ? "ready" : "start_session")
         if fields.count == 1 && (action == "status" || action == "result") && previewWindow?.isVisible == true {
@@ -702,7 +723,7 @@ final class SessionController {
         pendingIntent = intent
         pendingProfile = profile
         presentEgressPreview(profile: profile, account: account, workspace: workspace,
-                             origin: origin, slots: slots, localSkill: skill, external: true)
+                             origin: origin, slots: slots, localSkill: skill, external: source)
         return "review_pending"
     }
 
@@ -720,7 +741,7 @@ final class SessionController {
         origin: String?,
         slots: [String: String],
         localSkill: String?,
-        external: Bool = false
+        external: ProposalSource? = nil
     ) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
@@ -743,10 +764,13 @@ final class SessionController {
             slots: slots,
             localSkill: localSkill
         )
-        if external {
-            lines = [
+        if let external {
+            lines = (external == .mcp ? [
                 "Untrusted MCP proposal. Verify the destination and full text.",
                 "Claude Code may already have sent the proposal to its provider.",
+            ] : [
+                "Reviewed workflow typed in the prompt bar. Verify the destination and full text.",
+            ]) + [
                 "DeskAgent will run the local skill only after your approval.",
                 "Workspace or origin: " + (workspace ?? origin ?? ""),
                 "Skill: " + (localSkill ?? ""),
@@ -759,8 +783,10 @@ final class SessionController {
             defer: false
         )
         panel.title = "DeskAgent · Egress Preview — Confirm Before Sending"
-        if external {
-            panel.title = "DeskAgent · Review external MCP proposal"
+        if let external {
+            panel.title = external == .mcp
+                ? "DeskAgent · Review external MCP proposal"
+                : "DeskAgent · Review workflow"
             panel.styleMask.remove(.closable)
         }
         panel.isReleasedWhenClosed = false
@@ -866,6 +892,8 @@ final class SessionController {
         lastReason = ""
         lastChecks = []
         lastOutstanding = []
+        lastRemainingGoal = nil
+        lastRemainingGoalMessage = ""
         operationTextValue = "Trusted intent sent; waiting for worker"
         statusTextValue = "Running \(SessionController.sanitize(profile)) profile"
         lock.unlock()
@@ -1468,6 +1496,12 @@ final class SessionController {
             lines.append("Completed checks: \(snapshot.11.isEmpty ? "none" : snapshot.11.joined(separator: ", "))")
             lines.append("Pending uncertain effects: \(snapshot.12.isEmpty ? "none" : snapshot.12.joined(separator: ", "))")
             lines.append("Cost estimated: \(snapshot.13) micro-USD; actual: \(snapshot.14) micro-USD")
+            lock.lock()
+            let remainingSummary = lastRemainingGoalMessage
+            lock.unlock()
+            if !remainingSummary.isEmpty {
+                lines.append("Remaining workflow: \(remainingSummary)")
+            }
         }
         lock.lock()
         let learnLines = lastLearnLines

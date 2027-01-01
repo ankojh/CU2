@@ -315,7 +315,7 @@ def _safe_run_event(outcome: Any) -> dict[str, Any]:
             ):
                 completed.append(str(verdict.get("check_id", ""))[:64])
     outstanding = payload.get("outstanding_actions", []) if isinstance(payload, dict) else []
-    return {
+    event: dict[str, Any] = {
         "type": "run_complete",
         "status": status,
         "state": payload.get("state", "failed") if isinstance(payload, dict) else "failed",
@@ -335,6 +335,15 @@ def _safe_run_event(outcome: Any) -> dict[str, Any]:
         if isinstance(payload, dict)
         else 0,
     }
+    raw_remaining = payload.get("remaining_goal") if isinstance(payload, dict) else None
+    if raw_remaining is not None:
+        try:
+            from deskagent.knowledge.compile import RemainingGoal
+
+            event["remaining_goal"] = RemainingGoal.from_dict(raw_remaining).to_dict()
+        except Exception:
+            pass
+    return event
 
 
 def _is_learning_intent(payload: bytes) -> bool:

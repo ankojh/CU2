@@ -173,18 +173,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var heartbeatCounter = 0
     private var proposalPort: CFMessagePort?
 
+    private func proposeFields(_ fields: [String: String],
+                               source: SessionController.ProposalSource) -> String {
+        let ready = sessionStarted && !stopLatched && bridge?.isHandshakeComplete == true
+            && bridge?.isStopped == false && bridge?.isFenced == false
+        return sessionController.propose(fields, ready: ready, stopped: stopLatched,
+                                         idle: !sessionStarted && bridge == nil, source: source)
+    }
+
     fileprivate func handleProposal(_ data: Data) -> String {
         guard let fields = try? JSONDecoder().decode([String: String].self, from: data)
         else { return "invalid" }
-        let ready = sessionStarted && !stopLatched && bridge?.isHandshakeComplete == true
-            && bridge?.isStopped == false && bridge?.isFenced == false
         if fields == ["action": "result"], stopLatched, let reason = stopReason,
            ["lock", "permission_lost", "operator_stop", "pointer_motion", "unknown_origin",
             "app_exit", "tap_unhealthy", "escape", "proposal_dispatch_failed"].contains(reason) {
             return "stopped_" + reason
         }
-        return sessionController.propose(fields, ready: ready, stopped: stopLatched,
-                                         idle: !sessionStarted && bridge == nil)
+        return proposeFields(fields, source: .mcp)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -311,6 +316,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AppNotes.ensureStarterNotes()
         promptAgent.recoverInstantReceipts()
         promptAgent.onPhaseChanged = { [weak self] _ in self?.updateMenuPresentation() }
+        promptAgent.onSkillProposal = { [weak self] fields in
+            guard let self else { return "unavailable" }
+            return self.proposeFields(fields, source: .promptBar)
+        }
         hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
             self?.promptBar.toggleSpeech()
         }

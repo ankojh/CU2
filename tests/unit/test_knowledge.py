@@ -2667,3 +2667,331 @@ async def test_final_gate_rechecks_deadline_after_async_confirmation(
     assert result.diagnostic.reason == "deadline_elapsed"
     assert driver.dispatch_calls == 0
     registry.close()
+
+
+# ---------------------------------------------------------------------------
+# CU-15: RemainingGoal shared vectors, drift continuation, and canary safety
+# ---------------------------------------------------------------------------
+
+
+def test_remaining_goal_shared_vectors() -> None:
+    from deskagent.knowledge import RemainingGoalError, parse_remaining_goal
+
+    vectors_path = (
+        Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "remaining_goal_vectors.json"
+    )
+    data = json.loads(vectors_path.read_text(encoding="utf-8"))
+    assert data["v"] == 1
+    for case in data["cases"]:
+        if case["expect"] == "accept":
+            goal = parse_remaining_goal(case["raw_json"])
+            assert goal.skill_name == case["expected_skill"]
+            assert goal.next_step_index == case["expected_next_step_index"]
+            assert len(goal.verified_steps) == case["expected_verified_count"]
+            assert len(goal.remaining_steps) == case["expected_remaining_count"]
+            assert parse_remaining_goal(json.dumps(goal.to_dict())) == goal
+        else:
+            with pytest.raises(RemainingGoalError) as exc_info:
+                parse_remaining_goal(case["raw_json"])
+            assert exc_info.value.error_code == case["error_code"], (
+                case["name"],
+                exc_info.value.error_code,
+            )
+
+
+async def test_step2_drift_attaches_remaining_goal_without_canary_leak(tmp_path: Path) -> None:
+    from deskagent.knowledge import RemainingGoal, scope_hash
+    from deskagent.planner.context import PlannerContext, build_user_blocks
+    from deskagent.safety.redact import redact
+
+    canary = "CU15_CANARY_SLOT_VALUE_987654"
+    scope = _scope(tmp_path)
+    registry, bundle = _install_builtin(
+        tmp_path, scope, "orders.search", contract_registry=_contract_registry("orders")
+    )
+    task = _orders_task(scope, query=canary)
+    clock = FakeClock(5_000_000_000)
+    driver = OrdersDriver(scope, clock)
+
+    def drift_second_control(*_args: Any) -> None:
+        driver.mode = "renamed"
+
+    driver.hook = drift_second_control
+    executor = SkillExecutor(
+        registry,
+        runtime=_orders_runtime(scope),
+        driver=driver,
+        contract_registry=driver.registry,
+        controller=StopController(clock=clock),
+        clock=clock,
+    )
+    result = await executor.run(
+        task,
+        command=ExplicitSkillCommand(
+            task_id=task.id, scope_id=scope.id, skill_name="orders.search"
+        ),
+    )
+    assert result.status == RunStatus.DISABLED
+    assert result.diagnostic is not None
+    assert result.diagnostic.reason == "missing_precondition"
+    assert driver.dispatch_calls == 1
+    assert [r.state for r in result.receipts] == ["VERIFIED"]
+    assert registry.status(bundle.digest, scope) == BundleStatus.DISABLED
+
+    remaining = result.remaining_goal
+    assert isinstance(remaining, RemainingGoal)
+    assert remaining.skill_name == "orders.search"
+    assert remaining.version == bundle.version
+    assert remaining.digest == bundle.digest
+    assert remaining.scope_hash == scope_hash(scope)
+    assert remaining.next_step_index == 1
+    assert remaining.reason == "missing_anchor"
+    assert [(v.step_index, v.check_id) for v in remaining.verified_steps] == [(0, "filter_matches")]
+    assert [(r.step_index, r.op, r.anchor_id, r.check_id) for r in remaining.remaining_steps] == [
+        (1, "click", "search", "results_loaded")
+    ]
+    assert remaining.post_checks == ("search_results_match",)
+
+    serialized = json.dumps(remaining.to_dict(), sort_keys=True)
+    assert canary not in serialized
+    assert "Search orders" not in serialized
+    assert "127.0.0.1" not in serialized
+    assert str(tmp_path) not in serialized
+
+    # Canary never appears in remaining_goal serialized inside PlannerContext trusted payload.
+    # (Use a separate task with a benign query to verify remaining_goal itself leaks nothing.)
+    obs = await driver.observe(scope, clock.now_ns() + 5_000_000_000)
+    safe_obs = redact(obs, scope)
+    benign_task = _orders_task(scope, query="benign")
+    ctx = PlannerContext(
+        task=benign_task,
+        observation=obs,
+        safe_observation=safe_obs,
+        remaining_goal=remaining,
+    )
+    built = build_user_blocks(ctx)
+    assert built.trusted_payload["remaining_goal"] == remaining.to_dict()
+    assert canary not in json.dumps(built.trusted_payload, sort_keys=True)
+    registry.close()
+
+
+async def test_no_remaining_goal_on_uncertain_failed_verify_stop_or_revoke(
+    tmp_path: Path,
+) -> None:
+    # 1. Uncertain first write
+    scope1 = _scope(tmp_path / "uncertain")
+    reg1, _b1 = _install_builtin(tmp_path / "uncertain", scope1, "orders.search")
+    t1 = _orders_task(scope1)
+    clk1 = FakeClock(5_000_000_000)
+    drv1 = OrdersDriver(scope1, clk1)
+    drv1.unknown_dispatch = True
+    res1 = await SkillExecutor(
+        reg1,
+        runtime=_orders_runtime(scope1),
+        driver=drv1,
+        contract_registry=drv1.registry,
+        controller=StopController(clock=clk1),
+        clock=clk1,
+    ).run(
+        t1,
+        command=ExplicitSkillCommand(task_id=t1.id, scope_id=scope1.id, skill_name="orders.search"),
+    )
+    assert res1.status == RunStatus.QUARANTINED
+    assert res1.remaining_goal is None
+    reg1.close()
+
+    # 2. Failed verification on step 2 (unexpected postcondition)
+    scope2 = _scope(tmp_path / "failed_verify")
+    reg2, _b2 = _install_builtin(tmp_path / "failed_verify", scope2, "orders.search")
+    t2 = _orders_task(scope2)
+    clk2 = FakeClock(5_000_000_000)
+    drv2 = OrdersDriver(scope2, clk2)
+    drv2.fail_reads = True
+    res2 = await SkillExecutor(
+        reg2,
+        runtime=_orders_runtime(scope2),
+        driver=drv2,
+        contract_registry=drv2.registry,
+        controller=StopController(clock=clk2),
+        clock=clk2,
+    ).run(
+        t2,
+        command=ExplicitSkillCommand(task_id=t2.id, scope_id=scope2.id, skill_name="orders.search"),
+    )
+    assert res2.status == RunStatus.QUARANTINED
+    assert res2.remaining_goal is None
+    reg2.close()
+
+    # 3. Stop mid-run
+    scope3 = _scope(tmp_path / "stop")
+    reg3, _b3 = _install_builtin(tmp_path / "stop", scope3, "orders.search")
+    t3 = _orders_task(scope3)
+    clk3 = FakeClock(5_000_000_000)
+    ctl3 = StopController(clock=clk3)
+    drv3 = OrdersDriver(scope3, clk3)
+    drv3.hook = lambda *_a: ctl3.trip("escape")
+    res3 = await SkillExecutor(
+        reg3,
+        runtime=_orders_runtime(scope3),
+        driver=drv3,
+        contract_registry=drv3.registry,
+        controller=ctl3,
+        clock=clk3,
+    ).run(
+        t3,
+        command=ExplicitSkillCommand(task_id=t3.id, scope_id=scope3.id, skill_name="orders.search"),
+    )
+    assert res3.status in (RunStatus.INTERRUPTED, RunStatus.QUARANTINED)
+    assert res3.remaining_goal is None
+    reg3.close()
+
+    # 4. Grant revocation mid-run
+    scope4 = _scope(tmp_path / "revoke")
+    reg4, _b4 = _install_builtin(tmp_path / "revoke", scope4, "orders.search")
+    t4 = _orders_task(scope4)
+    clk4 = FakeClock(5_000_000_000)
+    revoked = {"flag": False}
+    drv4 = OrdersDriver(scope4, clk4)
+    drv4.hook = lambda *_a: revoked.__setitem__("flag", True)
+    res4 = await SkillExecutor(
+        reg4,
+        runtime=_orders_runtime(
+            scope4,
+            grant_provider=lambda *_a: Grant(profile="orders.search", revoked=revoked["flag"]),
+        ),
+        driver=drv4,
+        contract_registry=drv4.registry,
+        controller=StopController(clock=clk4),
+        clock=clk4,
+    ).run(
+        t4,
+        command=ExplicitSkillCommand(task_id=t4.id, scope_id=scope4.id, skill_name="orders.search"),
+    )
+    assert res4.status == RunStatus.REFUSED
+    assert res4.remaining_goal is None
+    reg4.close()
+
+
+async def test_draft_expired_cross_site_and_revoked_ineligible_zero_input(tmp_path: Path) -> None:
+    # Draft (installed but not activated)
+    scope_draft = _scope(tmp_path / "draft")
+    reg_d, _clk = _registry(tmp_path / "draft")
+    map_doc, rules, skill = load_builtin_sources("orders.search")
+    bundle_d = reg_d.install_bundle(
+        map_doc,
+        rules,
+        skill,
+        scope=scope_draft,
+        operator=local_operator(),
+        review_ref="review:cu15:draft",
+        contract_registry=_contract_registry("orders"),
+    )
+    assert reg_d.status(bundle_d.digest, scope_draft) == BundleStatus.VERIFIED
+    assert reg_d.active_bundles(scope_draft) == []
+    t_d = _orders_task(scope_draft)
+    drv_d = OrdersDriver(scope_draft, FakeClock(5_000_000_000))
+    res_d = await SkillExecutor(
+        reg_d,
+        runtime=_orders_runtime(scope_draft),
+        driver=drv_d,
+        contract_registry=drv_d.registry,
+        controller=StopController(clock=drv_d.clock),
+        clock=drv_d.clock,
+    ).run(
+        t_d,
+        command=ExplicitSkillCommand(
+            task_id=t_d.id, scope_id=scope_draft.id, skill_name="orders.search"
+        ),
+    )
+    assert res_d.status == RunStatus.DISABLED
+    assert res_d.remaining_goal is None
+    assert drv_d.dispatch_calls == 0
+    reg_d.close()
+
+    # Revoked (disabled)
+    scope_rev = _scope(tmp_path / "revoked")
+    reg_r, bundle_r = _install_builtin(tmp_path / "revoked", scope_rev, "orders.search")
+    reg_r.disable(
+        bundle_r.digest,
+        scope=scope_rev,
+        reason="operator_revoked",
+        capability=local_operator(),
+    )
+    t_r = _orders_task(scope_rev)
+    drv_r = OrdersDriver(scope_rev, FakeClock(5_000_000_000))
+    res_r = await SkillExecutor(
+        reg_r,
+        runtime=_orders_runtime(scope_rev),
+        driver=drv_r,
+        contract_registry=drv_r.registry,
+        controller=StopController(clock=drv_r.clock),
+        clock=drv_r.clock,
+    ).run(
+        t_r,
+        command=ExplicitSkillCommand(
+            task_id=t_r.id, scope_id=scope_rev.id, skill_name="orders.search"
+        ),
+    )
+    assert res_r.status == RunStatus.DISABLED
+    assert res_r.remaining_goal is None
+    assert drv_r.dispatch_calls == 0
+    reg_r.close()
+
+    # Cross-site (different origin)
+    scope_a = _scope(tmp_path / "site_a", origins=("http://127.0.0.1:41001",))
+    scope_b = _scope(tmp_path / "site_b", origins=("http://127.0.0.1:41002",))
+    reg_x, _bx = _install_builtin(tmp_path / "site_x", scope_a, "orders.search")
+    t_b = _orders_task(scope_b)
+    drv_b = OrdersDriver(scope_b, FakeClock(5_000_000_000))
+    res_b = await SkillExecutor(
+        reg_x,
+        runtime=_orders_runtime(scope_b),
+        driver=drv_b,
+        contract_registry=drv_b.registry,
+        controller=StopController(clock=drv_b.clock),
+        clock=drv_b.clock,
+    ).run(
+        t_b,
+        command=ExplicitSkillCommand(
+            task_id=t_b.id, scope_id=scope_b.id, skill_name="orders.search"
+        ),
+    )
+    assert res_b.status in (RunStatus.DISABLED, RunStatus.REFUSED)
+    assert res_b.remaining_goal is None
+    assert drv_b.dispatch_calls == 0
+    reg_x.close()
+
+    # Expired rule (install valid, then advance clock past expiry)
+    scope_e = _scope(tmp_path / "expired")
+    expired_clock = [NOW]
+    expired_rules = [
+        _rule(
+            "r-expired",
+            {},
+            "confirm",
+            expires_utc=(NOW + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+    ]
+    reg_e, _be = _custom_rules_bundle(
+        tmp_path / "expired", scope_e, expired_rules, now=expired_clock
+    )
+    expired_clock[0] = NOW + datetime.timedelta(minutes=10)
+    t_e = _orders_task(scope_e)
+    drv_e = OrdersDriver(scope_e, FakeClock(5_000_000_000))
+    res_e = await SkillExecutor(
+        reg_e,
+        runtime=_orders_runtime(scope_e, now_utc=expired_clock[0]),
+        driver=drv_e,
+        contract_registry=drv_e.registry,
+        controller=StopController(clock=drv_e.clock),
+        clock=drv_e.clock,
+    ).run(
+        t_e,
+        command=ExplicitSkillCommand(
+            task_id=t_e.id, scope_id=scope_e.id, skill_name="orders.search"
+        ),
+    )
+    assert res_e.status in (RunStatus.DISABLED, RunStatus.REFUSED)
+    assert res_e.remaining_goal is None
+    assert drv_e.dispatch_calls == 0
+    reg_e.close()

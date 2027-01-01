@@ -1682,6 +1682,7 @@ def harness_binary() -> Path:
             str(MAC / "FastPathAuth.swift"),
             str(MAC / "FastPathVerify.swift"),
             str(MAC / "InstantCommand.swift"),
+            str(MAC / "SkillCommand.swift"),
             str(MAC / "ControlGrounding.swift"),
             str(MAC / "VisualCrop.swift"),
             str(MAC / "StepGroup.swift"),
@@ -15468,3 +15469,82 @@ def test_cu14_real_routes_step_group_and_instant(
         assert after3["signal_source"]["total_cancellations"] == 1
     finally:
         agent3.send("stop")
+
+
+def test_cu15_prompt_bar_skill_commands_and_normal_route(agent: Agent) -> None:
+    agent.send("add", text='run skill orders.search port=8765 query="order 42"')
+    st = agent.send("state")
+    assert st["phase"] == "done"
+    assert "Review window opened" in st["message"]
+    assert agent.send("skillProposals")["proposals"] == [
+        {"action": "review_orders", "port": "8765", "query": "order 42"}
+    ]
+    assert agent.events("prompt") == []
+
+    agent.send("add", text='run skill workspace.create_draft file="note.txt" body="hello world"')
+    st2 = agent.send("state")
+    assert st2["phase"] == "done"
+    assert agent.send("skillProposals")["proposals"][-1] == {
+        "action": "review_draft",
+        "filename": "note.txt",
+        "body": "hello world",
+    }
+    assert agent.events("prompt") == []
+
+    # Curly quotes, as macOS may substitute while typing.
+    agent.send("add", text="run skill orders.search port=8765 query=\u201corder 43\u201d")
+    assert agent.send("skillProposals")["proposals"].pop() == {
+        "action": "review_orders",
+        "port": "8765",
+        "query": "order 43",
+    }
+
+    for bad in (
+        "run skill ",
+        'run skill unknown.skill port=8765 query="x"',
+        'run skill orders.search port=0 query="x"',
+        'run skill orders.search port=08080 query="x"',
+        'run skill orders.search port=8765 query=""',
+        'run skill workspace.create_draft file="../evil.txt" body="ok"',
+        'run skill workspace.create_draft file="note.sh" body="ok"',
+    ):
+        before = len(agent.send("skillProposals")["proposals"])
+        agent.send("add", text=bad)
+        st_bad = agent.send("state")
+        assert st_bad["phase"] == "failed", bad
+        assert st_bad["message"], bad
+        assert len(agent.send("skillProposals")["proposals"]) == before, bad
+        assert agent.events("prompt") == [], bad
+
+    # Ordinary sentence containing "run skill" later takes the normal Claude route.
+    final = agent.finish("Please tell me how to run skill orders.search later")
+    assert final["phase"] == "done"
+    assert agent.events("prompt")
+    assert len(agent.send("skillProposals")["proposals"]) == 3
+
+    # A running task keeps its state, and no second workflow starts beside it.
+    agent.send("add", text="hang on the report")
+    agent.send("add", text='run skill orders.search port=8765 query="order 44"')
+    st_busy = agent.send("state")
+    assert st_busy["phase"] == "running"
+    assert "current task" in st_busy["message"]
+    assert len(agent.send("skillProposals")["proposals"]) == 3
+    agent.send("stop")
+
+
+def test_cu15_swift_remaining_goal_shared_vectors(agent: Agent) -> None:
+    vectors_path = REPO_ROOT / "tests" / "fixtures" / "remaining_goal_vectors.json"
+    data = json.loads(vectors_path.read_text(encoding="utf-8"))
+    assert data["v"] == 1
+    for case in data["cases"]:
+        res = agent.send("parseRemainingGoal", raw_json=case["raw_json"])
+        if case["expect"] == "accept":
+            assert res["ok"] is True, (case["name"], res)
+            assert res["skill_name"] == case["expected_skill"]
+            assert res["next_step_index"] == case["expected_next_step_index"]
+            assert res["verified_count"] == case["expected_verified_count"]
+            assert res["remaining_count"] == case["expected_remaining_count"]
+            assert res["plain_sentence"] == case["expected_plain_sentence"]
+        else:
+            assert res["ok"] is False, (case["name"], res)
+            assert res["error_code"] == case["error_code"], (case["name"], res)

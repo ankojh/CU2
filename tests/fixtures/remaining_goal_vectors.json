@@ -1,0 +1,168 @@
+{
+  "v": 1,
+  "description": "Shared Swift and Python RemainingGoal validation vectors. Every raw_json payload is parsed as raw UTF-8 bytes so duplicate keys, escapes, truncation, bool-vs-int, unknown keys and size limits behave identically across runtimes.",
+  "cases": [
+    {
+      "name": "accept_orders_step2_drift",
+      "expect": "accept",
+      "expected_skill": "orders.search",
+      "expected_next_step_index": 1,
+      "expected_verified_count": 1,
+      "expected_remaining_count": 1,
+      "expected_plain_sentence": "orders.search stopped before step 2 of 2 because the screen changed. 1 step is done and will not be repeated.",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":1,\"reason\":\"missing_anchor\",\"verified_steps\":[{\"step_index\":0,\"check_id\":\"filter_matches\"}],\"remaining_steps\":[{\"step_index\":1,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[\"search_results_match\"]}"
+    },
+    {
+      "name": "accept_entry_drift_zero_verified",
+      "expect": "accept",
+      "expected_skill": "orders.search",
+      "expected_next_step_index": 0,
+      "expected_verified_count": 0,
+      "expected_remaining_count": 2,
+      "expected_plain_sentence": "orders.search stopped before step 1 of 2 because the screen changed. Nothing was changed.",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"entry_mismatch\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"fill\",\"anchor_id\":\"filter\",\"check_id\":\"filter_matches\"},{\"step_index\":1,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[\"search_results_match\"]}"
+    },
+    {
+      "name": "accept_draft_hidden_anchor_no_post",
+      "expect": "accept",
+      "expected_skill": "workspace.create_draft",
+      "expected_next_step_index": 0,
+      "expected_verified_count": 0,
+      "expected_remaining_count": 1,
+      "expected_plain_sentence": "workspace.create_draft stopped before step 1 of 1 because the screen changed. Nothing was changed.",
+      "raw_json": "{\"v\":1,\"skill_name\":\"workspace.create_draft\",\"version\":2,\"digest\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"scope_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"next_step_index\":0,\"reason\":\"hidden_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"invoke\",\"anchor_id\":\"create_draft\",\"check_id\":\"draft_created\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_invalid_json",
+      "expect": "reject",
+      "error_code": "invalid_json",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\""
+    },
+    {
+      "name": "reject_duplicate_key_escaped",
+      "expect": "reject",
+      "error_code": "duplicate_key",
+      "raw_json": "{\"v\":1,\"\\u0076\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_payload_too_large",
+      "expect": "reject",
+      "error_code": "payload_too_large",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[],\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}"
+    },
+    {
+      "name": "reject_null_byte",
+      "expect": "reject",
+      "error_code": "null_byte",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders\\u0000search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_unknown_version",
+      "expect": "reject",
+      "error_code": "unknown_version",
+      "raw_json": "{\"v\":2,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_unknown_key_top_level",
+      "expect": "reject",
+      "error_code": "unknown_key",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[],\"query\":\"CANARY\"}"
+    },
+    {
+      "name": "reject_unknown_key_nested",
+      "expect": "reject",
+      "error_code": "unknown_key",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\",\"label\":\"Search\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_missing_key",
+      "expect": "reject",
+      "error_code": "missing_key",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}]}"
+    },
+    {
+      "name": "reject_bool_as_int",
+      "expect": "reject",
+      "error_code": "invalid_type",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":true,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_float_as_int",
+      "expect": "reject",
+      "error_code": "invalid_type",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1.5,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_invalid_id_dotdot",
+      "expect": "reject",
+      "error_code": "invalid_id",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"a..b\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_invalid_id_too_long",
+      "expect": "reject",
+      "error_code": "invalid_id",
+      "raw_json": "{\"v\":1,\"skill_name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_invalid_id_slash",
+      "expect": "reject",
+      "error_code": "invalid_id",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"drafts/note.txt\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_invalid_digest_uppercase",
+      "expect": "reject",
+      "error_code": "invalid_digest",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_invalid_digest_short",
+      "expect": "reject",
+      "error_code": "invalid_digest",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_invalid_op",
+      "expect": "reject",
+      "error_code": "invalid_op",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"exec\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_invalid_reason",
+      "expect": "reject",
+      "error_code": "invalid_reason",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"grant_revoked\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_verified_count_mismatch",
+      "expect": "reject",
+      "error_code": "invalid_steps",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":1,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":1,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_empty_remaining_steps",
+      "expect": "reject",
+      "error_code": "invalid_steps",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_non_contiguous_remaining",
+      "expect": "reject",
+      "error_code": "invalid_steps",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":1,\"reason\":\"missing_anchor\",\"verified_steps\":[{\"step_index\":0,\"check_id\":\"filter_matches\"}],\"remaining_steps\":[{\"step_index\":2,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[]}"
+    },
+    {
+      "name": "reject_duplicate_post_check",
+      "expect": "reject",
+      "error_code": "invalid_steps",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[\"c1\",\"c1\"]}"
+    },
+    {
+      "name": "reject_too_many_post_checks",
+      "expect": "reject",
+      "error_code": "too_many_items",
+      "raw_json": "{\"v\":1,\"skill_name\":\"orders.search\",\"version\":1,\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"scope_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"next_step_index\":0,\"reason\":\"missing_anchor\",\"verified_steps\":[],\"remaining_steps\":[{\"step_index\":0,\"op\":\"click\",\"anchor_id\":\"search\",\"check_id\":\"results_loaded\"}],\"post_checks\":[\"c0\",\"c1\",\"c2\",\"c3\",\"c4\",\"c5\",\"c6\",\"c7\",\"c8\",\"c9\",\"c10\",\"c11\",\"c12\",\"c13\",\"c14\",\"c15\",\"c16\"]}"
+    }
+  ]
+}
