@@ -19,6 +19,7 @@ from bench import prompt_hard
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONT_WINDOW = REPO_ROOT / "mac" / "DeskAgent" / "FrontWindow.swift"
 CLAUDE_SESSION = REPO_ROOT / "mac" / "DeskAgent" / "ClaudeSession.swift"
+COMMAND_ENVELOPE = REPO_ROOT / "mac" / "DeskAgent" / "CommandEnvelope.swift"
 ACTION_GATE = REPO_ROOT / "mac" / "DeskAgent" / "ActionGate.swift"
 
 
@@ -270,7 +271,7 @@ import Foundation
 import CoreGraphics
 
 enum CuaPin { static let appPath = "/Applications/CuaDriver.app" }
-final class LineBuffer { func append(_ data: Data) -> [Data] { [] } }
+final class LineBuffer { var hasPending: Bool { false }; func append(_ data: Data) -> [Data] { [] } }
 enum PromptAgent {
     static let readOnlyTools: Set<String> = ["list_windows", "get_window_state", "get_browser_state"]
 }
@@ -399,6 +400,7 @@ print(String(decoding: data, as: UTF8.self))
                 str(FRONT_WINDOW),
                 str(ACTION_GATE),
                 str(CLAUDE_SESSION),
+                str(COMMAND_ENVELOPE),
                 str(driver_path),
                 "-o",
                 str(binary_path),

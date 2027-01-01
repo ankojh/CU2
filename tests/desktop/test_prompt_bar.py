@@ -547,7 +547,9 @@ def scenario_leak(gen):
     echo = {"type": "user", "uuid": first_uuid, "isReplay": True,
             "message": {"role": "user", "content": "leak first"}}
     emit(echo)
-    t = {"type": "tool_use", "id": "tool-late-hook", "name": "mcp__cua__click",
+    global _tool_counter
+    _tool_counter += 1
+    t = {"type": "tool_use", "id": f"tool-late-hook-{_tool_counter}", "name": "mcp__cua__click",
          "input": {"app": "Notes", "name": "Leak"}}
     reply = run_hook(t)
     finish_tool(hook_handle(t, "click", t["input"], reply))
@@ -721,10 +723,13 @@ def scenario_drawerror(gen):
         "occluded: Another window covers this point. Call bring_to_front with pid and window_id, then retry.",
         "private detail 123.45 should never reach the log",
     ]
-    for index, text in enumerate(messages):
-        t = {"type": "tool_use", "id": f"draw-error-{index}",
+    global _tool_counter
+    for text in messages:
+        _tool_counter += 1
+        tid = f"draw-error-{_tool_counter}"
+        t = {"type": "tool_use", "id": tid,
              "name": "mcp__desk__draw", "input": args}
-        say(t, message_id=f"draw-error-{index}")
+        say(t, message_id=tid)
         reply = run_hook(t)
         handle = hook_handle(t, "draw", args, reply)
         if not reply["allowed"]:
@@ -1108,8 +1113,11 @@ def scenario_panelfollow(gen):
 def scenario_drawpermit(gen):
     with open(os.path.join(HOME, "draw_args.json")) as handle:
         args = json.load(handle)
-    t = {"type": "tool_use", "id": "draw-1", "name": "mcp__desk__draw", "input": args}
-    say(t, message_id="draw-1")
+    global _tool_counter
+    _tool_counter += 1
+    tid = f"draw-{_tool_counter}"
+    t = {"type": "tool_use", "id": tid, "name": "mcp__desk__draw", "input": args}
+    say(t, message_id=tid)
     reply = run_hook(t)
     log("draw_hook_ready", allowed=reply["allowed"], at=time.time())
     if not reply["allowed"]:
@@ -1349,8 +1357,55 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_open(gen, tokens)
     elif scenario == "Name":
         scenario_learning(gen)
+    elif scenario == "cu07":
+        scenario_cu07(gen, tokens)
     else:
         finish_turn(gen, "Unknown scenario.")
+
+
+def scenario_cu07(gen, tokens):
+    mode = tokens[1] if len(tokens) > 1 else "coord"
+    if mode == "coord":
+        t = tool("click", x=20000, y=10)
+        say(t)
+        reply = run_hook(t)
+        finish_turn(gen, "Denied." if not reply["allowed"] else "Allowed.")
+    elif mode == "batch":
+        steps = [{"tool": "press_key", "args": {"key": "tab"}} for _ in range(7)]
+        t = tool("run_steps", steps=steps)
+        say(t)
+        reply = run_hook(t)
+        finish_turn(gen, "Denied." if not reply["allowed"] else "Allowed.")
+    elif mode == "dupkey":
+        with _control_cond:
+            _control_responses["cli-dup-1"] = None
+        raw = (
+            '{"type":"control_request","request_id":"cli-dup-1","request":{'
+            '"subtype":"hook_callback","callback_id":"pre","tool_use_id":"tool-dup-1",'
+            '"input":{"tool_name":"mcp__cua__click","\\u0074ool_name":"mcp__cua__click",'
+            '"tool_input":{"x":10,"y":10},"tool_use_id":"tool-dup-1"}}}\n'
+        )
+        write_raw(raw)
+        resp = wait_control("cli-dup-1", 2.0)
+        output = {}
+        if resp is not None and resp.get("subtype") == "success":
+            output = (resp.get("response") or {}).get("hookSpecificOutput") or {}
+        decision = output.get("permissionDecision")
+        log("dupkey_response", decision=decision, received=resp is not None, at=time.time())
+        finish_turn(gen, "Dup denied." if decision == "deny" else f"Dup {decision}.")
+    elif mode == "legacy":
+        t = tool("move_cursor", x=50, y=60)
+        say(t)
+        reply = run_hook(t)
+        finish_turn(gen, "Allowed." if reply["allowed"] else "Denied.")
+    elif mode == "secret":
+        sentinel = tokens[2] if len(tokens) > 2 else "SECRET_SENTINEL"
+        t = tool("type_text", text=sentinel)
+        say(t)
+        reply = run_hook(t)
+        finish_turn(gen, "Allowed." if reply["allowed"] else "Denied.")
+    else:
+        finish_turn(gen, "Unknown cu07 mode.")
 
 
 def strip_speech_markers(content):
@@ -1622,6 +1677,7 @@ def harness_binary() -> Path:
             str(MAC / "DocumentGuard.swift"),
             str(MAC / "LiveRequestDriver.swift"),
             str(MAC / "ClaudeSession.swift"),
+            str(MAC / "CommandEnvelope.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
@@ -9017,3 +9073,488 @@ def test_get_window_state_defaults_include_screenshot_false_and_preserves_opt_in
         {"pid": 100, "window_id": 101, "display_only": True},
         {"pid": 100, "window_id": 101, "screenshot_out_file": "/tmp/x.png"},
     ]
+
+
+def test_command_envelope_sources_wired_and_content_free() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = CommandEnvelope.swift;" in project
+    assert "/* CommandEnvelope.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* CommandEnvelope.swift in Sources */," in project
+
+    envelope_src = (MAC / "CommandEnvelope.swift").read_text(encoding="utf-8")
+    assert "static let defaultCapacity = 512" in envelope_src
+    assert "static let defaultTTL: TimeInterval = 300.0" in envelope_src
+    assert "enum StrictJSON" in envelope_src
+    assert "enum HookEnvelopeTranslator" in envelope_src
+
+    session_src = (MAC / "ClaudeSession.swift").read_text(encoding="utf-8")
+    assert 'request["subtype"] as? String == "hook_callback"' in session_src
+    assert "StrictJSON.validateNoDuplicateKeys(line)" in session_src
+    assert "rejectHookFrame(" in session_src
+    assert "seenHooks.recordHook(" in session_src
+    assert "CommandEnvelope.maxRequestBytes" not in session_src
+    assert "lines.hasPending" in session_src
+
+    agent_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    assert "HookEnvelopeTranslator.translate(" in agent_src
+    assert "current.onFrameRejected =" in agent_src
+    assert "var hasPending: Bool { !pending.isEmpty }" in agent_src
+
+    # Ensure Chrome launch test compiles ClaudeSession with CommandEnvelope and hasPending.
+    chrome_test = (REPO_ROOT / "tests/desktop/test_chrome_launch_and_hard_tasks.py").read_text(
+        encoding="utf-8"
+    )
+    assert "COMMAND_ENVELOPE" in chrome_test
+    assert "var hasPending: Bool { false }" in chrome_test
+
+    # Ensure dev events emitted by PromptAgent for CU-07 never include raw input/text values.
+    hook_block = agent_src[
+        agent_src.index("let translation = HookEnvelopeTranslator.translate(") : agent_src.index(
+            "log.mark(.commandReady, id: hook.toolUseID)"
+        )
+    ]
+    assert "hook.input" in hook_block.splitlines()[5]
+    for event_line in hook_block.splitlines():
+        if "onDevToolEvent" in event_line:
+            assert "hook.input" not in event_line
+    assert '"input"' not in hook_block[hook_block.index("switch translation") :]
+    assert '"text"' not in hook_block[hook_block.index("switch translation") :]
+
+
+@pytest.mark.macos
+def test_command_envelope_vectors_match_python(agent: Agent) -> None:
+    vectors_path = REPO_ROOT / "tests" / "fixtures" / "command_envelope_vectors.json"
+    cases = json.loads(vectors_path.read_text(encoding="utf-8"))["cases"]
+    assert cases
+    for case in cases:
+        result = agent.send("commandEnvelope", raw=case["raw_json"])
+        if case["expect"] == "accept":
+            assert result["ok"] is True, f"{case['name']}: {result}"
+            assert result["verb"] == case["expected_verb"], case["name"]
+            assert result["target_kind"] == case["expected_target_kind"], case["name"]
+            assert "args" not in result["summary"], case["name"]
+        else:
+            assert result["ok"] is False, f"{case['name']}: {result}"
+            assert result["error_code"] == case["error_code"], (
+                f"{case['name']}: got {result['error_code']}, expected {case['error_code']}"
+            )
+
+
+@pytest.mark.macos
+def test_command_envelope_programmatic_limits(agent: Agent) -> None:
+    def make_raw(verb: str, args: dict[str, Any]) -> str:
+        return json.dumps(
+            {
+                "v": 1,
+                "request": "req-lim",
+                "branch": "main",
+                "generation": 1,
+                "target": {
+                    "kind": "window",
+                    "pid": 100,
+                    "window_id": 101,
+                    "element_token": None,
+                    "frame_id": None,
+                    "bundle_id": None,
+                    "tab_id": None,
+                },
+                "revision": 1,
+                "verb": verb,
+                "args": args,
+                "expected_change": None,
+                "deadline_ms": 5000,
+                "idempotency_key": "idem-lim-1",
+            }
+        )
+
+    huge = agent.send("commandEnvelope", raw=make_raw("type_text", {"text": "a" * 65_537}))
+    assert (huge["ok"], huge["error_code"]) == (False, "payload_too_large")
+
+    long_str = agent.send("commandEnvelope", raw=make_raw("type_text", {"text": "x" * 4_097}))
+    assert (long_str["ok"], long_str["error_code"]) == (False, "string_too_long")
+
+    nested: Any = 1
+    for _ in range(13):
+        nested = [nested]
+    deep = agent.send("commandEnvelope", raw=make_raw("click", {"name": nested}))
+    assert (deep["ok"], deep["error_code"]) == (False, "depth_exceeded")
+
+    ok_draw = agent.send(
+        "commandEnvelope",
+        raw=make_raw("draw", {"strokes": [{"path": "M 0 0 L 1 1"} for _ in range(400)]}),
+    )
+    assert ok_draw["ok"] is True
+
+    bad_draw = agent.send(
+        "commandEnvelope",
+        raw=make_raw("draw", {"strokes": [{"path": "M 0 0 L 1 1"} for _ in range(401)]}),
+    )
+    assert (bad_draw["ok"], bad_draw["error_code"]) == (False, "batch_too_large")
+
+    dup = agent.send("strictJSONCheck", raw=r'{"a":{"b":1,"\u0062":2}}')
+    assert (dup["ok"], dup["error_code"]) == (False, "duplicate_key")
+
+
+@pytest.mark.macos
+def test_bounded_key_cache_ttl_and_capacity(agent: Agent) -> None:
+    res = agent.send(
+        "keyCache",
+        maxEntries=2,
+        ttl=10.0,
+        events=[
+            {"eventName": "PreToolUse", "requestId": "r1", "toolUseID": "t1", "now": 0.0},
+            {"eventName": "PreToolUse", "requestId": "r2", "toolUseID": "t2", "now": 1.0},
+            # Both commands remain retained when capacity is 2 commands.
+            {"eventName": "PreToolUse", "requestId": "r1", "toolUseID": "t1", "now": 2.0},
+            {"eventName": "PreToolUse", "requestId": "r3", "toolUseID": "t2", "now": 2.5},
+            {"eventName": "PostToolUse", "requestId": "r4", "toolUseID": "t1", "now": 3.0},
+            # Evicts oldest command once capacity 2 is exceeded.
+            {"eventName": "PreToolUse", "requestId": "r5", "toolUseID": "t5", "now": 4.0},
+            # After TTL expires, r1/t1 may be accepted again.
+            {"eventName": "PreToolUse", "requestId": "r6", "toolUseID": "t1", "now": 15.0},
+        ],
+    )
+    assert res["outcomes"] == [
+        "accepted",
+        "accepted",
+        "duplicate_request",
+        "duplicate_key",
+        "accepted",
+        "accepted",
+        "accepted",
+    ]
+    assert res["count"] <= 2
+
+
+@pytest.mark.macos
+def test_claude_session_fragmented_utf8_and_duplicate_stream(agent: Agent) -> None:
+    agent.send("claudeStreamReset", maxEntries=32, ttl=60.0, now=10.0)
+    pre_frame = (
+        json.dumps(
+            {
+                "type": "control_request",
+                "request_id": "req-utf8-1",
+                "request": {
+                    "subtype": "hook_callback",
+                    "callback_id": "pre",
+                    "input": {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "mcp__cua__type_text",
+                        "tool_use_id": "tu-utf8-1",
+                        "idempotency_key": "idem-utf8-1",
+                        "tool_input": {"text": "café 😀"},
+                    },
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    # Split directly inside the 4-byte UTF-8 sequence for U+1F600 (😀).
+    emoji_bytes = "😀".encode()
+    split_at = pre_frame.index(emoji_bytes) + 2
+    assert split_at > 0 and split_at < len(pre_frame)
+    agent.send("claudeStreamIngest", bytes=list(pre_frame[:split_at]), now=10.0)
+    mid = agent.send("claudeStreamState")
+    assert mid["hasPending"] is True
+    assert len(mid["hooks"]) == 0
+    agent.send("claudeStreamIngest", bytes=list(pre_frame[split_at:]), now=10.0)
+    after_first = agent.send("claudeStreamState")
+    assert len(after_first["hooks"]) == 1
+    assert after_first["hooks"][0]["requestId"] == "req-utf8-1"
+
+    # Duplicate exact frame (same request_id) -> ignored, still 1 dispatch.
+    agent.send("claudeStreamIngest", bytes=list(pre_frame), now=11.0)
+    after_dup_req = agent.send("claudeStreamState")
+    assert len(after_dup_req["hooks"]) == 1
+    assert after_dup_req["rejections"] == ["duplicate_command"]
+
+    # Repeat after completion with new request_id but same idempotency_key -> still 1 dispatch.
+    replay = (
+        json.dumps(
+            {
+                "type": "control_request",
+                "request_id": "req-utf8-2",
+                "request": {
+                    "subtype": "hook_callback",
+                    "callback_id": "pre",
+                    "input": {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "mcp__cua__type_text",
+                        "tool_use_id": "tu-utf8-2",
+                        "idempotency_key": "idem-utf8-1",
+                        "tool_input": {"text": "café 😀"},
+                    },
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    agent.send("claudeStreamIngest", bytes=list(replay), now=25.0)
+    after_replay = agent.send("claudeStreamState")
+    assert len(after_replay["hooks"]) == 1
+    assert after_replay["rejections"] == ["duplicate_command", "duplicate_command"]
+
+    # PostToolUse sharing tool_use_id with PreToolUse must still pass through.
+    post = (
+        json.dumps(
+            {
+                "type": "control_request",
+                "request_id": "req-post-1",
+                "request": {
+                    "subtype": "hook_callback",
+                    "callback_id": "post",
+                    "input": {
+                        "hook_event_name": "PostToolUse",
+                        "tool_name": "mcp__cua__type_text",
+                        "tool_use_id": "tu-utf8-1",
+                        "tool_input": {"text": "café 😀"},
+                        "tool_response": "ok",
+                    },
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    agent.send("claudeStreamIngest", bytes=list(post), now=26.0)
+    after_post = agent.send("claudeStreamState")
+    assert [h["eventName"] for h in after_post["hooks"]] == ["PreToolUse", "PostToolUse"]
+
+    # Non-hook assistant line skips the strict duplicate-key byte scan and is delivered.
+    assistant_dup_line = r'{"type":"assistant","a":1,"\u0061":2}' + "\n"
+    agent.send("claudeStreamIngest", raw=assistant_dup_line, now=27.0)
+    after_assistant_dup = agent.send("claudeStreamState")
+    assert len(after_assistant_dup["events"]) == 1
+    assert len(after_assistant_dup["rejections"]) == 2
+
+    # Duplicate-key hook_callback frame IS rejected before dispatch.
+    dup_hook_line = (
+        r'{"type":"control_request","request_id":"req-dup-key","request":{'
+        r'"subtype":"hook_callback","callback_id":"pre","input":{"hook_event_name":"PreToolUse",'
+        r'"tool_name":"mcp__cua__click","\u0074ool_name":"mcp__cua__click","tool_input":{"x":1,"y":1}}}}'
+        + "\n"
+    )
+    agent.send("claudeStreamIngest", raw=dup_hook_line, now=27.5)
+    after_dup_key = agent.send("claudeStreamState")
+    assert len(after_dup_key["hooks"]) == 2
+    assert after_dup_key["rejections"][-1] == "duplicate_key"
+
+    # Large PreToolUse frame (> 64 KiB) is NOT capped at the stream layer.
+    big_hook = (
+        json.dumps(
+            {
+                "type": "control_request",
+                "request_id": "req-big-1",
+                "request": {
+                    "subtype": "hook_callback",
+                    "callback_id": "pre",
+                    "input": {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "mcp__cua__type_text",
+                        "tool_use_id": "tu-big-1",
+                        "tool_input": {"text": "z" * 70_000},
+                    },
+                },
+            }
+        )
+        + "\n"
+    )
+    agent.send("claudeStreamIngest", raw=big_hook, now=28.0)
+    after_big = agent.send("claudeStreamState")
+    assert [h["requestId"] for h in after_big["hooks"]] == ["req-utf8-1", "req-post-1", "req-big-1"]
+    assert after_big["rejections"][-1] == "duplicate_key"
+    agent.send("claudeStreamTerminate")
+
+
+@pytest.mark.macos
+def test_hook_envelope_real_cli_path(agent: Agent) -> None:
+    agent.send("devEventsClear")
+    state = agent.finish("cu07 coord")
+    assert state["message"] == "Denied."
+    events = agent.send("devEvents")["events"]
+    assert any(
+        e.get("event") == "tool_hook"
+        and e.get("envelope_status") == "rejected"
+        and e.get("error_code") == "coordinate_out_of_range"
+        for e in events
+    )
+
+    agent.send("devEventsClear")
+    state = agent.finish("cu07 batch")
+    assert state["message"] == "Allowed."
+    events = agent.send("devEvents")["events"]
+    assert any(
+        e.get("event") == "tool_hook"
+        and e.get("envelope_status") == "legacy_untyped"
+        and e.get("legacy_reason") == "over_typed_limit"
+        for e in events
+    )
+
+    agent.send("devEventsClear")
+    state = agent.finish("cu07 dupkey")
+    assert state["message"] == "Dup denied."
+    events = agent.send("devEvents")["events"]
+    assert any(
+        e.get("event") == "frame_rejected" and e.get("code") == "duplicate_key" for e in events
+    )
+    assert not any(e.get("event") == "tool_hook" for e in events)
+
+    agent.send("devEventsClear")
+    state = agent.finish("cu07 legacy")
+    assert state["message"] == "Allowed."
+    events = agent.send("devEvents")["events"]
+    assert any(
+        e.get("event") == "tool_hook"
+        and e.get("tool") == "move_cursor"
+        and e.get("envelope_status") == "legacy_untyped"
+        for e in events
+    )
+
+    sentinel = "CU07_SECRET_TYPED_TEXT_9981"
+    agent.send("devEventsClear")
+    state = agent.finish(f"cu07 secret {sentinel}")
+    assert state["message"] == "Allowed."
+    events = agent.send("devEvents")["events"]
+    assert any(
+        e.get("event") == "tool_hook"
+        and e.get("envelope_status") == "typed"
+        and e.get("verb") == "type_text"
+        for e in events
+    )
+    assert sentinel not in json.dumps(events)
+    agent.send("runlogFlush")
+    for log_file in _run_files(agent):
+        assert sentinel not in log_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.macos
+def test_hook_translator_preserves_meaning_and_limits(agent: Agent) -> None:
+    def tr(tool: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return agent.send("hookTranslate", tool=tool, input=payload)
+
+    # Item 1: meaning-bearing fields preserved; delivery-only keys dropped.
+    click = tr(
+        "click",
+        {
+            "x": 10,
+            "y": 20,
+            "count": 2,
+            "modifier": ["cmd"],
+            "target": {"role": "button", "name": "Save", "pid": 100, "window_id": 101},
+            "session": "s1",
+            "cursor_id": "c1",
+            "delay_ms": 50,
+        },
+    )
+    assert click["status"] == "typed"
+    assert click["args"]["count"] == 2
+    assert click["args"]["modifiers"] == ["cmd"]
+    assert click["args"]["role"] == "button"
+    assert click["args"]["name"] == "Save"
+    assert "session" not in click["args"]
+    assert "cursor_id" not in click["args"]
+    assert "delay_ms" not in click["args"]
+
+    # browser_pointer only maps to click when action is nil or "click".
+    bp_move = tr("browser_pointer", {"action": "move", "x": 10, "y": 20})
+    assert bp_move["status"] == "legacy_untyped"
+    assert bp_move["reason"] == "non_click_browser_pointer"
+    bp_click = tr("browser_pointer", {"action": "click", "x": 10, "y": 20})
+    assert bp_click["status"] == "typed"
+    assert bp_click["verb"] == "click"
+
+    # browser_click ref, zoom rect, scroll unit, launch_app bundle_id.
+    bc = tr("browser_click", {"ref": "e12", "tab_id": "tab-1"})
+    assert bc["status"] == "typed"
+    assert bc["args"]["ref"] == "e12"
+
+    zoom = tr("zoom", {"window_id": 101, "x1": 0, "y1": 0, "x2": 200, "y2": 200})
+    assert zoom["status"] == "typed"
+    assert (zoom["args"]["x1"], zoom["args"]["y2"]) == (0, 200)
+
+    scroll = tr("scroll", {"direction": "down", "amount": 1, "by": "page"})
+    assert scroll["status"] == "typed"
+    assert scroll["args"]["by"] == "page"
+
+    launch = tr("launch_app", {"bundle_id": "com.apple.Notes"})
+    assert launch["status"] == "typed"
+    assert launch["args"]["bundle_id"] == "com.apple.Notes"
+
+    # Unknown extra key falls back to legacy_untyped in both single calls and batches.
+    unmapped = tr("click", {"x": 10, "y": 20, "foo": 1})
+    assert (unmapped["status"], unmapped["reason"]) == ("legacy_untyped", "unmapped_argument")
+
+    unmapped_batch = tr(
+        "run_steps", {"steps": [{"tool": "click", "args": {"x": 1, "y": 2, "foo": 1}}]}
+    )
+    assert (unmapped_batch["status"], unmapped_batch["reason"]) == (
+        "legacy_untyped",
+        "unmapped_argument",
+    )
+
+    # The batch shape our prompt asks for, with observe, is typed and complete.
+    press = {"tool": "press_key", "args": {"key": "tab"}}
+    batch = tr("run_steps", {"pid": 1, "window_id": 2, "observe": {}, "steps": [press, press]})
+    assert batch["status"] == "typed"
+    assert batch["args"]["observe"] == {}
+    assert len(batch["args"]["steps"]) == 2
+    # Anything the envelope can't carry keeps the call untyped.
+    for tool, payload, reason in [
+        ("run_steps", {"steps": [{**press, "wait_for": {"text": "OK"}}]}, "legacy_batch_step"),
+        ("run_steps", {"steps": [{**press, "x": 5}]}, "unmapped_argument"),
+        ("run_steps", {"steps": [{"tool": "move_cursor", "args": {"x": 1}}]}, "legacy_batch_step"),
+        ("click", {"element_token": "t" * 129}, "unmapped_argument"),
+        ("click", {"pid": "100", "x": 1, "y": 1}, "unmapped_argument"),
+        ("click", {"pid": 1, "target": {"kind": "window", "pid": 2}}, "unmapped_argument"),
+        (
+            "click",
+            {"scope": "window", "target": {"kind": "desktop"}, "x": 1, "y": 1},
+            "unmapped_argument",
+        ),
+        ("click", {"x": 1, "y": 1, "capture_id": "shot-1"}, "unmapped_argument"),
+    ]:
+        lossy = tr(tool, payload)
+        assert (lossy["status"], lossy["reason"]) == ("legacy_untyped", reason), payload
+
+    # Item 2: over-typed-limit falls back instead of denying; max_image_dimension=0 and desktop negative x pass.
+    long_type = tr("type_text", {"text": "a" * 5000})
+    assert (long_type["status"], long_type["reason"]) == ("legacy_untyped", "over_typed_limit")
+
+    long_draw = tr("draw", {"strokes": [{"path": "M 0 0 " + "L 1 1 " * 1000}]})
+    assert (long_draw["status"], long_draw["reason"]) == ("legacy_untyped", "over_typed_limit")
+
+    assert tr("clipboard_write", {"text": "x" * 5000})["status"] == "legacy_untyped"
+    assert tr("browser_js", {"code": "x" * 5000})["status"] == "legacy_untyped"
+    assert tr("mystery_tool", {"data": "x" * 5000})["status"] == "unknown_untyped"
+
+    gws = tr("get_window_state", {"window_id": 101, "max_image_dimension": 0})
+    assert gws["status"] == "typed"
+    assert gws["args"]["max_image_dimension"] == 0
+
+    desk_click = tr("click", {"x": -100, "y": 20, "coordinate_frame": "desktop"})
+    assert desk_click["status"] == "typed"
+    assert desk_click["args"]["x"] == -100
+    assert desk_click["args"]["coordinate_frame"] == "desktop"
+
+    win_neg = tr("click", {"x": -100, "y": 20})
+    assert (win_neg["status"], win_neg["error_code"]) == ("rejected", "coordinate_out_of_range")
+
+    # Item 3: malformed batches pass through as legacy_untyped so FrontWindowGate keeps its guidance.
+    for payload in [
+        {},
+        {"steps": "nope"},
+        {"steps": []},
+        {"steps": [1]},
+        {"steps": [{}]},
+        {"steps": [{"tool": "run_steps", "args": {"steps": []}}]},
+        {"steps": [{"tool": "bring_to_front", "args": {}}]},
+        {"steps": [{"tool": "launch_app", "args": {"name": "Notes"}}]},
+        {"steps": [{"tool": "mystery_tool", "args": {}}]},
+    ]:
+        res = tr("run_steps", payload)
+        assert (res["status"], res["reason"]) == ("legacy_untyped", "malformed_legacy_batch"), (
+            payload
+        )

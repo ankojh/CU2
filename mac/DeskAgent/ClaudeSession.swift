@@ -15,6 +15,10 @@ final class ClaudeSession {
     /// How long Stop waits for the CLI to acknowledge the interrupt before
     /// falling back to killing the process.
     static let interruptTimeout: TimeInterval = 0.7
+    /// Maximum number of hook commands retained in memory per session.
+    static let maxIdempotencyKeys = BoundedKeyCache.defaultCapacity
+    /// Maximum lifetime of a remembered hook command key (seconds).
+    static let idempotencyTTL: TimeInterval = BoundedKeyCache.defaultTTL
 
     struct HookCallback {
         let requestId: String
@@ -25,6 +29,26 @@ final class ClaudeSession {
         let eventName: String
         /// The CLI's tool_response on PostToolUse.
         let toolResponse: Any?
+        /// Optional explicit idempotency key carried on the hook frame.
+        let idempotencyKey: String?
+
+        init(
+            requestId: String,
+            toolName: String,
+            toolUseID: String?,
+            input: [String: Any],
+            eventName: String,
+            toolResponse: Any?,
+            idempotencyKey: String? = nil
+        ) {
+            self.requestId = requestId
+            self.toolName = toolName
+            self.toolUseID = toolUseID
+            self.input = input
+            self.eventName = eventName
+            self.toolResponse = toolResponse
+            self.idempotencyKey = idempotencyKey
+        }
     }
 
     enum ControlResult {
@@ -37,6 +61,9 @@ final class ClaudeSession {
     var onEvent: (([String: Any]) -> Void)?
     /// A PreToolUse hook waiting for our decision.
     var onHook: ((HookCallback) -> Void)?
+    /// Called with a fixed error code (never raw JSON or arguments) when an
+    /// incoming frame is rejected for syntax, duplicate keys or replay.
+    var onFrameRejected: ((String) -> Void)?
     /// The process ended on its own (or its stdout closed).
     var onEnded: (() -> Void)?
 
@@ -46,6 +73,17 @@ final class ClaudeSession {
     private var nextControl = 0
     private var pending: [String: (ControlResult) -> Void] = [:]
     private var timeouts: [String: DispatchWorkItem] = [:]
+    private let seenHooks: BoundedKeyCache
+    private let now: () -> TimeInterval
+
+    init(
+        maxIdempotencyKeys: Int = ClaudeSession.maxIdempotencyKeys,
+        idempotencyTTL: TimeInterval = ClaudeSession.idempotencyTTL,
+        clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.seenHooks = BoundedKeyCache(maxEntries: maxIdempotencyKeys, ttl: idempotencyTTL)
+        self.now = clock
+    }
 
     var isRunning: Bool { process?.isRunning == true }
 
@@ -68,17 +106,58 @@ final class ClaudeSession {
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
+                if lines.hasPending {
+                    DispatchQueue.main.async { self?.frameRejected(.invalidJSON, generation: current) }
+                }
                 DispatchQueue.main.async { self?.ended(current) }
                 return
             }
             for line in lines.append(chunk) {
-                guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-                DispatchQueue.main.async { self?.receive(object, generation: current) }
+                self?.parseAndDispatchLine(line, generation: current)
             }
         }
         try child.run()
         process = child
         input = stdin.fileHandleForWriting
+    }
+
+    /// Feeds one raw stream chunk through the exact same line framing, parsing,
+    /// hook duplicate-key validation and idempotency deduplication path as `launch`.
+    func ingestStreamChunk(_ chunk: Data, using buffer: LineBuffer) {
+        let current = generation
+        for line in buffer.append(chunk) {
+            parseAndDispatchLine(line, generation: current)
+        }
+    }
+
+    private func parseAndDispatchLine(_ line: Data, generation current: Int) {
+        guard !line.isEmpty else { return }
+        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            DispatchQueue.main.async { self.frameRejected(.invalidJSON, generation: current) }
+            return
+        }
+        // Only control_request hook_callback frames can start an action; skip the
+        // strict byte scan on large tool_result screenshots and assistant/result lines.
+        if object["type"] as? String == "control_request",
+           let request = object["request"] as? [String: Any],
+           request["subtype"] as? String == "hook_callback" {
+            do {
+                try StrictJSON.validateNoDuplicateKeys(line)
+            } catch {
+                let code = (error as? CommandEnvelopeError)?.code ?? .invalidJSON
+                let requestId = object["request_id"] as? String
+                let payload = request["input"] as? [String: Any] ?? [:]
+                let eventName = payload["hook_event_name"] as? String
+                    ?? (payload["tool_response"] != nil ? "PostToolUse" : "PreToolUse")
+                DispatchQueue.main.async {
+                    self.rejectHookFrame(
+                        requestId: requestId, eventName: eventName, code: code, generation: current
+                    )
+                }
+                return
+            }
+        }
+        DispatchQueue.main.async { self.receive(object, generation: current) }
     }
 
     /// Writes one user message, tagged with a uuid the CLI echoes back when it
@@ -203,6 +282,7 @@ final class ClaudeSession {
     /// Ends the process. Later output from it is ignored.
     func terminate() {
         generation += 1
+        seenHooks.clear()
         try? input?.close()
         input = nil
         failPending("Stopped.")
@@ -217,6 +297,33 @@ final class ClaudeSession {
     }
 
     // MARK: - Incoming
+
+    private static func hookRejectionReason(_ code: CommandEnvelopeErrorCode) -> String {
+        switch code {
+        case .duplicateKey: return "Duplicate JSON key in command frame."
+        case .nonFiniteNumber: return "Non-finite number in command frame."
+        default: return "Invalid command frame."
+        }
+    }
+
+    private func rejectHookFrame(
+        requestId: String?, eventName: String, code: CommandEnvelopeErrorCode, generation current: Int
+    ) {
+        guard current == generation else { return }
+        if let requestId {
+            if eventName == "PreToolUse" {
+                replyHook(requestId: requestId, decision: "deny", reason: Self.hookRejectionReason(code))
+            } else {
+                replyPostHook(requestId: requestId)
+            }
+        }
+        onFrameRejected?(code.rawValue)
+    }
+
+    private func frameRejected(_ code: CommandEnvelopeErrorCode, generation current: Int) {
+        guard current == generation else { return }
+        onFrameRejected?(code.rawValue)
+    }
 
     private func receive(_ object: [String: Any], generation current: Int) {
         guard current == generation else { return }
@@ -238,13 +345,39 @@ final class ClaudeSession {
             let payload = request["input"] as? [String: Any] ?? [:]
             let eventName = payload["hook_event_name"] as? String
                 ?? (payload["tool_response"] != nil ? "PostToolUse" : "PreToolUse")
+            let toolUseID = payload["tool_use_id"] as? String
+            let idempotencyKey = (payload["idempotency_key"] as? String)
+                ?? (request["idempotency_key"] as? String)
+            switch seenHooks.recordHook(
+                eventName: eventName,
+                requestId: requestId,
+                toolUseID: toolUseID,
+                idempotencyKey: idempotencyKey,
+                now: now()
+            ) {
+            case .accepted:
+                break
+            case .duplicateRequest:
+                frameRejected(.duplicateCommand, generation: current)
+                return
+            case .duplicateKey:
+                if eventName == "PreToolUse" {
+                    replyHook(requestId: requestId, decision: "deny",
+                              reason: "Duplicate command ignored.")
+                } else {
+                    replyPostHook(requestId: requestId)
+                }
+                frameRejected(.duplicateCommand, generation: current)
+                return
+            }
             onHook?(HookCallback(
                 requestId: requestId,
                 toolName: payload["tool_name"] as? String ?? "",
-                toolUseID: payload["tool_use_id"] as? String,
+                toolUseID: toolUseID,
                 input: payload["tool_input"] as? [String: Any] ?? [:],
                 eventName: eventName,
-                toolResponse: payload["tool_response"]))
+                toolResponse: payload["tool_response"],
+                idempotencyKey: idempotencyKey))
         default:
             onEvent?(object)
         }
@@ -253,6 +386,7 @@ final class ClaudeSession {
     private func ended(_ current: Int) {
         guard current == generation else { return }
         generation += 1
+        seenHooks.clear()
         process = nil
         try? input?.close()
         input = nil

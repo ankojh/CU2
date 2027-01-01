@@ -334,6 +334,18 @@ private func drawOutcomeJSON(_ outcome: DrawOutcome) -> [String: Any] {
     ]
 }
 
+private func jsonValueToFoundation(_ value: JSONValue) -> Any {
+    switch value {
+    case .null: return NSNull()
+    case .bool(let b): return b
+    case .int(let i): return i
+    case .double(let d): return d
+    case .string(let s): return s
+    case .array(let items): return items.map(jsonValueToFoundation)
+    case .object(let dict): return dict.mapValues(jsonValueToFoundation)
+    }
+}
+
 private func fixtureDrawErrorJSON(_ error: DrawError) -> [String: Any] {
     ["ok": false, "code": error.code, "message": error.message]
 }
@@ -844,6 +856,12 @@ enum Harness {
         var pendingOpens: [(String, (Bool) -> Void)] = []
         var openCalls: [String] = []
         var devEvents: [[String: Any]] = []
+        var streamSession: ClaudeSession?
+        var streamBuffer = LineBuffer()
+        var streamClock: TimeInterval = 0
+        var streamHooks: [[String: Any]] = []
+        var streamEvents: [[String: Any]] = []
+        var streamRejections: [String] = []
         #if DESKAGENT_DEV_HARNESS
         agent.onDevToolEvent = { row in devEvents.append(row) }
         #endif
@@ -1765,6 +1783,158 @@ enum Harness {
                 } catch {
                     return ["ok": false, "code": "draw_failed", "message": "\(error)"]
                 }
+            case "commandEnvelope":
+                guard let raw = command["raw"] as? String else {
+                    return ["ok": false, "error_code": "invalid_json", "message": "missing raw"]
+                }
+                do {
+                    let env = try CommandEnvelope.parse(Data(raw.utf8))
+                    return [
+                        "ok": true,
+                        "verb": env.verb.rawValue,
+                        "target_kind": env.target.kind.rawValue,
+                        "idempotency_key": env.idempotencyKey,
+                        "summary": env.summaryDictionary(),
+                    ]
+                } catch let error as CommandEnvelopeError {
+                    return [
+                        "ok": false,
+                        "error_code": error.code.rawValue,
+                        "message": error.message,
+                    ]
+                } catch {
+                    return ["ok": false, "error_code": "invalid_json", "message": "\(error)"]
+                }
+            case "strictJSONCheck":
+                guard let raw = command["raw"] as? String else {
+                    return ["ok": false, "error_code": "invalid_json"]
+                }
+                do {
+                    try StrictJSON.validateNoDuplicateKeys(Data(raw.utf8))
+                    return ["ok": true]
+                } catch let error as CommandEnvelopeError {
+                    return [
+                        "ok": false,
+                        "error_code": error.code.rawValue,
+                        "message": error.message,
+                    ]
+                } catch {
+                    return ["ok": false, "error_code": "invalid_json", "message": "\(error)"]
+                }
+            case "keyCache":
+                let maxEntries = fixtureInt(command["maxEntries"]) ?? BoundedKeyCache.defaultCapacity
+                let ttl = fixtureDouble(command["ttl"]) ?? BoundedKeyCache.defaultTTL
+                let cache = BoundedKeyCache(maxEntries: maxEntries, ttl: ttl)
+                let items = command["events"] as? [[String: Any]] ?? []
+                var outcomes: [String] = []
+                for item in items {
+                    let result = cache.recordHook(
+                        eventName: item["eventName"] as? String ?? "PreToolUse",
+                        requestId: item["requestId"] as? String ?? "",
+                        toolUseID: item["toolUseID"] as? String,
+                        idempotencyKey: item["idempotencyKey"] as? String,
+                        now: fixtureDouble(item["now"]) ?? 0
+                    )
+                    switch result {
+                    case .accepted: outcomes.append("accepted")
+                    case .duplicateRequest: outcomes.append("duplicate_request")
+                    case .duplicateKey: outcomes.append("duplicate_key")
+                    }
+                }
+                return [
+                    "outcomes": outcomes,
+                    "count": cache.count,
+                    "maxEntries": cache.maxCommands,
+                    "ttl": cache.ttl,
+                ]
+            case "hookTranslate":
+                let translation = HookEnvelopeTranslator.translate(
+                    tool: command["tool"] as? String ?? "",
+                    requestId: command["requestId"] as? String ?? "req-1",
+                    toolUseID: command["toolUseID"] as? String,
+                    idempotencyKey: command["idempotencyKey"] as? String,
+                    input: command["input"] as? [String: Any] ?? [:],
+                    taskID: command["taskID"] as? String ?? "task-1",
+                    generation: fixtureInt(command["generation"]) ?? 0,
+                    revision: fixtureInt(command["revision"]) ?? 0,
+                    deadlineMs: fixtureInt(command["deadlineMs"]) ?? 7_000
+                )
+                switch translation {
+                case .typed(let envelope):
+                    return [
+                        "status": "typed",
+                        "verb": envelope.verb.rawValue,
+                        "target_kind": envelope.target.kind.rawValue,
+                        "idempotency_key": envelope.idempotencyKey,
+                        "summary": envelope.summaryDictionary(),
+                        "args": envelope.args.mapValues(jsonValueToFoundation),
+                    ]
+                case .legacyUntyped(let tool, let reason):
+                    return ["status": "legacy_untyped", "tool": tool, "reason": reason]
+                case .unknownUntyped(let tool):
+                    return ["status": "unknown_untyped", "tool": tool]
+                case .rejected(let code, let reason):
+                    return ["status": "rejected", "error_code": code.rawValue, "reason": reason]
+                }
+            case "claudeStreamReset":
+                let maxEntries = fixtureInt(command["maxEntries"]) ?? ClaudeSession.maxIdempotencyKeys
+                let ttl = fixtureDouble(command["ttl"]) ?? ClaudeSession.idempotencyTTL
+                streamClock = fixtureDouble(command["now"]) ?? 0
+                streamHooks = []
+                streamEvents = []
+                streamRejections = []
+                streamBuffer = LineBuffer()
+                let session = ClaudeSession(
+                    maxIdempotencyKeys: maxEntries,
+                    idempotencyTTL: ttl,
+                    clock: { streamClock }
+                )
+                session.onHook = { hook in
+                    streamHooks.append([
+                        "requestId": hook.requestId,
+                        "toolName": hook.toolName,
+                        "toolUseID": hook.toolUseID as Any? ?? NSNull(),
+                        "eventName": hook.eventName,
+                        "idempotencyKey": hook.idempotencyKey as Any? ?? NSNull(),
+                    ])
+                }
+                session.onEvent = { event in
+                    streamEvents.append(event)
+                }
+                session.onFrameRejected = { code in
+                    streamRejections.append(code)
+                }
+                streamSession = session
+                return ["ok": true]
+            case "claudeStreamIngest":
+                guard let session = streamSession else {
+                    return ["ok": false, "error": "no stream session"]
+                }
+                if let now = fixtureDouble(command["now"]) {
+                    streamClock = now
+                }
+                let data: Data
+                if let rawBytes = command["bytes"] as? [Any] {
+                    let bytes = rawBytes.compactMap { fixtureInt($0).flatMap { UInt8(exactly: $0) } }
+                    data = Data(bytes)
+                } else if let raw = command["raw"] as? String {
+                    data = Data(raw.utf8)
+                } else {
+                    return ["ok": false, "error": "missing raw or bytes"]
+                }
+                session.ingestStreamChunk(data, using: streamBuffer)
+                return ["ok": true, "bytes": data.count]
+            case "claudeStreamState":
+                return [
+                    "hooks": streamHooks,
+                    "events": streamEvents,
+                    "rejections": streamRejections,
+                    "hasPending": streamBuffer.hasPending,
+                    "now": streamClock,
+                ]
+            case "claudeStreamTerminate":
+                streamSession?.terminate()
+                return ["ok": true]
             default: fatalError("unknown command")
             }
             return state()

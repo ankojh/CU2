@@ -1111,6 +1111,12 @@ final class PromptAgent: ObservableObject {
             }
             self.handleHook(hook)
         }
+        current.onFrameRejected = { [weak self, weak current] code in
+            guard let self, let current, self.session === current else { return }
+            #if DESKAGENT_DEV_HARNESS
+            self.onDevToolEvent?(["event": "frame_rejected", "code": code])
+            #endif
+        }
         current.onEnded = { [weak self, weak current] in
             guard let current else { return }
             self?.sessionEnded(current)
@@ -1934,10 +1940,64 @@ final class PromptAgent: ObservableObject {
             log.hookDenied(tool: tool, duration: 0, reason: "stopped")
             return
         }
-        #if DESKAGENT_DEV_HARNESS
-        onDevToolEvent?(["event": "tool_hook", "tool": tool, "tool_use_id": hook.toolUseID ?? ""])
-        #endif
         let startedAt = log.now()
+        let translation = HookEnvelopeTranslator.translate(
+            tool: tool,
+            requestId: hook.requestId,
+            toolUseID: hook.toolUseID,
+            idempotencyKey: hook.idempotencyKey,
+            input: hook.input,
+            taskID: activeTaskID,
+            generation: speechGeneration,
+            revision: turnID,
+            deadlineMs: Int(gateLimit * 1000)
+        )
+        switch translation {
+        case .typed(let envelope):
+            #if DESKAGENT_DEV_HARNESS
+            onDevToolEvent?([
+                "event": "tool_hook",
+                "tool": tool,
+                "tool_use_id": hook.toolUseID ?? "",
+                "envelope_status": "typed",
+                "verb": envelope.verb.rawValue,
+                "target_kind": envelope.target.kind.rawValue,
+                "idempotency_key": envelope.idempotencyKey,
+            ])
+            #endif
+        case .legacyUntyped(_, let reason):
+            #if DESKAGENT_DEV_HARNESS
+            onDevToolEvent?([
+                "event": "tool_hook",
+                "tool": tool,
+                "tool_use_id": hook.toolUseID ?? "",
+                "envelope_status": "legacy_untyped",
+                "legacy_reason": reason,
+            ])
+            #endif
+        case .unknownUntyped:
+            #if DESKAGENT_DEV_HARNESS
+            onDevToolEvent?([
+                "event": "tool_hook",
+                "tool": tool,
+                "tool_use_id": hook.toolUseID ?? "",
+                "envelope_status": "unknown_untyped",
+            ])
+            #endif
+        case .rejected(let code, let reason):
+            current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
+            log.hookDenied(tool: tool, duration: 0, reason: code.rawValue)
+            #if DESKAGENT_DEV_HARNESS
+            onDevToolEvent?([
+                "event": "tool_hook",
+                "tool": tool,
+                "tool_use_id": hook.toolUseID ?? "",
+                "envelope_status": "rejected",
+                "error_code": code.rawValue,
+            ])
+            #endif
+            return
+        }
         log.mark(.commandReady, id: hook.toolUseID)
         if !driverReady {
             holdHook(hook, tool: tool, session: current, startedAt: startedAt)
@@ -2495,6 +2555,8 @@ final class PromptAgent: ObservableObject {
 /// Splits a byte stream into newline-terminated records. Used from one reader.
 final class LineBuffer {
     private var pending = Data()
+
+    var hasPending: Bool { !pending.isEmpty }
 
     func append(_ chunk: Data) -> [Data] {
         pending.append(chunk)
