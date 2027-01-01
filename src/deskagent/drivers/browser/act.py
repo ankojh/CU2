@@ -11,6 +11,7 @@ readers, and treats timeouts after a click as a possible effect.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import time
 from collections.abc import Mapping
@@ -143,6 +144,7 @@ _MUTATION_COUNT_SCRIPT = r"""() => {
 }"""
 
 _ROW_PATTERN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_MAX_SIGNAL_WAKES = 32
 _EFFECT_RANK = {
     Effect.READ: 0,
     Effect.DRAFT: 1,
@@ -215,6 +217,138 @@ def _possible(intent: Intent, code: ErrorCode) -> Result:
         effect=ResultEffect.POSSIBLE,
         evidence_ref=None,
     )
+
+
+class _PageSignalWaiter:
+    """Scoped Playwright page-signal waiter with coalescing and guaranteed cleanup.
+
+    Listens for main-frame ``requestfinished`` (matching the current origin when
+    known), ``framenavigated``, ``load``, and ``domcontentloaded`` events.
+    Signals only trigger an earlier re-read; the 50 ms poll remains the fallback.
+    """
+
+    def __init__(
+        self, page: Any, *, origin: str | None = None, max_wakes: int = _MAX_SIGNAL_WAKES
+    ) -> None:
+        self._page = page
+        self._origin = origin
+        self._max_wakes = max_wakes
+        self._event: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._handlers: list[tuple[str, Any]] = []
+        self._active = False
+        self._closed = False
+        self._wakes = 0
+
+    @property
+    def active(self) -> bool:
+        return self._active and not self._closed
+
+    def __enter__(self) -> _PageSignalWaiter:
+        page = self._page
+        if (
+            page is None
+            or not callable(getattr(page, "on", None))
+            or not callable(getattr(page, "remove_listener", None))
+        ):
+            return self
+        try:
+            self._loop = asyncio.get_running_loop()
+            self._event = asyncio.Event()
+        except RuntimeError:
+            return self
+
+        def _signal() -> None:
+            if self._closed or self._event is None:
+                return
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                return
+            with contextlib.suppress(RuntimeError):
+                self._event.set()
+
+        def _on_request_finished(request: Any) -> None:
+            if self._closed:
+                return
+            main_frame = getattr(page, "main_frame", None)
+            frame = getattr(request, "frame", None)
+            if main_frame is not None and frame is not None and frame != main_frame:
+                return
+            if self._origin is not None:
+                url = str(getattr(request, "url", "") or "")
+                base = self._origin.rstrip("/")
+                if url and url != base and not url.startswith((base + "/", base + "?", base + "#")):
+                    return
+            _signal()
+
+        def _on_frame_navigated(frame: Any) -> None:
+            if self._closed:
+                return
+            main_frame = getattr(page, "main_frame", None)
+            if main_frame is not None and frame != main_frame:
+                return
+            _signal()
+
+        def _on_page_event(*_args: Any) -> None:
+            if self._closed:
+                return
+            _signal()
+
+        mapping = (
+            ("requestfinished", _on_request_finished),
+            ("framenavigated", _on_frame_navigated),
+            ("load", _on_page_event),
+            ("domcontentloaded", _on_page_event),
+        )
+        for name, handler in mapping:
+            try:
+                page.on(name, handler)
+                self._handlers.append((name, handler))
+            except Exception:
+                continue
+        self._active = bool(self._handlers)
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._active = False
+        handlers = self._handlers
+        self._handlers = []
+        page = self._page
+        if page is not None and callable(getattr(page, "remove_listener", None)):
+            for name, handler in handlers:
+                with contextlib.suppress(Exception):
+                    page.remove_listener(name, handler)
+        self._event = None
+        self._loop = None
+
+    async def wait(self, timeout_s: float) -> bool:
+        """Wait up to ``timeout_s`` for a page signal; returns True if woken."""
+        if timeout_s <= 0:
+            return False
+        if not self.active or self._event is None or self._wakes >= self._max_wakes:
+            await asyncio.sleep(timeout_s)
+            return False
+        event = self._event
+        if event.is_set():
+            event.clear()
+            self._wakes += 1
+            return True
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout_s)
+        except TimeoutError:
+            return False
+        if event.is_set():
+            event.clear()
+            self._wakes += 1
+            return True
+        return False
 
 
 class BrowserDriver:
@@ -838,6 +972,7 @@ class BrowserDriver:
         checks: tuple[Check, ...],
         *,
         timeout_ms: int | None = None,
+        signal_waiter: _PageSignalWaiter | None = None,
     ) -> tuple[bool, str | None]:
         if not checks:
             return False, None
@@ -851,29 +986,46 @@ class BrowserDriver:
         wall_deadline = (
             time.monotonic() + min(wait_ms, max(1, self._remaining_ms(intent.deadline_ns))) / 1000.0
         )
-        while True:
-            self.controller.require_active(intent.epoch)
-            all_pass = True
-            evidence: str | None = None
-            for check in checks:
-                try:
-                    verdict = await self.read(check, assertion_deadline_ns)
-                except StopRequested:
-                    raise
-                except DeskAgentError:
-                    all_pass = False
-                    break
-                if verdict.state != VerdictState.PASS:
-                    all_pass = False
-                    break
-                if verdict.evidence_ref is not None:
-                    evidence = verdict.evidence_ref
-            if all_pass:
-                return True, evidence
-            now = self._now_ns()
-            if now >= assertion_deadline_ns or time.monotonic() >= wall_deadline:
-                return False, None
-            await asyncio.sleep(min(0.05, max(0.0, (assertion_deadline_ns - now) / 1e9)))
+        owned_waiter: _PageSignalWaiter | None = None
+        active_waiter = signal_waiter
+        if active_waiter is None and self._session is not None:
+            origin = self._session.current_origin
+            owned_waiter = _PageSignalWaiter(
+                getattr(self._session, "page", None),
+                origin=origin.normalized() if origin is not None else None,
+            ).__enter__()
+            active_waiter = owned_waiter
+        try:
+            while True:
+                self.controller.require_active(intent.epoch)
+                all_pass = True
+                evidence: str | None = None
+                for check in checks:
+                    try:
+                        verdict = await self.read(check, assertion_deadline_ns)
+                    except StopRequested:
+                        raise
+                    except DeskAgentError:
+                        all_pass = False
+                        break
+                    if verdict.state != VerdictState.PASS:
+                        all_pass = False
+                        break
+                    if verdict.evidence_ref is not None:
+                        evidence = verdict.evidence_ref
+                if all_pass:
+                    return True, evidence
+                now = self._now_ns()
+                if now >= assertion_deadline_ns or time.monotonic() >= wall_deadline:
+                    return False, None
+                delay_s = min(0.05, max(0.0, (assertion_deadline_ns - now) / 1e9))
+                if active_waiter is not None and active_waiter.active:
+                    await active_waiter.wait(delay_s)
+                else:
+                    await asyncio.sleep(delay_s)
+        finally:
+            if owned_waiter is not None:
+                owned_waiter.close()
 
     def _orders_field_evidence(
         self,
@@ -907,6 +1059,7 @@ class BrowserDriver:
         recipe: LocalRecipe,
         *,
         before_mutations: int,
+        signal_waiter: _PageSignalWaiter | None = None,
     ) -> Result:
         spec = bound.spec
         if spec is None:
@@ -930,7 +1083,10 @@ class BrowserDriver:
         if not bound.operation_read_only:
             try:
                 verified, evidence = await self._verify_checks(
-                    intent, bound.checks, timeout_ms=2000
+                    intent,
+                    bound.checks,
+                    timeout_ms=2000,
+                    signal_waiter=signal_waiter,
                 )
             except StopRequested:
                 return _possible(intent, ErrorCode.INTERRUPTED)
@@ -1102,26 +1258,32 @@ class BrowserDriver:
             click_remaining = self._remaining_ms(intent.deadline_ns)
             if click_remaining <= 0:
                 return _refused(intent, ErrorCode.TIMEOUT)
-            try:
-                await target.locator.click(
-                    timeout=max(1, min(self._target_wait_ms, click_remaining))
+            origin = self.session.current_origin
+            with _PageSignalWaiter(
+                self.session.page if not bound.operation_read_only else None,
+                origin=origin.normalized() if origin is not None else None,
+            ) as signal_waiter:
+                try:
+                    await target.locator.click(
+                        timeout=max(1, min(self._target_wait_ms, click_remaining))
+                    )
+                except PlaywrightTimeoutError:
+                    self._invalidate_active()
+                    return _possible(intent, ErrorCode.TIMEOUT)
+                except PlaywrightError:
+                    self._invalidate_active()
+                    return _possible(intent, ErrorCode.UNCERTAIN)
+                self._invalidate_active()
+                post_click = self._after_input_failure(intent)
+                if post_click is not None:
+                    return post_click
+                return await self._after_click(
+                    intent,
+                    bound,
+                    recipe,
+                    before_mutations=before_mutations,
+                    signal_waiter=signal_waiter,
                 )
-            except PlaywrightTimeoutError:
-                self._invalidate_active()
-                return _possible(intent, ErrorCode.TIMEOUT)
-            except PlaywrightError:
-                self._invalidate_active()
-                return _possible(intent, ErrorCode.UNCERTAIN)
-            self._invalidate_active()
-            post_click = self._after_input_failure(intent)
-            if post_click is not None:
-                return post_click
-            return await self._after_click(
-                intent,
-                bound,
-                recipe,
-                before_mutations=before_mutations,
-            )
         if intent.op == StepOp.FILL:
             remaining = min(
                 self._budget_remaining_ms(target_budget),
@@ -1133,44 +1295,53 @@ class BrowserDriver:
                 return _refused(intent, ErrorCode.INVALID)
             self._assert_input_allowed(intent)
             fill_remaining = self._remaining_ms(intent.deadline_ns)
-            try:
-                await target.locator.fill(
-                    value,
-                    timeout=max(1, min(self._target_wait_ms, fill_remaining)),
-                )
-            except PlaywrightTimeoutError:
-                self._invalidate_active()
-                return _possible(intent, ErrorCode.TIMEOUT)
-            except PlaywrightError:
-                self._invalidate_active()
-                return _possible(intent, ErrorCode.UNCERTAIN)
-            self._invalidate_active()
-            after_fill = self._after_input_failure(intent)
-            if after_fill is not None:
-                return after_fill
-            try:
-                actual = await target.locator.input_value(
-                    timeout=max(1, min(self._target_wait_ms, fill_remaining))
-                )
-            except PlaywrightError:
-                return _possible(intent, ErrorCode.UNCERTAIN)
-            after_read = self._after_input_failure(intent)
-            if after_read is not None:
-                return after_read
-            if actual != value:
-                return _possible(intent, ErrorCode.MISMATCH)
             requires_check = not bound.operation_read_only and (
                 intent.effect == Effect.COMMIT
                 or (spec.autosave and (spec.autosave_effect or "commit") == "commit")
             )
-            if requires_check:
+            origin = self.session.current_origin
+            with _PageSignalWaiter(
+                self.session.page if requires_check else None,
+                origin=origin.normalized() if origin is not None else None,
+            ) as signal_waiter:
                 try:
-                    verified, evidence = await self._verify_checks(intent, bound.checks)
-                except StopRequested:
-                    return _possible(intent, ErrorCode.INTERRUPTED)
-                if not verified:
+                    await target.locator.fill(
+                        value,
+                        timeout=max(1, min(self._target_wait_ms, fill_remaining)),
+                    )
+                except PlaywrightTimeoutError:
+                    self._invalidate_active()
                     return _possible(intent, ErrorCode.TIMEOUT)
-                return _ok(intent, effect=ResultEffect.CONFIRMED, evidence_ref=evidence)
+                except PlaywrightError:
+                    self._invalidate_active()
+                    return _possible(intent, ErrorCode.UNCERTAIN)
+                self._invalidate_active()
+                after_fill = self._after_input_failure(intent)
+                if after_fill is not None:
+                    return after_fill
+                try:
+                    actual = await target.locator.input_value(
+                        timeout=max(1, min(self._target_wait_ms, fill_remaining))
+                    )
+                except PlaywrightError:
+                    return _possible(intent, ErrorCode.UNCERTAIN)
+                after_read = self._after_input_failure(intent)
+                if after_read is not None:
+                    return after_read
+                if actual != value:
+                    return _possible(intent, ErrorCode.MISMATCH)
+                if requires_check:
+                    try:
+                        verified, evidence = await self._verify_checks(
+                            intent,
+                            bound.checks,
+                            signal_waiter=signal_waiter,
+                        )
+                    except StopRequested:
+                        return _possible(intent, ErrorCode.INTERRUPTED)
+                    if not verified:
+                        return _possible(intent, ErrorCode.TIMEOUT)
+                    return _ok(intent, effect=ResultEffect.CONFIRMED, evidence_ref=evidence)
             evidence_ref = self._orders_field_evidence(
                 spec=spec,
                 operation_id=bound.operation_id,

@@ -1599,6 +1599,7 @@ def _final_verify(
         attempt_once=attempt_once,
         sleep=getattr(state.ports, "sleep", None),
         event_bus=getattr(state.ports, "event_bus", None) or state.executor.event_bus,
+        event_run_id=state.executor.run_id,
         on_poll=lambda attempt: _verify_checkpoint(state, attempt),
     )
 

@@ -491,6 +491,24 @@ protocol InstantCommandStateReading: AnyObject {
         target: InstantWindowTarget,
         baseline: InstantBaseline
     ) -> (check: VerificationCheck, reader: IndependentStateReader)
+    func makeSignalScope(
+        for intent: InstantIntent,
+        target: InstantWindowTarget,
+        baseline: InstantBaseline
+    ) -> ChangeSignalScope?
+}
+
+extension InstantCommandStateReading {
+    func makeSignalScope(
+        for intent: InstantIntent,
+        target: InstantWindowTarget,
+        baseline: InstantBaseline
+    ) -> ChangeSignalScope? {
+        let _ = intent
+        let _ = target
+        let _ = baseline
+        return nil
+    }
 }
 
 /// Content-free read-only Accessibility reader for scroll position and selected
@@ -567,6 +585,40 @@ final class InstantAccessibilityReader: InstantCommandStateReading {
                 return .unavailable(code: "single_tab")
             }
             return .ready(.tab(baseline))
+        }
+    }
+
+    func makeSignalScope(
+        for intent: InstantIntent,
+        target: InstantWindowTarget,
+        baseline: InstantBaseline
+    ) -> ChangeSignalScope? {
+        switch (intent, baseline) {
+        case (.scroll, .scroll(let base)):
+            return ChangeSignalScope(
+                pid: target.pid,
+                windowID: target.windowID,
+                windowBounds: target.bounds,
+                targetElement: base.element?.element,
+                notifications: [
+                    kAXValueChangedNotification,
+                    kAXLayoutChangedNotification,
+                ]
+            )
+        case (.switchTab, .tab(let base)):
+            return ChangeSignalScope(
+                pid: target.pid,
+                windowID: target.windowID,
+                windowBounds: target.bounds,
+                targetElement: base.element?.element,
+                notifications: [
+                    kAXValueChangedNotification,
+                    kAXSelectedChildrenChangedNotification,
+                    kAXTitleChangedNotification,
+                ]
+            )
+        default:
+            return nil
         }
     }
 

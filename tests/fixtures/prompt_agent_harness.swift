@@ -1122,6 +1122,199 @@ private final class FakeStepGroupDriver: GroundingToolDispatching {
     }
 }
 
+private final class FakeChangeSignalSub: ChangeSignalSubscription {
+    private let lock = NSLock()
+    private var cancelled = false
+    private let onCancel: () -> Void
+
+    init(onCancel: @escaping () -> Void) {
+        self.onCancel = onCancel
+    }
+
+    func cancel() {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        lock.unlock()
+        onCancel()
+    }
+}
+
+private final class FakeChangeSignalSource: ChangeSignalSource {
+    private let lock = NSLock()
+    private var activeCount = 0
+    private var totalSubscribed = 0
+    private var totalCancelled = 0
+    private var subscribers: [Int: (ChangeSignalEvent) -> Void] = [:]
+    private var nextSubID = 0
+    private var timeline: [String] = []
+    private var subscribedScopes: [[String: Any]] = []
+    private let returnNil: Bool
+    private let hangSemaphore: DispatchSemaphore?
+    private let emitAfterSubscribe: [ChangeSignalEvent]
+
+    init(
+        returnNil: Bool = false,
+        hangSemaphore: DispatchSemaphore? = nil,
+        emitAfterSubscribe: [ChangeSignalEvent] = []
+    ) {
+        self.returnNil = returnNil
+        self.hangSemaphore = hangSemaphore
+        self.emitAfterSubscribe = emitAfterSubscribe
+    }
+
+    func recordEvent(_ label: String) {
+        lock.lock()
+        timeline.append(label)
+        lock.unlock()
+    }
+
+    func snapshot() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        return [
+            "active_subscriptions": activeCount,
+            "total_subscriptions": totalSubscribed,
+            "total_cancellations": totalCancelled,
+            "timeline": timeline,
+            "scopes": subscribedScopes,
+        ]
+    }
+
+    func emit(pid: pid_t, windowID: Int, kind: String) {
+        lock.lock()
+        let targets = Array(subscribers.values)
+        timeline.append("signal:\(pid):\(windowID):\(kind)")
+        lock.unlock()
+        let event = ChangeSignalEvent(pid: pid, windowID: windowID, kind: kind)
+        for handler in targets {
+            handler(event)
+        }
+    }
+
+    func emitBurst(pid: pid_t, windowID: Int, kind: String, count: Int) {
+        lock.lock()
+        let targets = Array(subscribers.values)
+        timeline.append("burst:\(count)")
+        lock.unlock()
+        let event = ChangeSignalEvent(pid: pid, windowID: windowID, kind: kind)
+        for _ in 0..<count {
+            for handler in targets {
+                handler(event)
+            }
+        }
+    }
+
+    func subscribe(
+        scope: ChangeSignalScope,
+        onSignal: @escaping (ChangeSignalEvent) -> Void
+    ) -> ChangeSignalSubscription? {
+        recordEvent("subscribe_start")
+        if let hangSemaphore {
+            hangSemaphore.wait()
+        }
+        if returnNil {
+            recordEvent("subscribe_nil")
+            return nil
+        }
+        lock.lock()
+        nextSubID += 1
+        let subID = nextSubID
+        activeCount += 1
+        totalSubscribed += 1
+        subscribers[subID] = onSignal
+        subscribedScopes.append([
+            "pid": Int(scope.pid),
+            "window_id": scope.windowID,
+            "notifications": Array(scope.notifications).sorted(),
+        ])
+        timeline.append("subscribe_return")
+        let immediateEvents = emitAfterSubscribe
+        lock.unlock()
+
+        for ev in immediateEvents {
+            recordEvent("signal_pre_read:\(ev.pid):\(ev.windowID):\(ev.kind)")
+            onSignal(ev)
+        }
+
+        return FakeChangeSignalSub { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.subscribers.removeValue(forKey: subID)
+            self.activeCount = max(0, self.activeCount - 1)
+            self.totalCancelled += 1
+            self.timeline.append("subscribe_cancel")
+            self.lock.unlock()
+        }
+    }
+}
+
+private final class FakeSignalStateReader: IndependentStateReader {
+    let kind: VerificationReaderKind = .ax
+    let readerID = "signal_ax"
+    let supportedFields: Set<String> = ["field_value"]
+    private let lock = NSLock()
+    private var currentValue: String
+    private let expectedValue: String
+    private let flipBeforeRead: Int?
+    private let clockNs: () -> UInt64
+    private let onRead: ((Int) -> Void)?
+    private var readCount = 0
+    private var readTimesNs: [UInt64] = []
+
+    init(
+        initialValue: String,
+        expectedValue: String,
+        flipBeforeRead: Int? = nil,
+        clockNs: @escaping () -> UInt64,
+        onRead: ((Int) -> Void)? = nil
+    ) {
+        self.currentValue = initialValue
+        self.expectedValue = expectedValue
+        self.flipBeforeRead = flipBeforeRead
+        self.clockNs = clockNs
+        self.onRead = onRead
+    }
+
+    func setValue(_ value: String) {
+        lock.lock()
+        currentValue = value
+        lock.unlock()
+    }
+
+    func snapshot() -> (count: Int, timesNs: [UInt64], value: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (readCount, readTimesNs, currentValue)
+    }
+
+    func read(check: VerificationCheck, notBeforeNs: UInt64, deadlineNs: UInt64) -> VerificationVerdict? {
+        let _ = deadlineNs
+        lock.lock()
+        readCount += 1
+        let seq = readCount
+        if let flipBeforeRead, seq >= flipBeforeRead {
+            currentValue = expectedValue
+        }
+        let val = currentValue
+        let now = max(notBeforeNs, clockNs())
+        readTimesNs.append(now)
+        lock.unlock()
+        onRead?(seq)
+        let matched = (val == expectedValue)
+        return VerificationVerdict(
+            state: matched ? .pass : .fail,
+            checkID: check.checkID,
+            evidenceRef: matched ? "sig-ev-\(seq)" : "sig-no-\(seq)",
+            observedNs: now,
+            provenAbsent: !matched
+        )
+    }
+}
+
 private final class FakeStepGroupStateReader: IndependentStateReader {
     let kind: VerificationReaderKind = .ax
     let readerID: String
@@ -1370,6 +1563,7 @@ private final class FakeInstantStateReader: InstantCommandStateReading {
     private var tabStates: [(index: Int, count: Int)?]
     private var baselineSleepMs: Int
     private var verifySleepMs: Int
+    private let customSignalNotifications: Set<String>?
     private var _baselineStarted = false
     private var _readCalls = 0
     private var backing: InstantAccessibilityReader!
@@ -1378,12 +1572,14 @@ private final class FakeInstantStateReader: InstantCommandStateReading {
         scrollValues: [Double?],
         tabStates: [(index: Int, count: Int)?],
         baselineSleepMs: Int = 0,
-        verifySleepMs: Int = 0
+        verifySleepMs: Int = 0,
+        customSignalNotifications: Set<String>? = nil
     ) {
         self.scrollValues = scrollValues
         self.tabStates = tabStates
         self.baselineSleepMs = baselineSleepMs
         self.verifySleepMs = verifySleepMs
+        self.customSignalNotifications = customSignalNotifications
         self.backing = InstantAccessibilityReader(
             readScrollPosition: { [weak self] _ in self?.nextScroll() },
             readTabState: { [weak self] _ in self?.nextTab() }
@@ -1449,6 +1645,23 @@ private final class FakeInstantStateReader: InstantCommandStateReading {
         baseline: InstantBaseline
     ) -> (check: VerificationCheck, reader: IndependentStateReader) {
         backing.makeVerificationCheck(for: intent, target: target, baseline: baseline)
+    }
+
+    func makeSignalScope(
+        for intent: InstantIntent,
+        target: InstantWindowTarget,
+        baseline: InstantBaseline
+    ) -> ChangeSignalScope? {
+        let _ = intent
+        let _ = baseline
+        guard let customSignalNotifications else { return nil }
+        return ChangeSignalScope(
+            pid: target.pid,
+            windowID: target.windowID,
+            windowBounds: target.bounds,
+            targetElement: nil,
+            notifications: customSignalNotifications
+        )
     }
 }
 
@@ -1769,6 +1982,8 @@ enum Harness {
         // Existing behaviour tests use their own ConfiguredGate specs or pass everything
         // through; window-gate tests install a FrontWindowGate with fakes.
         let agent = PromptAgent(gates: [PassThroughGate()])
+        // Keep harness tests off live AXObserver calls unless a test installs a fake source.
+        agent.changeSignalSource = nil
         let drawState = DrawHarnessState()
         agent.cancelDrawing = { drawState.cancelDrawing() }
         let drawPermits = DrawPermitStore()
@@ -1808,11 +2023,26 @@ enum Harness {
         var stepGroupApp: FakeStepGroupApp?
         var stepGroupDriver: FakeStepGroupDriver?
         var stepGroupReader: FakeStepGroupStateReader?
+        var stepGroupSignalSource: FakeChangeSignalSource?
         var stepGroupStoreRef: FastPathReceiptStore?
         var stepGroupLastResult: [String: Any]?
         var stepGroupDone = false
         var stepGroupCompletionCount = 0
+        var cu14Source: FakeChangeSignalSource?
+        var cu14Reader: FakeSignalStateReader?
+        var cu14Relay: ChangeSignalRelay?
+        var cu14HangSem: DispatchSemaphore?
+        var cu14Done = false
+        var cu14CompletionCount = 0
+        var cu14Outcome: [String: Any]?
+        var cu14VerifyMetrics: [String: Any]?
+        var cu14StartedNs: UInt64 = 0
+        var cu14DispatchNs: UInt64 = 0
+        var cu14CompletedNs: UInt64 = 0
+        var cu14Stopped = false
+        var cu14Paused = false
         var instantReader: FakeInstantStateReader?
+        var instantSignalSource: FakeChangeSignalSource?
         var instantPanelKB: FakePanelKeyboard?
         let instantLock = NSLock()
         var instantStoreRef: FastPathReceiptStore?
@@ -3828,14 +4058,24 @@ enum Harness {
                 if let stateMode = command["stateReplyMode"] as? String {
                     driver.stateReplyMode = stateMode
                 }
+                let signalNotifications: Set<String>? = (command["signalNotifications"] as? [String]).map { Set($0) }
                 let reader = FakeInstantStateReader(
                     scrollValues: fixtureOptionalDoubles(command["scrollValues"]),
                     tabStates: fixtureOptionalTabs(command["tabStates"]),
                     baselineSleepMs: fixtureInt(command["baselineSleepMs"]) ?? 0,
-                    verifySleepMs: fixtureInt(command["verifySleepMs"]) ?? 0
+                    verifySleepMs: fixtureInt(command["verifySleepMs"]) ?? 0,
+                    customSignalNotifications: signalNotifications
                 )
                 instantDriver = driver
                 instantReader = reader
+                if (command["installSignalSource"] as? Bool) == true {
+                    let src = FakeChangeSignalSource()
+                    instantSignalSource = src
+                    agent.changeSignalSource = src
+                } else {
+                    instantSignalSource = nil
+                    agent.changeSignalSource = nil
+                }
                 agent.instantToolDispatcher = driver
                 agent.instantStateReader = reader
                 if let apps = command["installedApps"] as? [String] {
@@ -3922,6 +4162,7 @@ enum Harness {
                     "panel_hand_backs": instantPanelKB?.handBacks ?? 0,
                     "panel_has_keyboard": instantPanelKB?.hasKeyboard ?? false,
                     "panel_pointer_active": panelShield?.pointerActionActive ?? false,
+                    "signal_source": instantSignalSource?.snapshot() ?? NSNull(),
                 ]
             case "instantSeedReceipt":
                 guard let dirPath = command["dir"] as? String,
@@ -5102,6 +5343,13 @@ enum Harness {
                 let verifyWaitNs = fixtureInt(command["waitNs"]).map { UInt64(max(0, $0)) } ?? 200_000_000
                 let verifyPollDelaysMs = fixturePollDelays(command)
                 let verifyAttemptOnce = (command["attemptOnce"] as? Bool) ?? true
+                let sgSignalSource: FakeChangeSignalSource?
+                if (command["installSignalSource"] as? Bool) == true {
+                    sgSignalSource = FakeChangeSignalSource()
+                } else {
+                    sgSignalSource = nil
+                }
+                stepGroupSignalSource = sgSignalSource
                 agent.runStepGroup(
                     plan,
                     readers: [reader.readerID: reader],
@@ -5109,12 +5357,23 @@ enum Harness {
                     stepTimeout: stepTimeout,
                     verifyWaitNs: verifyWaitNs,
                     verifyPollDelaysMs: verifyPollDelaysMs,
-                    verifyAttemptOnce: verifyAttemptOnce
+                    verifyAttemptOnce: verifyAttemptOnce,
+                    signalSource: sgSignalSource
                 ) { result in
                     stepGroupCompletionCount += 1
                     stepGroupLastResult = fixtureStepGroupResultDict(result)
                     stepGroupDone = true
                 }
+                return ["ok": true]
+            case "stepGroupSignalEmit":
+                if let field = command["field"] as? String,
+                   let value = command["value"] as? String {
+                    stepGroupApp?.setField(field, value: value)
+                }
+                let pid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let wid = fixtureInt(command["windowID"]) ?? 101
+                let kind = (command["kind"] as? String) ?? kAXValueChangedNotification
+                stepGroupSignalSource?.emit(pid: pid, windowID: wid, kind: kind)
                 return ["ok": true]
             case "stepGroupReleaseWrite":
                 let index = fixtureInt(command["index"]) ?? 0
@@ -5144,6 +5403,239 @@ enum Harness {
                     "receipt_raw": stepGroupStoreRef.map(fixtureReceiptRaw) ?? "",
                     "warm_calls": stepGroupDriver?.warmCalls ?? 0,
                     "epoch": stepGroupDriver?.connectionEpoch ?? 0,
+                    "signal_source": stepGroupSignalSource?.snapshot() ?? NSNull(),
+                ]
+            case "cu14Run":
+                guard let dirPath = command["dir"] as? String else {
+                    return ["ok": false, "error": "missing_args"]
+                }
+                let store: FastPathReceiptStore
+                do {
+                    try FileManager.default.createDirectory(
+                        atPath: dirPath,
+                        withIntermediateDirectories: true,
+                        attributes: [.posixPermissions: 0o700]
+                    )
+                    try FileManager.default.setAttributes(
+                        [.posixPermissions: 0o700],
+                        ofItemAtPath: dirPath
+                    )
+                    store = try FastPathReceiptStore(
+                        directoryURL: URL(fileURLWithPath: dirPath),
+                        keyStore: fixtureReceiptKeyStore(command)
+                    )
+                } catch {
+                    return ["ok": false, "error": "store_init_failed", "detail": "\(error)"]
+                }
+                let pid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let windowID = fixtureInt(command["windowID"]) ?? 101
+                let returnNil = (command["returnNil"] as? Bool) ?? false
+                let hangSubscribe = (command["hangSubscribe"] as? Bool) ?? false
+                let preSignal = (command["emitBeforeRead"] as? Bool) ?? false
+                let driverMode = (command["driverMode"] as? String) ?? "ack"
+                let driverCode = (command["driverCode"] as? String) ?? ""
+                let initialValue = (command["initialValue"] as? String) ?? "before"
+                let expectedValue = (command["expectedValue"] as? String) ?? "after"
+                let flipBeforeRead = fixtureInt(command["flipBeforeRead"])
+                let waitNs = fixtureInt(command["waitNs"]).map { UInt64(max(0, $0)) } ?? 2_000_000_000
+                let pollDelaysMs = fixturePollDelays(command)
+                let subscribeTimeoutNs = fixtureInt(command["subscribeTimeoutNs"])
+                    .map { UInt64(max(0, $0)) } ?? ChangeSignalDefaults.subscribeTimeoutNs
+                let emitAfterNs = fixtureInt(command["emitAfterNs"]).map { UInt64(max(0, $0)) }
+                let setValueAfterEmit = command["setValueAfterEmit"] as? String
+                let clockNs: () -> UInt64 = {
+                    UInt64(max(0, ProcessInfo.processInfo.systemUptime * 1_000_000_000.0))
+                }
+                let sem: DispatchSemaphore? = hangSubscribe ? DispatchSemaphore(value: 0) : nil
+                var immediateEvents: [ChangeSignalEvent] = []
+                if preSignal {
+                    immediateEvents.append(ChangeSignalEvent(
+                        pid: pid,
+                        windowID: windowID,
+                        kind: kAXValueChangedNotification
+                    ))
+                }
+                let src = FakeChangeSignalSource(
+                    returnNil: returnNil,
+                    hangSemaphore: sem,
+                    emitAfterSubscribe: immediateEvents
+                )
+                let reader = FakeSignalStateReader(
+                    initialValue: initialValue,
+                    expectedValue: expectedValue,
+                    flipBeforeRead: flipBeforeRead,
+                    clockNs: clockNs,
+                    onRead: { seq in
+                        src.recordEvent("read_\(seq)")
+                    }
+                )
+                cu14Source = src
+                cu14Reader = reader
+                cu14Relay = nil
+                cu14HangSem = sem
+                cu14Done = false
+                cu14CompletionCount = 0
+                cu14Outcome = nil
+                cu14VerifyMetrics = nil
+                cu14StartedNs = clockNs()
+                cu14DispatchNs = 0
+                cu14CompletedNs = 0
+                cu14Stopped = false
+                cu14Paused = false
+
+                let actionID = (command["actionID"] as? String) ?? UUID().uuidString.lowercased()
+                let envJSON: JSONValue = .object([
+                    "v": .int(CommandEnvelope.protocolVersion),
+                    "request": .string("cu14-\(actionID)"),
+                    "branch": .string("instant"),
+                    "generation": .int(Int64(agent.speechGeneration)),
+                    "target": .object([
+                        "kind": .string(CommandTargetKind.window.rawValue),
+                        "pid": .int(Int64(pid)),
+                        "window_id": .int(Int64(windowID)),
+                        "element_token": .null,
+                        "frame_id": .null,
+                        "bundle_id": .string("com.example.Editor"),
+                        "tab_id": .null,
+                    ]),
+                    "revision": .int(Int64(agent.turnID)),
+                    "verb": .string(CommandVerb.scroll.rawValue),
+                    "args": .object([
+                        "direction": .string("down"),
+                        "amount": .int(3),
+                        "by": .string("line"),
+                        "x": .double(240.0),
+                        "y": .double(280.0),
+                    ]),
+                    "expected_change": .object([
+                        "kind": .string(ExpectedChangeKind.stateChange.rawValue),
+                        "summary": .null,
+                    ]),
+                    "deadline_ms": .int(5_000),
+                    "idempotency_key": .string("cu14:\(actionID)"),
+                ])
+                guard let env = try? CommandEnvelope.validate(json: envJSON) else {
+                    return ["ok": false, "error": "envelope_invalid"]
+                }
+                let check = VerificationCheck(
+                    readerKind: .ax,
+                    readerID: reader.readerID,
+                    subject: "Field-One",
+                    field: "field_value",
+                    op: .eq
+                )
+                let scope = ChangeSignalScope(
+                    pid: pid,
+                    windowID: windowID,
+                    windowBounds: CGRect(x: 120, y: 140, width: 640, height: 480),
+                    targetElement: nil,
+                    notifications: ChangeSignalScope.notifications(for: [check], verb: env.verb)
+                )
+                let dispatcher = agent.makeFastPathOutcomeDispatcher(
+                    revisionForTarget: { _ in env.revision },
+                    dispatch: { _ in
+                        cu14DispatchNs = clockNs()
+                        src.recordEvent("dispatch")
+                        if let emitAfterNs {
+                            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                                deadline: .now() + .nanoseconds(Int(clamping: emitAfterNs))
+                            ) {
+                                if let setValueAfterEmit {
+                                    reader.setValue(setValueAfterEmit)
+                                }
+                                src.emit(pid: pid, windowID: windowID, kind: kAXValueChangedNotification)
+                            }
+                        }
+                        return fixtureDriverOutcome(mode: driverMode, code: driverCode)
+                    }
+                )
+                FastPathExecutor.executeStep(
+                    envelope: env,
+                    dispatcher: dispatcher,
+                    receiptStore: store,
+                    checks: [check],
+                    readers: [reader.readerID: reader],
+                    actionID: actionID,
+                    isStopped: { cu14Stopped },
+                    isPaused: { cu14Paused },
+                    clockNs: clockNs,
+                    waitNs: waitNs,
+                    pollDelaysMs: pollDelaysMs,
+                    attemptOnce: false,
+                    signalSource: src,
+                    signalScope: scope,
+                    subscribeTimeoutNs: subscribeTimeoutNs,
+                    onVerifyMetrics: { result in
+                        cu14VerifyMetrics = [
+                            "wake_source": result.wakeSource.rawValue,
+                            "elapsed_ms": result.elapsedMs,
+                            "attempts": result.attempts,
+                            "ok": result.ok,
+                            "reason": result.reason,
+                        ]
+                    },
+                    onSignalRelay: { relay in
+                        cu14Relay = relay
+                    }
+                ) { outcome in
+                    cu14CompletedNs = clockNs()
+                    cu14CompletionCount += 1
+                    cu14Outcome = outcome.summaryDictionary()
+                    cu14Done = true
+                }
+                return ["ok": true]
+            case "cu14Emit":
+                let pid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let windowID = fixtureInt(command["windowID"]) ?? 101
+                let kind = (command["kind"] as? String) ?? kAXValueChangedNotification
+                if let val = command["setValue"] as? String {
+                    cu14Reader?.setValue(val)
+                }
+                let burst = fixtureInt(command["burst"]) ?? 1
+                if burst > 1 {
+                    cu14Source?.emitBurst(pid: pid, windowID: windowID, kind: kind, count: burst)
+                } else {
+                    cu14Source?.emit(pid: pid, windowID: windowID, kind: kind)
+                }
+                return ["ok": true]
+            case "cu14SetState":
+                if let val = command["value"] as? String {
+                    cu14Reader?.setValue(val)
+                }
+                return ["ok": true]
+            case "cu14Cancel":
+                if (command["mode"] as? String) == "pause" {
+                    cu14Paused = true
+                } else {
+                    cu14Stopped = true
+                }
+                cu14Relay?.cancel()
+                return ["ok": true]
+            case "cu14ReleaseHung":
+                cu14HangSem?.signal()
+                return ["ok": true]
+            case "cu14Poll":
+                let readSnap = cu14Reader?.snapshot() ?? (count: 0, timesNs: [], value: "")
+                let dispatchDelayMs = cu14DispatchNs >= cu14StartedNs && cu14DispatchNs > 0
+                    ? Double(cu14DispatchNs - cu14StartedNs) / 1_000_000.0
+                    : -1.0
+                let totalElapsedMs = cu14CompletedNs >= cu14StartedNs && cu14CompletedNs > 0
+                    ? Double(cu14CompletedNs - cu14StartedNs) / 1_000_000.0
+                    : -1.0
+                return [
+                    "ok": true,
+                    "done": cu14Done,
+                    "completion_count": cu14CompletionCount,
+                    "outcome": cu14Outcome ?? NSNull(),
+                    "metrics": cu14VerifyMetrics ?? NSNull(),
+                    "read_count": readSnap.count,
+                    "read_times_ms": readSnap.timesNs.map {
+                        $0 >= cu14StartedNs ? Double($0 - cu14StartedNs) / 1_000_000.0 : 0.0
+                    },
+                    "value": readSnap.value,
+                    "dispatch_delay_ms": dispatchDelayMs,
+                    "total_elapsed_ms": totalElapsedMs,
+                    "source": cu14Source?.snapshot() ?? [:],
                 ]
             default: fatalError("unknown command")
             }

@@ -669,3 +669,80 @@ async def test_orders_fast_path_fails_closed_without_evidence_or_on_commit(
         )
     assert outcomes2[0].receipt.state != "VERIFIED"
     assert len(reads2) >= 1
+
+
+@pytest.mark.asyncio
+async def test_page_signal_waiter_wakes_scopes_coalesces_and_cleans_up() -> None:
+    from deskagent.drivers.browser.act import _PageSignalWaiter
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.main_frame = object()
+            self.other_frame = object()
+            self.listeners: dict[str, list[Any]] = {}
+
+        def on(self, name: str, handler: Any) -> None:
+            self.listeners.setdefault(name, []).append(handler)
+
+        def remove_listener(self, name: str, handler: Any) -> None:
+            if name in self.listeners and handler in self.listeners[name]:
+                self.listeners[name].remove(handler)
+
+        def emit(self, name: str, *args: Any) -> None:
+            for handler in list(self.listeners.get(name, [])):
+                handler(*args)
+
+    page = _FakePage()
+    with _PageSignalWaiter(page, origin="http://127.0.0.1:8123", max_wakes=3) as waiter:
+        assert waiter.active is True
+        # Cross-origin, prefix-collision, subframe requestfinished, and response
+        # headers (too early) are all ignored.
+        page.emit(
+            "response",
+            SimpleNamespace(frame=page.main_frame, url="http://127.0.0.1:8123/api/select"),
+        )
+        page.emit(
+            "requestfinished",
+            SimpleNamespace(frame=page.main_frame, url="http://127.0.0.1:81230/api"),
+        )
+        page.emit(
+            "requestfinished",
+            SimpleNamespace(frame=page.other_frame, url="http://127.0.0.1:8123/api"),
+        )
+        page.emit("framenavigated", page.other_frame)
+        assert await waiter.wait(0.015) is False
+
+        # Same-origin main-frame requestfinished wakes immediately and bursts coalesce.
+        t0 = time.monotonic()
+        page.emit(
+            "requestfinished",
+            SimpleNamespace(frame=page.main_frame, url="http://127.0.0.1:8123/api/select"),
+        )
+        page.emit("load")
+        assert await waiter.wait(0.5) is True
+        assert time.monotonic() - t0 < 0.2
+        assert await waiter.wait(0.01) is False
+
+        # Capped at max_wakes: further bursts fall back to sleep instead of spinning.
+        page.emit("domcontentloaded")
+        assert await waiter.wait(0.1) is True
+        page.emit("domcontentloaded")
+        assert await waiter.wait(0.1) is True
+        page.emit("domcontentloaded")
+        assert await waiter.wait(0.015) is False
+
+    # All listeners removed on exit.
+    assert all(not handlers for handlers in page.listeners.values())
+
+    # Listeners are also removed when the body raises.
+    with pytest.raises(RuntimeError), _PageSignalWaiter(page, origin="http://127.0.0.1:8123"):
+        assert any(page.listeners.values())
+        raise RuntimeError("boom")
+    assert all(not handlers for handlers in page.listeners.values())
+
+    # Page without listener hooks falls back to polling cleanly.
+    with _PageSignalWaiter(object(), origin="http://127.0.0.1:8123") as fallback:
+        assert fallback.active is False
+        t0 = time.monotonic()
+        assert await fallback.wait(0.02) is False
+        assert time.monotonic() - t0 >= 0.015

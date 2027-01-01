@@ -53,6 +53,7 @@
 		A1000000000000000000003B /* ControlGrounding.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003B /* ControlGrounding.swift */; };
 		A1000000000000000000003C /* VisualCrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003C /* VisualCrop.swift */; };
 		A1000000000000000000003D /* StepGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003D /* StepGroup.swift */; };
+		A1000000000000000000003E /* ChangeSignal.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003E /* ChangeSignal.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -107,6 +108,7 @@
 		B1000000000000000000003B /* ControlGrounding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlGrounding.swift; sourceTree = "<group>"; };
 		B1000000000000000000003C /* VisualCrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualCrop.swift; sourceTree = "<group>"; };
 		B1000000000000000000003D /* StepGroup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StepGroup.swift; sourceTree = "<group>"; };
+		B1000000000000000000003E /* ChangeSignal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangeSignal.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -167,6 +169,7 @@
 				B1000000000000000000003B /* ControlGrounding.swift */,
 				B1000000000000000000003C /* VisualCrop.swift */,
 				B1000000000000000000003D /* StepGroup.swift */,
+				B1000000000000000000003E /* ChangeSignal.swift */,
 				B10000000000000000000035 /* DevSpeechFile.swift */,
 				B10000000000000000000034 /* SpeechActivityGate.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
@@ -332,6 +335,7 @@
 				A1000000000000000000003B /* ControlGrounding.swift in Sources */,
 				A1000000000000000000003C /* VisualCrop.swift in Sources */,
 				A1000000000000000000003D /* StepGroup.swift in Sources */,
+				A1000000000000000000003E /* ChangeSignal.swift in Sources */,
 				A10000000000000000000035 /* DevSpeechFile.swift in Sources */,
 				A10000000000000000000034 /* SpeechActivityGate.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,

@@ -660,6 +660,9 @@ final class StepGroupSession {
     private let verifyWaitNs: UInt64
     private let verifyPollDelaysMs: [UInt64]
     private let verifyAttemptOnce: Bool
+    private let signalSource: ChangeSignalSource?
+    private let subscribeTimeoutNs: UInt64
+    private let onVerifyMetrics: ((VerificationResult) -> Void)?
     private let makeDispatcher: (
         _ revisionForTarget: ((CommandTarget) -> Int64)?,
         _ dispatchAsync: @escaping FastPathDispatcher.OutcomeAsyncDriverDispatch
@@ -681,6 +684,7 @@ final class StepGroupSession {
     private var currentStepDispatched = false
     private var currentStepTimer: DispatchWorkItem?
     private var activeDispatchReply: ((FastPathDriverOutcome) -> Void)?
+    private var activeSignalRelay: ChangeSignalRelay?
 
     private var groundingCalls = 0
     private var writeCalls = 0
@@ -715,6 +719,9 @@ final class StepGroupSession {
         verifyWaitNs: UInt64,
         verifyPollDelaysMs: [UInt64],
         verifyAttemptOnce: Bool,
+        signalSource: ChangeSignalSource? = nil,
+        subscribeTimeoutNs: UInt64 = ChangeSignalDefaults.subscribeTimeoutNs,
+        onVerifyMetrics: ((VerificationResult) -> Void)? = nil,
         makeDispatcher: @escaping (
             _ revisionForTarget: ((CommandTarget) -> Int64)?,
             _ dispatchAsync: @escaping FastPathDispatcher.OutcomeAsyncDriverDispatch
@@ -745,6 +752,9 @@ final class StepGroupSession {
         self.verifyWaitNs = verifyWaitNs
         self.verifyPollDelaysMs = verifyPollDelaysMs
         self.verifyAttemptOnce = verifyAttemptOnce
+        self.signalSource = signalSource
+        self.subscribeTimeoutNs = subscribeTimeoutNs
+        self.onVerifyMetrics = onVerifyMetrics
         self.makeDispatcher = makeDispatcher
         self.operatorReport = operatorReport
         self.onComplete = onComplete
@@ -889,6 +899,22 @@ final class StepGroupSession {
             pollDelaysMs: verifyPollDelaysMs,
             attemptOnce: verifyAttemptOnce,
             progressTracker: batchTracker,
+            signalSource: signalSource,
+            signalScopeForStep: { [weak self] envelope, checks in
+                guard let self else { return nil }
+                return ChangeSignalScope(
+                    pid: self.plan.pid,
+                    windowID: self.plan.windowID,
+                    windowBounds: self.baselineSnapshot?.targetBounds,
+                    targetElement: nil,
+                    notifications: ChangeSignalScope.notifications(for: checks, verb: envelope.verb)
+                )
+            },
+            subscribeTimeoutNs: subscribeTimeoutNs,
+            onVerifyMetrics: onVerifyMetrics,
+            onSignalRelay: { [weak self] relay in
+                self?.activeSignalRelay = relay
+            },
             prepareStep: { [weak self] index, ready in
                 guard let self else {
                     ready(.stop(code: "stopped", isProtected: false, message: "Stopped."))
@@ -929,6 +955,9 @@ final class StepGroupSession {
             self.cancelled = true
             self.activeToken &+= 1
             self.cancelStepTimer()
+            let relay = self.activeSignalRelay
+            self.activeSignalRelay = nil
+            relay?.cancel()
             let progress = self.batchTracker.snapshot()
             let receiptID = progress.currentReceiptID
                 ?? (self.batchID != "unavailable"
@@ -1378,6 +1407,9 @@ final class StepGroupSession {
         guard !finished else { return }
         finished = true
         cancelStepTimer()
+        let relay = activeSignalRelay
+        activeSignalRelay = nil
+        relay?.cancel()
         activeDispatchReply = nil
         let durationMs = max(0.0, (logNow() - startedAt) * 1000.0)
         let metrics = StepGroupMetrics(

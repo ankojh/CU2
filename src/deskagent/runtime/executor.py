@@ -2074,6 +2074,7 @@ class Executor:
             sleep=self.sleep,
             event_bus=self.event_bus,
             event_kinds=DEFAULT_EVENT_KINDS,
+            event_run_id=self.run_id,
             on_poll=lambda attempt: self._checkpoint("verify_poll"),
         )
         return result

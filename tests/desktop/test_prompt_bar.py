@@ -1685,6 +1685,7 @@ def harness_binary() -> Path:
             str(MAC / "ControlGrounding.swift"),
             str(MAC / "VisualCrop.swift"),
             str(MAC / "StepGroup.swift"),
+            str(MAC / "ChangeSignal.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
@@ -11657,6 +11658,9 @@ def _cu10_setup_agent(
     frame_scale: float | None = 1.0,
     include_frame_scale: bool = True,
     fail_receipt_factory: bool = False,
+    install_signal_source: bool = False,
+    signal_notifications: list[str] | None = None,
+    window_origin: tuple[int, int] = (0, 0),
 ) -> Path:
     _front_world(
         agent,
@@ -11667,8 +11671,8 @@ def _cu10_setup_agent(
                 100,
                 owner=app_name,
                 title="Private Page Title",
-                x=0,
-                y=0,
+                x=window_origin[0],
+                y=window_origin[1],
                 width=800,
                 height=600,
             ),
@@ -11702,6 +11706,10 @@ def _cu10_setup_agent(
         payload["frameScale"] = frame_scale
     if fail_receipt_factory:
         payload["failReceiptFactory"] = True
+    if install_signal_source:
+        payload["installSignalSource"] = True
+    if signal_notifications is not None:
+        payload["signalNotifications"] = signal_notifications
     assert agent.send("instantInstall", **payload) == {"ok": True}
     return rdir
 
@@ -14226,12 +14234,12 @@ def _cu13_receipt_dir(tmp_path: Path, name: str) -> str:
     return str(d)
 
 
-def _cu13_wait_done(agent: Agent, what: str = "step group") -> dict[str, Any]:
+def _cu13_wait_done(agent: Agent, what: str = "step group", timeout: float = 10) -> dict[str, Any]:
     def probe() -> dict[str, Any] | None:
         state = agent.send("stepGroupPoll")
         return state if state["done"] else None
 
-    return dict(_wait(probe, what))
+    return dict(_wait(probe, what, timeout=timeout))
 
 
 def _cu13_no_run_steps(state: dict[str, Any]) -> None:
@@ -15039,3 +15047,424 @@ def test_cu13_invalid_plans_no_driver_call(
             assert st["dispatched_calls"] == [], label
     finally:
         agent.send("stop")
+
+
+# ---------------------------------------------------------------------------
+# CU-14: Wake on the expected UI change instead of waiting out timers
+# ---------------------------------------------------------------------------
+
+
+_CU14_KEY_HEX = "14" * 32
+
+
+def _cu14_setup_agent(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[
+            _window(
+                101, 100, owner="Editor", title="Document", x=120, y=140, width=640, height=480
+            ),
+        ],
+        running_apps=[
+            {"pid": 100, "name": "Editor", "bundle": "com.example.Editor"},
+        ],
+    )
+    assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+    agent.send("run", text="hang on the report")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "CU-14 live turn")
+
+
+def _cu14_wait_done(agent: Agent, label: str, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = agent.send("cu14Poll")
+        if st.get("done"):
+            return st
+        time.sleep(0.01)
+    raise AssertionError(f"CU-14 timed out waiting for {label}: {agent.send('cu14Poll')}")
+
+
+def _cu14_wait_reads(agent: Agent, min_reads: int, timeout: float = 2.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = agent.send("cu14Poll")
+        if st.get("read_count", 0) >= min_reads:
+            return st
+        time.sleep(0.005)
+    raise AssertionError(f"CU-14 timed out waiting for {min_reads} reads: {agent.send('cu14Poll')}")
+
+
+def test_cu14_already_true_immediate_and_signal_before_poll(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu14_setup_agent(agent)
+
+        # 1. State already true at first read: no wait, wake_source == "immediate".
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-immediate"),
+            keyHex=_CU14_KEY_HEX,
+            initialValue="after",
+            expectedValue="after",
+            waitNs=2_000_000_000,
+            pollDelaysMs=[2000],
+        )
+        st = _cu14_wait_done(agent, "already true")
+        assert st["outcome"]["outcome"] == "confirmed"
+        assert st["metrics"]["wake_source"] == "immediate"
+        assert st["metrics"]["attempts"] == 1
+        assert st["completion_count"] == 1
+        assert st["source"]["active_subscriptions"] == 0
+        assert st["source"]["total_subscriptions"] == 1
+        assert st["source"]["total_cancellations"] == 1
+        tl = st["source"]["timeline"]
+        assert tl.index("subscribe_return") < tl.index("dispatch") < tl.index("read_1")
+
+        # 2. Signal at ~10 ms wakes well before the 2000 ms poll delay.
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-signal-10ms"),
+            keyHex=_CU14_KEY_HEX,
+            initialValue="before",
+            expectedValue="after",
+            emitAfterNs=10_000_000,
+            setValueAfterEmit="after",
+            waitNs=3_000_000_000,
+            pollDelaysMs=[2000],
+        )
+        st2 = _cu14_wait_done(agent, "signal at 10ms", timeout=1.5)
+        assert st2["outcome"]["outcome"] == "confirmed"
+        assert st2["metrics"]["wake_source"] == "signal"
+        assert st2["metrics"]["elapsed_ms"] < 1000.0
+        assert st2["source"]["active_subscriptions"] == 0
+        assert st2["source"]["total_cancellations"] == 1
+
+        # 3. Signal arriving between subscribing and first read is not lost.
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-pre-read-signal"),
+            keyHex=_CU14_KEY_HEX,
+            initialValue="before",
+            expectedValue="after",
+            emitBeforeRead=True,
+            flipBeforeRead=2,
+            waitNs=3_000_000_000,
+            pollDelaysMs=[2000],
+        )
+        st3 = _cu14_wait_done(agent, "pre-read signal", timeout=1.5)
+        assert st3["outcome"]["outcome"] == "confirmed"
+        assert st3["metrics"]["wake_source"] == "signal"
+        assert st3["metrics"]["attempts"] == 2
+        assert st3["metrics"]["elapsed_ms"] < 1000.0
+        assert st3["source"]["active_subscriptions"] == 0
+    finally:
+        agent.send("stop")
+
+
+def test_cu14_fallback_poll_and_deadline_without_signal(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu14_setup_agent(agent)
+
+        # Missing signal: polling still finds the change.
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-poll-fallback"),
+            keyHex=_CU14_KEY_HEX,
+            returnNil=True,
+            initialValue="before",
+            expectedValue="after",
+            flipBeforeRead=2,
+            waitNs=500_000_000,
+            pollDelaysMs=[40],
+        )
+        st = _cu14_wait_done(agent, "poll fallback")
+        assert st["outcome"]["outcome"] == "confirmed"
+        assert st["metrics"]["wake_source"] == "poll"
+        assert st["metrics"]["attempts"] == 2
+        assert st["source"]["active_subscriptions"] == 0
+
+        # Change never arrives: ends at the finite deadline with no leaked subscription.
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-deadline"),
+            keyHex=_CU14_KEY_HEX,
+            initialValue="before",
+            expectedValue="after",
+            waitNs=120_000_000,
+            pollDelaysMs=[40],
+        )
+        st2 = _cu14_wait_done(agent, "deadline", timeout=2.0)
+        assert st2["outcome"]["outcome"] == "unknown"
+        assert st2["metrics"]["ok"] is False
+        assert st2["completion_count"] == 1
+        assert st2["source"]["active_subscriptions"] == 0
+        assert st2["source"]["total_cancellations"] == 1
+    finally:
+        agent.send("stop")
+
+
+def test_cu14_scope_filtering_no_effect_signal_and_burst_bound(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu14_setup_agent(agent)
+
+        # Wrong pid and wrong window signals cause zero extra reads.
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-wrong-scope"),
+            keyHex=_CU14_KEY_HEX,
+            initialValue="before",
+            expectedValue="after",
+            waitNs=2_000_000_000,
+            pollDelaysMs=[2000],
+        )
+        _cu14_wait_reads(agent, 1)
+        agent.send("cu14Emit", pid=999, windowID=101, kind="AXValueChanged")
+        agent.send("cu14Emit", pid=100, windowID=999, kind="AXValueChanged")
+        time.sleep(0.06)
+        mid = agent.send("cu14Poll")
+        assert mid["done"] is False
+        assert mid["read_count"] == 1
+        agent.send("cu14Cancel", mode="stop")
+        done = _cu14_wait_done(agent, "cancel after wrong scope", timeout=1.5)
+        assert done["completion_count"] == 1
+        assert done["source"]["active_subscriptions"] == 0
+
+        # Signal without expected change never verifies, and a burst is bounded
+        # without ending verification early.
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-burst"),
+            keyHex=_CU14_KEY_HEX,
+            initialValue="before",
+            expectedValue="after",
+            waitNs=300_000_000,
+            pollDelaysMs=[150],
+        )
+        _cu14_wait_reads(agent, 1)
+        agent.send("cu14Emit", pid=100, windowID=101, kind="AXValueChanged", burst=100)
+        time.sleep(0.04)
+        mid_burst = agent.send("cu14Poll")
+        assert mid_burst["done"] is False
+        assert mid_burst["read_count"] <= 34
+        burst_done = _cu14_wait_done(agent, "burst deadline", timeout=2.0)
+        assert burst_done["outcome"]["outcome"] == "unknown"
+        assert burst_done["read_count"] <= 36
+        assert burst_done["source"]["active_subscriptions"] == 0
+        assert burst_done["source"]["total_cancellations"] == 1
+    finally:
+        agent.send("stop")
+
+
+def test_cu14_cancel_rejected_dispatch_and_hung_subscribe(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    agent = make_agent()
+    try:
+        _cu14_setup_agent(agent)
+
+        # Rejected dispatch cancels subscription immediately.
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-rejected"),
+            keyHex=_CU14_KEY_HEX,
+            driverMode="rejected",
+            driverCode="not_applied",
+            waitNs=2_000_000_000,
+            pollDelaysMs=[2000],
+        )
+        rej = _cu14_wait_done(agent, "rejected dispatch")
+        assert rej["outcome"]["outcome"] == "rejected"
+        assert rej["completion_count"] == 1
+        assert rej["source"]["active_subscriptions"] == 0
+        assert rej["source"]["total_subscriptions"] == 1
+        assert rej["source"]["total_cancellations"] == 1
+
+        # Hung subscribe does not delay dispatch past subscribeTimeoutNs or the
+        # finite timeout, and cancels the late subscription once it returns.
+        agent.send(
+            "cu14Run",
+            dir=str(tmp_path / "cu14-hung-sub"),
+            keyHex=_CU14_KEY_HEX,
+            hangSubscribe=True,
+            subscribeTimeoutNs=25_000_000,
+            waitNs=120_000_000,
+            pollDelaysMs=[40],
+        )
+        hung = _cu14_wait_done(agent, "hung subscribe", timeout=2.0)
+        assert hung["outcome"]["outcome"] == "unknown"
+        assert 0.0 <= hung["dispatch_delay_ms"] < 250.0
+        agent.send("cu14ReleaseHung")
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            after = agent.send("cu14Poll")
+            if after["source"]["total_cancellations"] == after["source"]["total_subscriptions"]:
+                break
+            time.sleep(0.01)
+        after = agent.send("cu14Poll")
+        assert after["source"]["active_subscriptions"] == 0
+        assert after["source"]["total_cancellations"] == after["source"]["total_subscriptions"]
+    finally:
+        agent.send("stop")
+
+
+def test_cu14_real_routes_step_group_and_instant(
+    make_agent: Callable[..., Agent], tmp_path: Path
+) -> None:
+    # (a) Real runStepGroup wakes by signal well before the long 2000 ms poll delay.
+    agent = make_agent()
+    try:
+        _cu13_install_world(agent, dropEffectIndices=[0])
+        agent.send(
+            "stepGroupRun",
+            dir=_cu13_receipt_dir(tmp_path, "cu14-sg-signal"),
+            keyHex=_CU14_KEY_HEX,
+            requestID="cu14-sg-req-1",
+            idempotencyKey="cu14-sg-key-1",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            waitNs=3_000_000_000,
+            pollDelaysMs=[2000],
+            attemptOnce=False,
+            installSignalSource=True,
+            steps=[
+                _cu13_step(
+                    "set_value", "Field One", args={"value": "alpha"}, expected_value="alpha"
+                )
+            ],
+        )
+        mid: dict[str, Any] = {}
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            mid = agent.send("stepGroupPoll")
+            if len(mid["read_calls"]) >= 1:
+                break
+            time.sleep(0.005)
+        assert len(mid["read_calls"]) >= 1
+        assert mid["done"] is False
+        assert mid["signal_source"]["active_subscriptions"] == 1
+        agent.send(
+            "stepGroupSignalEmit",
+            pid=100,
+            windowID=101,
+            field="Field One",
+            value="alpha",
+            kind="AXValueChanged",
+        )
+        done = _cu13_wait_done(agent, "step group signal wake", timeout=1.5)
+        assert done["result"]["ok"] is True
+        assert done["completion_count"] == 1
+        assert done["signal_source"]["active_subscriptions"] == 0
+        assert done["signal_source"]["total_subscriptions"] == 1
+        assert done["signal_source"]["total_cancellations"] == 1
+        log_events = _read_log(_latest_log(agent))
+        waits = [e for e in log_events if e["event"] == "verify_wait"]
+        assert waits and waits[-1]["wake_source"] == "signal"
+        assert waits[-1]["elapsed_ms"] < 1000.0
+    finally:
+        agent.send("stop")
+
+    # (b) Real agent.stop() during runStepGroup wait produces one completion and zero active subs.
+    agent2 = make_agent()
+    try:
+        _cu13_install_world(agent2, dropEffectIndices=[0])
+        agent2.send(
+            "stepGroupRun",
+            dir=_cu13_receipt_dir(tmp_path, "cu14-sg-stop"),
+            keyHex=_CU14_KEY_HEX,
+            requestID="cu14-sg-req-2",
+            idempotencyKey="cu14-sg-key-2",
+            pid=100,
+            windowID=101,
+            bundleID="com.example.Editor",
+            waitNs=5_000_000_000,
+            pollDelaysMs=[5000],
+            attemptOnce=False,
+            installSignalSource=True,
+            steps=[
+                _cu13_step(
+                    "set_value", "Field One", args={"value": "alpha"}, expected_value="alpha"
+                )
+            ],
+        )
+        mid2: dict[str, Any] = {}
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            mid2 = agent2.send("stepGroupPoll")
+            if len(mid2["read_calls"]) >= 1 and mid2["signal_source"]["active_subscriptions"] == 1:
+                break
+            time.sleep(0.005)
+        assert mid2["done"] is False
+        assert mid2["signal_source"]["active_subscriptions"] == 1
+        agent2.send("stop")
+        stopped = _cu13_wait_done(agent2, "step group real stop", timeout=1.5)
+        assert stopped["completion_count"] == 1
+        assert stopped["signal_source"]["active_subscriptions"] == 0
+        assert stopped["signal_source"]["total_subscriptions"] == 1
+        assert stopped["signal_source"]["total_cancellations"] == 1
+    finally:
+        agent2.send("stop")
+
+    # (c) Real instant command uses the reader's own makeSignalScope via protocol dispatch,
+    # and real agent.stop() ends its subscription.
+    agent3 = make_agent()
+    try:
+        _cu10_setup_agent(
+            agent3,
+            tmp_path / "cu14-instant-scope-stop",
+            auto_reply_mode="ack",
+            scroll_values=[0.2, 0.2],
+            attempt_once=False,
+            poll_delays_ms=[5000],
+            wait_ns=5_000_000_000,
+            frame_scale=2.0,
+            install_signal_source=True,
+            signal_notifications=["AXValueChanged", "AXTitleChanged"],
+            window_origin=(120, 140),
+        )
+        agent3.send("add", text="scroll down 2 pages")
+        _wait(
+            lambda: (
+                (
+                    (st := agent3.send("instantState"))["reader_read_calls"] >= 2
+                    and st["signal_source"] is not None
+                    and st["signal_source"]["active_subscriptions"] == 1
+                    and st
+                )
+                or None
+            ),
+            "instant command waiting with active signal subscription",
+        )
+        mid3 = agent3.send("instantState")
+        assert mid3["phase"] == "running"
+        assert mid3["signal_source"]["scopes"][0]["notifications"] == [
+            "AXTitleChanged",
+            "AXValueChanged",
+        ]
+        agent3.send("stop")
+        _wait(
+            lambda: (
+                (
+                    (st := agent3.send("instantState"))["signal_source"]["active_subscriptions"]
+                    == 0
+                    and st
+                )
+                or None
+            ),
+            "instant command subscription cancelled by real stop",
+            timeout=1.5,
+        )
+        after3 = agent3.send("instantState")
+        assert after3["signal_source"]["total_subscriptions"] == 1
+        assert after3["signal_source"]["total_cancellations"] == 1
+    finally:
+        agent3.send("stop")

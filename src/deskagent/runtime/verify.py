@@ -280,6 +280,8 @@ class BoundedEventBus:
         since_seq: int = 0,
         timeout_ns: int,
         clock: Clock | None = None,
+        run_id: str | None = None,
+        target: str | None = None,
     ) -> VerificationEvent | None:
         if timeout_ns <= 0:
             return None
@@ -294,8 +296,13 @@ class BoundedEventBus:
 
         def _match() -> VerificationEvent | None:
             for event in self._events:
-                if event.seq > since_seq and event.kind in kinds:
-                    return event
+                if event.seq <= since_seq or event.kind not in kinds:
+                    continue
+                if run_id is not None and event.fields.get("run_id") != run_id:
+                    continue
+                if target is not None and event.fields.get("target") != target:
+                    continue
+                return event
             return None
 
         found = _match()
@@ -332,6 +339,7 @@ class VerificationResult:
     errors: tuple[str, ...] = ()
     requires_observation: bool = False
     evidence_refs: tuple[str, ...] = ()
+    wake_source: str = "none"
 
 
 def _poll_delay_ms(attempt_index: int) -> int:
@@ -501,6 +509,9 @@ async def verify_checks(
     sleep: Callable[[float], Awaitable[None]] | None = None,
     event_bus: BoundedEventBus | None = None,
     event_kinds: Collection[str] = DEFAULT_EVENT_KINDS,
+    event_run_id: str | None = None,
+    event_target: str | None = None,
+    max_signal_reads: int = 32,
     on_poll: Callable[[int], Any] | None = None,
 ) -> VerificationResult:
     """Wait on matching events then poll 50/100/200/400 ms up to 2 s (5 s nav)."""
@@ -548,33 +559,49 @@ async def verify_checks(
     last_reason = "verification_unknown"
     event_seq = event_bus.latest_seq if event_bus is not None else 0
     attempts = 0
-    for attempt in range(max_attempts):
-        now = clock.now_ns()
-        if attempt > 0 and (
-            now >= end_ns or now > (deadline_ns if deadline_ns is not None else end_ns)
-        ):
-            break
-        if attempt > 0:
-            delay_ms = _poll_delay_ms(attempt)
-            remaining_ns = max(0, end_ns - clock.now_ns())
+    poll_index = 0
+    signal_reads = 0
+    last_wake_source = "immediate"
+    while True:
+        if attempts > 0:
+            now = clock.now_ns()
+            if now >= end_ns or now > (deadline_ns if deadline_ns is not None else end_ns):
+                break
+            if poll_index >= max_attempts:
+                break
+            delay_ms = _poll_delay_ms(poll_index)
+            remaining_ns = max(0, end_ns - now)
             if deadline_ns is not None:
-                remaining_ns = min(remaining_ns, max(0, deadline_ns - clock.now_ns()))
+                remaining_ns = min(remaining_ns, max(0, deadline_ns - now))
             if remaining_ns <= 0:
                 break
             delay_ns = min(delay_ms * 1_000_000, remaining_ns)
             woke = False
-            if event_bus is not None and delay_ns > 0:
+            if event_bus is not None and delay_ns > 0 and signal_reads < max_signal_reads:
                 event = await event_bus.wait_for(
                     event_kinds,
                     since_seq=event_seq,
                     timeout_ns=delay_ns,
                     clock=clock,
+                    run_id=event_run_id,
+                    target=event_target,
                 )
                 if event is not None:
-                    event_seq = event.seq
+                    # Drain queued bursts into a single reread while preserving
+                    # any event published after this wake.
+                    event_seq = max(event.seq, event_bus.latest_seq)
                     woke = True
-            if not woke:
+                    signal_reads += 1
+                    last_wake_source = "signal"
+                else:
+                    last_wake_source = "poll"
+            else:
                 await sleep_fn(delay_ns / 1_000_000_000.0)
+                last_wake_source = "poll"
+            if not woke:
+                poll_index += 1
+        else:
+            poll_index = 1
         attempts += 1
         if on_poll is not None:
             await _maybe_await(on_poll(attempts))
@@ -658,6 +685,7 @@ async def verify_checks(
                 errors=(),
                 requires_observation=False,
                 evidence_refs=evidence,
+                wake_source=last_wake_source,
             )
         if (any_fail and not any_unknown and attempt_once) or (any_fail and not any_unknown):
             last_state = "fail"
@@ -677,7 +705,7 @@ async def verify_checks(
             break
         if deadline_ns is not None and clock.now_ns() >= deadline_ns:
             break
-    if attempts >= max_attempts and clock.now_ns() < end_ns and not attempt_once:
+    if poll_index >= max_attempts and clock.now_ns() < end_ns and not attempt_once:
         last_reason = (
             last_reason if last_reason != "verification_unknown" else "verification_timeout"
         )

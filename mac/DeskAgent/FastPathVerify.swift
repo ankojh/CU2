@@ -805,6 +805,32 @@ struct VerificationResult: Equatable {
     let errors: [String]
     let evidenceRefs: [String]
     let provenAbsent: Bool
+    let wakeSource: VerificationWakeSource
+    let elapsedMs: Double
+
+    init(
+        ok: Bool,
+        state: String,
+        reason: String,
+        verdicts: [VerificationVerdict],
+        attempts: Int,
+        errors: [String],
+        evidenceRefs: [String],
+        provenAbsent: Bool,
+        wakeSource: VerificationWakeSource = .none,
+        elapsedMs: Double = 0
+    ) {
+        self.ok = ok
+        self.state = state
+        self.reason = reason
+        self.verdicts = verdicts
+        self.attempts = attempts
+        self.errors = errors
+        self.evidenceRefs = evidenceRefs
+        self.provenAbsent = provenAbsent
+        self.wakeSource = wakeSource
+        self.elapsedMs = elapsedMs
+    }
 }
 
 enum FastPathVerifier {
@@ -975,9 +1001,11 @@ enum FastPathVerifier {
         )
     }
 
-    /// Asynchronous polling verifier: never blocks or spins the main thread.
+    /// Asynchronous verifier: reads immediately, wakes on scoped change signals
+    /// when `signalRelay` is provided, and keeps deadline-limited polling as the
+    /// fallback. Signals never consume polling attempts or move the deadline.
     /// Checks `isStopped` / `isPaused` on `mainQueue` before each attempt and
-    /// after each timer wait; runs reader I/O on `workQueue`.
+    /// after each wait; runs reader I/O on `workQueue`.
     static func verifyChecksAsync(
         _ checks: [VerificationCheck],
         readers: [String: IndependentStateReader],
@@ -989,9 +1017,13 @@ enum FastPathVerifier {
         workQueue: DispatchQueue,
         isStopped: @escaping () -> Bool,
         isPaused: @escaping () -> Bool,
+        signalRelay: ChangeSignalRelay? = nil,
+        maxSignalReads: Int = ChangeSignalDefaults.maxSignalReads,
+        minSignalReadIntervalNs: UInt64 = ChangeSignalDefaults.minSignalReadIntervalNs,
         completion: @escaping (VerificationResult) -> Void
     ) {
         if let invalid = preflight(checks: checks, readers: readers) {
+            signalRelay?.cancel()
             completion(invalid)
             return
         }
@@ -1002,39 +1034,217 @@ enum FastPathVerifier {
         let readEndNs = startNs &+ max(effectiveWait, waitNs)
         let delays = pollDelaysMs.isEmpty ? [50] : pollDelaysMs
         let maxAttempts = attemptOnce ? 1 : maxAttemptsCount(waitNs: effectiveWait, delays: delays)
+        let completionLock = NSLock()
+        var completed = false
 
-        func step(attempt: Int, last: VerificationResult?) {
+        func elapsedMilliseconds() -> Double {
+            let now = clockNs()
+            return now >= startNs ? Double(now - startNs) / 1_000_000.0 : 0.0
+        }
+
+        func finish(_ result: VerificationResult, wakeSource: VerificationWakeSource) {
+            completionLock.lock()
+            if completed {
+                completionLock.unlock()
+                return
+            }
+            completed = true
+            completionLock.unlock()
+            signalRelay?.cancel()
+            let finalWake: VerificationWakeSource = result.ok ? wakeSource : .none
+            completion(VerificationResult(
+                ok: result.ok,
+                state: result.state,
+                reason: result.reason,
+                verdicts: result.verdicts,
+                attempts: result.attempts,
+                errors: result.errors,
+                evidenceRefs: result.evidenceRefs,
+                provenAbsent: result.provenAbsent,
+                wakeSource: finalWake,
+                elapsedMs: elapsedMilliseconds()
+            ))
+        }
+
+        func step(
+            attempt: Int,
+            pollIndex: Int,
+            signalReads: Int,
+            lastSignalReadNs: UInt64?,
+            wakeSource: VerificationWakeSource,
+            last: VerificationResult?
+        ) {
             DispatchQueue.main.async {
                 if isStopped() || isPaused() {
-                    completion(VerificationResult(
-                        ok: false, state: "unknown", reason: "interrupted",
-                        verdicts: last?.verdicts ?? [], attempts: attempt,
-                        errors: ["interrupted"], evidenceRefs: [], provenAbsent: false
-                    ))
+                    finish(
+                        VerificationResult(
+                            ok: false, state: "unknown", reason: "interrupted",
+                            verdicts: last?.verdicts ?? [], attempts: attempt,
+                            errors: ["interrupted"], evidenceRefs: [], provenAbsent: false
+                        ),
+                        wakeSource: .none
+                    )
                     return
                 }
                 workQueue.async {
+                    let currentLastSignalNs: UInt64? = wakeSource == .signal ? clockNs() : lastSignalReadNs
                     let result = evaluateOnce(
                         checks: checks, readers: readers, clockNs: clockNs,
                         notBeforeNs: notBeforeNs, readDeadline: max(clockNs(), readEndNs), attempt: attempt + 1
                     )
-                    if result.ok || attemptOnce || attempt + 1 >= maxAttempts {
-                        completion(result)
+                    if result.ok || attemptOnce {
+                        finish(result, wakeSource: wakeSource)
                         return
                     }
+                    let nextPollIndex = attempt == 0 ? 1 : pollIndex
                     let now = clockNs()
-                    if now >= endNs {
-                        completion(result)
+                    if now >= endNs || nextPollIndex >= maxAttempts {
+                        finish(result, wakeSource: .none)
                         return
                     }
-                    let delayNs = min(delays[min(attempt, delays.count - 1)] * 1_000_000, endNs - now)
-                    workQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: delayNs))) {
-                        step(attempt: attempt + 1, last: result)
+                    let delayIndex = max(0, nextPollIndex - 1)
+                    let delayMs = delays[min(delayIndex, delays.count - 1)]
+                    let delayNs = min(delayMs * 1_000_000, endNs - now)
+
+                    let stepLock = NSLock()
+                    var advanced = false
+                    func advance(wokeBySignal: Bool, cancelled: Bool) {
+                        stepLock.lock()
+                        if advanced {
+                            stepLock.unlock()
+                            return
+                        }
+                        advanced = true
+                        stepLock.unlock()
+                        if cancelled {
+                            // Re-check Stop/pause on main immediately; if the relay
+                            // was cancelled by a dead app instead, fall back to polling.
+                            DispatchQueue.main.async {
+                                if isStopped() || isPaused() {
+                                    finish(
+                                        VerificationResult(
+                                            ok: false, state: "unknown", reason: "interrupted",
+                                            verdicts: result.verdicts, attempts: attempt + 1,
+                                            errors: ["interrupted"], evidenceRefs: [], provenAbsent: false
+                                        ),
+                                        wakeSource: .none
+                                    )
+                                    return
+                                }
+                                let remNow = clockNs()
+                                if remNow >= endNs {
+                                    finish(result, wakeSource: .none)
+                                    return
+                                }
+                                let remNs = min(delayMs * 1_000_000, endNs - remNow)
+                                workQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: remNs))) {
+                                    step(
+                                        attempt: attempt + 1,
+                                        pollIndex: nextPollIndex + 1,
+                                        signalReads: signalReads,
+                                        lastSignalReadNs: currentLastSignalNs,
+                                        wakeSource: .poll,
+                                        last: result
+                                    )
+                                }
+                            }
+                            return
+                        }
+                        if wokeBySignal {
+                            step(
+                                attempt: attempt + 1,
+                                pollIndex: nextPollIndex,
+                                signalReads: signalReads + 1,
+                                lastSignalReadNs: currentLastSignalNs,
+                                wakeSource: .signal,
+                                last: result
+                            )
+                        } else {
+                            step(
+                                attempt: attempt + 1,
+                                pollIndex: nextPollIndex + 1,
+                                signalReads: signalReads,
+                                lastSignalReadNs: currentLastSignalNs,
+                                wakeSource: .poll,
+                                last: result
+                            )
+                        }
+                    }
+
+                    guard let signalRelay, signalReads < maxSignalReads else {
+                        workQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: delayNs))) {
+                            advance(wokeBySignal: false, cancelled: false)
+                        }
+                        return
+                    }
+
+                    func wakeWithThrottle() {
+                        // First signal reads immediately; subsequent signal reads
+                        // wait at least `minSignalReadIntervalNs` apart.
+                        guard let prevNs = currentLastSignalNs, minSignalReadIntervalNs > 0 else {
+                            advance(wokeBySignal: true, cancelled: false)
+                            return
+                        }
+                        let cur = clockNs()
+                        let elapsed = cur >= prevNs ? cur - prevNs : 0
+                        if elapsed >= minSignalReadIntervalNs {
+                            advance(wokeBySignal: true, cancelled: false)
+                            return
+                        }
+                        let waitThrottle = min(minSignalReadIntervalNs - elapsed, delayNs)
+                        if waitThrottle == 0 {
+                            advance(wokeBySignal: true, cancelled: false)
+                            return
+                        }
+                        let throttleItem = DispatchWorkItem { [weak signalRelay] in
+                            signalRelay?.disarmWait()
+                            advance(wokeBySignal: true, cancelled: false)
+                        }
+                        signalRelay.registerCancelWake {
+                            throttleItem.cancel()
+                            advance(wokeBySignal: false, cancelled: true)
+                        }
+                        workQueue.asyncAfter(
+                            deadline: .now() + .nanoseconds(Int(clamping: waitThrottle)),
+                            execute: throttleItem
+                        )
+                    }
+
+                    let timerItem = DispatchWorkItem { [weak signalRelay] in
+                        signalRelay?.disarmWait()
+                        advance(wokeBySignal: false, cancelled: false)
+                    }
+                    let arm = signalRelay.armWait(
+                        onWake: {
+                            timerItem.cancel()
+                            wakeWithThrottle()
+                        },
+                        onCancel: {
+                            timerItem.cancel()
+                            advance(wokeBySignal: false, cancelled: true)
+                        }
+                    )
+                    switch arm {
+                    case .wakeNow:
+                        wakeWithThrottle()
+                    case .armed:
+                        workQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: delayNs)), execute: timerItem)
+                    case .unavailable:
+                        workQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: delayNs))) {
+                            advance(wokeBySignal: false, cancelled: false)
+                        }
                     }
                 }
             }
         }
-        step(attempt: 0, last: nil)
+        step(
+            attempt: 0,
+            pollIndex: 0,
+            signalReads: 0,
+            lastSignalReadNs: nil,
+            wakeSource: .immediate,
+            last: nil
+        )
     }
 
     private static func maxAttemptsCount(waitNs: UInt64, delays: [UInt64]) -> Int {
@@ -1407,17 +1617,34 @@ enum FastPathExecutor {
         attemptOnce: Bool = false,
         workQueue: DispatchQueue = defaultWorkQueue,
         useAsyncDispatch: Bool = false,
+        signalSource: ChangeSignalSource? = nil,
+        signalScope: ChangeSignalScope? = nil,
+        subscribeTimeoutNs: UInt64 = ChangeSignalDefaults.subscribeTimeoutNs,
+        onVerifyMetrics: ((VerificationResult) -> Void)? = nil,
+        onSignalRelay: ((ChangeSignalRelay) -> Void)? = nil,
         onReceipt: ((String) -> Void)? = nil,
         operatorReport: ((FastPathOperatorNotice) -> Void)? = nil,
         completion: @escaping (FastPathExecutionOutcome) -> Void
     ) {
+        let signalRelay: ChangeSignalRelay?
+        if let signalSource, let signalScope, envelope.verb != .batch, !isPureRead(envelope) {
+            let relay = ChangeSignalRelay(scope: signalScope)
+            signalRelay = relay
+            onSignalRelay?(relay)
+            relay.startSubscribe(source: signalSource)
+        } else {
+            signalRelay = nil
+        }
+
         func finishOnMain(_ outcome: FastPathExecutionOutcome, notice: FastPathOperatorNotice? = nil) {
+            signalRelay?.cancel()
             DispatchQueue.main.async {
                 if let notice { operatorReport?(notice) }
                 completion(outcome)
             }
         }
         func rejectAndDiscard(_ code: String, _ reason: String, receipt: ReceiptRecord? = nil) {
+            signalRelay?.cancel()
             DispatchQueue.main.async {
                 dispatcher.discardGrant(grant)
                 completion(.rejected(receipt: receipt, code: code, reason: reason, canRetry: false))
@@ -1483,6 +1710,7 @@ enum FastPathExecutor {
                     requestDigestOverride: requestDigestOverride
                 )
             } catch FastPathReceiptError.conflictingUnresolvedWrite {
+                signalRelay?.cancel()
                 DispatchQueue.main.async {
                     dispatcher.discardGrant(grant)
                     if let existing = receiptStore.unresolved(runID: resolvedRunID).first {
@@ -1508,6 +1736,7 @@ enum FastPathExecutor {
             }
 
             if prepared.state == .verified {
+                signalRelay?.cancel()
                 DispatchQueue.main.async {
                     dispatcher.discardGrant(grant)
                     completion(.confirmed(receipt: prepared, evidenceRef: prepared.checkRef ?? "verified"))
@@ -1529,125 +1758,137 @@ enum FastPathExecutor {
             }
 
             // Phase 3 (main thread): CU-08 single choke point (zero disk writes inside).
-            DispatchQueue.main.async {
-                let dispatchBoundaryNs = clockNs()
-                let handleDispatchOutcome: (FastPathDispatchOutcome) -> Void = { dispatchOutcome in
-                    workQueue.async {
-                        switch dispatchOutcome {
-                        case .denied(let code, let reason):
-                            let safeCode = ReceiptPrivacy.safeToken(code)
-                            let failed = (try? receiptStore.advance(
-                                id: issuing.id, expected: issuing.state, to: .failed,
-                                evidence: ReceiptEvidence(
-                                    evidenceRef: "gate:\(safeCode)", readBack: true,
-                                    reason: .refused, code: safeCode, effect: ReceiptEffect.none, outcome: .refused
-                                )
-                            )) ?? issuing
-                            finishOnMain(.rejected(receipt: failed, code: code, reason: reason, canRetry: false))
-
-                        case .rejected(let code, let reason, _):
-                            let safeCode = ReceiptPrivacy.safeToken(code)
-                            let failed = (try? receiptStore.advance(
-                                id: issuing.id, expected: issuing.state, to: .failed,
-                                evidence: ReceiptEvidence(
-                                    evidenceRef: "drv:\(safeCode)", readBack: true,
-                                    reason: .refused, code: safeCode, effect: ReceiptEffect.none, outcome: .refused
-                                )
-                            )) ?? issuing
-                            finishOnMain(.rejected(receipt: failed, code: code, reason: reason, canRetry: true))
-
-                        case .acknowledged, .noReply:
-                            let fromAck: Bool
-                            let targetState: ReceiptState
-                            let transitionEvidence: ReceiptEvidence
-                            if case .noReply(let code, _) = dispatchOutcome {
-                                fromAck = false
-                                targetState = .uncertain
-                                transitionEvidence = ReceiptEvidence(
-                                    reason: code == "timeout" ? .timeout : .transportFailure,
-                                    code: ReceiptPrivacy.safeToken(code), effect: .possible, outcome: .uncertain
-                                )
-                            } else {
-                                fromAck = true
-                                targetState = .ack
-                                transitionEvidence = ReceiptEvidence(reason: .acknowledged, code: "ack", outcome: .ack)
-                            }
-                            let current = (try? receiptStore.advance(
-                                id: issuing.id, expected: issuing.state, to: targetState, evidence: transitionEvidence
-                            )) ?? issuing
-
-                            FastPathVerifier.verifyChecksAsync(
-                                checks, readers: readers, clockNs: clockNs,
-                                notBeforeNs: dispatchBoundaryNs, waitNs: waitNs,
-                                pollDelaysMs: pollDelaysMs, attemptOnce: attemptOnce,
-                                workQueue: workQueue, isStopped: isStopped, isPaused: isPaused
-                            ) { checkResult in
-                                // Stop or pause during verification leaves the receipt unresolved.
-                                if checkResult.reason == "interrupted" {
-                                    finishOnMain(.unknown(
-                                        receipt: current, code: "interrupted",
-                                        reason: "Stopped while checking whether the action went through."
-                                    ))
-                                    return
-                                }
-                                if checkResult.ok, let ref = checkResult.evidenceRefs.first {
-                                    let verified = (try? receiptStore.advance(
-                                        id: current.id, expected: current.state, to: .verified,
-                                        evidence: ReceiptEvidence(
-                                            evidenceRef: ref, readBack: true,
-                                            reason: .verified, code: "ok", effect: .confirmed, outcome: .verified
-                                        )
-                                    )) ?? current
-                                    finishOnMain(.confirmed(receipt: verified, evidenceRef: ref))
-                                    return
-                                }
-                                if !fromAck, checkResult.provenAbsent, !current.isProtected,
-                                   let ref = checkResult.evidenceRefs.first {
-                                    let failed = (try? receiptStore.advance(
-                                        id: current.id, expected: current.state, to: .failed,
-                                        evidence: ReceiptEvidence(
-                                            evidenceRef: ref, readBack: true,
-                                            reason: .failed, code: "proven_absent", effect: ReceiptEffect.none, outcome: .failed
-                                        )
-                                    )) ?? current
-                                    finishOnMain(.rejected(
-                                        receipt: failed, code: "proven_absent",
-                                        reason: "Confirmed the action was not applied.", canRetry: true
-                                    ))
-                                    return
-                                }
-                                let noticeCode = (!fromAck && current.isProtected && checkResult.provenAbsent)
-                                    ? "protected_action_uncertain"
-                                    : checkResult.reason
-                                let blocked = (try? receiptStore.advance(
-                                    id: current.id, expected: current.state, to: .blocked,
+            // Wait (bounded, non-blocking) for any in-flight signal subscription before dispatch.
+            let enterDispatchPhase = {
+                DispatchQueue.main.async {
+                    let dispatchBoundaryNs = clockNs()
+                    let handleDispatchOutcome: (FastPathDispatchOutcome) -> Void = { dispatchOutcome in
+                        workQueue.async {
+                            switch dispatchOutcome {
+                            case .denied(let code, let reason):
+                                signalRelay?.cancel()
+                                let safeCode = ReceiptPrivacy.safeToken(code)
+                                let failed = (try? receiptStore.advance(
+                                    id: issuing.id, expected: issuing.state, to: .failed,
                                     evidence: ReceiptEvidence(
-                                        reason: .manualReconciliationRequired,
-                                        code: ReceiptPrivacy.safeToken(noticeCode),
-                                        effect: .possible, outcome: .blocked
+                                        evidenceRef: "gate:\(safeCode)", readBack: true,
+                                        reason: .refused, code: safeCode, effect: ReceiptEffect.none, outcome: .refused
                                     )
-                                )) ?? current
-                                let notice = FastPathOperatorNotice.unresolved(
-                                    receipt: blocked, code: noticeCode, stepIndex: stepIndex
-                                )
-                                finishOnMain(.unknown(receipt: blocked, code: noticeCode, reason: notice.plainMessage), notice: notice)
+                                )) ?? issuing
+                                finishOnMain(.rejected(receipt: failed, code: code, reason: reason, canRetry: false))
+
+                            case .rejected(let code, let reason, _):
+                                signalRelay?.cancel()
+                                let safeCode = ReceiptPrivacy.safeToken(code)
+                                let failed = (try? receiptStore.advance(
+                                    id: issuing.id, expected: issuing.state, to: .failed,
+                                    evidence: ReceiptEvidence(
+                                        evidenceRef: "drv:\(safeCode)", readBack: true,
+                                        reason: .refused, code: safeCode, effect: ReceiptEffect.none, outcome: .refused
+                                    )
+                                )) ?? issuing
+                                finishOnMain(.rejected(receipt: failed, code: code, reason: reason, canRetry: true))
+
+                            case .acknowledged, .noReply:
+                                let fromAck: Bool
+                                let targetState: ReceiptState
+                                let transitionEvidence: ReceiptEvidence
+                                if case .noReply(let code, _) = dispatchOutcome {
+                                    fromAck = false
+                                    targetState = .uncertain
+                                    transitionEvidence = ReceiptEvidence(
+                                        reason: code == "timeout" ? .timeout : .transportFailure,
+                                        code: ReceiptPrivacy.safeToken(code), effect: .possible, outcome: .uncertain
+                                    )
+                                } else {
+                                    fromAck = true
+                                    targetState = .ack
+                                    transitionEvidence = ReceiptEvidence(reason: .acknowledged, code: "ack", outcome: .ack)
+                                }
+                                let current = (try? receiptStore.advance(
+                                    id: issuing.id, expected: issuing.state, to: targetState, evidence: transitionEvidence
+                                )) ?? issuing
+
+                                FastPathVerifier.verifyChecksAsync(
+                                    checks, readers: readers, clockNs: clockNs,
+                                    notBeforeNs: dispatchBoundaryNs, waitNs: waitNs,
+                                    pollDelaysMs: pollDelaysMs, attemptOnce: attemptOnce,
+                                    workQueue: workQueue, isStopped: isStopped, isPaused: isPaused,
+                                    signalRelay: signalRelay
+                                ) { checkResult in
+                                    onVerifyMetrics?(checkResult)
+                                    // Stop or pause during verification leaves the receipt unresolved.
+                                    if checkResult.reason == "interrupted" {
+                                        finishOnMain(.unknown(
+                                            receipt: current, code: "interrupted",
+                                            reason: "Stopped while checking whether the action went through."
+                                        ))
+                                        return
+                                    }
+                                    if checkResult.ok, let ref = checkResult.evidenceRefs.first {
+                                        let verified = (try? receiptStore.advance(
+                                            id: current.id, expected: current.state, to: .verified,
+                                            evidence: ReceiptEvidence(
+                                                evidenceRef: ref, readBack: true,
+                                                reason: .verified, code: "ok", effect: .confirmed, outcome: .verified
+                                            )
+                                        )) ?? current
+                                        finishOnMain(.confirmed(receipt: verified, evidenceRef: ref))
+                                        return
+                                    }
+                                    if !fromAck, checkResult.provenAbsent, !current.isProtected,
+                                       let ref = checkResult.evidenceRefs.first {
+                                        let failed = (try? receiptStore.advance(
+                                            id: current.id, expected: current.state, to: .failed,
+                                            evidence: ReceiptEvidence(
+                                                evidenceRef: ref, readBack: true,
+                                                reason: .failed, code: "proven_absent", effect: ReceiptEffect.none, outcome: .failed
+                                            )
+                                        )) ?? current
+                                        finishOnMain(.rejected(
+                                            receipt: failed, code: "proven_absent",
+                                            reason: "Confirmed the action was not applied.", canRetry: true
+                                        ))
+                                        return
+                                    }
+                                    let noticeCode = (!fromAck && current.isProtected && checkResult.provenAbsent)
+                                        ? "protected_action_uncertain"
+                                        : checkResult.reason
+                                    let blocked = (try? receiptStore.advance(
+                                        id: current.id, expected: current.state, to: .blocked,
+                                        evidence: ReceiptEvidence(
+                                            reason: .manualReconciliationRequired,
+                                            code: ReceiptPrivacy.safeToken(noticeCode),
+                                            effect: .possible, outcome: .blocked
+                                        )
+                                    )) ?? current
+                                    let notice = FastPathOperatorNotice.unresolved(
+                                        receipt: blocked, code: noticeCode, stepIndex: stepIndex
+                                    )
+                                    finishOnMain(.unknown(receipt: blocked, code: noticeCode, reason: notice.plainMessage), notice: notice)
+                                }
                             }
                         }
                     }
+                    if useAsyncDispatch {
+                        dispatcher.dispatchWithOutcomeAsync(
+                            envelope: envelope, status: status, grant: grant,
+                            startedAt: startedAt, deadlineAt: deadlineAt,
+                            completion: handleDispatchOutcome
+                        )
+                    } else {
+                        let dispatchOutcome = dispatcher.dispatchWithOutcome(
+                            envelope: envelope, status: status, grant: grant,
+                            startedAt: startedAt, deadlineAt: deadlineAt
+                        )
+                        handleDispatchOutcome(dispatchOutcome)
+                    }
                 }
-                if useAsyncDispatch {
-                    dispatcher.dispatchWithOutcomeAsync(
-                        envelope: envelope, status: status, grant: grant,
-                        startedAt: startedAt, deadlineAt: deadlineAt,
-                        completion: handleDispatchOutcome
-                    )
-                } else {
-                    let dispatchOutcome = dispatcher.dispatchWithOutcome(
-                        envelope: envelope, status: status, grant: grant,
-                        startedAt: startedAt, deadlineAt: deadlineAt
-                    )
-                    handleDispatchOutcome(dispatchOutcome)
-                }
+            }
+            if let signalRelay {
+                signalRelay.waitForSubscribe(timeoutNs: subscribeTimeoutNs, onReady: enterDispatchPhase)
+            } else {
+                enterDispatchPhase()
             }
         }
     }
@@ -1733,6 +1974,11 @@ enum FastPathExecutor {
             },
             afterStepVerified: nil,
             progressTracker: nil,
+            signalSource: nil,
+            signalScopeForStep: nil,
+            subscribeTimeoutNs: ChangeSignalDefaults.subscribeTimeoutNs,
+            onVerifyMetrics: nil,
+            onSignalRelay: nil,
             operatorReport: operatorReport,
             completion: completion
         )
@@ -1762,6 +2008,11 @@ enum FastPathExecutor {
         attemptOnce: Bool = false,
         workQueue: DispatchQueue = defaultWorkQueue,
         progressTracker: FastPathBatchTracker? = nil,
+        signalSource: ChangeSignalSource? = nil,
+        signalScopeForStep: ((CommandEnvelope, [VerificationCheck]) -> ChangeSignalScope?)? = nil,
+        subscribeTimeoutNs: UInt64 = ChangeSignalDefaults.subscribeTimeoutNs,
+        onVerifyMetrics: ((VerificationResult) -> Void)? = nil,
+        onSignalRelay: ((ChangeSignalRelay) -> Void)? = nil,
         prepareStep: @escaping (Int, @escaping (LateBoundStepPreparation) -> Void) -> Void,
         afterStepVerified: ((Int, @escaping (String?) -> Void) -> Void)? = nil,
         operatorReport: ((FastPathOperatorNotice) -> Void)? = nil,
@@ -1789,6 +2040,11 @@ enum FastPathExecutor {
             prepareStep: prepareStep,
             afterStepVerified: afterStepVerified,
             progressTracker: progressTracker,
+            signalSource: signalSource,
+            signalScopeForStep: signalScopeForStep,
+            subscribeTimeoutNs: subscribeTimeoutNs,
+            onVerifyMetrics: onVerifyMetrics,
+            onSignalRelay: onSignalRelay,
             operatorReport: operatorReport,
             completion: completion
         )
@@ -1816,6 +2072,11 @@ enum FastPathExecutor {
         prepareStep: @escaping (Int, @escaping (LateBoundStepPreparation) -> Void) -> Void,
         afterStepVerified: ((Int, @escaping (String?) -> Void) -> Void)?,
         progressTracker: FastPathBatchTracker?,
+        signalSource: ChangeSignalSource?,
+        signalScopeForStep: ((CommandEnvelope, [VerificationCheck]) -> ChangeSignalScope?)?,
+        subscribeTimeoutNs: UInt64,
+        onVerifyMetrics: ((VerificationResult) -> Void)?,
+        onSignalRelay: ((ChangeSignalRelay) -> Void)?,
         operatorReport: ((FastPathOperatorNotice) -> Void)?,
         completion: @escaping (FastPathBatchResult) -> Void
     ) {
@@ -2006,6 +2267,11 @@ enum FastPathExecutor {
                                     isStopped: isStopped, isPaused: isPaused, clockNs: clockNs,
                                     waitNs: waitNs, pollDelaysMs: pollDelaysMs, attemptOnce: attemptOnce,
                                     workQueue: workQueue, useAsyncDispatch: useAsyncDispatch,
+                                    signalSource: signalSource,
+                                    signalScope: signalScopeForStep?(envelope, checks),
+                                    subscribeTimeoutNs: subscribeTimeoutNs,
+                                    onVerifyMetrics: onVerifyMetrics,
+                                    onSignalRelay: onSignalRelay,
                                     onReceipt: { receiptID in
                                         tracker.setReceiptID(receiptID)
                                     },

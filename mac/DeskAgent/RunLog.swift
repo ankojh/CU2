@@ -474,6 +474,22 @@ final class RunLog {
         }
     }
 
+    /// Content-free CU-14 verification-wait log entry.
+    /// Never records labels, values, titles, tokens, or arguments.
+    func verifyWait(wakeSource: String, elapsedMs: Double, attempts: Int, ok: Bool) {
+        let time = clock()
+        emit { run in
+            run.timed([
+                "event": "verify_wait",
+                "at": time,
+                "wake_source": wakeSource,
+                "elapsed_ms": max(0.0, elapsedMs),
+                "attempts": max(0, attempts),
+                "ok": ok,
+            ])
+        }
+    }
+
     /// Ends the active run and waits until its file is complete on disk.
     func endRun(outcome: String, ok: Bool, messageChars: Int, message: String? = nil) {
         let at = clock()

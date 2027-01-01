@@ -1716,9 +1716,131 @@ async def test_delayed_commit_wakes_on_bounded_event_bus_without_sleeping() -> N
     )
     assert result.ok is True
     assert result.attempts == 2
+    assert result.wake_source == "signal"
     assert sleeps == []
     assert bus.snapshot()[-1].kind == "commit_settled"
     assert expected == expected_check_id(check)
+
+
+@pytest.mark.asyncio
+async def test_verify_checks_event_bus_does_not_double_wait_poll_gaps() -> None:
+    clock = FakeClock(CLOCK_START)
+    scope = _scope()
+    registry = _registry()
+    task = _task(scope)
+    now = clock.now_ns()
+    check = _check()
+    bus = BoundedEventBus(clock=clock)
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    class _AlwaysFailDriver:
+        async def read(self, check_obj: Check, deadline: int) -> Verdict:
+            del deadline
+            return Verdict(
+                state=VerdictState.FAIL,
+                check_id=expected_check_id(check_obj),
+                evidence_ref="ev:not-yet",
+                observed_ns=clock.now_ns(),
+            )
+
+    t0 = time.monotonic()
+    result = await verify_checks(
+        [check],
+        driver=cast(Any, _AlwaysFailDriver()),
+        task=task,
+        registry=registry,
+        clock=clock,
+        not_before_ns=now,
+        wait_ns=120_000_000,
+        sleep=fake_sleep,
+        event_bus=bus,
+    )
+    elapsed_s = time.monotonic() - t0
+    assert result.ok is False
+    # When event_bus.wait_for already waited the poll gap, sleep must not wait it again.
+    assert sleeps == []
+    assert elapsed_s < 0.25
+
+
+@pytest.mark.asyncio
+async def test_verify_checks_irrelevant_events_do_not_consume_poll_attempts_or_cross_scope() -> (
+    None
+):
+    clock = FakeClock(CLOCK_START)
+    scope = _scope()
+    registry = _registry()
+    task = _task(scope)
+    now = clock.now_ns()
+    check = _check()
+    bus = BoundedEventBus(clock=clock)
+    state = {"calls": 0}
+
+    async def read(check_obj: Check, deadline: int) -> Verdict:
+        del deadline
+        state["calls"] += 1
+        if state["calls"] == 1:
+            # Wrong run_id and wrong target must be ignored.
+            bus.publish_nowait("state_changed", {"run_id": "other-run", "target": "win:101"})
+            bus.publish_nowait("state_changed", {"run_id": "run-1", "target": "win:999"})
+            # Burst of 10 matching-kind events before real state flips must not exhaust
+            # the 200 ms poll budget (50/100/200 ms => only 3 poll attempts).
+            for idx in range(10):
+                bus.publish_nowait(
+                    "state_changed", {"run_id": "run-1", "target": "win:101", "n": idx}
+                )
+        if state["calls"] < 6:
+            if state["calls"] >= 2:
+                bus.publish_nowait("state_changed", {"run_id": "run-1", "target": "win:101"})
+            return Verdict(
+                state=VerdictState.FAIL,
+                check_id=expected_check_id(check_obj),
+                evidence_ref="ev:pending",
+                observed_ns=clock.now_ns(),
+            )
+        return Verdict(
+            state=VerdictState.PASS,
+            check_id=expected_check_id(check_obj),
+            evidence_ref="ev:done",
+            observed_ns=clock.now_ns(),
+        )
+
+    class _ScopedDriver:
+        async def read(self, check_obj: Check, deadline: int) -> Verdict:
+            return await read(check_obj, deadline)
+
+    result = await verify_checks(
+        [check],
+        driver=cast(Any, _ScopedDriver()),
+        task=task,
+        registry=registry,
+        clock=clock,
+        not_before_ns=now,
+        wait_ns=200_000_000,
+        event_bus=bus,
+        event_run_id="run-1",
+        event_target="win:101",
+    )
+    assert result.ok is True
+    assert result.wake_source == "signal"
+    # With wait_ns=200 ms, max_attempts is 4; reaching read 6 proves signals did not burn attempts.
+    assert state["calls"] == 6
+
+    # Wrong-scope event alone must not wake wait_for early.
+    wrong_bus = BoundedEventBus(clock=clock)
+    wrong_bus.publish_nowait("state_changed", {"run_id": "other-run", "target": "win:101"})
+    wrong_bus.publish_nowait("state_changed", {"run_id": "run-1", "target": "win:999"})
+    matched = await wrong_bus.wait_for(
+        {"state_changed"},
+        since_seq=0,
+        timeout_ns=20_000_000,
+        clock=clock,
+        run_id="run-1",
+        target="win:101",
+    )
+    assert matched is None
 
 
 # ---------------------------------------------------------------------------

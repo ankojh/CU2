@@ -446,6 +446,9 @@ final class PromptAgent: ObservableObject {
     var instantVerifyAttemptOnce: Bool = false
     var instantDriverTimeout: TimeInterval = 4.0
     var instantInstalledAppsOverride: [String]? = nil
+    var changeSignalSource: ChangeSignalSource? = LiveAXChangeSignalSource.shared
+    var changeSignalSubscribeTimeoutNs: UInt64 = ChangeSignalDefaults.subscribeTimeoutNs
+    private var activeInstantSignalRelay: ChangeSignalRelay?
     struct GroundingAppIdentity: Equatable {
         let name: String
         let bundleID: String
@@ -585,6 +588,10 @@ final class PromptAgent: ObservableObject {
         if let active = activeStepGroupSession {
             activeStepGroupSession = nil
             active.cancel(code: "paused")
+        }
+        if let relay = activeInstantSignalRelay {
+            activeInstantSignalRelay = nil
+            relay.cancel()
         }
     }
 
@@ -959,6 +966,10 @@ final class PromptAgent: ObservableObject {
             activeStepGroupSession = nil
             active.cancel(code: "stopped")
         }
+        if let relay = activeInstantSignalRelay {
+            activeInstantSignalRelay = nil
+            relay.cancel()
+        }
         cancelNoteLearning()
         liveRequestDriver.cancelUtterance()
         unfinishedContext = nil
@@ -1011,6 +1022,14 @@ final class PromptAgent: ObservableObject {
         runSent = []
         cancelWatchdog()
         turnID += 1
+        if let active = activeStepGroupSession {
+            activeStepGroupSession = nil
+            active.cancel(code: "turn_changed")
+        }
+        if let relay = activeInstantSignalRelay {
+            activeInstantSignalRelay = nil
+            relay.cancel()
+        }
         sceneReader.invalidate(reason: ownerStop ? .stop : .takeover)
         cancelPanelActions()
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
@@ -2462,6 +2481,8 @@ final class PromptAgent: ObservableObject {
         verifyWaitNs: UInt64 = FastPathVerifier.verifyWaitNs,
         verifyPollDelaysMs: [UInt64] = FastPathVerifier.pollDelaysMs,
         verifyAttemptOnce: Bool = false,
+        signalSource: ChangeSignalSource? = nil,
+        subscribeTimeoutNs: UInt64? = nil,
         completion: @escaping (StepGroupResult) -> Void
     ) {
         let startedAt = log.now()
@@ -2583,6 +2604,16 @@ final class PromptAgent: ObservableObject {
                 verifyWaitNs: verifyWaitNs,
                 verifyPollDelaysMs: verifyPollDelaysMs,
                 verifyAttemptOnce: verifyAttemptOnce,
+                signalSource: signalSource ?? self.changeSignalSource,
+                subscribeTimeoutNs: subscribeTimeoutNs ?? self.changeSignalSubscribeTimeoutNs,
+                onVerifyMetrics: { [weak self] verifyResult in
+                    self?.log.verifyWait(
+                        wakeSource: verifyResult.wakeSource.rawValue,
+                        elapsedMs: verifyResult.elapsedMs,
+                        attempts: verifyResult.attempts,
+                        ok: verifyResult.ok
+                    )
+                },
                 makeDispatcher: { [weak self] revisionForTarget, dispatchAsync in
                     guard let self else {
                         return FastPathDispatcher(
@@ -3084,6 +3115,14 @@ final class PromptAgent: ObservableObject {
                     }
                 )
                 var noticedMessage: String?
+                let signalScope = reader.makeSignalScope(for: intent, target: target, baseline: baseline)
+                    ?? ChangeSignalScope(
+                        pid: target.pid,
+                        windowID: target.windowID,
+                        windowBounds: target.bounds,
+                        targetElement: nil,
+                        notifications: ChangeSignalScope.notifications(for: [check], verb: intent.verb)
+                    )
                 FastPathExecutor.executeStep(
                     envelope: envelope,
                     dispatcher: dispatcher,
@@ -3102,11 +3141,34 @@ final class PromptAgent: ObservableObject {
                     attemptOnce: self.instantVerifyAttemptOnce,
                     workQueue: self.instantReceiptQueue,
                     useAsyncDispatch: true,
+                    signalSource: self.changeSignalSource,
+                    signalScope: signalScope,
+                    subscribeTimeoutNs: self.changeSignalSubscribeTimeoutNs,
+                    onVerifyMetrics: { [weak self] verifyResult in
+                        self?.log.verifyWait(
+                            wakeSource: verifyResult.wakeSource.rawValue,
+                            elapsedMs: verifyResult.elapsedMs,
+                            attempts: verifyResult.attempts,
+                            ok: verifyResult.ok
+                        )
+                    },
+                    onSignalRelay: { [weak self] relay in
+                        guard let self else {
+                            relay.cancel()
+                            return
+                        }
+                        self.activeInstantSignalRelay?.cancel()
+                        self.activeInstantSignalRelay = relay
+                    },
                     operatorReport: { [weak self] notice in
                         noticedMessage = notice.plainMessage
                         self?.reportUnresolvedOutcome(notice)
                     }
                 ) { [weak self] outcome in
+                    if let self, self.turnID == generation {
+                        self.activeInstantSignalRelay?.cancel()
+                        self.activeInstantSignalRelay = nil
+                    }
                     guard let self, self.phase == .running, self.turnID == generation else { return }
                     let didWrite = self.instantDispatchInFlight
                     self.instantOpening = false
