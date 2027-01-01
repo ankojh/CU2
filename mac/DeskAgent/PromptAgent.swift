@@ -59,6 +59,8 @@ final class PromptAgent: ObservableObject {
     var cancelDrawing: (() -> Void)?
     /// Cancels only the active drawing started by the given process.
     var cancelDrawingForOwner: ((String) -> Void)?
+    /// Cancels only the active drawing bound to a revoked lease epoch.
+    var cancelDrawingForEpoch: ((UInt64) -> Void)?
     /// One-use draw permits issued when the gates allow a `draw` call in the
     /// live turn; the draw service consumes a matching one before drawing.
     var drawPermits: DrawPermitStore?
@@ -164,6 +166,8 @@ final class PromptAgent: ObservableObject {
         visualCropLedger.clear()
         gateRunner.cancelAll(reason: reason)
         denyHeldHooks(reason: reason)
+        cancelPendingLeaseWaits(reason: reason, code: "stopped")
+        releaseAllWorkerLeases(outcome: .stopped)
         if acting { beginDriverReset() }
         if let current = session { endSession(current) }
         if coordinator.isSingleWorker { coordinator.discardSpare() }
@@ -251,7 +255,217 @@ final class PromptAgent: ObservableObject {
             RunLog.appName(tool: "click", input: ["pid": Int(pid)])
         }
         clickGate.panel = { [weak self] in self?.panelShield }
+        clickGate.sharedReservations = coordinator.panelReservations
         fastPathGrants.onRevoke = { [weak self] in self?.revokeOwnDrawPermits() }
+    }
+
+    private struct PendingLeaseWait {
+        let hook: ClaudeSession.HookCallback
+        let tool: String
+        weak var session: ClaudeSession?
+        let startedAt: TimeInterval
+        let deadline: TimeInterval
+        let expectedTurnID: Int
+        let checkedSpeechGeneration: Int
+        var timer: DispatchWorkItem?
+    }
+
+    /// Active leases held by in-flight CLI tool calls (keyed by toolUseID or hook id).
+    private var activeHookLeases: [String: ActionLeaseHandle] = [:]
+    /// Hooks waiting in `TaskCoordinator.leases` before running screen-looking gates.
+    private var pendingLeaseWaits: [String: PendingLeaseWait] = [:]
+    /// Where the lease table stood when each running read started.
+    private var readLookMarks: [String: UInt64] = [:]
+    private var activeInstantLease: ActionLeaseHandle?
+    private var activeStepGroupLease: ActionLeaseHandle?
+
+    private func leaseNow() -> TimeInterval { coordinator.clock() }
+
+    private func leaseLookup() -> ActionLeaseClassifier.TargetLookup {
+        let single = coordinator.isSingleWorker
+        let startFn = groundingProcessStartNs
+        let gate = windowGates.first
+        return ActionLeaseClassifier.TargetLookup(
+            processStartNs: { pid in single ? 0 : startFn(pid) },
+            displayNameForPid: { pid in single ? nil : RunLog.appName(tool: "click", input: ["pid": Int(pid)]) },
+            snapshotTarget: { token in
+                gate?.snapshotTarget(for: token).map { ($0.pid, $0.windowID) }
+            },
+            browserTarget: { targetID in
+                gate?.browserTarget(for: targetID).map { ($0.pid, $0.windowID) }
+            },
+            runningAppPid: { query in
+                single ? nil : gate?.runningAppTarget(for: query).map { ($0.pid, $0.name) }
+            },
+            documentRevision: nil
+        )
+    }
+
+    private func leaseRequirement(tool: String, arguments: [String: Any]) -> LeaseRequirement {
+        ActionLeaseClassifier.requirement(
+            tool: tool,
+            arguments: arguments,
+            mode: .foreground,
+            lookup: leaseLookup()
+        )
+    }
+
+    func validateLeaseBeforeInput(_ handle: ActionLeaseHandle) -> ActionLeases.ValidationFailure? {
+        if coordinator.isSingleWorker {
+            return coordinator.leases.validate(handle, expectedWorkerID: workerID, now: leaseNow())
+        }
+        let startFn = groundingProcessStartNs
+        let gate = windowGates.first
+        return coordinator.leases.validate(
+            handle,
+            expectedWorkerID: workerID,
+            now: leaseNow(),
+            processStartNs: startFn,
+            windowExists: gate.map { g in { pid, wid in g.windowExists(pid: pid, windowID: wid) } }
+        )
+    }
+
+    private func releaseHookLease(key: String, outcome: LeaseEndOutcome) {
+        guard let handle = activeHookLeases.removeValue(forKey: key) else { return }
+        _ = coordinator.leases.release(epoch: handle.epoch, outcome: outcome, now: leaseNow())
+    }
+
+    /// Ends the leases of CLI tool calls only: instant commands and step groups
+    /// do not run through the CLI and outlive it.
+    private func releaseAllHookLeases(outcome: LeaseEndOutcome) {
+        let held = activeHookLeases
+        activeHookLeases.removeAll()
+        for handle in held.values {
+            _ = coordinator.leases.release(epoch: handle.epoch, outcome: outcome, now: leaseNow())
+        }
+    }
+
+    private func releaseAllWorkerLeases(outcome: LeaseEndOutcome) {
+        activeHookLeases.removeAll()
+        activeInstantLease = nil
+        activeStepGroupLease = nil
+        coordinator.leases.revokeWorker(workerID, outcome: outcome, now: leaseNow())
+    }
+
+    private func cancelPendingLeaseWaits(reason: String, code: String) {
+        guard !pendingLeaseWaits.isEmpty else { return }
+        let waits = pendingLeaseWaits
+        pendingLeaseWaits.removeAll()
+        for (holderID, wait) in waits {
+            wait.timer?.cancel()
+            _ = coordinator.leases.cancelWaiter(holderID: holderID, reason: reason, code: code, now: leaseNow())
+            if let current = wait.session {
+                current.replyHook(requestId: wait.hook.requestId, decision: "deny", reason: reason)
+                if session === current {
+                    log.hookDenied(tool: wait.tool, duration: log.now() - wait.startedAt, reason: code)
+                }
+            }
+        }
+    }
+
+    private func dropPendingLeaseWaits(for current: ClaudeSession) {
+        for (holderID, wait) in pendingLeaseWaits where wait.session === current {
+            wait.timer?.cancel()
+            pendingLeaseWaits.removeValue(forKey: holderID)
+            _ = coordinator.leases.cancelWaiter(holderID: holderID, reason: "Stopped.", code: "stopped", now: leaseNow())
+        }
+    }
+
+    func logLeaseEvent(_ event: LeaseLogEvent) {
+        log.lease(
+            resource: event.resource.rawValue,
+            waitMs: event.waitMs,
+            code: event.code,
+            epoch: event.epoch
+        )
+    }
+
+    func handleLeaseRevoked(_ rev: LeaseRevocation) {
+        fastPathGrants.revokeAll()
+        revokeOwnDrawPermits()
+        if let cancelDrawingForEpoch {
+            cancelDrawingForEpoch(rev.epoch)
+        } else if coordinator.isSingleWorker {
+            cancelDrawing?()
+        }
+        for (key, lease) in activeHookLeases where lease.epoch == rev.epoch {
+            activeHookLeases.removeValue(forKey: key)
+            panelActionEnded(toolUseID: key)
+        }
+        if activeInstantLease?.epoch == rev.epoch {
+            activeInstantLease = nil
+            activeInstantSignalRelay?.cancel()
+            activeInstantSignalRelay = nil
+        }
+        if activeStepGroupLease?.epoch == rev.epoch {
+            activeStepGroupLease = nil
+            if let active = activeStepGroupSession {
+                activeStepGroupSession = nil
+                active.cancel(code: rev.outcome == .paused ? "paused" : "stopped")
+            }
+        }
+    }
+
+    func handleLeaseWaitOutcome(holderID: String, outcome: LeaseWaitOutcome) {
+        guard let pending = pendingLeaseWaits.removeValue(forKey: holderID) else {
+            if case .granted(let handle, _) = outcome {
+                _ = coordinator.leases.release(epoch: handle.epoch, outcome: .refused, now: leaseNow())
+            }
+            return
+        }
+        pending.timer?.cancel()
+        guard let current = pending.session,
+              session === current,
+              sessionReady,
+              turnLive,
+              phase == .running,
+              turnID == pending.expectedTurnID else {
+            if case .granted(let handle, _) = outcome {
+                _ = coordinator.leases.release(epoch: handle.epoch, outcome: .refused, now: leaseNow())
+            }
+            if let current = pending.session {
+                current.replyHook(requestId: pending.hook.requestId, decision: "deny", reason: "Stopped.")
+                if session === current {
+                    log.hookDenied(tool: pending.tool, duration: log.now() - pending.startedAt, reason: "stopped")
+                }
+            }
+            return
+        }
+        switch outcome {
+        case .granted(let handle, _):
+            if !coordinator.driverReady {
+                _ = coordinator.leases.release(epoch: handle.epoch, outcome: .refused, now: leaseNow())
+                holdHook(pending.hook, tool: pending.tool, session: current, startedAt: pending.startedAt)
+                return
+            }
+            let remaining = pending.deadline - log.now()
+            guard remaining > 0 else {
+                _ = coordinator.leases.release(epoch: handle.epoch, outcome: .refused, now: leaseNow())
+                current.replyHook(requestId: pending.hook.requestId, decision: "deny",
+                                  reason: ActionLeases.busyReason(for: handle.requirement.displayLabel))
+                log.hookDenied(tool: pending.tool, duration: log.now() - pending.startedAt, reason: "lease_busy")
+                return
+            }
+            // Time spent waiting changed the world: re-run all screen-looking gates.
+            runGates(
+                for: pending.hook,
+                tool: pending.tool,
+                session: current,
+                startedAt: pending.startedAt,
+                budget: remaining,
+                acquiredLease: handle
+            )
+        case .denied(let reason, let code), .needsFreshLook(let reason, let code):
+            current.replyHook(requestId: pending.hook.requestId, decision: "deny", reason: reason)
+            log.hookDenied(tool: pending.tool, duration: log.now() - pending.startedAt, reason: code)
+        case .cancelled(let reason, let code):
+            if !coordinator.driverReady {
+                holdHook(pending.hook, tool: pending.tool, session: current, startedAt: pending.startedAt)
+                return
+            }
+            current.replyHook(requestId: pending.hook.requestId, decision: "deny", reason: reason)
+            log.hookDenied(tool: pending.tool, duration: log.now() - pending.startedAt, reason: code)
+        }
     }
 
     private func revokeOwnDrawPermits() {
@@ -718,6 +932,8 @@ final class PromptAgent: ObservableObject {
             activeInstantSignalRelay = nil
             relay.cancel()
         }
+        cancelPendingLeaseWaits(reason: "DeskAgent is paused by the owner. Stop working now and wait: tell the owner you are paused and do not call more tools until they say continue.", code: "paused")
+        releaseAllWorkerLeases(outcome: .paused)
     }
 
     /// Leaves the paused state and asks the model to carry on with the task.
@@ -1246,9 +1462,12 @@ final class PromptAgent: ObservableObject {
         cancelPanelActions()
         let acting = hasActingToolInFlight
         inFlightActions = [:]
+        readLookMarks = [:]
         inFlightApps = [:]
         gateRunner.cancelAll(reason: "Stopped.")
         denyHeldHooks(reason: "Stopped.")
+        cancelPendingLeaseWaits(reason: "Stopped.", code: "stopped")
+        releaseAllWorkerLeases(outcome: .stopped)
         return TurnStop(worker: self, wasRunning: true, acting: acting, wasDirectRun: wasDirectRun,
                         interruptedAt: interruptedAt)
     }
@@ -1383,9 +1602,12 @@ final class PromptAgent: ObservableObject {
         let interruptedAt = runLogged ? log.now() : nil
         let acting = inFlightActions.values.contains { !Self.readOnlyTools.contains($0) }
         inFlightActions = [:]
+        readLookMarks = [:]
         cancelPanelActions()
         gateRunner.cancelAll(reason: "Stopped.")
         denyHeldHooks(reason: "Stopped.")
+        cancelPendingLeaseWaits(reason: "Stopped.", code: "stopped")
+        releaseAllWorkerLeases(outcome: .stopped)
         if let current = session { endSession(current) }
         invalidateDirectPlanner()
         interruptKill?.cancel()
@@ -1647,6 +1869,8 @@ final class PromptAgent: ObservableObject {
         cancelPanelActions()
         for gate in windowGates { gate.cancelWatchers() }
         dropHeldHooks(for: current)
+        dropPendingLeaseWaits(for: current)
+        releaseAllHookLeases(outcome: .engineLost)
         drainModelWaiters()
     }
 
@@ -1678,6 +1902,8 @@ final class PromptAgent: ObservableObject {
         cancelPanelActions()
         for gate in windowGates { gate.cancelWatchers() }
         dropHeldHooks(for: current)
+        dropPendingLeaseWaits(for: current)
+        releaseAllHookLeases(outcome: .engineLost)
         drainModelWaiters()
         if phase == .running {
             fail("Claude Code stopped unexpectedly. Try again.")
@@ -1727,6 +1953,7 @@ final class PromptAgent: ObservableObject {
         awaitingResult = false
         turnLive = false
         inFlightActions = [:]
+        readLookMarks = [:]
         steps = []
         stepByTool = [:]
         message = ""
@@ -1761,6 +1988,10 @@ final class PromptAgent: ObservableObject {
         visualCropStore.clear()
         visualCropLedger.clear()
         for gate in windowGates { gate.driverDidReset() }
+        if requester === self, !coordinator.isSingleWorker {
+            cancelPendingLeaseWaits(reason: Self.driverNotReadyReason, code: "driver_not_ready")
+            releaseAllWorkerLeases(outcome: .driverReset)
+        }
         guard requester !== self, phase == .running, hasDriverWriteInFlight else { return }
         let reason = "Stopped because computer control had to restart while an action was running. Check what happened before trying again."
         finishStop(revokeForOwnerStop(reason: reason), reason: reason, ownerStop: true)
@@ -1908,6 +2139,13 @@ final class PromptAgent: ObservableObject {
     }
 
     deinit {
+        let shield = coordinator.panelShield
+        for gate in gates {
+            if let clickGate = gate as? PanelClickGate {
+                clickGate.releaseSharedReservations(on: shield)
+            }
+        }
+        coordinator.leases.revokeWorker(workerID, outcome: .workerDropped, now: leaseNow())
         coordinator.unregister(self)
     }
 
@@ -1955,6 +2193,7 @@ final class PromptAgent: ObservableObject {
         lastTurnEndedAt = nil
         turnLive = false
         inFlightActions = [:]
+        readLookMarks = [:]
         sceneReader.invalidate(reason: .stop)
         cancelPanelActions()
         for gate in windowGates {
@@ -2054,6 +2293,9 @@ final class PromptAgent: ObservableObject {
                     }
                     let length = isError ? Self.contentLength(block["content"]) : 0
                     let errorCode = (isError && tool == "draw") ? Self.drawErrorCode(block["content"]) : nil
+                    readLookMarks.removeValue(forKey: id)
+                    // A failed action may still have done part of its work.
+                    releaseHookLease(key: id, outcome: isError ? .unknown : .normal)
                     log.actionEnd(id: id, ok: !isError, errorChars: length, errorCode: errorCode)
                     self.handleStuckVerdict(verdict)
                 }
@@ -2117,6 +2359,7 @@ final class PromptAgent: ObservableObject {
         let isError = event["is_error"] as? Bool == true || subtype != "success"
         turnLive = false
         revokeOwnDrawPermits()
+        releaseAllHookLeases(outcome: .unknown)
         for gate in windowGates { gate.cancelWatchers() }
         if isError {
             let changedModel = desiredModel != sessionModel
@@ -2445,6 +2688,7 @@ final class PromptAgent: ObservableObject {
     /// thread without blocking for the driver reply.
     func makeFastPathOutcomeDispatcher(
         revisionForTarget: ((CommandTarget) -> Int64)? = nil,
+        leaseHandle: ActionLeaseHandle? = nil,
         dispatchAsync: FastPathDispatcher.OutcomeAsyncDriverDispatch? = nil,
         dispatch: @escaping FastPathDispatcher.OutcomeDriverDispatch = { _ in .noReply(code: "async_required") }
     ) -> FastPathDispatcher {
@@ -2487,6 +2731,20 @@ final class PromptAgent: ObservableObject {
             },
             panelRelease: { [weak self] key in
                 self?.panelActionEnded(toolUseID: key)
+            },
+            leaseCheck: leaseHandle.map { handle in
+                { [weak self] _, _, _ in
+                    guard let self else {
+                        return FastPathDeny(code: "lease_revoked", reason: ActionLeases.lostLeaseReason())
+                    }
+                    guard let failure = self.validateLeaseBeforeInput(handle) else {
+                        return nil
+                    }
+                    return FastPathDeny(
+                        code: failure == .expired ? "lease_expired" : "lease_revoked",
+                        reason: ActionLeases.lostLeaseReason()
+                    )
+                }
             },
             dispatchDriverOutcome: dispatch,
             dispatchDriverOutcomeAsync: dispatchAsync
@@ -2780,6 +3038,37 @@ final class PromptAgent: ObservableObject {
                 finishImmediate(code: "stopped")
                 return
             }
+            let groupStartNs = self.coordinator.isSingleWorker ? 0 : self.groundingProcessStartNs(plan.pid)
+            let groupDisplay = self.coordinator.isSingleWorker ? nil : RunLog.appName(tool: "click", input: ["pid": Int(plan.pid)])
+            let groupReq = ActionLeaseClassifier.requirement(
+                pid: plan.pid,
+                windowID: plan.windowID,
+                processStartNs: groupStartNs,
+                displayName: groupDisplay,
+                mode: .foreground
+            )
+            let groupHolder = "stepgroup:\(plan.requestID)"
+            let groupLeaseHandle: ActionLeaseHandle
+            switch self.coordinator.leases.request(
+                workerID: self.workerID,
+                holderID: groupHolder,
+                requirement: groupReq,
+                now: self.leaseNow(),
+                deadline: self.leaseNow()
+            ) {
+            case .granted(let handle, _, _):
+                groupLeaseHandle = handle
+            case .denied(_, let code, _), .needsFreshLook(_, let code, _):
+                finishImmediate(code: code)
+                return
+            case .wait:
+                finishImmediate(code: "lease_busy")
+                return
+            case .noLeaseNeeded:
+                finishImmediate(code: "lease_revoked")
+                return
+            }
+            self.activeStepGroupLease = groupLeaseHandle
             weak var createdSession: StepGroupSession?
             let session = StepGroupSession(
                 plan: plan,
@@ -2834,6 +3123,7 @@ final class PromptAgent: ObservableObject {
                     }
                     return self.makeFastPathOutcomeDispatcher(
                         revisionForTarget: revisionForTarget,
+                        leaseHandle: groupLeaseHandle,
                         dispatchAsync: dispatchAsync
                     )
                 },
@@ -2842,6 +3132,26 @@ final class PromptAgent: ObservableObject {
                 }
             ) { [weak self] result in
                 if let self {
+                    if self.activeStepGroupLease?.epoch == groupLeaseHandle.epoch {
+                        self.activeStepGroupLease = nil
+                        let outcome: LeaseEndOutcome
+                        if result.ok {
+                            outcome = .normal
+                        } else if !result.effectKnown {
+                            outcome = .unknown
+                        } else if result.code == "stopped" {
+                            outcome = .stopped
+                        } else if result.code == "paused" {
+                            outcome = .paused
+                        } else {
+                            outcome = .refused
+                        }
+                        _ = self.coordinator.leases.release(
+                            epoch: groupLeaseHandle.epoch,
+                            outcome: outcome,
+                            now: self.leaseNow()
+                        )
+                    }
                     if self.activeStepGroupSession === createdSession {
                         self.activeStepGroupSession = nil
                     }
@@ -3289,7 +3599,33 @@ final class PromptAgent: ObservableObject {
                     self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
                     return
                 }
+                let instantStartNs = self.coordinator.isSingleWorker ? 0 : self.groundingProcessStartNs(target.pid)
+                let instantDisplay = self.coordinator.isSingleWorker ? nil : RunLog.appName(tool: "click", input: ["pid": Int(target.pid)])
+                let instantReq = ActionLeaseClassifier.requirement(
+                    pid: target.pid,
+                    windowID: target.windowID,
+                    processStartNs: instantStartNs,
+                    displayName: instantDisplay,
+                    mode: .foreground
+                )
+                let instantLeaseHandle: ActionLeaseHandle
+                switch self.coordinator.leases.request(
+                    workerID: self.workerID,
+                    holderID: "instant:\(actionID)",
+                    requirement: instantReq,
+                    now: self.leaseNow(),
+                    deadline: self.leaseNow()
+                ) {
+                case .granted(let handle, _, _):
+                    instantLeaseHandle = handle
+                case .denied, .needsFreshLook, .wait, .noLeaseNeeded:
+                    // Another task is using the app. The normal route looks, and waits its turn.
+                    self.fallThroughInstantToCloud(generation: generation, rawText: rawText, context: context, acceptedAt: acceptedAt)
+                    return
+                }
+                self.activeInstantLease = instantLeaseHandle
                 let dispatcher = self.makeFastPathOutcomeDispatcher(
+                    leaseHandle: instantLeaseHandle,
                     dispatchAsync: { [weak self] _, reply in
                         guard let self, self.phase == .running, self.turnID == generation else {
                             reply(.rejected(code: "stopped"))
@@ -3379,9 +3715,25 @@ final class PromptAgent: ObservableObject {
                         self?.reportUnresolvedOutcome(notice)
                     }
                 ) { [weak self] outcome in
-                    if let self, self.turnID == generation {
-                        self.activeInstantSignalRelay?.cancel()
-                        self.activeInstantSignalRelay = nil
+                    if let self {
+                        if self.activeInstantLease?.epoch == instantLeaseHandle.epoch {
+                            self.activeInstantLease = nil
+                            let leaseEnd: LeaseEndOutcome
+                            switch outcome {
+                            case .confirmed: leaseEnd = .normal
+                            case .rejected: leaseEnd = .refused
+                            case .unknown: leaseEnd = .unknown
+                            }
+                            _ = self.coordinator.leases.release(
+                                epoch: instantLeaseHandle.epoch,
+                                outcome: leaseEnd,
+                                now: self.leaseNow()
+                            )
+                        }
+                        if self.turnID == generation {
+                            self.activeInstantSignalRelay?.cancel()
+                            self.activeInstantSignalRelay = nil
+                        }
                     }
                     guard let self, self.phase == .running, self.turnID == generation else { return }
                     let didWrite = self.instantDispatchInFlight
@@ -3548,6 +3900,20 @@ final class PromptAgent: ObservableObject {
         }
         let generation = turnID
         if !Self.readOnlyTools.contains(tool) { sceneReader.invalidate(reason: .mutation) }
+        if !coordinator.isSingleWorker {
+            let leases = coordinator.leases
+            let mark = hook.toolUseID.flatMap { readLookMarks.removeValue(forKey: $0) }
+            if tool == "get_desktop_state" {
+                leases.noteFreshLookAll(workerID: workerID, mark: mark)
+            } else if tool == "list_windows" {
+                leases.noteFreshLook(workerID: workerID, app: nil, mark: mark)
+            } else if ["get_window_state", "get_browser_state", "zoom", "verify_state"].contains(tool) {
+                let target = ActionLeaseClassifier.resolveSingleTarget(
+                    tool: tool, arguments: hook.input, lookup: leaseLookup()
+                )
+                leases.noteFreshLook(workerID: workerID, app: target?.app, mark: mark)
+            }
+        }
         speakingGate.observe(tool: tool, input: hook.input, response: hook.toolResponse)
         for documents in gates.compactMap({ $0 as? DocumentGuard }) {
             documents.observe(tool: tool, input: hook.input, response: hook.toolResponse)
@@ -3634,13 +4000,23 @@ final class PromptAgent: ObservableObject {
     }
 
     private func runGates(for hook: ClaudeSession.HookCallback, tool: String,
-                          session current: ClaudeSession, startedAt: TimeInterval, budget: TimeInterval) {
+                          session current: ClaudeSession, startedAt: TimeInterval,
+                          budget: TimeInterval, acquiredLease: ActionLeaseHandle? = nil) {
+        let leasesRef = coordinator.leases
+        let clockRef = coordinator.clock
+        // Until the hook is allowed nothing has touched the app, so giving the
+        // lease back never asks another worker to look again.
+        func giveBack(_ lease: ActionLeaseHandle?) {
+            if let lease { _ = leasesRef.release(epoch: lease.epoch, outcome: .refused, now: clockRef()) }
+        }
         guard session === current, sessionReady, turnLive, phase == .running else {
+            giveBack(acquiredLease)
             current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
             log.hookDenied(tool: tool, duration: log.now() - startedAt, reason: "stopped")
             return
         }
         guard budget > 0 else {
+            giveBack(acquiredLease)
             current.replyHook(requestId: hook.requestId, decision: "deny", reason: Self.driverNotReadyReason)
             log.hookDenied(tool: tool, duration: log.now() - startedAt, reason: "driver_not_ready")
             return
@@ -3648,6 +4024,60 @@ final class PromptAgent: ObservableObject {
         let toolUseID = hook.toolUseID
         let checkedSpeechGeneration = speechGeneration
         let expectedTurnID = turnID
+        let deadlineAt = log.now() + budget
+        var currentLease = acquiredLease
+        if currentLease == nil {
+            let req = leaseRequirement(tool: tool, arguments: hook.input)
+            if req.requiresLease {
+                let holderID = "hook:\(hook.requestId)"
+                let now = leaseNow()
+                let waitDeadline = now + budget
+                switch coordinator.leases.request(
+                    workerID: workerID,
+                    holderID: holderID,
+                    requirement: req,
+                    now: now,
+                    deadline: waitDeadline
+                ) {
+                case .noLeaseNeeded:
+                    break
+                case .granted(let handle, _, _):
+                    currentLease = handle
+                case .wait(let delay, _, let reason):
+                    log.hookWait(tool: tool, duration: delay)
+                    let timer = DispatchWorkItem { [weak self, weak current] in
+                        guard let self, self.pendingLeaseWaits[holderID] != nil else { return }
+                        self.pendingLeaseWaits.removeValue(forKey: holderID)
+                        _ = self.coordinator.leases.cancelWaiter(
+                            holderID: holderID, reason: reason, code: "lease_busy", now: self.leaseNow()
+                        )
+                        if let current {
+                            current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
+                            if self.session === current {
+                                self.log.hookDenied(tool: tool, duration: self.log.now() - startedAt, reason: "lease_busy")
+                            }
+                        }
+                    }
+                    pendingLeaseWaits[holderID] = PendingLeaseWait(
+                        hook: hook,
+                        tool: tool,
+                        session: current,
+                        startedAt: startedAt,
+                        deadline: deadlineAt,
+                        expectedTurnID: expectedTurnID,
+                        checkedSpeechGeneration: checkedSpeechGeneration,
+                        timer: timer
+                    )
+                    DispatchQueue.main.asyncAfter(deadline: .now() + max(0, budget), execute: timer)
+                    return
+                case .denied(let reason, let code, _), .needsFreshLook(let reason, let code, _):
+                    current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
+                    log.hookDenied(tool: tool, duration: log.now() - startedAt, reason: code)
+                    return
+                }
+            }
+        }
+        let leaseForCheck = currentLease
         gateRunner.run(
             gates: gates, tool: tool, arguments: hook.input,
             state: { [weak self] in
@@ -3659,7 +4089,10 @@ final class PromptAgent: ObservableObject {
             },
             limit: budget,
             completion: { [weak self, weak current] result in
-                guard let self, let current, self.session === current else { return }
+                guard let self, let current, self.session === current else {
+                    giveBack(leaseForCheck)
+                    return
+                }
                 let gateAt = self.log.now()
                 let duration = gateAt - startedAt
                 let isCurrentTurn = self.turnID == expectedTurnID
@@ -3668,21 +4101,44 @@ final class PromptAgent: ObservableObject {
                 if result.allowed, isCurrentTurn, self.turnLive, self.phase == .running,
                    self.speechGeneration != checkedSpeechGeneration {
                     self.runGates(for: hook, tool: tool, session: current,
-                                  startedAt: startedAt, budget: self.gateLimit - duration)
+                                  startedAt: startedAt, budget: self.gateLimit - duration,
+                                  acquiredLease: leaseForCheck)
                     return
                 }
                 // Another worker may have restarted the driver during the check.
                 if result.allowed, isCurrentTurn, self.turnLive, self.phase == .running,
                    !self.coordinator.driverReady {
+                    giveBack(leaseForCheck)
                     self.holdHook(hook, tool: tool, session: current, startedAt: startedAt)
                     return
                 }
                 if result.allowed, isCurrentTurn, self.turnLive, self.phase == .running {
+                    // Last check just before allow: same epoch, owner, process start, and window.
+                    if let leaseForCheck, let failure = self.validateLeaseBeforeInput(leaseForCheck) {
+                        self.panelActionEnded(toolUseID: toolUseID)
+                        let code = failure == .expired ? "lease_expired" : "lease_revoked"
+                        current.replyHook(requestId: hook.requestId, decision: "deny",
+                                          reason: ActionLeases.lostLeaseReason())
+                        self.log.hookDenied(tool: tool, duration: duration, reason: code)
+                        return
+                    }
+                    if let leaseForCheck {
+                        self.activeHookLeases[toolUseID ?? "hook:\(hook.requestId)"] = leaseForCheck
+                    }
                     if tool == "draw", let store = self.drawPermits,
-                       let permit = DrawPermit.from(arguments: result.arguments, owner: self.drawOwner) {
+                       let permit = DrawPermit.from(
+                           arguments: result.arguments,
+                           owner: self.drawOwner,
+                           leaseEpoch: leaseForCheck?.epoch,
+                           leaseOwner: leaseForCheck?.workerID,
+                           processStartNs: leaseForCheck?.requirement.targets.first?.app.processStartNs
+                       ) {
                         store.issue(permit)
                     }
                     if let id = toolUseID {
+                        if !self.coordinator.isSingleWorker, ActionLeaseClassifier.readTools.contains(tool) {
+                            self.readLookMarks[id] = self.coordinator.leases.lookMark
+                        }
                         self.inFlightActions[id] = tool
                         if let app = self.appContext(for: result.arguments) {
                             self.inFlightApps[id] = app
@@ -3725,6 +4181,7 @@ final class PromptAgent: ObservableObject {
                     current.replyHook(requestId: hook.requestId, decision: "allow",
                                       updatedInput: arguments)
                 } else {
+                    giveBack(leaseForCheck)
                     let reason = result.allowed ? "Stopped." : (result.reason ?? "Not allowed.")
                     if isCurrentTurn, !result.allowed {
                         if ["paused", "owner_typing", "panel_keyboard"].contains(result.code) {

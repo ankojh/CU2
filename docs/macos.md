@@ -193,8 +193,14 @@ appear as you speak; Stop always works).
   CLI pool, global `stopAll(reason:)`, shared wake/Space/display observers,
   focused-panel and owner-speaking coordination, one-time receipt recovery, and
   a worker registry capped at 1 in production until CU-04 proves multi-session
-  driver isolation. `RunLog.swift` writes the local run log (per-worker state
-  files for any non-first worker).
+  driver isolation. `ActionLeases.swift` holds the coordinator's single
+  in-process arbitration table (process-lifetime target leases keyed by
+  `(pid, processStartNs)`, one exclusive host lease for foreground/keyboard/
+  clipboard/pointer/drag/drawing, FIFO fair waiting, monotonic epochs, and
+  fresh-look enforcement after abnormal ends); `PanelShieldReservations` in
+  `PanelClickGate.swift` keeps one shared click-through count across workers.
+  `RunLog.swift` writes the local run log (per-worker state files for any
+  non-first worker, plus content-free `lease` events in multi-worker mode).
 - Drawing lives in `DrawGeometry.swift` (SVG paths, Catmull-Rom points,
   ellipses, flattening under 0.35 pt, resampling at most 4 pt apart),
   `DrawTool.swift`, `DrawEngine.swift`, `DrawService.swift`, `DrawMCP.swift`

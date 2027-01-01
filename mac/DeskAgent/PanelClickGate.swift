@@ -21,6 +21,50 @@ protocol ActionEndObserving: AnyObject {
     func cancelAllActions()
 }
 
+/// Shared click-through and placement-hold reservation counter across all workers.
+/// Only the last reservation to finish restores the panel. Main-thread only.
+final class PanelShieldReservations {
+    private var entries: [String: Bool] = [:]
+    private var panelIgnoring = false
+    private var panelHolding = false
+
+    var activeCount: Int { entries.count }
+    var isIgnoringMouse: Bool { entries.values.contains(true) }
+
+    func set(key: String, ignoresMouse: Bool, on panel: PanelMouseShield?) {
+        entries[key] = ignoresMouse
+        sync(on: panel)
+    }
+
+    func remove(key: String, on panel: PanelMouseShield?) {
+        entries.removeValue(forKey: key)
+        sync(on: panel)
+    }
+
+    func removeAll(prefix: String, on panel: PanelMouseShield?) {
+        entries = entries.filter { !$0.key.hasPrefix(prefix) }
+        sync(on: panel)
+    }
+
+    private func sync(on panel: PanelMouseShield?) {
+        let ignores = isIgnoringMouse
+        let holding = !entries.isEmpty
+        guard let panel else {
+            panelIgnoring = false
+            panelHolding = false
+            return
+        }
+        if ignores != panelIgnoring {
+            panelIgnoring = ignores
+            panel.setIgnoresMouseEvents(ignores)
+        }
+        if holding != panelHolding {
+            panelHolding = holding
+            panel.setPointerActionActive(holding)
+        }
+    }
+}
+
 /// Runs after the front-window gate, once the target window is resolved.
 ///
 /// Clicks must never hit DeskAgent's panel while allowing the owner to use it.
@@ -82,12 +126,22 @@ final class PanelClickGate: ActionGate, ActionEndObserving, FrontWindowObserving
     private var active: [String: ActiveAction] = [:]
     private var anonymousCounter = 0
     private var snapshotScales: [String: CGFloat] = [:]
-    private var panelIgnoring = false
-    private var panelHolding = false
+    private let ownerPrefix = UUID().uuidString.lowercased() + ":"
+    private let localReservations = PanelShieldReservations()
+    /// Coordinator-owned shared reservation counter. When set, overlapping
+    /// clicks across workers share one count so the last one restores the panel.
+    var sharedReservations: PanelShieldReservations?
 
-    /// Number of actions currently holding the panel (for tests and diagnostics).
+    private var reservations: PanelShieldReservations {
+        sharedReservations ?? localReservations
+    }
+
+    /// Number of actions currently holding the panel for this gate.
     var activeCount: Int { active.count }
     var isIgnoringMouse: Bool { active.values.contains { $0.ignoresMouse } }
+    /// Total reservations across all workers sharing the panel.
+    var sharedActiveCount: Int { reservations.activeCount }
+    var sharedIsIgnoringMouse: Bool { reservations.isIgnoringMouse }
 
     // MARK: - ActionGate
 
@@ -125,7 +179,14 @@ final class PanelClickGate: ActionGate, ActionEndObserving, FrontWindowObserving
     func cancelAllActions() {
         for entry in active.values { entry.timer?.cancel() }
         active.removeAll()
-        syncPanel()
+        reservations.removeAll(prefix: ownerPrefix, on: panel())
+    }
+
+    /// Used during worker deinit, when weak references inside `panel` are already nil.
+    func releaseSharedReservations(on explicitPanel: PanelMouseShield?) {
+        for entry in active.values { entry.timer?.cancel() }
+        active.removeAll()
+        reservations.removeAll(prefix: ownerPrefix, on: explicitPanel)
     }
 
     // MARK: - FrontWindowObserving
@@ -154,33 +215,20 @@ final class PanelClickGate: ActionGate, ActionEndObserving, FrontWindowObserving
             schedule(ignoreTimeLimit) { item.perform() }
         }
         active[key] = entry
-        syncPanel()
+        reservations.set(key: ownerPrefix + key, ignoresMouse: ignoresMouse, on: panel())
     }
 
     private func expire(_ key: String) {
         guard let entry = active.removeValue(forKey: key) else { return }
         entry.timer?.cancel()
-        syncPanel()
+        reservations.remove(key: ownerPrefix + key, on: panel())
     }
 
     private func end(key: String) {
         if let entry = active.removeValue(forKey: key) {
             entry.timer?.cancel()
         }
-        syncPanel()
-    }
-
-    private func syncPanel() {
-        let ignores = isIgnoringMouse
-        let holding = !active.isEmpty
-        if ignores != panelIgnoring {
-            panelIgnoring = ignores
-            panel()?.setIgnoresMouseEvents(ignores)
-        }
-        if holding != panelHolding {
-            panelHolding = holding
-            panel()?.setPointerActionActive(holding)
-        }
+        reservations.remove(key: ownerPrefix + key, on: panel())
     }
 
     // MARK: - Pointer policy

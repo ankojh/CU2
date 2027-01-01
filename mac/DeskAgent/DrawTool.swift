@@ -516,19 +516,40 @@ struct DrawPermit: Equatable {
     let canvas: CGRect?
     let imageSize: CGSize?
     let owner: String?
+    let leaseEpoch: UInt64?
+    let leaseOwner: String?
+    let processStartNs: Int?
 
-    init(pid: pid_t, windowID: Int, canvas: CGRect?, imageSize: CGSize?, owner: String? = nil) {
+    init(
+        pid: pid_t,
+        windowID: Int,
+        canvas: CGRect?,
+        imageSize: CGSize?,
+        owner: String? = nil,
+        leaseEpoch: UInt64? = nil,
+        leaseOwner: String? = nil,
+        processStartNs: Int? = nil
+    ) {
         self.pid = pid
         self.windowID = windowID
         self.canvas = canvas
         self.imageSize = imageSize
         self.owner = owner
+        self.leaseEpoch = leaseEpoch
+        self.leaseOwner = leaseOwner
+        self.processStartNs = processStartNs
     }
 
     /// Extracts the fields the gates saw from a tool-call argument dictionary.
     /// Missing geometry is allowed and resolved against the live window by the
     /// service; malformed provided geometry does not issue a permit.
-    static func from(arguments: [String: Any], owner: String? = nil) -> DrawPermit? {
+    static func from(
+        arguments: [String: Any],
+        owner: String? = nil,
+        leaseEpoch: UInt64? = nil,
+        leaseOwner: String? = nil,
+        processStartNs: Int? = nil
+    ) -> DrawPermit? {
         guard let target = try? DrawTool.target(arguments) else { return nil }
         guard let canvas = try? DrawTool.rawCanvas(arguments) else { return nil }
         let imageSize: CGSize?
@@ -538,8 +559,16 @@ struct DrawPermit: Equatable {
             guard let parsed = try? DrawTool.rawImageSize(arguments) else { return nil }
             imageSize = parsed
         }
-        return DrawPermit(pid: target.pid, windowID: target.windowID,
-                          canvas: canvas, imageSize: imageSize, owner: owner)
+        return DrawPermit(
+            pid: target.pid,
+            windowID: target.windowID,
+            canvas: canvas,
+            imageSize: imageSize,
+            owner: owner,
+            leaseEpoch: leaseEpoch,
+            leaseOwner: leaseOwner,
+            processStartNs: processStartNs
+        )
     }
 
     func matches(_ request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil) -> Bool {
@@ -574,13 +603,15 @@ final class DrawPermitStore {
     func issue(_ permit: DrawPermit, owner: String) {
         issue(DrawPermit(
             pid: permit.pid, windowID: permit.windowID,
-            canvas: permit.canvas, imageSize: permit.imageSize, owner: owner
+            canvas: permit.canvas, imageSize: permit.imageSize, owner: owner,
+            leaseEpoch: permit.leaseEpoch, leaseOwner: permit.leaseOwner,
+            processStartNs: permit.processStartNs
         ))
     }
 
-    /// Uses up one permit matching this request. True only when one was waiting.
-    func consume(for request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil,
-                 owner: String? = nil, allowAnyOwner: Bool = true) -> Bool {
+    /// Uses up one permit matching this request. Returns the consumed permit when found.
+    func consumeWithPermit(for request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil,
+                           owner: String? = nil, allowAnyOwner: Bool = true) -> DrawPermit? {
         lock.lock()
         defer { lock.unlock() }
         guard let index = permits.firstIndex(where: { permit in
@@ -592,9 +623,15 @@ final class DrawPermitStore {
             }
             return ownerOK && permit.matches(request, windowFrame: windowFrame,
                                              webContentFrame: webContentFrame)
-        }) else { return false }
-        permits.remove(at: index)
-        return true
+        }) else { return nil }
+        return permits.remove(at: index)
+    }
+
+    /// Uses up one permit matching this request. True only when one was waiting.
+    func consume(for request: DrawRequest, windowFrame: CGRect, webContentFrame: CGRect? = nil,
+                 owner: String? = nil, allowAnyOwner: Bool = true) -> Bool {
+        consumeWithPermit(for: request, windowFrame: windowFrame, webContentFrame: webContentFrame,
+                          owner: owner, allowAnyOwner: allowAnyOwner) != nil
     }
 
     func removeAll() {

@@ -1002,6 +1002,7 @@ final class FastPathDispatcher {
     private let drawPermitIncludeUnowned: Bool
     private let panelReserve: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget], String) -> Void)?
     private let panelRelease: ((String) -> Void)?
+    private let leaseCheck: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget]) -> FastPathDeny?)?
     private let dispatchDriverOutcome: OutcomeDriverDispatch
     private let dispatchDriverOutcomeAsync: OutcomeAsyncDriverDispatch?
 
@@ -1025,6 +1026,7 @@ final class FastPathDispatcher {
         drawPermitIncludeUnowned: Bool = true,
         panelReserve: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget], String) -> Void)? = nil,
         panelRelease: ((String) -> Void)? = nil,
+        leaseCheck: ((CommandEnvelope, CommandTarget?, [Int: CommandTarget]) -> FastPathDeny?)? = nil,
         dispatchDriverOutcome: @escaping OutcomeDriverDispatch,
         dispatchDriverOutcomeAsync: OutcomeAsyncDriverDispatch? = nil
     ) {
@@ -1036,7 +1038,8 @@ final class FastPathDispatcher {
         self.drawPermits = drawPermits; self.drawPermitOwner = drawPermitOwner
         self.drawPermitIncludeUnowned = drawPermitIncludeUnowned
         self.panelReserve = panelReserve
-        self.panelRelease = panelRelease; self.dispatchDriverOutcome = dispatchDriverOutcome
+        self.panelRelease = panelRelease; self.leaseCheck = leaseCheck
+        self.dispatchDriverOutcome = dispatchDriverOutcome
         self.dispatchDriverOutcomeAsync = dispatchDriverOutcomeAsync
     }
 
@@ -1359,6 +1362,9 @@ final class FastPathDispatcher {
             return .denied(code: "not_front", reason: "Target window changed before dispatch.")
         }
         if let lastDeny = checkLiveState(discardOnFailure: false).1 { return deny(lastDeny) }
+        if let leaseDeny = leaseCheck?(envelope, resolvedOuter, resolvedStepTargets) {
+            return .denied(code: leaseDeny.code, reason: leaseDeny.reason)
+        }
 
         var issuedDrawPermit = false
         if envelope.verb == .draw, let drawPermits {

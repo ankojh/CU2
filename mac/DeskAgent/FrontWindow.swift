@@ -959,6 +959,21 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
         return snapshots[snapshot]
     }
 
+    func browserTarget(for targetID: String) -> ResolvedTarget? {
+        guard let binding = browserBindings[targetID] else { return nil }
+        return ResolvedTarget(pid: binding.pid, windowID: binding.windowID)
+    }
+
+    /// True while the window exists, on this Space or another, at any level.
+    func windowExists(pid: pid_t, windowID: Int) -> Bool {
+        windows().contains { $0.pid == pid && $0.windowID == windowID }
+            || allWindows().contains { $0.pid == pid && $0.windowID == windowID }
+    }
+
+    func runningAppTarget(for query: String) -> FrontRunningApp? {
+        findRunningApp(query)
+    }
+
     func bundleID(forPid pid: pid_t) -> String? {
         runningApps().first(where: { $0.pid == pid })?.bundleID
     }

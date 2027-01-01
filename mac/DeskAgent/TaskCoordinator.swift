@@ -43,6 +43,13 @@ struct TaskWorkerIdentity {
 final class TaskCoordinator {
     static let driverPath = CuaPin.appPath + "/Contents/MacOS/cua-driver"
 
+    /// One shared action lease table for all workers on this coordinator (CU-21).
+    let leases = ActionLeases()
+    /// One shared panel click-through / placement-hold counter across workers (CU-21).
+    let panelReservations = PanelShieldReservations()
+    /// Monotonic clock passed into `ActionLeases` (which holds no clock of its own).
+    var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
     /// Maximum concurrent workers allowed on this coordinator.
     /// Always 1 unless constructed with `maxWorkers > 1` AND `driverSessionsProven: true`,
     /// in which case it is capped at 2.
@@ -110,6 +117,28 @@ final class TaskCoordinator {
             self.maxWorkers = 1
         }
         self.driverSessionsProven = driverSessionsProven
+        if isSingleWorker {
+            // Nobody to protect from: one worker never waits, expires or has to look again.
+            leases.maxHoldDuration = .infinity
+            leases.tracksUnknownOutcomes = false
+        }
+        leases.onRevoked = { [weak self] rev in
+            guard let self else { return }
+            self.activeWorkers().first(where: { $0.workerID == rev.workerID })?.handleLeaseRevoked(rev)
+        }
+        leases.onWaitOutcome = { [weak self] holderID, workerID, outcome in
+            guard let self else { return }
+            if let worker = self.activeWorkers().first(where: { $0.workerID == workerID }) {
+                worker.handleLeaseWaitOutcome(holderID: holderID, outcome: outcome)
+            } else if case .granted(let handle, _) = outcome {
+                self.leases.release(epoch: handle.epoch, outcome: .refused, now: self.clock())
+            }
+        }
+        leases.onLogEvent = { [weak self] event in
+            // With one worker the run log keeps exactly the lines it had before.
+            guard let self, !self.isSingleWorker else { return }
+            self.activeWorkers().first(where: { $0.workerID == event.workerID })?.logLeaseEvent(event)
+        }
     }
 
     deinit {
@@ -194,6 +223,7 @@ final class TaskCoordinator {
     }
 
     func unregister(_ worker: PromptAgent) {
+        leases.revokeWorker(worker.workerID, outcome: .workerDropped, now: clock())
         workers.removeAll { $0.agent == nil || $0.agent === worker }
         // Called from the worker's deinit, when a weak reference to it is already nil.
         if focusedWorker == nil || focusedWorker === worker {
@@ -469,6 +499,7 @@ final class TaskCoordinator {
         let targets = activeWorkers()
         // Phase 1: synchronous revocation across all workers.
         let stops = targets.map { $0.revokeForOwnerStop(reason: reason) }
+        leases.revokeAll(outcome: .stopped, now: clock())
         ownerIsSpeaking = false
         // Phase 2: at most one driver reset, then per-worker follow-up.
         if stops.contains(where: { $0.acting }) && !shuttingDown {
@@ -493,6 +524,7 @@ final class TaskCoordinator {
                 anyActing = true
             }
         }
+        leases.revokeAll(outcome: .stopped, now: clock())
         workers.removeAll()
         focusedWorker = nil
         ownerIsSpeaking = false
@@ -582,6 +614,66 @@ final class TaskCoordinator {
             DispatchQueue.main.async {
                 onFreshNotices(freshNotices)
             }
+        }
+    }
+
+    // MARK: - DrawService lease bridges (safe from any queue)
+
+    private func runOnMain<T>(_ work: () -> T) -> T {
+        if Thread.isMainThread { return work() }
+        return DispatchQueue.main.sync(execute: work)
+    }
+
+    /// Validates a `DrawPermit`'s bound lease immediately before `DrawExecutor`
+    /// posts events. Returns true only when the lease still matches epoch, owner,
+    /// process start time, and window.
+    func validateDrawPermitLease(
+        epoch: UInt64,
+        owner: String,
+        pid: pid_t,
+        windowID: Int,
+        processStartNs: Int?
+    ) -> Bool {
+        runOnMain {
+            guard let live = leases.activeHandles().first(where: { $0.epoch == epoch }),
+                  live.workerID == owner else {
+                return false
+            }
+            if let processStartNs, processStartNs > 0,
+               let bound = live.requirement.targets.first(where: { $0.app.pid == pid }),
+               bound.app.processStartNs != processStartNs {
+                return false
+            }
+            guard let worker = activeWorkers().first(where: { $0.workerID == owner }) else { return false }
+            return worker.validateLeaseBeforeInput(live) == nil
+        }
+    }
+
+    /// Acquires a foreground target+host lease for a standalone/scripted draw
+    /// that did not arrive through a CLI hook.
+    func acquireStandaloneDrawLease(pid: pid_t, windowID: Int) -> UInt64? {
+        runOnMain {
+            let startNs = isSingleWorker ? 0 : SceneReader.processLaunchTimeNs(pid: pid)
+            let req = ActionLeaseClassifier.requirement(
+                pid: pid, windowID: windowID, processStartNs: startNs, mode: .foreground
+            )
+            let holder = "draw-standalone-\(UUID().uuidString.lowercased())"
+            // With one worker the draw counts as its own, so it can never be refused here.
+            let owner = isSingleWorker ? activeWorkers().first?.workerID : nil
+            let result = leases.request(
+                workerID: owner ?? "draw-service", holderID: holder,
+                requirement: req, now: clock(), deadline: clock()
+            )
+            if case .granted(let handle, _, _) = result {
+                return handle.epoch
+            }
+            return nil
+        }
+    }
+
+    func releaseStandaloneDrawLease(epoch: UInt64, outcome: LeaseEndOutcome) {
+        runOnMain {
+            _ = leases.release(epoch: epoch, outcome: outcome, now: clock())
         }
     }
 }

@@ -260,6 +260,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let permits = DrawPermitStore()
         do {
             let service = try DrawService(runtime: runtime, permits: permits)
+            service.validatePermitLease = { [weak self] epoch, owner, pid, windowID, processStartNs in
+                guard let self else { return false }
+                return self.promptAgent.coordinator.validateDrawPermitLease(
+                    epoch: epoch, owner: owner, pid: pid, windowID: windowID,
+                    processStartNs: processStartNs
+                )
+            }
+            service.acquireStandaloneLease = { [weak self] pid, windowID in
+                self?.promptAgent.coordinator.acquireStandaloneDrawLease(pid: pid, windowID: windowID)
+            }
+            service.releaseStandaloneLease = { [weak self] epoch, outcome in
+                self?.promptAgent.coordinator.releaseStandaloneDrawLease(epoch: epoch, outcome: outcome)
+            }
             try service.start()
             service.onAccessMissing = { [weak self] in self?.promptAgent.noteDrawAccessMissing() }
             service.onAccessRestored = { [weak self] in self?.promptAgent.clearDrawAccessMissing() }
@@ -271,6 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         promptAgent.releaseDrawCredentials = { [weak self] owner in self?.drawService?.forget(owner: owner) }
         promptAgent.cancelDrawing = { [weak self] in self?.drawService?.cancelAll() }
         promptAgent.cancelDrawingForOwner = { [weak self] owner in self?.drawService?.cancelAll(owner: owner) }
+        promptAgent.cancelDrawingForEpoch = { [weak self] epoch in self?.drawService?.cancelAll(epoch: epoch) }
         promptAgent.drawPermits = permits
         #if DESKAGENT_DEV_HARNESS
         // Dev-harness seam for the recorded drawing checks: draw a JSON request

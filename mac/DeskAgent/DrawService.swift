@@ -15,6 +15,12 @@ final class DrawService {
     /// Accessibility, and when access is later seen.
     var onAccessMissing: (() -> Void)?
     var onAccessRestored: (() -> Void)?
+    /// Validates a permit's bound lease (epoch, owner, process start, window)
+    /// immediately before `DrawExecutor` posts pointer events.
+    var validatePermitLease: ((_ epoch: UInt64, _ owner: String, _ pid: pid_t, _ windowID: Int, _ processStartNs: Int?) -> Bool)?
+    /// Acquires and releases a lease for standalone/scripted draws without a CLI hook.
+    var acquireStandaloneLease: ((_ pid: pid_t, _ windowID: Int) -> UInt64?)?
+    var releaseStandaloneLease: ((_ epoch: UInt64, _ outcome: LeaseEndOutcome) -> Void)?
 
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
@@ -24,6 +30,7 @@ final class DrawService {
     private var processTokens: [String: String] = [:]
     private var activeCall: DrawCall?
     private var activeCallOwner: String?
+    private var activeCallLeaseEpoch: UInt64?
     private var activeFD: Int32 = -1
     private var reportedMissing = false
 
@@ -137,6 +144,14 @@ final class DrawService {
         call?.cancel()
     }
 
+    /// Cancels the active draw only if it is bound to `epoch`.
+    func cancelAll(epoch: UInt64) {
+        lock.lock()
+        let call = activeCallLeaseEpoch == epoch ? activeCall : nil
+        lock.unlock()
+        call?.cancel()
+    }
+
     /// Runs one draw request directly on this service (not over the socket).
     /// Used by the test seam `DESKAGENT_DRAW_SCRIPT` for recorded runs; the
     /// optional `stopAfter` calls `cancelAll()` exactly like Stop does.
@@ -163,7 +178,10 @@ final class DrawService {
             guard let self else { return }
             let response = self.performRequest(arguments, call: call)
             self.lock.lock()
-            if self.activeCall === call { self.activeCall = nil }
+            if self.activeCall === call {
+                self.activeCall = nil
+                self.activeCallLeaseEpoch = nil
+            }
             self.lock.unlock()
             completion(response)
         }
@@ -272,6 +290,7 @@ final class DrawService {
             if stillActive {
                 self.activeCall = nil
                 self.activeCallOwner = nil
+                self.activeCallLeaseEpoch = nil
                 self.activeFD = -1
             }
             self.lock.unlock()
@@ -323,24 +342,54 @@ final class DrawService {
             // Nothing is drawn without a permit issued by the action gates for
             // this target and the resolved canvas in the live turn. Each permit
             // is one use. Missing geometry is resolved the same way on both sides.
-            guard permits.consume(for: request, windowFrame: snapshot.bounds,
-                                  webContentFrame: webFrame,
-                                  owner: owner, allowAnyOwner: allowAnyOwner) else {
+            guard let permit = permits.consumeWithPermit(for: request, windowFrame: snapshot.bounds,
+                                                         webContentFrame: webFrame,
+                                                         owner: owner, allowAnyOwner: allowAnyOwner) else {
                 return DrawTool.errorDictionary(
                     code: "draw_not_authorized",
                     message: "Drawing wasn't approved for this target and canvas. Ask again in this request.")
+            }
+            var standaloneLeaseEpoch: UInt64?
+            if let leaseEpoch = permit.leaseEpoch, let leaseOwner = permit.leaseOwner {
+                if let validatePermitLease,
+                   !validatePermitLease(leaseEpoch, leaseOwner, target.pid, target.windowID, permit.processStartNs) {
+                    return DrawTool.errorDictionary(
+                        code: "draw_not_authorized",
+                        message: ActionLeases.lostLeaseReason())
+                }
+                lock.lock()
+                if activeCall === call { activeCallLeaseEpoch = leaseEpoch }
+                lock.unlock()
+            } else if let acquireStandaloneLease {
+                guard let acquired = acquireStandaloneLease(target.pid, target.windowID) else {
+                    return DrawTool.errorDictionary(
+                        code: "busy",
+                        message: ActionLeases.busyReason(for: nil))
+                }
+                standaloneLeaseEpoch = acquired
+                lock.lock()
+                if activeCall === call { activeCallLeaseEpoch = acquired }
+                lock.unlock()
+            }
+            var standaloneOutcome: LeaseEndOutcome = .unknown
+            defer {
+                if let standaloneLeaseEpoch {
+                    releaseStandaloneLease?(standaloneLeaseEpoch, standaloneOutcome)
+                }
             }
             let plan = try DrawTool.buildPlan(request, windowFrame: snapshot.bounds)
             let executor = DrawExecutor(runtime: runtime)
             let outcome = executor.execute(plan: plan, call: call)
             var response: [String: Any]
             if outcome.status == .completed {
+                standaloneOutcome = .normal
                 response = DrawTool.resultDictionary(status: "completed", plan: plan,
                                                      strokesCompleted: outcome.strokesCompleted,
                                                      events: outcome.eventsSent,
                                                      duration: outcome.duration)
                 response["ok"] = true
             } else {
+                standaloneOutcome = outcome.eventsSent > 0 ? .unknown : .refused
                 var message = outcome.message ?? DrawEngineText.message(for: outcome.status)
                 if outcome.status == .occluded {
                     message = "Another window covers this point. Call bring_to_front with pid \(plan.pid), window_id \(plan.windowID), then retry."

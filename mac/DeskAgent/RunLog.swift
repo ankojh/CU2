@@ -327,8 +327,24 @@ final class RunLog {
         "stopped", "timeout", "gate_error", "denied", "paused", "look_again", "no_target",
         "bad_token", "multi_app", "multi_window", "bad_batch", "bad_tool", "desktop_scope",
         "own_panel", "owner_typing", "panel_keyboard", "not_front", "background_tab",
-        "driver_not_ready",
+        "driver_not_ready", "lease_busy", "lease_revoked", "lease_needs_look", "lease_expired",
     ]
+
+    /// Content-free CU-21 action lease event: resource kind, waiting time,
+    /// outcome code and epoch only. Never titles, text or app/user names.
+    func lease(resource: String, waitMs: Double, code: String, epoch: UInt64) {
+        let at = clock()
+        emit { run in
+            run.timed([
+                "event": "lease",
+                "at": at,
+                "resource": resource,
+                "wait_ms": max(0.0, waitMs),
+                "code": code,
+                "epoch": epoch,
+            ])
+        }
+    }
 
     /// A gate or a stop denied this tool call after `duration` seconds. Tool
     /// name, duration and a short fixed code only: never the arguments or any

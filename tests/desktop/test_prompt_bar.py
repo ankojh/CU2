@@ -1362,8 +1362,112 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_cu07(gen, tokens)
     elif scenario == "cu20":
         scenario_cu20(gen, tokens)
+    elif scenario == "cu21":
+        scenario_cu21(gen, tokens)
     else:
         finish_turn(gen, "Unknown scenario.")
+
+
+def scenario_cu21(gen, tokens):
+    mode = tokens[1] if len(tokens) > 1 else "click"
+    pid = int(tokens[2]) if len(tokens) > 2 else 100
+    wid = int(tokens[3]) if len(tokens) > 3 else 101
+    label = tokens[4] if len(tokens) > 4 else "x"
+    if mode == "holdclick":
+        t = {"type": "tool_use", "id": f"cu21-c-{gen}", "name": "mcp__cua__click",
+             "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(t, message_id=f"cu21-m-{gen}")
+        r = _cu20_hook(t, f"cu21-r-{gen}")
+        if r["allowed"]:
+            log("tool_run", tool="click", arguments=r["effective"], tool_use_id=t["id"], at=time.time())
+            while not is_interrupted(gen):
+                if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                    break
+                time.sleep(0.02)
+        if not is_interrupted(gen):
+            results(tool_result(t["id"], content="ok", is_error=not r["allowed"]))
+            finish_turn(gen, f"cu21 click {'ok' if r['allowed'] else 'denied'} {label} {r['reason'] or ''}")
+    elif mode == "holddraw":
+        t = {"type": "tool_use", "id": f"cu21-d-{gen}", "name": "mcp__desk__draw",
+             "input": {"pid": pid, "window_id": wid,
+                       "canvas": {"x": 0, "y": 0, "w": 100, "h": 100},
+                       "image_size": [600, 400],
+                       "strokes": [{"points": [[10, 10], [50, 50]]}]}}
+        say(t, message_id=f"cu21-dm-{gen}")
+        r = _cu20_hook(t, f"cu21-dr-{gen}")
+        if r["allowed"]:
+            log("tool_run", tool="draw", arguments=r["effective"], tool_use_id=t["id"], at=time.time())
+            while not is_interrupted(gen):
+                if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                    break
+                time.sleep(0.02)
+        if not is_interrupted(gen):
+            results(tool_result(t["id"], content="ok", is_error=not r["allowed"]))
+            finish_turn(gen, f"cu21 draw {'ok' if r['allowed'] else 'denied'} {label}")
+    elif mode == "holdtype":
+        t = {"type": "tool_use", "id": f"cu21-t-{gen}", "name": "mcp__cua__type_text",
+             "input": {"pid": pid, "window_id": wid, "text": "hello"}}
+        say(t, message_id=f"cu21-tm-{gen}")
+        r = _cu20_hook(t, f"cu21-tr-{gen}")
+        if r["allowed"]:
+            log("tool_run", tool="type_text", arguments=r["effective"], tool_use_id=t["id"], at=time.time())
+        results(tool_result(t["id"], content="ok", is_error=not r["allowed"]))
+        finish_turn(gen, f"cu21 type {'ok' if r['allowed'] else 'denied'} {label} {r['reason'] or ''}")
+    elif mode == "holdread":
+        t = {"type": "tool_use", "id": f"cu21-rd-{gen}", "name": "mcp__cua__get_window_state",
+             "input": {"pid": pid, "window_id": wid}}
+        say(t, message_id=f"cu21-rdm-{gen}")
+        r = _cu20_hook(t, f"cu21-rdr-{gen}")
+        if r["allowed"]:
+            log("tool_run", tool="get_window_state", arguments=r["effective"], tool_use_id=t["id"], at=time.time())
+            while not is_interrupted(gen):
+                if os.path.exists(os.path.join(HOME, f"release_{label}")):
+                    break
+                time.sleep(0.02)
+        if not is_interrupted(gen):
+            results(tool_result(t["id"], content="ok", is_error=not r["allowed"]))
+            finish_turn(gen, f"cu21 read {'ok' if r['allowed'] else 'denied'} {label}")
+    elif mode == "parallel":
+        t1 = {"type": "tool_use", "id": f"cu21-p1-{gen}", "name": "mcp__cua__click",
+              "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        t2 = {"type": "tool_use", "id": f"cu21-p2-{gen}", "name": "mcp__cua__click",
+              "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(t1, message_id=f"cu21-pm1-{gen}")
+        say(t2, message_id=f"cu21-pm2-{gen}")
+        r1 = _cu20_hook(t1, f"cu21-pr1-{gen}")
+        r2 = _cu20_hook(t2, f"cu21-pr2-{gen}")
+        results(tool_result(t1["id"], content="ok", is_error=not r1["allowed"]),
+                tool_result(t2["id"], content="ok", is_error=not r2["allowed"]))
+        finish_turn(gen, f"cu21 parallel {r1['allowed']} {r2['allowed']}")
+    elif mode == "lookclick":
+        look = {"type": "tool_use", "id": f"cu21-l-{gen}", "name": "mcp__cua__get_window_state",
+                "input": {"pid": pid, "window_id": wid}}
+        say(look, message_id=f"cu21-lm-{gen}")
+        _cu20_hook(look, f"cu21-lr-{gen}")
+        post = f"cu21-lp-{gen}"
+        with _control_cond:
+            _control_responses[post] = None
+        emit({"type": "control_request", "request_id": post,
+              "request": {"subtype": "hook_callback", "callback_id": "post", "tool_use_id": look["id"],
+                          "input": {"hook_event_name": "PostToolUse", "tool_name": look["name"],
+                                    "tool_input": look["input"], "tool_use_id": look["id"],
+                                    "tool_response": [{"type": "text", "text": "ok"}]}}})
+        wait_control(post, 10)
+        results(tool_result(look["id"], content="ok"))
+        t = {"type": "tool_use", "id": f"cu21-lc-{gen}", "name": "mcp__cua__click",
+             "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(t, message_id=f"cu21-lcm-{gen}")
+        r = _cu20_hook(t, f"cu21-lcr-{gen}")
+        results(tool_result(t["id"], content="ok", is_error=not r["allowed"]))
+        finish_turn(gen, f"cu21 lookclick {'ok' if r['allowed'] else 'denied'} {label} {r['reason'] or ''}")
+    elif mode == "diehold":
+        t = {"type": "tool_use", "id": f"cu21-die-{gen}", "name": "mcp__cua__click",
+             "input": {"pid": pid, "window_id": wid, "name": "Expand"}}
+        say(t, message_id=f"cu21-diem-{gen}")
+        _cu20_hook(t, f"cu21-dier-{gen}")
+        os._exit(9)
+    else:
+        finish_turn(gen, "Unknown cu21 mode.")
 
 
 def _cu20_hook(t, request_id):
@@ -1768,6 +1872,7 @@ def harness_binary() -> Path:
             "DESKAGENT_DEV_HARNESS",
             str(MAC / "PromptAgent.swift"),
             str(MAC / "TaskCoordinator.swift"),
+            str(MAC / "ActionLeases.swift"),
             str(MAC / "SceneReader.swift"),
             str(MAC / "SpeechEvents.swift"),
             str(MAC / "SpeechActivityGate.swift"),
@@ -18051,19 +18156,14 @@ def test_cu20_stop_new_conversation_and_driver_reset_isolation(
     assert agent.send("cu20State")["A"]["phase"] == "stopped"
     assert agent.driver_calls().count(["stop"]) - stops_before == 1
 
-    # Both acting + A requests reset -> B is stopped too and its action is not repeated.
-    agent.send("cu20Run", key="A", text="cu20 holdact a2")
+    # Only one worker acts at a time (CU-21). B acts, A waits; A asks for a reset:
+    # B is stopped, its action is not repeated, and both requests share one reset.
+    agent.send("cu21NoteLook", key="B")  # A was stopped in this app while acting
     agent.send("cu20Run", key="B", text="cu20 holdact b2")
-    _wait(
-        lambda: (
-            (
-                agent.send("cu20State")["A"]["has_acting_in_flight"]
-                and agent.send("cu20State")["B"]["has_acting_in_flight"]
-            )
-            or None
-        ),
-        "both acting",
-    )
+    _wait(lambda: agent.send("cu20State")["B"]["has_acting_in_flight"] or None, "B2 acting")
+    agent.send("cu20Run", key="A", text="cu20 holdact a2")
+    _wait(lambda: agent.send("cu21State")["waiter_count"] >= 1 or None, "A2 waiting on lease")
+    assert not agent.send("cu20State")["A"]["has_acting_in_flight"]
     stops_before = agent.driver_calls().count(["stop"])
     agent.send("cu20RequestDriverReset", key="A")
     agent.send("cu20RequestDriverReset", key="B")
@@ -18076,30 +18176,24 @@ def test_cu20_stop_new_conversation_and_driver_reset_isolation(
         "the reset is over",
     )
     assert agent.driver_calls().count(["stop"]) - stops_before == 1
-
     (agent.home / "release_a2").write_text("go")
     _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "A finishes a2")
 
-    # stopAll with both busy revokes both synchronously.
+    # stopAll with one worker holding the lease and the other waiting revokes both synchronously.
+    agent.send("cu21NoteLook", key="A")  # B was stopped in this app while acting
     agent.send("cu20Run", key="A", text="cu20 holdact a3")
+    _wait(lambda: agent.send("cu20State")["A"]["has_acting_in_flight"] or None, "A3 acting")
     agent.send("cu20Run", key="B", text="cu20 holdact b3")
-    _wait(
-        lambda: (
-            (
-                agent.send("cu20State")["A"]["has_acting_in_flight"]
-                and agent.send("cu20State")["B"]["has_acting_in_flight"]
-            )
-            or None
-        ),
-        "both acting for stopAll",
-    )
+    _wait(lambda: agent.send("cu21State")["waiter_count"] >= 1 or None, "B3 waiting on lease")
     stopped = agent.send("cu20StopAll", reason="Global stop.")
     assert stopped["A"]["phase"] == "stopped"
     assert stopped["B"]["phase"] == "stopped"
     assert stopped["A"]["has_acting_in_flight"] is False
     assert stopped["B"]["has_acting_in_flight"] is False
+    snap = agent.send("cu21State")
+    assert snap["active_count"] == 0 and snap["waiter_count"] == 0
     runs = [e["arguments"] for e in agent.events("tool_run")]
-    assert len(runs) == 5, "every allowed action ran once; none was repeated"
+    assert len(runs) == 3, f"only the lease holder ran; none repeated: {runs}"
 
 
 @pytest.mark.macos
@@ -18212,3 +18306,280 @@ def test_cu20_a_lost_engine_or_worker_leaves_the_other_alone(agent: Agent, tmp_p
     (agent.home / "release_b1").write_text("go")
     _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B finishes")
     assert agent.send("cu20State")["B"]["message"] == "cu20 idle done b1"
+
+
+# CU-21: ActionLeases, shared panel click-through, and cross-worker arbitration
+
+
+def test_cu21_action_leases_source_contract() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = ActionLeases.swift;" in project
+    assert "/* ActionLeases.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* ActionLeases.swift in Sources */," in project
+
+    lease_src = (MAC / "ActionLeases.swift").read_text(encoding="utf-8")
+    lease_code = "\n".join(
+        line for line in lease_src.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "import AppKit" not in lease_code
+    assert "NSWorkspace" not in lease_code
+    assert "sysctl" not in lease_code
+    assert "systemUptime" not in lease_code
+    assert "Date()" not in lease_code
+    assert "DispatchQueue" not in lease_code
+
+    # Read classification matches PromptAgent.readOnlyTools plus zoom and verify_state.
+    agent_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    ro_block = agent_src.split("static let readOnlyTools: Set<String> = [", 1)[1].split("]", 1)[0]
+    ro_tools = set(re.findall(r'"([^"]+)"', ro_block))
+    lease_ro_block = lease_src.split("static let readTools: Set<String> = [", 1)[1].split("]", 1)[0]
+    lease_ro_tools = set(re.findall(r'"([^"]+)"', lease_ro_block))
+    assert lease_ro_tools == ro_tools | {"zoom", "verify_state"}
+
+    # Fixed deny codes and content-free lease log method exist in RunLog.
+    runlog_src = (MAC / "RunLog.swift").read_text(encoding="utf-8")
+    for code in ("lease_busy", "lease_revoked", "lease_needs_look", "lease_expired"):
+        assert f'"{code}"' in runlog_src
+    assert "func lease(resource: String, waitMs: Double, code: String, epoch: UInt64)" in runlog_src
+
+    # Coordinator owns one lease table and one shared panel reservation count.
+    coord_src = (MAC / "TaskCoordinator.swift").read_text(encoding="utf-8")
+    assert "let leases = ActionLeases()" in coord_src
+    assert "let panelReservations = PanelShieldReservations()" in coord_src
+    assert "clickGate.sharedReservations = coordinator.panelReservations" in agent_src
+    assert "releaseSharedReservations(on: shield)" in agent_src
+
+    # All production routes check leases.
+    fp_src = (MAC / "FastPathAuth.swift").read_text(encoding="utf-8")
+    assert "leaseCheck?(envelope, resolvedOuter, resolvedStepTargets)" in fp_src
+    draw_svc_src = (MAC / "DrawService.swift").read_text(encoding="utf-8")
+    assert "validatePermitLease" in draw_svc_src
+    assert "acquireStandaloneLease" in draw_svc_src
+    app_src = (MAC / "App.swift").read_text(encoding="utf-8")
+    assert "service.validatePermitLease" in app_src
+    assert "promptAgent.cancelDrawingForEpoch" in app_src
+    assert "coordinator.leases.request(" in agent_src
+    assert "validateLeaseBeforeInput(" in agent_src
+
+    # Cross-process Python lease stays intact.
+    py_lease = (REPO_ROOT / "src/deskagent/runtime/lease.py").read_text(encoding="utf-8")
+    assert "fcntl.flock" in py_lease
+    assert "SessionLockedError" in py_lease
+
+
+@pytest.mark.macos
+def test_cu21_action_leases_unit_and_randomized_interleavings() -> None:
+    swiftc = require_swiftc()
+    binary = cached_swift_harness(
+        swiftc,
+        [
+            "-parse-as-library",
+            "-Onone",
+            str(MAC / "ActionLeases.swift"),
+            str(REPO_ROOT / "tests/fixtures/action_leases_harness.swift"),
+        ],
+        timeout=120,
+    )
+    proc = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    data = json.loads(proc.stdout.strip())
+    assert proc.returncode == 0 and data["ok"] is True, (
+        f"seed={data.get('seed')} failures={data.get('failures')}"
+    )
+    assert data["passed"] > 0
+
+
+@pytest.mark.macos
+def test_cu21_same_app_waits_rechecks_and_denies_plainly(agent: Agent, tmp_path: Path) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu21_same"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu21SetGateLimit", limit=0.6)
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    # A holds AppA (100/101); B asks for AppA -> waits past short limit and is denied plainly.
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 hold1")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A acquired")
+    agent.send("cu20Run", key="B", text="cu21 holdclick 100 101 wait_timeout")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B timed out plainly")
+    b_msg = agent.send("cu20State")["B"]["message"]
+    assert "denied" in b_msg
+    assert "Another task is using" in b_msg
+    assert "Look again before you try this." in b_msg
+
+    # B waits with a normal limit; A finishes normally -> B re-checks and acts.
+    agent.send("cu21SetGateLimit", limit=4.0)
+    agent.send("cu20Run", key="B", text="cu21 holdclick 100 101 wait_ok")
+    _wait(lambda: agent.send("cu21State")["waiter_count"] == 1 or None, "B waiting")
+    (agent.home / "release_wait_ok").write_text("go")
+    (agent.home / "release_hold1").write_text("go")
+    _wait(
+        lambda: _cu20_phases(agent) == ("done", "done") or None,
+        "A finished and B acquired after waiting",
+    )
+    assert "ok" in agent.send("cu20State")["B"]["message"]
+    assert agent.send("cu21State")["active_count"] == 0
+
+    # Same worker parallel calls share the lease and never block each other.
+    agent.send("cu20Run", key="A", text="cu21 parallel 100 101 par1")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "parallel done")
+    assert agent.send("cu20State")["A"]["message"] == "cu21 parallel True True"
+
+
+@pytest.mark.macos
+def test_cu21_different_apps_serialize_on_host_and_reads_overlap(
+    agent: Agent, tmp_path: Path
+) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu21_host"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    # Pure reads overlap freely with zero leases.
+    agent.send("cu20Run", key="A", text="cu21 holdread 100 101 rA")
+    agent.send("cu20Run", key="B", text="cu21 holdread 200 201 rB")
+    _wait(lambda: len(agent.events("tool_run")) == 2 or None, "both reads overlapped")
+    assert agent.send("cu21State")["active_count"] == 0
+    (agent.home / "release_rA").write_text("go")
+    (agent.home / "release_rB").write_text("go")
+    _wait(lambda: _cu20_phases(agent) == ("done", "done") or None, "reads finished")
+
+    # Actions on different apps serialize on the host lease.
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 hA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A holds host")
+    agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 hB")
+    _wait(lambda: agent.send("cu21State")["waiter_count"] == 1 or None, "B waits on host")
+    assert agent.send("cu20State")["B"]["has_acting_in_flight"] is False
+    (agent.home / "release_hA").write_text("go")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "A released")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "B acquired host")
+    (agent.home / "release_hB").write_text("go")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B finished")
+
+
+@pytest.mark.macos
+def test_cu21_stop_engine_loss_drop_and_app_quit(agent: Agent, tmp_path: Path) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu21_life"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    # A stops while holding AppA -> lease freed, B waiting on AppA gets fresh-look denial.
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 sA")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A holding")
+    agent.send("cu20Run", key="B", text="cu21 holdclick 100 101 sB")
+    _wait(lambda: agent.send("cu21State")["waiter_count"] == 1 or None, "B waiting")
+    agent.send("cu20Stop", key="A")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B denied fresh look")
+    assert "denied" in agent.send("cu20State")["B"]["message"]
+    assert agent.send("cu21State")["active_count"] == 0
+
+    # Still denied without a look; a read of that app clears it.
+    (agent.home / "release_sB2").write_text("go")
+    agent.send("cu20Run", key="B", text="cu21 holdclick 100 101 sB2")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B still denied")
+    assert "Look again before you try this." in agent.send("cu20State")["B"]["message"]
+    agent.send("cu20Run", key="B", text="cu21 lookclick 100 101 sB3")
+    _wait(lambda: agent.send("cu20State")["B"]["phase"] == "done" or None, "B looked")
+    assert agent.send("cu20State")["B"]["message"].startswith("cu21 lookclick ok")
+
+    # A loses its engine while holding -> lease freed.
+    agent.send("cu20Run", key="A", text="cu21 diehold 100 101 dA")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "failed" or None, "A died")
+    assert agent.send("cu21State")["active_count"] == 0
+
+    # App quits / pid reused while A holds -> validate detects changed processStartNs.
+    agent.send("cu20Run", key="B", text="cu21 holdclick 200 201 qB")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "B holding 200")
+    before = agent.send("cu21ValidateActiveDrawPermit", key="B", pid=200, window_id=201)
+    assert before["valid"] is True
+    agent.send("cu21SetWorld", processStarts={"200": 9999})
+    after = agent.send("cu21ValidateActiveDrawPermit", key="B", pid=200, window_id=201)
+    assert after["valid"] is False
+    assert agent.send("cu21State")["active_count"] == 0
+
+    # Dropping worker A while holding releases its lease.
+    agent.send("cu20DropWorker", key="A")
+    assert agent.send("cu21State")["active_count"] == 0
+
+
+@pytest.mark.macos
+def test_cu21_drawing_blocks_typing_and_late_allow_refused(agent: Agent, tmp_path: Path) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu21_draw"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2 or None, "both initialized")
+
+    # A draws on AppA; B tries to type on AppB -> blocked on host lease until drawing finishes.
+    agent.send("cu20Run", key="A", text="cu21 holddraw 100 101 draw1")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A drawing")
+    agent.send("cu20Run", key="B", text="cu21 holdtype 200 201 type1")
+    _wait(lambda: agent.send("cu21State")["waiter_count"] == 1 or None, "B typing waits")
+    assert agent.send("cu20State")["B"]["has_acting_in_flight"] is False
+    (agent.home / "release_draw1").write_text("go")
+    _wait(lambda: _cu20_phases(agent) == ("done", "done") or None, "draw and type done")
+
+    # Late allow after lease was lost is refused.
+    agent.send("cu21ConfigureWorld", delayBring=True)
+    agent.send("cu21SetWorld", frontPid=200)
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 late1")
+    _wait(lambda: agent.send("cu21State")["active_count"] == 1 or None, "A holds while raising")
+    agent.send("cu21RevokeActive", key="A", outcome="window_closed")
+    agent.send("cu21CompletePendingBrings")
+    _wait(lambda: agent.send("cu20State")["A"]["phase"] == "done" or None, "late allow refused")
+    assert "denied" in agent.send("cu20State")["A"]["message"]
+
+
+@pytest.mark.macos
+def test_cu21_shared_panel_click_through_overlapping_clicks(agent: Agent, tmp_path: Path) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu21_panel"), realGates=True)
+    agent.send("cu21ConfigureWorld")
+    r_a = agent.send("cu21ReservePanel", key="A", tool_use_id="click-1", pid=100, window_id=101)
+    assert r_a["panel_active_count"] == 1 and r_a["panel_ignoring_mouse"] is True
+    r_b = agent.send("cu21ReservePanel", key="B", tool_use_id="click-1", pid=200, window_id=201)
+    assert r_b["panel_active_count"] == 2 and r_b["panel_ignoring_mouse"] is True
+
+    # A ends first: panel MUST stay click-through while B's click is still running.
+    after_a = agent.send("cu21EndPanel", key="A", tool_use_id="click-1")
+    assert after_a["panel_active_count"] == 1
+    assert after_a["panel_ignoring_mouse"] is True
+    assert after_a["panel"]["ignoresMouseEvents"] is True
+
+    # B ends last: panel is restored.
+    after_b = agent.send("cu21EndPanel", key="B", tool_use_id="click-1")
+    assert after_b["panel_active_count"] == 0
+    assert after_b["panel_ignoring_mouse"] is False
+    assert after_b["panel"]["ignoresMouseEvents"] is False
+    assert after_b["panel"]["ignoresHistory"] == [True, False]
+
+
+@pytest.mark.macos
+def test_cu21_one_worker_behaves_exactly_as_before(agent: Agent, tmp_path: Path) -> None:
+    agent.send("cu20Setup", dir=str(tmp_path / "cu21_one"), realGates=True, single=True)
+    agent.send("cu21ConfigureWorld")
+    agent.send("cu20Prepare", keys=["A"])
+    _wait(lambda: agent.events("initialized") or None, "initialized")
+
+    def phase() -> str:
+        return agent.send("cu20State")["A"]["phase"]
+
+    # Stop in the middle of an action, then act on the same app with no look first.
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 one1")
+    _wait(lambda: agent.events("tool_run") or None, "acting")
+    agent.send("cu20Stop", key="A")
+    (agent.home / "release_one2").write_text("go")
+    agent.send("cu20Run", key="A", text="cu21 holdclick 100 101 one2")
+    _wait(lambda: phase() == "done" or None, "acted again after Stop")
+    assert agent.send("cu20State")["A"]["message"].startswith("cu21 click ok one2")
+
+    # The same after Claude Code dies during an action.
+    agent.send("cu20Run", key="A", text="cu21 diehold 100 101 one3")
+    _wait(lambda: phase() == "failed" or None, "engine lost")
+    agent.send("cu20Run", key="A", text="cu21 parallel 100 101 one4")
+    _wait(lambda: phase() == "done" or None, "acted again after engine loss")
+    assert agent.send("cu20State")["A"]["message"] == "cu21 parallel True True"
+
+    state = agent.send("cu21State")
+    assert state["active_count"] == 0 and state["waiter_count"] == 0
+    assert state["process_start_calls"] == 0, "no extra system calls"
+    logged = "".join(p.read_text() for p in (tmp_path / "cu21_one" / "runs-A").glob("*.jsonl"))
+    assert '"hook_deny"' not in logged and '"lease"' not in logged

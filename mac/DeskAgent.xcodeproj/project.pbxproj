@@ -21,6 +21,7 @@
 		A20000000000000000000001 /* FixtureApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000001 /* FixtureApp.swift */; };
 		A1000000000000000000000B /* PromptAgent.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000B /* PromptAgent.swift */; };
 		A10000000000000000000047 /* TaskCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000047 /* TaskCoordinator.swift */; };
+		A10000000000000000000048 /* ActionLeases.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000048 /* ActionLeases.swift */; };
 		A1000000000000000000000C /* PromptBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000C /* PromptBar.swift */; };
 		A1000000000000000000000D /* RunLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000D /* RunLog.swift */; };
 		A1000000000000000000000E /* ClaudeSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000E /* ClaudeSession.swift */; };
@@ -85,6 +86,7 @@
 		B90000000000000000000002 /* DeskAgentFixture.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DeskAgentFixture.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B1000000000000000000000B /* PromptAgent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptAgent.swift; sourceTree = "<group>"; };
 		B10000000000000000000047 /* TaskCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskCoordinator.swift; sourceTree = "<group>"; };
+		B10000000000000000000048 /* ActionLeases.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionLeases.swift; sourceTree = "<group>"; };
 		B1000000000000000000000C /* PromptBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptBar.swift; sourceTree = "<group>"; };
 		B1000000000000000000000D /* RunLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunLog.swift; sourceTree = "<group>"; };
 		B1000000000000000000000E /* ClaudeSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeSession.swift; sourceTree = "<group>"; };
@@ -169,6 +171,7 @@
 				B1000000000000000000000C /* PromptBar.swift */,
 				B1000000000000000000000B /* PromptAgent.swift */,
 				B10000000000000000000047 /* TaskCoordinator.swift */,
+				B10000000000000000000048 /* ActionLeases.swift */,
 080000000000000000000002 /* SceneReader.swift */,
 				B1000000000000000000000D /* RunLog.swift */,
 				B1000000000000000000000E /* ClaudeSession.swift */,
@@ -344,6 +347,7 @@
 				A1000000000000000000000C /* PromptBar.swift in Sources */,
 				A1000000000000000000000B /* PromptAgent.swift in Sources */,
 				A10000000000000000000047 /* TaskCoordinator.swift in Sources */,
+				A10000000000000000000048 /* ActionLeases.swift in Sources */,
 080000000000000000000001 /* SceneReader.swift in Sources */,
 				A1000000000000000000000D /* RunLog.swift in Sources */,
 				A1000000000000000000000E /* ClaudeSession.swift in Sources */,

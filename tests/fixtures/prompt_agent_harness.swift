@@ -2384,6 +2384,39 @@ enum Harness {
         var cu20DocGates: [String: DocumentGuard] = [:]
         var cu20SpeakingGates: [String: SpeakingGate] = [:]
         var cu20ClickGates: [String: PanelClickGate] = [:]
+        var cu21Shield: FakePanelMouseShield?
+        var cu21ProcessStarts: [pid_t: Int] = [100: 1000, 200: 2000]
+        var cu21ProcessStartCalls = 0
+        var cu21Windows: [FrontWindowInfo] = []
+        var cu21FrontPid: pid_t = 100
+        var cu21PendingBrings: [() -> Void] = []
+        var cu21DrawCancelledEpochs: [UInt64] = []
+        func cu21LeaseSnapshot() -> [String: Any] {
+            guard let coord = cu20Coordinator else { return ["ok": false] }
+            let active: [[String: Any]] = coord.leases.activeHandles().map { h in
+                [
+                    "epoch": h.epoch,
+                    "worker_id": h.workerID,
+                    "holder_id": h.holderID,
+                    "kind": h.requirement.kind.rawValue,
+                    "needs_host": h.requirement.needsHost,
+                    "pids": h.requirement.targets.map { Int($0.app.pid) },
+                ]
+            }
+            return [
+                "ok": true,
+                "active": active,
+                "active_count": coord.leases.activeCount,
+                "waiter_count": coord.leases.waiterCount,
+                "panel_active_count": coord.panelReservations.activeCount,
+                "panel_ignoring_mouse": coord.panelReservations.isIgnoringMouse,
+                "panel": cu21Shield?.snapshot() ?? [:],
+                "process_start_calls": cu21ProcessStartCalls,
+                "draw_cancelled_epochs": cu21DrawCancelledEpochs,
+                "A": cu20WorkerState("A"),
+                "B": cu20WorkerState("B"),
+            ]
+        }
         func cu20WorkerState(_ key: String) -> [String: Any] {
             guard let w = cu20Workers[key] else { return ["ok": false, "error": "missing_worker"] }
             let permitCount = cu20Permits.count(owner: w.drawOwner)
@@ -7374,9 +7407,13 @@ enum Harness {
                 cu20ClickGates.removeAll()
                 let basePath = (command["dir"] as? String) ?? NSTemporaryDirectory()
                 let baseURL = URL(fileURLWithPath: basePath, isDirectory: true)
-                let coord = TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+                // `single` is the app's own setup: one worker.
+                let single = (command["single"] as? Bool) ?? false
+                let coord = single
+                    ? TaskCoordinator()
+                    : TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
                 let receiptDir = baseURL.appendingPathComponent("receipts", isDirectory: true)
-                for key in ["A", "B"] {
+                for key in single ? ["A"] : ["A", "B"] {
                     let logsDir = baseURL.appendingPathComponent("runs-\(key)", isDirectory: true)
                     cu20LogDirs[key] = logsDir
                     let useRealGates = (command["realGates"] as? Bool) ?? false
@@ -7680,6 +7717,166 @@ enum Harness {
                 cu20Coordinator?.shutdown()
                 cu20Coordinator = nil
                 return ["ok": true]
+            case "cu21ConfigureWorld":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                let shield = FakePanelMouseShield(
+                    frame: CGRect(x: 20, y: 20, width: 200, height: 120),
+                    isPanelVisible: true
+                )
+                cu21Shield = shield
+                coord.panelShield = shield
+                cu21ProcessStarts = [100: 1000, 200: 2000]
+                cu21ProcessStartCalls = 0
+                cu21DrawCancelledEpochs = []
+                cu21PendingBrings = []
+                cu21FrontPid = 100
+                cu21Windows = [
+                    FrontWindowInfo(windowID: 101, pid: 100, layer: 0,
+                                    bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+                                    isOnScreen: true, ownerName: "AppA", title: "A", zIndex: 0),
+                    FrontWindowInfo(windowID: 201, pid: 200, layer: 0,
+                                    bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+                                    isOnScreen: true, ownerName: "AppB", title: "B", zIndex: 1),
+                ]
+                final class CU21DelayedRaiser: WindowRaising {
+                    var onBring: ((Int, Int, @escaping (Bool) -> Void) -> Void)?
+                    var listFn: () -> [FrontWindowInfo] = { [] }
+                    func bringToFront(pid: Int, windowID: Int, completion: @escaping (Bool) -> Void) {
+                        if let onBring { onBring(pid, windowID, completion) }
+                        else { completion(true) }
+                    }
+                    func listWindows(pid: Int?, completion: @escaping ([FrontWindowInfo]) -> Void) {
+                        let list = listFn()
+                        completion(pid.map { p in list.filter { Int($0.pid) == p } } ?? list)
+                    }
+                }
+                let delayBring = (command["delayBring"] as? Bool) ?? false
+                for key in ["A", "B"] {
+                    guard let w = cu20Workers[key] else { continue }
+                    w.groundingProcessStartNs = { pid in
+                        cu21ProcessStartCalls += 1
+                        return cu21ProcessStarts[pid] ?? 0
+                    }
+                    w.cancelDrawingForEpoch = { epoch in
+                        cu21DrawCancelledEpochs.append(epoch)
+                    }
+                    if let fw = cu20FrontGates[key] {
+                        fw.frontmostPid = { cu21FrontPid }
+                        fw.windows = { cu21Windows }
+                        fw.allWindows = { cu21Windows }
+                        let raiser = CU21DelayedRaiser()
+                        raiser.listFn = { cu21Windows }
+                        raiser.onBring = { pid, _, done in
+                            if delayBring {
+                                cu21PendingBrings.append {
+                                    cu21FrontPid = pid_t(pid)
+                                    done(true)
+                                }
+                            } else {
+                                cu21FrontPid = pid_t(pid)
+                                done(true)
+                            }
+                        }
+                        fw.raiser = raiser
+                    }
+                    if let cg = cu20ClickGates[key] {
+                        cg.windows = { cu21Windows }
+                        cg.allWindows = { cu21Windows }
+                    }
+                }
+                return cu21LeaseSnapshot()
+            case "cu21SetWorld":
+                if let p = fixtureInt(command["frontPid"]) { cu21FrontPid = pid_t(p) }
+                if let starts = command["processStarts"] as? [String: Any] {
+                    for (k, v) in starts {
+                        if let pid = Int(k), let start = fixtureInt(v) {
+                            cu21ProcessStarts[pid_t(pid)] = start
+                        }
+                    }
+                }
+                if let rawWins = command["windows"] as? [[String: Any]] {
+                    cu21Windows = rawWins.compactMap { entry in
+                        guard let wid = fixtureInt(entry["window_id"]),
+                              let pid = fixtureInt(entry["pid"]) else { return nil }
+                        return FrontWindowInfo(
+                            windowID: wid, pid: pid_t(pid), layer: 0,
+                            bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+                            isOnScreen: true,
+                            ownerName: entry["owner"] as? String,
+                            title: entry["title"] as? String,
+                            zIndex: fixtureInt(entry["z_index"])
+                        )
+                    }
+                }
+                return cu21LeaseSnapshot()
+            case "cu21CompletePendingBrings":
+                let items = cu21PendingBrings
+                cu21PendingBrings.removeAll()
+                for item in items { item() }
+                return cu21LeaseSnapshot()
+            case "cu21State":
+                return cu21LeaseSnapshot()
+            case "cu21NoteLook":
+                if let w = cu20Workers[command["key"] as? String ?? "A"] {
+                    cu20Coordinator?.leases.noteFreshLookAll(workerID: w.workerID)
+                }
+                return cu21LeaseSnapshot()
+            case "cu21SetGateLimit":
+                let limit = (command["limit"] as? NSNumber)?.doubleValue ?? 7.0
+                for key in ["A", "B"] {
+                    cu20Workers[key]?.gateLimit = limit
+                }
+                return ["ok": true, "limit": limit]
+            case "cu21ReservePanel":
+                let key = command["key"] as? String ?? "A"
+                let id = command["tool_use_id"] as? String ?? "click-1"
+                let pid = fixtureInt(command["pid"]) ?? 100
+                let wid = fixtureInt(command["window_id"]) ?? 101
+                guard let cg = cu20ClickGates[key] else { return ["ok": false, "error": "missing_click_gate"] }
+                var decision = "none"
+                try? cg.check(
+                    tool: "click",
+                    arguments: ["pid": pid, "window_id": wid, "x": 50, "y": 50],
+                    state: ActionState(stopped: false, toolUseID: id, startedAt: ProcessInfo.processInfo.systemUptime)
+                ) { d in
+                    switch d {
+                    case .allow: decision = "allow"
+                    default: decision = "other"
+                    }
+                }
+                var out = cu21LeaseSnapshot()
+                out["decision"] = decision
+                out["gate_active"] = cg.activeCount
+                out["gate_ignoring"] = cg.isIgnoringMouse
+                return out
+            case "cu21EndPanel":
+                let key = command["key"] as? String ?? "A"
+                let id = command["tool_use_id"] as? String ?? "click-1"
+                cu20ClickGates[key]?.actionEnded(toolUseID: id)
+                return cu21LeaseSnapshot()
+            case "cu21ValidateActiveDrawPermit":
+                let key = command["key"] as? String ?? "A"
+                let pid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let wid = fixtureInt(command["window_id"]) ?? 101
+                guard let coord = cu20Coordinator, let w = cu20Workers[key] else { return ["ok": false] }
+                let handle = coord.leases.activeHandles(forWorker: w.workerID).first
+                guard let handle else { return ["ok": false, "error": "no_active_lease"] }
+                let valid = coord.validateDrawPermitLease(
+                    epoch: handle.epoch, owner: w.workerID, pid: pid, windowID: wid,
+                    processStartNs: handle.requirement.targets.first?.app.processStartNs
+                )
+                return ["ok": true, "valid": valid, "epoch": handle.epoch]
+            case "cu21RevokeActive":
+                let outcomeRaw = command["outcome"] as? String ?? "stopped"
+                let key = command["key"] as? String
+                let outcome = LeaseEndOutcome(rawValue: outcomeRaw) ?? .stopped
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                if let key, let w = cu20Workers[key] {
+                    coord.leases.revokeWorker(w.workerID, outcome: outcome, now: coord.clock())
+                } else {
+                    coord.leases.revokeAll(outcome: outcome, now: coord.clock())
+                }
+                return cu21LeaseSnapshot()
             default: fatalError("unknown command")
             }
             return state()
