@@ -456,6 +456,13 @@ def test_spend_cap_durable_private_ledger_duplicate_and_stop_before_cap(
     with pytest.raises(ValueError):
         SpendCap(tampered, cap_micro_usd=1000)
 
+    over = SpendCap(tmp_path / "spend" / "over.json", cap_micro_usd=1000)
+    over.reserve("req-over", 200)
+    over.settle("req-over", actual_micro_usd=350)
+    # Overrun adds the excess (150) once, not twice.
+    assert over.committed_micro_usd == 350
+    assert over.remaining_micro_usd == 650
+
 
 def test_billing_reconciliation_estimated_actual_duplicates_missing_and_report_disclosure(
     tmp_path: Path,

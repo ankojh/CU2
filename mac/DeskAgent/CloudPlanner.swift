@@ -207,6 +207,8 @@ struct CloudPlannerUsage: Equatable {
     let cacheReadTokens: Int?
     let outputTokens: Int?
     let known: Bool
+    /// True only when usage came from final provider accounting (never `message_start` alone).
+    let isFinal: Bool
     let costBasis: CloudPlannerCostBasis
     let costMicroUSD: Int?
     let estimatedUpperBoundMicroUSD: Int?
@@ -220,7 +222,8 @@ struct CloudPlannerUsage: Equatable {
         outputTokens: Int,
         costBasis: CloudPlannerCostBasis,
         model: String?,
-        costMicroUSD: Int?
+        costMicroUSD: Int?,
+        isFinal: Bool = true
     ) -> CloudPlannerUsage {
         let fresh = max(0, freshInputTokens)
         let write = max(0, cacheWrite5mTokens)
@@ -240,6 +243,7 @@ struct CloudPlannerUsage: Equatable {
             cacheReadTokens: read,
             outputTokens: output,
             known: true,
+            isFinal: isFinal,
             costBasis: costBasis,
             costMicroUSD: costMicroUSD,
             estimatedUpperBoundMicroUSD: nil,
@@ -259,6 +263,7 @@ struct CloudPlannerUsage: Equatable {
             cacheReadTokens: nil,
             outputTokens: nil,
             known: false,
+            isFinal: false,
             costBasis: costBasis,
             costMicroUSD: nil,
             estimatedUpperBoundMicroUSD: estimatedUpperBoundMicroUSD.map { max(0, $0) },
@@ -371,6 +376,7 @@ struct CloudPlannerFailure: Error, Equatable, CustomStringConvertible {
     let requestID: String?
     let message: String
     let retryable: Bool
+    let refusalLimit: CloudSpendRefusal?
 
     init(
         kind: CloudPlannerFailureKind,
@@ -380,7 +386,8 @@ struct CloudPlannerFailure: Error, Equatable, CustomStringConvertible {
         errorCode: String? = nil,
         requestID: String? = nil,
         message: String,
-        retryable: Bool = false
+        retryable: Bool = false,
+        refusalLimit: CloudSpendRefusal? = nil
     ) {
         self.kind = kind
         self.statusCode = statusCode
@@ -390,6 +397,7 @@ struct CloudPlannerFailure: Error, Equatable, CustomStringConvertible {
         self.requestID = requestID
         self.message = message
         self.retryable = retryable
+        self.refusalLimit = refusalLimit
     }
 
     var description: String {
@@ -398,6 +406,7 @@ struct CloudPlannerFailure: Error, Equatable, CustomStringConvertible {
         if let errorType { parts.append("type=\(errorType)") }
         if let errorCode { parts.append("code=\(errorCode)") }
         if let requestID { parts.append("request_id=\(requestID)") }
+        if let refusalLimit { parts.append("limit=\(refusalLimit.rawValue)") }
         parts.append("retryable=\(retryable))")
         return parts.joined(separator: " ")
     }
@@ -638,95 +647,78 @@ enum CloudPlannerPricing {
     }
 }
 
-// MARK: - Hard per-run spend cap
+// MARK: - Thin per-run view over the shared CloudSpendLedger
 
-/// Reserves worst-case cost before every direct API request and settles actual
-/// or unknown (full-bound) usage afterward. Never treats cancelled/unknown
-/// usage as zero.
+/// Thin view over `CloudSpendLedger` scoped to one `runID`. Keeps zero
+/// independent mutable state so there is never a second source of truth.
 final class CloudPlannerBudget {
     /// Default hard cap per run: $0.05 (50,000 micro-USD).
-    static let defaultRunCapMicroUSD = 50_000
+    static let defaultRunCapMicroUSD = CloudSpendLimits.defaultRunCapMicroUSD
 
-    let capMicroUSD: Int
-    private let lock = NSLock()
-    private var reservedByID: [String: Int] = [:]
-    private var settledIDs: Set<String> = []
-    private var committed: Int = 0
-    private var actual: Int = 0
-    private var estimatedUnknown: Int = 0
-    private var requestCountValue: Int = 0
+    let ledger: CloudSpendLedger
+    let runID: String
 
-    init(capMicroUSD: Int = CloudPlannerBudget.defaultRunCapMicroUSD) {
-        self.capMicroUSD = max(0, capMicroUSD)
+    init(
+        ledger: CloudSpendLedger,
+        runID: String
+    ) {
+        self.ledger = ledger
+        self.runID = runID
+    }
+
+    convenience init(capMicroUSD: Int = CloudPlannerBudget.defaultRunCapMicroUSD) {
+        let safeCap = max(0, capMicroUSD)
+        let dailyCap = max(CloudSpendLimits.defaultDailyCapMicroUSD, safeCap)
+        let limits = CloudSpendLimits(runCapMicroUSD: safeCap, dailyCapMicroUSD: dailyCap)
+        let ledger = CloudSpendLedger(limits: limits)
+        let runID = "run-\(UUID().uuidString.lowercased())"
+        ledger.ensureRun(runID: runID, capMicroUSD: safeCap)
+        self.init(ledger: ledger, runID: runID)
+    }
+
+    var capMicroUSD: Int {
+        ledger.snapshot(runID: runID).runCapMicroUSD
     }
 
     var committedMicroUSD: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return committed
+        ledger.snapshot(runID: runID).runCommittedMicroUSD
     }
 
     var actualMicroUSD: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return actual
+        ledger.snapshot(runID: runID).runActualMicroUSD
     }
 
     var estimatedUnknownMicroUSD: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return estimatedUnknown
+        ledger.snapshot(runID: runID).runUnknownMicroUSD
     }
 
     var remainingMicroUSD: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return max(0, capMicroUSD - committed)
+        let snap = ledger.snapshot(runID: runID)
+        return min(snap.runRemainingMicroUSD, snap.dayRemainingMicroUSD)
     }
 
     var requestCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return requestCountValue
+        ledger.snapshot(runID: runID).runRequestCount
     }
 
     func reserve(requestID: String, upperBoundMicroUSD: Int) -> Bool {
-        guard !requestID.isEmpty, upperBoundMicroUSD >= 0 else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        if reservedByID[requestID] != nil || settledIDs.contains(requestID) { return false }
-        if committed + upperBoundMicroUSD > capMicroUSD { return false }
-        reservedByID[requestID] = upperBoundMicroUSD
-        committed += upperBoundMicroUSD
-        requestCountValue += 1
-        return true
+        if case .success = ledger.reserve(
+            requestID: requestID,
+            runID: runID,
+            upperBoundMicroUSD: upperBoundMicroUSD
+        ) {
+            return true
+        }
+        return false
     }
 
     func settle(requestID: String, usage: CloudPlannerUsage) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let reserved = reservedByID.removeValue(forKey: requestID) else { return }
-        settledIDs.insert(requestID)
-        if usage.known, let cost = usage.costMicroUSD {
-            let safeCost = max(0, cost)
-            actual += safeCost
-            // Release unused headroom when actual < reserved, or expand committed
-            // if provider reported more than the conservative estimate.
-            committed = max(0, committed - reserved + safeCost)
-        } else {
-            // Unknown usage stays charged at the full reserved upper bound.
-            estimatedUnknown += reserved
-        }
+        _ = ledger.settle(requestID: requestID, usage: usage)
     }
 
     /// Releases a reservation only when the request never left the process.
     func releaseUnused(requestID: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let reserved = reservedByID.removeValue(forKey: requestID) else { return }
-        settledIDs.insert(requestID)
-        committed = max(0, committed - reserved)
-        requestCountValue = max(0, requestCountValue - 1)
+        _ = ledger.releaseUnused(requestID: requestID)
     }
 }
 
@@ -734,6 +726,13 @@ final class CloudPlannerBudget {
 
 enum CloudPlannerSettings {
     static let directAPIEnabledKey = "directAnthropicAPIEnabled"
+    static let directDailyCapMicroUSDKey = "directAnthropicDailyCapMicroUSD"
+
+    enum DailyCapValidation: Equatable {
+        case valid(Int)
+        case missing
+        case invalid(String)
+    }
 
     /// Strictly reads a real boolean from `UserDefaults`. Missing, string,
     /// integer, array, or dictionary values all return `false`.
@@ -751,6 +750,42 @@ enum CloudPlannerSettings {
             defaults.set(true, forKey: directAPIEnabledKey)
         } else {
             defaults.removeObject(forKey: directAPIEnabledKey)
+        }
+    }
+
+    /// Strictly validates the stored daily spend cap in micro-USD.
+    /// Rejects missing, boolean, floating-point, string, container, zero,
+    /// negative, or absurdly large values.
+    static func dailyCapMicroUSD(in defaults: UserDefaults = .standard) -> DailyCapValidation {
+        guard let raw = defaults.object(forKey: directDailyCapMicroUSDKey) else {
+            return .missing
+        }
+        guard let number = raw as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            return .invalid("Daily spend cap must be a whole integer in micro-USD.")
+        }
+        if CFNumberIsFloatType(number as CFNumber) {
+            return .invalid("Daily spend cap must be an integer, not a decimal number.")
+        }
+        let typeCode = String(cString: number.objCType)
+        if typeCode == "Q" && number.uint64Value > UInt64(CloudSpendLimits.maxDailyCapMicroUSD) {
+            return .invalid("Daily spend cap exceeds the allowed maximum (\(CloudSpendLimits.formatUSD(CloudSpendLimits.maxDailyCapMicroUSD))).")
+        }
+        let value64 = number.int64Value
+        if value64 <= 0 {
+            return .invalid("Daily spend cap must be greater than zero.")
+        }
+        if value64 > Int64(CloudSpendLimits.maxDailyCapMicroUSD) {
+            return .invalid("Daily spend cap exceeds the allowed maximum (\(CloudSpendLimits.formatUSD(CloudSpendLimits.maxDailyCapMicroUSD))).")
+        }
+        return .valid(Int(value64))
+    }
+
+    static func setDailyCapMicroUSD(_ capMicroUSD: Int?, in defaults: UserDefaults = .standard) {
+        if let capMicroUSD, CloudSpendLimits.validateDailyCap(capMicroUSD) == nil {
+            defaults.set(capMicroUSD, forKey: directDailyCapMicroUSDKey)
+        } else {
+            defaults.removeObject(forKey: directDailyCapMicroUSDKey)
         }
     }
 }

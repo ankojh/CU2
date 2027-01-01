@@ -1679,6 +1679,7 @@ def harness_binary() -> Path:
             str(MAC / "LiveRequestDriver.swift"),
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "CloudPlanner.swift"),
+            str(MAC / "CloudSpendLedger.swift"),
             str(MAC / "AnthropicDirectPlanner.swift"),
             str(MAC / "CommandEnvelope.swift"),
             str(MAC / "FastPathAuth.swift"),
@@ -16773,3 +16774,233 @@ def test_cu16_default_off_cli_env_has_no_key_and_measures_honestly(agent: Agent)
     cancelled = agent.send("cu16CLISessionMeasure", cancelled=True)
     assert cancelled["usage"]["usage_known"] is False
     assert cancelled["usage"]["fresh_input_tokens"] is None
+
+
+# MARK: - CU-17 shared spend ledger, concurrency, durability & retry coordination
+
+
+@pytest.mark.macos
+def test_cu17_concurrent_reservations_money_slot_and_two_ledgers_one_file(
+    agent: Agent, tmp_path: Path
+) -> None:
+    ledger_dir = tmp_path / "cu17-race"
+    ledger_dir.mkdir(mode=0o700)
+    res = agent.send(
+        "cu17LedgerRace",
+        rounds=20,
+        threads=12,
+        file_path=str(ledger_dir / "ledger.json"),
+    )
+    assert res["ok"] is True
+    assert res["money_wins"] == [1] * 20
+    assert res["slot_wins"] == [2] * 20
+    assert res["file_wins"] == [1] * 10
+
+
+@pytest.mark.macos
+def test_cu17_settlement_duplicates_conflicts_late_usage_overrun_and_unpriced(
+    agent: Agent,
+) -> None:
+    res = agent.send("cu17LedgerSettlement")
+    assert res["ok"] is True
+    assert res["s1"] == "settled"
+    assert res["s_dup"] == "already_settled"
+    assert res["s_lower"] == "conflict"
+    assert res["after_lower_actual"] == 300
+    assert res["after_lower_conflicts"] == 1
+    assert res["s_higher"] == "conflict"
+    assert res["after_higher_actual"] == 600
+    assert res["after_higher_conflicts"] == 2
+    assert res["slot_freed_first"] is True
+    assert res["slot_freed_second"] is False
+    assert res["release_after_unknown"] == "ignored"
+    assert res["unknown_before_late"] == 800
+    assert res["unknown_after_non_final"] == 800
+    assert res["unknown_after_late_final"] == 0
+    assert res["actual_after_late_final"] == 850
+    assert res["over_cap"] is True
+    assert res["over_committed"] == 3350
+    assert res["refused_after_over"] == "run_spend_cap"
+    assert res["unpriced_unknown"] == 400
+    assert res["unpriced_actual"] == 0
+
+
+@pytest.mark.macos
+def test_cu17_branches_share_run_and_reset_run_keeps_cap(agent: Agent) -> None:
+    res = agent.send("cu17BranchSharedRun")
+    assert res["ok"] is True
+    assert res["b1_cap"] == 1000
+    assert res["b2_cap"] == 1000
+    assert res["b2_remaining"] == 300
+    assert res["b2_refused"] == "run_spend_cap"
+
+
+@pytest.mark.macos
+def test_cu17_restart_open_reservation_damaged_file_perms_and_backwards_clock(
+    agent: Agent, tmp_path: Path
+) -> None:
+    ledger_dir = tmp_path / "cu17-persist"
+    ledger_dir.mkdir(mode=0o700)
+    res = agent.send("cu17RestartAndClock", dir=str(ledger_dir))
+    assert res["ok"] is True
+    assert res["file_mode"] == 0o600
+    assert "prompt" not in res["raw_text"].lower()
+    assert res["restarted_unknown"] == 1200
+    assert res["restarted_actual"] == 500
+    assert res["restarted_committed"] == 1700
+    assert res["back_clock_regressed"] is True
+    assert res["back_committed"] == 1700
+    assert res["back_day_key"] == "2026-01-01"
+    assert res["next_actual"] == 0
+    # Yesterday's unknown charge must not eat into every later day.
+    assert res["next_unknown"] == 0
+    assert res["recap_remaining"] == 20_000 - 1700
+    assert res["locked_refusal"] == "storage_unavailable"
+    assert res["lock_wait"] < 2
+    assert res["next_day_key"] == "2026-01-02"
+    assert res["damaged_refusal"] == "storage_unavailable"
+    assert res["perm_refusal"] == "storage_unavailable"
+
+
+@pytest.mark.macos
+def test_cu17_retry_after_shared_wait_deadline_and_stop(agent: Agent) -> None:
+    ok_stream = _cu16_tool_stream(
+        tool_name="final_response",
+        tool_input={"status": "done", "message": "Recovered."},
+    )
+    res = agent.send("cu17RetryAfterBranches", ok_body_base64=_cu16_b64(ok_stream))
+    assert res["ok"] is True
+    assert res["a_delays"] == [1.5]
+    assert res["a_slots_during_wait"] == [0]
+    assert res["a_requests"] == 2
+    assert res["a_ok"] is True
+    assert res["a_run_requests"] == 2
+    assert res["b_delays"] == [1.0]
+    assert res["b_requests_before_wait"] == 0
+    assert res["b_requests_after_wait"] == 1
+    assert res["b_ok"] is True
+    assert res["slots_at_end"] == 0
+    assert res["long_sleep_calls"] == 0
+    assert res["long_refusal"] == "run_deadline_exceeded"
+    assert res["long_requests"] == 1
+    assert res["stop_delays"] == [res["default_retry_delay"]]
+    assert res["stop_timer_cancelled"] is True
+    assert res["stop_kind"] == "cancelled"
+    assert res["stop_slots"] == 0
+    assert res["dead_requests"] == 0
+    assert res["dead_refusal"] == "run_deadline_exceeded"
+
+
+@pytest.mark.macos
+def test_cu17_settings_validation_alert_constants_and_message_start_not_final(
+    agent: Agent,
+) -> None:
+    res = agent.send("cu17SettingsAndAlert")
+    assert res["ok"] is True
+    assert res["missing"] == "missing"
+    for bad in ("string", "bool", "float", "zero", "negative", "huge"):
+        assert res[bad] == "invalid"
+    assert res["valid"] == "valid:500000"
+    assert res["run_cap_formatted"] == "$0.05"
+    assert res["daily_cap_formatted"] == "$0.50"
+    assert f"{res['run_cap_formatted']} per task" in res["alert_text"]
+    assert f"{res['daily_cap_formatted']} per day" in res["alert_text"]
+    assert res["start_only_known"] is False
+    assert res["unknown_price_cost"] is None
+
+
+@pytest.mark.macos
+def test_cu17_missing_or_invalid_cap_suspends_and_connection_lost_after_accept(
+    agent: Agent, tmp_path: Path
+) -> None:
+    receipt_dir = _cu16_install_window(agent, tmp_path)
+    key = "test-canary-key-CU17-4455"
+    base_nodes = [
+        {"role": "AXTextField", "name": "Name", "value": ""},
+        {"role": "AXButton", "name": "Expand"},
+    ]
+    post_nodes = [
+        {"role": "AXTextField", "name": "Name", "value": ""},
+        {"role": "AXButton", "name": "Expand"},
+        {"role": "AXStaticText", "name": "Expanded"},
+    ]
+    try:
+        # Missing or invalid daily cap refuses before sending or creating a ledger file.
+        for mode in ("missing", "invalid"):
+            missing_ledger = tmp_path / f"should-not-exist-{mode}.json"
+            _cu16_install_direct(
+                agent,
+                dir=receipt_dir,
+                api_key=key,
+                enabled=True,
+                daily_cap_mode=mode,
+                ledger_path=str(missing_ledger),
+                ax_nodes=base_nodes,
+                responses=[],
+            )
+            agent.send("run", text="Click Expand")
+            st = _cu16_wait_agent_done(agent)
+            assert st["phase"] == "failed"
+            assert st["request_count"] == 0
+            assert st["driver_write_count"] == 0
+            assert st["last_error"]["refusal_limit"] == "invalid_cap"
+            assert not missing_ledger.exists()
+
+        # Connection lost on turn 2 after turn 1's proposal was accepted and dispatched:
+        # one driver write total, no replay of the step group, honest message.
+        propose_stream = _cu16_tool_stream(
+            tool_name="propose_step_group",
+            tool_input={
+                "steps": [
+                    _cu16_step_input(
+                        "click",
+                        role="AXButton",
+                        name="Expand",
+                        expect={
+                            "role": "AXStaticText",
+                            "name": "Expanded",
+                            "state": "present",
+                            "value": None,
+                        },
+                    )
+                ]
+            },
+        )
+        _cu16_install_direct(
+            agent,
+            dir=receipt_dir,
+            api_key=key,
+            enabled=True,
+            ax_nodes=base_nodes,
+            ax_post_write_nodes=post_nodes,
+            responses=[
+                {"status": 200, "body_base64": _cu16_b64(propose_stream)},
+                {
+                    "status": 200,
+                    "body_base64": _cu16_b64(propose_stream),
+                    "error_after_output": True,
+                },
+            ],
+        )
+        agent.send("run", text="Click Expand")
+        st_lost = _cu16_wait_agent_done(agent)
+        assert st_lost["phase"] == "failed"
+        assert st_lost["driver_write_count"] == 1
+        assert st_lost["request_count"] == 2
+        assert st_lost["calls_in_flight"] == 0
+        assert "without repeating any action" in st_lost["message"]
+        assert "1 step group accepted" in st_lost["message"]
+    finally:
+        agent.send("cu16AgentResetDirect")
+
+
+@pytest.mark.macos
+def test_cu17_direct_off_no_ledger_file_and_cli_unchanged(agent: Agent, tmp_path: Path) -> None:
+    ledger_path = tmp_path / "disabled-ledger.json"
+    res = agent.send("cu17DirectOffNoLedgerFile", ledger_path=str(ledger_path))
+    assert res["ok"] is True
+    assert res["exists_after_init"] is False
+    assert res["exists_after_snapshot"] is False
+    assert not ledger_path.exists()
+    state = agent.finish("ok")
+    assert state["phase"] == "done"

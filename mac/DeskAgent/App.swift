@@ -313,6 +313,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
+    /// Shared direct-API spend ledger; performs no file access while direct mode is off.
+    private var directSpendLedger: CloudSpendLedger?
+
+    private func sharedDirectSpendLedger(dailyCapMicroUSD: Int) -> CloudSpendLedger {
+        if let existing = directSpendLedger, existing.limits.dailyCapMicroUSD == dailyCapMicroUSD {
+            return existing
+        }
+        let limits = CloudSpendLimits(
+            runCapMicroUSD: promptAgent.directAPIRunCapMicroUSD,
+            dailyCapMicroUSD: dailyCapMicroUSD
+        )
+        let created = CloudSpendLedger(
+            fileURL: CloudSpendLedger.defaultFileURL(),
+            limits: limits
+        )
+        directSpendLedger = created
+        return created
+    }
+
     private func startPromptBar() {
         AppNotes.ensureStarterNotes()
         promptAgent.recoverInstantReceipts()
@@ -322,15 +341,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return self.proposeFields(fields, source: .promptBar)
         }
         promptAgent.directAPIEnabled = { CloudPlannerSettings.isDirectAPIEnabled() }
+        promptAgent.directDailyCapProvider = { CloudPlannerSettings.dailyCapMicroUSD() }
         promptAgent.directPlannerFactory = { [weak self] in
             guard let self else {
                 return AnthropicDirectPlanner(isEnabled: { false })
             }
+            guard case .valid(let dailyCap) = CloudPlannerSettings.dailyCapMicroUSD() else {
+                return AnthropicDirectPlanner(isEnabled: { false })
+            }
             let keyStore = self.keyStore
+            let ledger = self.sharedDirectSpendLedger(dailyCapMicroUSD: dailyCap)
             return AnthropicDirectPlanner(
                 credentialProvider: { try keyStore.retrieve(keyId: SessionController.apiKeyID) },
                 isEnabled: { CloudPlannerSettings.isDirectAPIEnabled() },
-                budget: CloudPlannerBudget(capMicroUSD: self.promptAgent.directAPIRunCapMicroUSD)
+                ledger: ledger
             )
         }
         hotKeys.register(id: 1, key: kVK_Space, modifiers: optionKey | shiftKey) { [weak self] in
@@ -906,15 +930,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updateMenuPresentation()
             return
         }
-        let capDollars = String(format: "$%.2f", Double(CloudPlannerBudget.defaultRunCapMicroUSD) / 1_000_000.0)
         let alert = NSAlert()
         alert.messageText = "Turn on Direct Anthropic API mode?"
-        alert.informativeText = "Requests and the selected window's text will be sent to Anthropic under your stored API key and billed separately from your Claude Code subscription. Spend cap: \(capDollars) per task. Only typed, complete Fast / Auto Haiku 5.5 tasks use this mode; Smart, speech, and drawing tasks stay on Claude Code."
+        alert.informativeText = CloudSpendLimits.optInAlertInformativeText(
+            runCapMicroUSD: CloudSpendLimits.defaultRunCapMicroUSD,
+            dailyCapMicroUSD: CloudSpendLimits.defaultDailyCapMicroUSD
+        )
         let enable = alert.addButton(withTitle: "Turn On")
         let cancel = alert.addButton(withTitle: "Cancel")
         enable.keyEquivalent = ""
         cancel.keyEquivalent = "\u{1b}"
         if alert.runModal() == .alertFirstButtonReturn {
+            CloudPlannerSettings.setDailyCapMicroUSD(CloudSpendLimits.defaultDailyCapMicroUSD)
             CloudPlannerSettings.setDirectAPIEnabled(true)
         }
         updateMenuPresentation()

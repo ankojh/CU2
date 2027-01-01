@@ -1173,6 +1173,7 @@ private func fixturePlannerFailureDict(_ failure: CloudPlannerFailure) -> [Strin
         "request_id": failure.requestID ?? NSNull(),
         "message": failure.message,
         "retryable": failure.retryable,
+        "refusal_limit": failure.refusalLimit?.rawValue ?? NSNull(),
         "description": failure.description,
     ]
 }
@@ -6133,6 +6134,12 @@ enum Harness {
                 cu16CompletionCount = 0
                 cu16Done = false
                 let fireDeadline = (command["fire_deadline"] as? Bool) ?? false
+                var fakeClock = 100.0
+                let safeDailyCap = max(CloudSpendLimits.defaultDailyCapMicroUSD, cap)
+                let ledger = CloudSpendLedger(
+                    limits: CloudSpendLimits(runCapMicroUSD: cap, dailyCapMicroUSD: safeDailyCap),
+                    clock: { fakeClock }
+                )
                 let planner = AnthropicDirectPlanner(
                     transport: transport,
                     credentialProvider: {
@@ -6140,10 +6147,12 @@ enum Harness {
                         return canaryKey
                     },
                     isEnabled: { enabled },
-                    budget: CloudPlannerBudget(capMicroUSD: cap),
+                    ledger: ledger,
                     model: model,
+                    clock: { fakeClock },
                     retryScheduler: { delay, work in
                         cu16RetryDelays.append(delay)
+                        fakeClock += max(0, delay)
                         work()
                         return {}
                     },
@@ -6266,6 +6275,21 @@ enum Harness {
                 cu16PlannerInstanceCount = 0
                 cu16DirectTransport = transport
                 agent.directAPIEnabled = { enabled }
+                let dailyCapMode = (command["daily_cap_mode"] as? String) ?? "valid"
+                agent.directDailyCapProvider = {
+                    switch dailyCapMode {
+                    case "missing": return .missing
+                    case "invalid": return .invalid("Daily spend cap must be greater than zero.")
+                    default: return .valid(CloudSpendLimits.defaultDailyCapMicroUSD)
+                    }
+                }
+                let runCap = fixtureInt(command["cap_micro_usd"]) ?? CloudSpendLimits.defaultRunCapMicroUSD
+                let dailyCap = fixtureInt(command["daily_cap_micro_usd"]) ?? max(CloudSpendLimits.defaultDailyCapMicroUSD, runCap)
+                let ledgerURL = (command["ledger_path"] as? String).map { URL(fileURLWithPath: $0) }
+                let sharedLedger = CloudSpendLedger(
+                    fileURL: ledgerURL,
+                    limits: CloudSpendLimits(runCapMicroUSD: runCap, dailyCapMicroUSD: dailyCap)
+                )
                 agent.directAXTreeReader = { _, _ in
                     cu16AXReadCount += 1
                     let wrote = (stepGroupDriver?.dispatchedCalls.isEmpty == false)
@@ -6283,7 +6307,7 @@ enum Harness {
                     )
                 }
                 agent.directAPIReceiptStore = store
-                agent.directAPIRunCapMicroUSD = fixtureInt(command["cap_micro_usd"]) ?? CloudPlannerBudget.defaultRunCapMicroUSD
+                agent.directAPIRunCapMicroUSD = runCap
                 agent.directAPIMaxPlanningTurns = fixtureInt(command["max_planning_turns"]) ?? 8
                 agent.directPlannerFactory = {
                     cu16PlannerInstanceCount += 1
@@ -6294,7 +6318,7 @@ enum Harness {
                             return canaryKey
                         },
                         isEnabled: { agent.directAPIEnabled() },
-                        budget: CloudPlannerBudget(capMicroUSD: agent.directAPIRunCapMicroUSD)
+                        ledger: sharedLedger
                     )
                     cu16DirectPlanner = planner
                     return planner
@@ -6349,6 +6373,13 @@ enum Harness {
                         "remaining": cu16DirectPlanner?.budget.remainingMicroUSD ?? 0,
                         "requests": cu16DirectPlanner?.budget.requestCount ?? 0,
                     ],
+                    "calls_in_flight": cu16DirectPlanner?.ledger.callsInFlight ?? 0,
+                    "ledger": cu16DirectPlanner.map { $0.ledger.snapshot(runID: $0.runID).summaryDictionary() } ?? NSNull(),
+                    "last_reserved": cu16DirectPlanner?.lastReservedMicroUSD.map { $0 as Any } ?? NSNull(),
+                    "last_settled": cu16DirectPlanner?.lastSettledMicroUSD.map { $0 as Any } ?? NSNull(),
+                    "last_unknown": cu16DirectPlanner?.lastUnknownMicroUSD.map { $0 as Any } ?? NSNull(),
+                    "last_refusal_limit": cu16DirectPlanner?.lastRefusalLimit?.rawValue ?? NSNull(),
+                    "last_usage_conflict": cu16DirectPlanner?.lastUsageConflict ?? false,
                     "driver_state_count": stateCount,
                     "driver_write_count": dispatched.count,
                     "driver_tools": tools,
@@ -6408,6 +6439,7 @@ enum Harness {
             case "cu16AgentResetDirect":
                 agent.invalidateDirectPlanner()
                 agent.directAPIEnabled = { CloudPlannerSettings.isDirectAPIEnabled() }
+                agent.directDailyCapProvider = { CloudPlannerSettings.dailyCapMicroUSD() }
                 agent.directPlannerFactory = nil
                 agent.directAXTreeReader = DirectAXPlanBuilder.liveReadTree
                 agent.directAPIReceiptStore = nil
@@ -6461,6 +6493,568 @@ enum Harness {
                     "timings": adapter.lastTimings?.summaryDictionary() ?? NSNull(),
                     "usage": adapter.lastUsage?.summaryDictionary() ?? NSNull(),
                     "cost_totals": adapter.costTotals.summaryDictionary(),
+                ]
+            case "cu17LedgerRace":
+                let rounds = fixtureInt(command["rounds"]) ?? 20
+                let threadsPerRound = fixtureInt(command["threads"]) ?? 12
+                let filePath = command["file_path"] as? String
+                var moneyRoundSuccesses: [Int] = []
+                var slotRoundSuccesses: [Int] = []
+                var fileRoundSuccesses: [Int] = []
+
+                for r in 0..<rounds {
+                    // Race for the last money on one shared in-memory ledger.
+                    let moneyLedger = CloudSpendLedger(
+                        limits: CloudSpendLimits(runCapMicroUSD: 1_000, dailyCapMicroUSD: 1_000, maxConcurrentCalls: 16)
+                    )
+                    let group = DispatchGroup()
+                    let startSem = DispatchSemaphore(value: 0)
+                    let countLock = NSLock()
+                    var moneyWins = 0
+                    var threads: [Thread] = []
+                    for i in 0..<threadsPerRound {
+                        group.enter()
+                        let t = Thread {
+                            startSem.wait()
+                            if case .success = moneyLedger.reserve(
+                                requestID: "m-\(r)-\(i)",
+                                runID: "run-m-\(r)",
+                                upperBoundMicroUSD: 1_000
+                            ) {
+                                countLock.lock(); moneyWins += 1; countLock.unlock()
+                            }
+                            group.leave()
+                        }
+                        threads.append(t)
+                        t.start()
+                    }
+                    for _ in 0..<threadsPerRound { startSem.signal() }
+                    group.wait()
+                    moneyRoundSuccesses.append(moneyWins)
+
+                    // Race for simultaneous call slots (limit = 2).
+                    let slotLedger = CloudSpendLedger(
+                        limits: CloudSpendLimits(runCapMicroUSD: 50_000, dailyCapMicroUSD: 500_000, maxConcurrentCalls: 2)
+                    )
+                    let slotGroup = DispatchGroup()
+                    let slotStart = DispatchSemaphore(value: 0)
+                    var slotWins = 0
+                    for i in 0..<threadsPerRound {
+                        slotGroup.enter()
+                        let t = Thread {
+                            slotStart.wait()
+                            if case .success = slotLedger.reserve(
+                                requestID: "s-\(r)-\(i)",
+                                runID: "run-s-\(r)",
+                                upperBoundMicroUSD: 100
+                            ) {
+                                countLock.lock(); slotWins += 1; countLock.unlock()
+                            }
+                            slotGroup.leave()
+                        }
+                        t.start()
+                    }
+                    for _ in 0..<threadsPerRound { slotStart.signal() }
+                    slotGroup.wait()
+                    slotRoundSuccesses.append(slotWins)
+                }
+
+                // Race two separate CloudSpendLedger instances sharing one file (flock).
+                if let filePath {
+                    let baseURL = URL(fileURLWithPath: filePath)
+                    for r in 0..<min(10, rounds) {
+                        let url = baseURL.deletingLastPathComponent()
+                            .appendingPathComponent("race-\(r).json")
+                        let l1 = CloudSpendLedger(
+                            fileURL: url,
+                            limits: CloudSpendLimits(runCapMicroUSD: 1_000, dailyCapMicroUSD: 1_000, maxConcurrentCalls: 4)
+                        )
+                        let l2 = CloudSpendLedger(
+                            fileURL: url,
+                            limits: CloudSpendLimits(runCapMicroUSD: 1_000, dailyCapMicroUSD: 1_000, maxConcurrentCalls: 4)
+                        )
+                        let fg = DispatchGroup()
+                        let fSem = DispatchSemaphore(value: 0)
+                        let fLock = NSLock()
+                        var wins = 0
+                        fg.enter()
+                        Thread {
+                            fSem.wait()
+                            if case .success = l1.reserve(requestID: "f1-\(r)", runID: "run-f1-\(r)", upperBoundMicroUSD: 1_000) {
+                                fLock.lock(); wins += 1; fLock.unlock()
+                            }
+                            fg.leave()
+                        }.start()
+                        fg.enter()
+                        Thread {
+                            fSem.wait()
+                            if case .success = l2.reserve(requestID: "f2-\(r)", runID: "run-f2-\(r)", upperBoundMicroUSD: 1_000) {
+                                fLock.lock(); wins += 1; fLock.unlock()
+                            }
+                            fg.leave()
+                        }.start()
+                        fSem.signal(); fSem.signal()
+                        fg.wait()
+                        fileRoundSuccesses.append(wins)
+                    }
+                }
+                return [
+                    "ok": true,
+                    "money_wins": moneyRoundSuccesses,
+                    "slot_wins": slotRoundSuccesses,
+                    "file_wins": fileRoundSuccesses,
+                ]
+            case "cu17LedgerSettlement":
+                let ledger = CloudSpendLedger(
+                    limits: CloudSpendLimits(runCapMicroUSD: 2_000, dailyCapMicroUSD: 5_000, maxConcurrentCalls: 2)
+                )
+                guard case .success = ledger.reserve(requestID: "req-1", runID: "run-1", upperBoundMicroUSD: 1_000, estimatedTokens: 500) else {
+                    return ["ok": false, "error": "reserve_1_failed"]
+                }
+                let u100 = CloudPlannerUsage.known(freshInputTokens: 100, cacheWrite5mTokens: 0, cacheReadTokens: 0, outputTokens: 20, costBasis: .meteredAPI, model: AnthropicDirectPlanner.model, costMicroUSD: 300)
+                let s1 = ledger.settle(requestID: "req-1", usage: u100)
+                let sDup = ledger.settle(requestID: "req-1", usage: u100)
+                let uLower = CloudPlannerUsage.known(freshInputTokens: 10, cacheWrite5mTokens: 0, cacheReadTokens: 0, outputTokens: 1, costBasis: .meteredAPI, model: AnthropicDirectPlanner.model, costMicroUSD: 100)
+                let sLower = ledger.settle(requestID: "req-1", usage: uLower)
+                let snapAfterLower = ledger.snapshot(runID: "run-1")
+                let uHigher = CloudPlannerUsage.known(freshInputTokens: 100, cacheWrite5mTokens: 0, cacheReadTokens: 0, outputTokens: 50, costBasis: .meteredAPI, model: AnthropicDirectPlanner.model, costMicroUSD: 600)
+                let sHigher = ledger.settle(requestID: "req-1", usage: uHigher)
+                let snapAfterHigher = ledger.snapshot(runID: "run-1")
+
+                // Cancelled/unknown stays at full bound until final usage replaces it once; non-final ignored.
+                _ = ledger.reserve(requestID: "req-2", runID: "run-1", upperBoundMicroUSD: 800, estimatedTokens: 100)
+                let slotFreedFirst = ledger.releaseCallSlot(requestID: "req-2")
+                let slotFreedSecond = ledger.releaseCallSlot(requestID: "req-2")
+                _ = ledger.markUnknown(requestID: "req-2")
+                let releaseAfterUnknown = ledger.releaseUnused(requestID: "req-2")
+                let snapUnknown = ledger.snapshot(runID: "run-1")
+                let nonFinal = CloudPlannerUsage.known(freshInputTokens: 50, cacheWrite5mTokens: 0, cacheReadTokens: 0, outputTokens: 0, costBasis: .meteredAPI, model: AnthropicDirectPlanner.model, costMicroUSD: 5, isFinal: false)
+                _ = ledger.settle(requestID: "req-2", usage: nonFinal)
+                let snapAfterNonFinal = ledger.snapshot(runID: "run-1")
+                let lateFinal = CloudPlannerUsage.known(freshInputTokens: 50, cacheWrite5mTokens: 0, cacheReadTokens: 0, outputTokens: 10, costBasis: .meteredAPI, model: AnthropicDirectPlanner.model, costMicroUSD: 250, isFinal: true)
+                _ = ledger.settle(requestID: "req-2", usage: lateFinal)
+                let snapAfterLateFinal = ledger.snapshot(runID: "run-1")
+
+                // Cost above reservation pushes ledger over cap and refuses further reserve.
+                _ = ledger.reserve(requestID: "req-3", runID: "run-1", upperBoundMicroUSD: 500, estimatedTokens: 100)
+                let overUsage = CloudPlannerUsage.known(freshInputTokens: 100, cacheWrite5mTokens: 0, cacheReadTokens: 0, outputTokens: 100, costBasis: .meteredAPI, model: AnthropicDirectPlanner.model, costMicroUSD: 2_500, isFinal: true)
+                _ = ledger.settle(requestID: "req-3", usage: overUsage)
+                let snapOver = ledger.snapshot(runID: "run-1")
+                let refusedOver: String
+                switch ledger.reserve(requestID: "req-4", runID: "run-1", upperBoundMicroUSD: 1, estimatedTokens: 1) {
+                case .success: refusedOver = "allowed"
+                case .failure(let r): refusedOver = r.rawValue
+                }
+
+                // Unknown price (costMicroUSD == nil) stays unknown at full bound, never 0.
+                let unpricedLedger = CloudSpendLedger(limits: CloudSpendLimits(runCapMicroUSD: 1_000, dailyCapMicroUSD: 1_000))
+                _ = unpricedLedger.reserve(requestID: "req-u", runID: "run-u", upperBoundMicroUSD: 400)
+                let unpricedUsage = CloudPlannerUsage.known(freshInputTokens: 10, cacheWrite5mTokens: 0, cacheReadTokens: 0, outputTokens: 10, costBasis: .meteredAPI, model: "unknown-model", costMicroUSD: nil, isFinal: true)
+                _ = unpricedLedger.settle(requestID: "req-u", usage: unpricedUsage)
+                let snapUnpriced = unpricedLedger.snapshot(runID: "run-u")
+
+                func settleLabel(_ res: CloudSpendSettlementResult) -> String {
+                    switch res {
+                    case .settled: return "settled"
+                    case .markedUnknown: return "marked_unknown"
+                    case .alreadySettled: return "already_settled"
+                    case .conflict: return "conflict"
+                    case .released: return "released"
+                    case .ignored: return "ignored"
+                    }
+                }
+                return [
+                    "ok": true,
+                    "s1": settleLabel(s1),
+                    "s_dup": settleLabel(sDup),
+                    "s_lower": settleLabel(sLower),
+                    "after_lower_actual": snapAfterLower.runActualMicroUSD,
+                    "after_lower_conflicts": snapAfterLower.conflictCount,
+                    "s_higher": settleLabel(sHigher),
+                    "after_higher_actual": snapAfterHigher.runActualMicroUSD,
+                    "after_higher_conflicts": snapAfterHigher.conflictCount,
+                    "slot_freed_first": slotFreedFirst,
+                    "slot_freed_second": slotFreedSecond,
+                    "release_after_unknown": settleLabel(releaseAfterUnknown),
+                    "unknown_before_late": snapUnknown.runUnknownMicroUSD,
+                    "unknown_after_non_final": snapAfterNonFinal.runUnknownMicroUSD,
+                    "unknown_after_late_final": snapAfterLateFinal.runUnknownMicroUSD,
+                    "actual_after_late_final": snapAfterLateFinal.runActualMicroUSD,
+                    "over_cap": snapOver.overCap,
+                    "over_committed": snapOver.runCommittedMicroUSD,
+                    "refused_after_over": refusedOver,
+                    "unpriced_unknown": snapUnpriced.runUnknownMicroUSD,
+                    "unpriced_actual": snapUnpriced.runActualMicroUSD,
+                ]
+            case "cu17BranchSharedRun":
+                let ledger = CloudSpendLedger(
+                    limits: CloudSpendLimits(runCapMicroUSD: 1_000, dailyCapMicroUSD: 5_000, maxConcurrentCalls: 2)
+                )
+                let b1 = AnthropicDirectPlanner(transport: FakeDirectHTTPTransport(), ledger: ledger, runID: "shared-run")
+                let b2 = AnthropicDirectPlanner(transport: FakeDirectHTTPTransport(), ledger: ledger, runID: "shared-run")
+                guard case .success = ledger.reserve(requestID: "b1-req-1", runID: "shared-run", upperBoundMicroUSD: 700) else {
+                    return ["ok": false, "error": "reserve_failed"]
+                }
+                // Branch 2 calls resetRun with a much larger cap: must NOT reset or raise the run cap.
+                b2.resetRun(capMicroUSD: 50_000)
+                let b2Cap = b2.budget.capMicroUSD
+                let b2Remaining = b2.budget.remainingMicroUSD
+                let refused: String
+                switch ledger.reserve(requestID: "b2-req-1", runID: "shared-run", upperBoundMicroUSD: 400) {
+                case .success: refused = "allowed"
+                case .failure(let r): refused = r.rawValue
+                }
+                return [
+                    "ok": true,
+                    "b1_cap": b1.budget.capMicroUSD,
+                    "b2_cap": b2Cap,
+                    "b2_remaining": b2Remaining,
+                    "b2_refused": refused,
+                ]
+            case "cu17RestartAndClock":
+                guard let baseDir = command["dir"] as? String else {
+                    return ["ok": false, "error": "missing dir"]
+                }
+                let dirURL = URL(fileURLWithPath: baseDir, isDirectory: true)
+                let tz = TimeZone(identifier: "UTC")!
+                let day2 = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01
+                let day1 = Date(timeIntervalSince1970: 1_767_139_200) // 2025-12-31
+                let day3 = Date(timeIntervalSince1970: 1_767_312_000) // 2026-01-02
+                var wallNow = day2
+                let url = dirURL.appendingPathComponent("ledger.json")
+                let l1 = CloudSpendLedger(
+                    fileURL: url,
+                    limits: CloudSpendLimits(runCapMicroUSD: 5_000, dailyCapMicroUSD: 10_000),
+                    wallClock: { wallNow },
+                    timeZone: tz
+                )
+                guard case .success = l1.reserve(requestID: "open-1", runID: "run-1", upperBoundMicroUSD: 1_200) else {
+                    return ["ok": false, "error": "open_reserve_failed"]
+                }
+                _ = l1.reserve(requestID: "paid-1", runID: "run-1", upperBoundMicroUSD: 800)
+                let paidUsage = CloudPlannerUsage.known(freshInputTokens: 10, cacheWrite5mTokens: 0, cacheReadTokens: 0, outputTokens: 10, costBasis: .meteredAPI, model: AnthropicDirectPlanner.model, costMicroUSD: 500)
+                _ = l1.settle(requestID: "paid-1", usage: paidUsage)
+
+                // Restart: open reservation counts as unknown at full bound.
+                let l2 = CloudSpendLedger(
+                    fileURL: url,
+                    limits: CloudSpendLimits(runCapMicroUSD: 5_000, dailyCapMicroUSD: 10_000),
+                    wallClock: { wallNow },
+                    timeZone: tz
+                )
+                let rec = l2.recover()
+                let recSnap: CloudSpendSnapshot?
+                if case .success(let s) = rec { recSnap = s } else { recSnap = nil }
+
+                // Clock set backwards must NOT reset day's total.
+                wallNow = day1
+                let backSnap: CloudSpendSnapshot?
+                if case .success(let s) = l2.recover() { backSnap = s } else { backSnap = nil }
+
+                // Clock moved forward to next day resets settled day total and leaves the unknown charge on its own day.
+                wallNow = day3
+                let nextSnap: CloudSpendSnapshot?
+                if case .success(let s) = l2.recover() { nextSnap = s } else { nextSnap = nil }
+
+                // A changed cap keeps the day's spending instead of locking the owner out.
+                let recapped = CloudSpendLedger(
+                    fileURL: url,
+                    limits: CloudSpendLimits(runCapMicroUSD: 5_000, dailyCapMicroUSD: 20_000),
+                    wallClock: { day2 },
+                    timeZone: tz
+                )
+                let recapSnap: CloudSpendSnapshot?
+                if case .success(let s) = recapped.recover() { recapSnap = s } else { recapSnap = nil }
+
+                // Another copy of the app holding the file lock must not hang this one.
+                let holder = Darwin.open(url.path + ".lock", O_RDWR)
+                _ = flock(holder, LOCK_EX)
+                let lockStart = ProcessInfo.processInfo.systemUptime
+                let lockedRefusal: String
+                switch l2.reserve(requestID: "locked-1", runID: "run-2", upperBoundMicroUSD: 1) {
+                case .success: lockedRefusal = "allowed"
+                case .failure(let r): lockedRefusal = r.rawValue
+                }
+                let lockWait = ProcessInfo.processInfo.systemUptime - lockStart
+                _ = flock(holder, LOCK_UN)
+                _ = Darwin.close(holder)
+
+                // Verify file permissions are 0600 and file contains no prompt/canary.
+                let rawText = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+                var fileStat = stat()
+                let fileMode = Darwin.lstat(url.path, &fileStat) == 0 ? Int(fileStat.st_mode & 0o777) : -1
+
+                // Damaged file refuses metered work.
+                let damagedURL = dirURL.appendingPathComponent("damaged.json")
+                try? Data("{not valid json".utf8).write(to: damagedURL)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: damagedURL.path)
+                let damagedLedger = CloudSpendLedger(fileURL: damagedURL, limits: CloudSpendLimits(runCapMicroUSD: 1_000, dailyCapMicroUSD: 5_000))
+                let damagedRefusal: String
+                switch damagedLedger.reserve(requestID: "d-1", runID: "r-1", upperBoundMicroUSD: 100) {
+                case .success: damagedRefusal = "allowed"
+                case .failure(let r): damagedRefusal = r.rawValue
+                }
+
+                // Wrong permissions (0644) refuses metered work.
+                let permURL = dirURL.appendingPathComponent("perm.json")
+                let permLedger = CloudSpendLedger(fileURL: permURL, limits: CloudSpendLimits(runCapMicroUSD: 1_000, dailyCapMicroUSD: 5_000))
+                _ = permLedger.reserve(requestID: "p-1", runID: "r-1", upperBoundMicroUSD: 100)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: permURL.path)
+                let permLedger2 = CloudSpendLedger(fileURL: permURL, limits: CloudSpendLimits(runCapMicroUSD: 1_000, dailyCapMicroUSD: 5_000))
+                let permRefusal: String
+                switch permLedger2.reserve(requestID: "p-2", runID: "r-1", upperBoundMicroUSD: 100) {
+                case .success: permRefusal = "allowed"
+                case .failure(let r): permRefusal = r.rawValue
+                }
+
+                return [
+                    "ok": true,
+                    "file_mode": fileMode,
+                    "raw_text": rawText,
+                    "restarted_unknown": recSnap?.dayUnknownMicroUSD ?? -1,
+                    "restarted_actual": recSnap?.dayActualMicroUSD ?? -1,
+                    "restarted_committed": recSnap?.dayCommittedMicroUSD ?? -1,
+                    "back_clock_regressed": backSnap?.clockRegressed ?? false,
+                    "back_committed": backSnap?.dayCommittedMicroUSD ?? -1,
+                    "back_day_key": backSnap?.dayKey ?? "",
+                    "next_actual": nextSnap?.dayActualMicroUSD ?? -1,
+                    "next_unknown": nextSnap?.dayUnknownMicroUSD ?? -1,
+                    "next_day_key": nextSnap?.dayKey ?? "",
+                    "recap_remaining": recapSnap?.dayRemainingMicroUSD ?? -1,
+                    "locked_refusal": lockedRefusal,
+                    "lock_wait": lockWait,
+                    "damaged_refusal": damagedRefusal,
+                    "perm_refusal": permRefusal,
+                ]
+            case "cu17RetryAfterBranches":
+                guard let okB64 = command["ok_body_base64"] as? String,
+                      let okBody = Data(base64Encoded: okB64) else {
+                    return ["ok": false, "error": "missing ok_body_base64"]
+                }
+                var now = 10.0
+                let ledger = CloudSpendLedger(
+                    limits: CloudSpendLimits(runCapMicroUSD: 50_000, dailyCapMicroUSD: 500_000, maxConcurrentCalls: 2),
+                    clock: { now }
+                )
+                let tA = FakeDirectHTTPTransport()
+                tA.enqueue(FakeDirectScriptedResponse(statusCode: 429, headers: ["retry-after": "1.5"], connectionReused: nil, bodyBytes: Data("{}".utf8), errorBeforeOutput: false, errorAfterOutput: false, holdAfterFirstChunk: false, holdBeforeResponse: false, splitSize: 0))
+                tA.enqueue(FakeDirectScriptedResponse(statusCode: 200, headers: [:], connectionReused: true, bodyBytes: okBody, errorBeforeOutput: false, errorAfterOutput: false, holdAfterFirstChunk: false, holdBeforeResponse: false, splitSize: 0))
+
+                var aDelays: [Double] = []
+                var aSlotsDuringWait: [Int] = []
+                var aPendingRetry: (() -> Void)?
+                let pA = AnthropicDirectPlanner(
+                    transport: tA,
+                    credentialProvider: { "test-key-123456" },
+                    isEnabled: { true },
+                    ledger: ledger,
+                    runID: "run-a",
+                    clock: { now },
+                    callbackQueue: DispatchQueue(label: "cu17.cb.a"),
+                    retryScheduler: { delay, work in
+                        aDelays.append(delay)
+                        aSlotsDuringWait.append(ledger.callsInFlight)
+                        aPendingRetry = work
+                        return { aPendingRetry = nil }
+                    },
+                    deadlineScheduler: { _, _ in {} }
+                )
+                let semA = DispatchSemaphore(value: 0)
+                var aOutcomeOK = false
+                pA.propose(CloudPlannerRequest(requestID: "ra-1", userText: "first", deadlineSeconds: 10.0)) { res in
+                    if case .success = res { aOutcomeOK = true }
+                    semA.signal()
+                }
+
+                // Branch B tries to send at t=10.5 (before retryAfterUntil=11.5): must wait!
+                now = 10.5
+                let tB = FakeDirectHTTPTransport()
+                tB.enqueue(FakeDirectScriptedResponse(statusCode: 200, headers: [:], connectionReused: true, bodyBytes: okBody, errorBeforeOutput: false, errorAfterOutput: false, holdAfterFirstChunk: false, holdBeforeResponse: false, splitSize: 0))
+                var bDelays: [Double] = []
+                var bPendingRetry: (() -> Void)?
+                let pB = AnthropicDirectPlanner(
+                    transport: tB,
+                    credentialProvider: { "test-key-123456" },
+                    isEnabled: { true },
+                    ledger: ledger,
+                    runID: "run-b",
+                    clock: { now },
+                    callbackQueue: DispatchQueue(label: "cu17.cb.b"),
+                    retryScheduler: { delay, work in
+                        bDelays.append(delay)
+                        bPendingRetry = work
+                        return { bPendingRetry = nil }
+                    },
+                    deadlineScheduler: { _, _ in {} }
+                )
+                let semB = DispatchSemaphore(value: 0)
+                var bOutcomeOK = false
+                pB.propose(CloudPlannerRequest(requestID: "rb-1", userText: "second", deadlineSeconds: 10.0)) { res in
+                    if case .success = res { bOutcomeOK = true }
+                    semB.signal()
+                }
+                let bRequestsBeforeWait = tB.requestCount
+
+                // Advance clock to 11.5 and fire both scheduled callbacks.
+                now = 11.5
+                let fireA = aPendingRetry; aPendingRetry = nil; fireA?()
+                let fireB = bPendingRetry; bPendingRetry = nil; fireB?()
+                _ = semA.wait(timeout: .now() + 2)
+                _ = semB.wait(timeout: .now() + 2)
+
+                // Wait exceeds deadline: fails at once without calling retryScheduler.
+                let tLong = FakeDirectHTTPTransport()
+                tLong.enqueue(FakeDirectScriptedResponse(statusCode: 429, headers: ["retry-after": "25.0"], connectionReused: nil, bodyBytes: Data("{}".utf8), errorBeforeOutput: false, errorAfterOutput: false, holdAfterFirstChunk: false, holdBeforeResponse: false, splitSize: 0))
+                var longSleepCalls = 0
+                let pLong = AnthropicDirectPlanner(
+                    transport: tLong,
+                    credentialProvider: { "test-key-123456" },
+                    isEnabled: { true },
+                    ledger: CloudSpendLedger(clock: { now }),
+                    clock: { now },
+                    callbackQueue: DispatchQueue(label: "cu17.cb.long"),
+                    retryScheduler: { _, _ in longSleepCalls += 1; return {} },
+                    deadlineScheduler: { _, _ in {} }
+                )
+                let semLong = DispatchSemaphore(value: 0)
+                var longRefusal: String?
+                pLong.propose(CloudPlannerRequest(requestID: "rl-1", userText: "long", deadlineSeconds: 5.0)) { res in
+                    if case .failure(let f) = res { longRefusal = f.refusalLimit?.rawValue }
+                    semLong.signal()
+                }
+                _ = semLong.wait(timeout: .now() + 2)
+
+                // Stop during retry wait frees everything and cancels timer.
+                var stopNow = 20.0
+                let stopLedger = CloudSpendLedger(clock: { stopNow })
+                let tStop = FakeDirectHTTPTransport()
+                tStop.enqueue(FakeDirectScriptedResponse(statusCode: 529, headers: [:], connectionReused: nil, bodyBytes: Data("{}".utf8), errorBeforeOutput: false, errorAfterOutput: false, holdAfterFirstChunk: false, holdBeforeResponse: false, splitSize: 0))
+                var stopDelays: [Double] = []
+                var stopTimerCancelled = false
+                let pStop = AnthropicDirectPlanner(
+                    transport: tStop,
+                    credentialProvider: { "test-key-123456" },
+                    isEnabled: { true },
+                    ledger: stopLedger,
+                    clock: { stopNow },
+                    callbackQueue: DispatchQueue(label: "cu17.cb.stop"),
+                    retryScheduler: { delay, _ in
+                        stopDelays.append(delay)
+                        return { stopTimerCancelled = true }
+                    },
+                    deadlineScheduler: { _, _ in {} }
+                )
+                let semStop = DispatchSemaphore(value: 0)
+                var stopKind: String?
+                pStop.propose(CloudPlannerRequest(requestID: "rs-1", userText: "stop", deadlineSeconds: 10.0)) { res in
+                    if case .failure(let f) = res { stopKind = f.kind.rawValue }
+                    semStop.signal()
+                }
+                pStop.cancel(reason: "stopped")
+                _ = semStop.wait(timeout: .now() + 2)
+
+                // Deadline already elapsed before sending.
+                let tDead = FakeDirectHTTPTransport()
+                let pDead = AnthropicDirectPlanner(
+                    transport: tDead,
+                    credentialProvider: { "test-key-123456" },
+                    isEnabled: { true },
+                    ledger: CloudSpendLedger(clock: { stopNow }),
+                    clock: { stopNow },
+                    callbackQueue: DispatchQueue(label: "cu17.cb.dead")
+                )
+                let semDead = DispatchSemaphore(value: 0)
+                var deadRefusal: String?
+                pDead.propose(CloudPlannerRequest(requestID: "rd-1", userText: "dead", deadlineSeconds: 0)) { res in
+                    if case .failure(let f) = res { deadRefusal = f.refusalLimit?.rawValue }
+                    semDead.signal()
+                }
+                _ = semDead.wait(timeout: .now() + 2)
+
+                return [
+                    "ok": true,
+                    "a_delays": aDelays,
+                    "a_slots_during_wait": aSlotsDuringWait,
+                    "a_requests": tA.requestCount,
+                    "a_ok": aOutcomeOK,
+                    "a_run_requests": ledger.snapshot(runID: "run-a").runRequestCount,
+                    "b_delays": bDelays,
+                    "b_requests_before_wait": bRequestsBeforeWait,
+                    "b_requests_after_wait": tB.requestCount,
+                    "b_ok": bOutcomeOK,
+                    "slots_at_end": ledger.callsInFlight,
+                    "long_sleep_calls": longSleepCalls,
+                    "long_refusal": longRefusal ?? NSNull(),
+                    "long_requests": tLong.requestCount,
+                    "stop_delays": stopDelays,
+                    "stop_timer_cancelled": stopTimerCancelled,
+                    "stop_kind": stopKind ?? NSNull(),
+                    "stop_slots": stopLedger.callsInFlight,
+                    "default_retry_delay": CloudSpendLimits.defaultRetryDelaySeconds,
+                    "dead_requests": tDead.requestCount,
+                    "dead_refusal": deadRefusal ?? NSNull(),
+                ]
+            case "cu17SettingsAndAlert":
+                let suite = "local.deskagent.cu17.\(UUID().uuidString)"
+                let defaults = UserDefaults(suiteName: suite)!
+                defer { defaults.removePersistentDomain(forName: suite) }
+                func label(_ v: CloudPlannerSettings.DailyCapValidation) -> String {
+                    switch v {
+                    case .valid(let n): return "valid:\(n)"
+                    case .missing: return "missing"
+                    case .invalid: return "invalid"
+                    }
+                }
+                let missing = label(CloudPlannerSettings.dailyCapMicroUSD(in: defaults))
+                defaults.set("500000", forKey: CloudPlannerSettings.directDailyCapMicroUSDKey)
+                let strVal = label(CloudPlannerSettings.dailyCapMicroUSD(in: defaults))
+                defaults.set(true, forKey: CloudPlannerSettings.directDailyCapMicroUSDKey)
+                let boolVal = label(CloudPlannerSettings.dailyCapMicroUSD(in: defaults))
+                defaults.set(500000.5, forKey: CloudPlannerSettings.directDailyCapMicroUSDKey)
+                let floatVal = label(CloudPlannerSettings.dailyCapMicroUSD(in: defaults))
+                defaults.set(0, forKey: CloudPlannerSettings.directDailyCapMicroUSDKey)
+                let zeroVal = label(CloudPlannerSettings.dailyCapMicroUSD(in: defaults))
+                defaults.set(-100, forKey: CloudPlannerSettings.directDailyCapMicroUSDKey)
+                let negVal = label(CloudPlannerSettings.dailyCapMicroUSD(in: defaults))
+                defaults.set(CloudSpendLimits.maxDailyCapMicroUSD + 1, forKey: CloudPlannerSettings.directDailyCapMicroUSDKey)
+                let hugeVal = label(CloudPlannerSettings.dailyCapMicroUSD(in: defaults))
+                CloudPlannerSettings.setDailyCapMicroUSD(CloudSpendLimits.defaultDailyCapMicroUSD, in: defaults)
+                let okVal = label(CloudPlannerSettings.dailyCapMicroUSD(in: defaults))
+
+                // Verify message_start alone is NOT final usage.
+                let acc = AnthropicStreamAccumulator(expectedModel: AnthropicDirectPlanner.model)
+                _ = acc.apply(AnthropicSSEEvent(event: "message_start", data: "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-haiku-5-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}}"))
+                let startOnlyKnown = acc.currentUsageIfKnown() != nil
+
+                return [
+                    "ok": true,
+                    "missing": missing,
+                    "string": strVal,
+                    "bool": boolVal,
+                    "float": floatVal,
+                    "zero": zeroVal,
+                    "negative": negVal,
+                    "huge": hugeVal,
+                    "valid": okVal,
+                    "alert_text": CloudSpendLimits.optInAlertInformativeText(),
+                    "run_cap_formatted": CloudSpendLimits.formatUSD(CloudSpendLimits.defaultRunCapMicroUSD),
+                    "daily_cap_formatted": CloudSpendLimits.formatUSD(CloudSpendLimits.defaultDailyCapMicroUSD),
+                    "start_only_known": startOnlyKnown,
+                    "unknown_price_cost": CloudPlannerPricing.computeCostMicroUSD(model: "unknown-model", fresh: 10, cacheWrite5m: 0, cacheRead: 0, output: 10).map { $0 as Any } ?? NSNull(),
+                ]
+            case "cu17DirectOffNoLedgerFile":
+                guard let path = command["ledger_path"] as? String else {
+                    return ["ok": false, "error": "missing ledger_path"]
+                }
+                let url = URL(fileURLWithPath: path)
+                let ledger = CloudSpendLedger(fileURL: url)
+                let existsAfterInit = FileManager.default.fileExists(atPath: url.path)
+                let _ = ledger.snapshot()
+                let existsAfterSnapshot = FileManager.default.fileExists(atPath: url.path)
+                return [
+                    "ok": true,
+                    "exists_after_init": existsAfterInit,
+                    "exists_after_snapshot": existsAfterSnapshot,
                 ]
             default: fatalError("unknown command")
             }

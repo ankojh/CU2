@@ -1318,6 +1318,9 @@ final class AnthropicStreamAccumulator {
     private var cacheWrite5mTokens: Int?
     private var cacheReadTokens: Int?
     private var outputTokens: Int?
+    /// True only after `message_delta` delivered final `output_tokens`.
+    /// Input counters from `message_start` alone are never treated as final usage.
+    private var sawMessageDeltaOutput = false
 
     init(expectedModel: String) {
         self.expectedModel = expectedModel
@@ -1326,7 +1329,9 @@ final class AnthropicStreamAccumulator {
     var currentModel: String? { resolvedModel ?? expectedModel }
 
     func currentUsageIfKnown() -> CloudPlannerUsage? {
-        guard let fresh = freshInputTokens, let output = outputTokens else { return nil }
+        guard sawMessageDeltaOutput, let fresh = freshInputTokens, let output = outputTokens else {
+            return nil
+        }
         let write = cacheWrite5mTokens ?? 0
         let read = cacheReadTokens ?? 0
         let model = resolvedModel ?? expectedModel
@@ -1344,7 +1349,8 @@ final class AnthropicStreamAccumulator {
             outputTokens: output,
             costBasis: .meteredAPI,
             model: model,
-            costMicroUSD: cost
+            costMicroUSD: cost,
+            isFinal: true
         )
     }
 
@@ -1672,6 +1678,9 @@ final class AnthropicStreamAccumulator {
             stopReason = reason
         }
         if case .object(let usage)? = obj["usage"] {
+            if case .int(let value)? = usage["output_tokens"], value >= 0 {
+                sawMessageDeltaOutput = true
+            }
             mergeUsage(usage)
         }
         return nil
@@ -1755,11 +1764,18 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
     private let deadlineScheduler: (_ delay: TimeInterval, _ work: @escaping () -> Void) -> (() -> Void)
     private let modelID: String
 
+    let ledger: CloudSpendLedger
+    private(set) var runID: String
     private(set) var budget: CloudPlannerBudget
     private(set) var lastUsage: CloudPlannerUsage?
     private(set) var lastTimings: CloudPlannerTimings?
     private(set) var costTotals = CloudPlannerCostTotals()
     private(set) var planningTurn = 0
+    private(set) var lastReservedMicroUSD: Int?
+    private(set) var lastSettledMicroUSD: Int?
+    private(set) var lastUnknownMicroUSD: Int?
+    private(set) var lastRefusalLimit: CloudSpendRefusal?
+    private(set) var lastUsageConflict = false
 
     private let lock = NSLock()
     private var history: [JSONValue] = []
@@ -1771,6 +1787,8 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
     private var activeCompletion: ((Result<CloudPlannerOutcome, CloudPlannerFailure>) -> Void)?
     private var activeBudgetID: String?
     private var activeUpperBound = 0
+    private var activeRequestLeftProcess = false
+    private var activeAcceptedProposal = false
     private var activeAttemptCancelled = false
     private var activeInFlight = false
     private var lastRequestBodyBytes: Data?
@@ -1779,7 +1797,9 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         transport: DirectHTTPTransport? = nil,
         credentialProvider: @escaping () throws -> String? = { nil },
         isEnabled: @escaping () -> Bool = { CloudPlannerSettings.isDirectAPIEnabled() },
-        budget: CloudPlannerBudget = CloudPlannerBudget(),
+        ledger: CloudSpendLedger? = nil,
+        runID: String? = nil,
+        budget: CloudPlannerBudget? = nil,
         model: String = AnthropicDirectPlanner.model,
         clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
         callbackQueue: DispatchQueue = .main,
@@ -1793,9 +1813,14 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
             self.transport = URLSessionDirectHTTPTransport()
             self.ownsTransport = true
         }
+        let resolvedLedger = ledger ?? budget?.ledger ?? CloudSpendLedger()
+        let resolvedRunID = runID ?? budget?.runID ?? "run-\(UUID().uuidString.lowercased())"
+        resolvedLedger.ensureRun(runID: resolvedRunID)
+        self.ledger = resolvedLedger
+        self.runID = resolvedRunID
+        self.budget = CloudPlannerBudget(ledger: resolvedLedger, runID: resolvedRunID)
         self.credentialProvider = credentialProvider
         self.isEnabled = isEnabled
-        self.budget = budget
         self.modelID = model
         self.clock = clock
         self.callbackQueue = callbackQueue
@@ -1830,21 +1855,80 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         return lastRequestBodyBytes
     }
 
-    /// Resets per-run history and installs a fresh run budget while keeping the
-    /// planner and its underlying `URLSession` transport alive for connection reuse.
-    func resetRun(capMicroUSD: Int) {
+    /// Starts a run on the shared ledger with the given `runID` while reusing
+    /// this planner and its `URLSession`. If `runID` already exists on the
+    /// ledger, its spent amounts and cap are NEVER reset.
+    func startNewRun(runID: String, capMicroUSD: Int? = nil, deadlineAt: Double? = nil) {
+        ledger.ensureRun(runID: runID, capMicroUSD: capMicroUSD, deadlineAt: deadlineAt)
         lock.lock()
         history = []
         pendingAssistantContent = nil
         planningTurn = 0
         lastRequestBodyBytes = nil
-        budget = CloudPlannerBudget(capMicroUSD: capMicroUSD)
+        lastReservedMicroUSD = nil
+        lastSettledMicroUSD = nil
+        lastUnknownMicroUSD = nil
+        lastRefusalLimit = nil
+        lastUsageConflict = false
+        self.runID = runID
+        self.budget = CloudPlannerBudget(ledger: ledger, runID: runID)
         lock.unlock()
+    }
+
+    /// Clears conversation history for the current run without resetting its
+    /// ledger cap or spent amounts. A second branch calling `resetRun` never
+    /// receives a fresh cap.
+    func resetRun(capMicroUSD: Int) {
+        lock.lock()
+        let currentRunID = runID
+        history = []
+        pendingAssistantContent = nil
+        planningTurn = 0
+        lastRequestBodyBytes = nil
+        lock.unlock()
+        ledger.ensureRun(runID: currentRunID, capMicroUSD: capMicroUSD)
     }
 
     func invalidate() {
         cancel(reason: "invalidated")
         transport.invalidate()
+    }
+
+    private func recordLedgerMetrics(
+        reserved: Int? = nil,
+        settled: Int? = nil,
+        unknown: Int? = nil,
+        refusal: CloudSpendRefusal? = nil,
+        conflict: Bool = false
+    ) {
+        lock.lock()
+        if let reserved { lastReservedMicroUSD = reserved }
+        if let settled { lastSettledMicroUSD = settled }
+        if let unknown { lastUnknownMicroUSD = unknown }
+        lastRefusalLimit = refusal
+        if conflict { lastUsageConflict = true }
+        lock.unlock()
+    }
+
+    private func mapRefusalToFailure(_ refusal: CloudSpendRefusal, detail: String? = nil) -> CloudPlannerFailure {
+        let kind: CloudPlannerFailureKind
+        switch refusal {
+        case .unknownPrice: kind = .unknownPrice
+        case .runDeadlineExceeded: kind = .timeout
+        case .concurrencyLimit: kind = .busy
+        case .storageUnavailable: kind = .routeUnavailable
+        case .retryAfterPending: kind = .rateLimited
+        case .invalidCap, .runSpendCap, .dailySpendCap, .runRequestLimit,
+             .runRetryLimit, .runTokenLimit, .arithmeticOverflow,
+             .duplicateRequestID, .invalidRequest:
+            kind = .capExceeded
+        }
+        return CloudPlannerFailure(
+            kind: kind,
+            message: detail ?? refusal.userMessage,
+            retryable: false,
+            refusalLimit: refusal
+        )
     }
 
     // MARK: - CloudPlanner
@@ -1860,23 +1944,40 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         guard modelID == Self.model else {
             deliver(completion, .failure(CloudPlannerFailure(
                 kind: .unknownPrice,
-                message: "Direct Anthropic API mode only supports claude-haiku-5-5."
+                message: "Direct Anthropic API mode only supports claude-haiku-5-5.",
+                refusalLimit: .unknownPrice
             )))
             return
         }
         guard CloudPlannerPricing.table(for: modelID) != nil else {
             deliver(completion, .failure(CloudPlannerFailure(
                 kind: .unknownPrice,
-                message: "No pinned pricing table exists for the configured model."
+                message: "No pinned pricing table exists for the configured model.",
+                refusalLimit: .unknownPrice
             )))
             return
         }
-        guard budget.remainingMicroUSD > 0 else {
-            deliver(completion, .failure(CloudPlannerFailure(
-                kind: .capExceeded,
-                message: "Run spend cap has no remaining budget."
-            )))
+        guard ledger.limits.isValid else {
+            deliver(completion, .failure(mapRefusalToFailure(.invalidCap)))
             return
+        }
+        switch ledger.recover() {
+        case .failure(let refusal):
+            deliver(completion, .failure(mapRefusalToFailure(refusal, detail: ledger.lastStorageError ?? refusal.userMessage)))
+            return
+        case .success(let snap):
+            if snap.dayRemainingMicroUSD <= 0 {
+                deliver(completion, .failure(mapRefusalToFailure(.dailySpendCap)))
+                return
+            }
+            lock.lock()
+            let currentRunID = runID
+            lock.unlock()
+            let runSnap = ledger.snapshot(runID: currentRunID)
+            if runSnap.runRemainingMicroUSD <= 0 {
+                deliver(completion, .failure(mapRefusalToFailure(.runSpendCap)))
+                return
+            }
         }
         switch loadValidatedAPIKey() {
         case .failure(let failure):
@@ -1903,15 +2004,22 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         guard modelID == Self.model else {
             deliver(completion, .failure(CloudPlannerFailure(
                 kind: .unknownPrice,
-                message: "Direct Anthropic API mode only supports claude-haiku-5-5."
+                message: "Direct Anthropic API mode only supports claude-haiku-5-5.",
+                refusalLimit: .unknownPrice
             )))
             return
         }
         guard CloudPlannerPricing.table(for: modelID) != nil else {
             deliver(completion, .failure(CloudPlannerFailure(
                 kind: .unknownPrice,
-                message: "No pinned pricing table exists for the configured model."
+                message: "No pinned pricing table exists for the configured model.",
+                refusalLimit: .unknownPrice
             )))
+            return
+        }
+        guard ledger.limits.isValid else {
+            recordLedgerMetrics(refusal: .invalidCap)
+            deliver(completion, .failure(mapRefusalToFailure(.invalidCap)))
             return
         }
 
@@ -1920,7 +2028,8 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
             lock.unlock()
             deliver(completion, .failure(CloudPlannerFailure(
                 kind: .busy,
-                message: "A planner request is already in flight."
+                message: "A planner request is already in flight.",
+                refusalLimit: .concurrencyLimit
             )))
             return
         }
@@ -1928,14 +2037,21 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         activeAttemptID += 1
         let generation = activeAttemptID
         activeAttemptCancelled = false
+        activeRequestLeftProcess = false
+        activeAcceptedProposal = false
         activeCompletion = completion
         planningTurn += 1
+        lastReservedMicroUSD = nil
+        lastSettledMicroUSD = nil
+        lastUnknownMicroUSD = nil
+        lastRefusalLimit = nil
+        lastUsageConflict = false
         let nextHistory = buildAppendedHistory(
             for: request,
             currentHistory: history,
             pendingAssistant: pendingAssistantContent
         )
-        let currentBudget = budget
+        let currentRunID = runID
         lock.unlock()
 
         let apiKey: String
@@ -1962,7 +2078,17 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         lock.unlock()
 
         let estimatedInputTokens = max(1, bodyData.count) + Self.envelopeMarginTokens + Self.visualReserveTokens
-        let totalTimeout = max(0.05, min(request.deadlineSeconds, Self.absoluteTimeoutSeconds))
+        if request.deadlineSeconds <= 0 {
+            recordLedgerMetrics(refusal: .runDeadlineExceeded)
+            finishAttempt(
+                generation: generation,
+                result: .failure(mapRefusalToFailure(.runDeadlineExceeded)),
+                usage: nil,
+                timings: nil
+            )
+            return
+        }
+        let totalTimeout = min(request.deadlineSeconds, Self.absoluteTimeoutSeconds)
         let deadlineAt = clock() + totalTimeout
 
         // Enforce one hard total deadline across the whole request and any retry.
@@ -1983,9 +2109,9 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
             generation: generation,
             attemptNumber: 1,
             requestID: request.requestID,
+            runID: currentRunID,
             bodyData: bodyData,
             apiKey: apiKey,
-            runBudget: currentBudget,
             estimatedInputTokens: estimatedInputTokens,
             pendingHistory: nextHistory,
             deadlineAt: deadlineAt
@@ -2013,22 +2139,31 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         activeBudgetID = nil
         let upperBound = activeUpperBound
         activeUpperBound = 0
-        let runBudget = budget
+        let leftProcess = activeRequestLeftProcess
+        activeRequestLeftProcess = false
         activeInFlight = false
         let usage = CloudPlannerUsage.unknown(
             costBasis: .meteredAPI,
             model: modelID,
-            estimatedUpperBoundMicroUSD: budgetID != nil ? upperBound : nil
+            estimatedUpperBoundMicroUSD: (budgetID != nil && leftProcess) ? upperBound : nil
         )
-        lastUsage = usage
-        costTotals.record(usage)
+        if budgetID != nil && leftProcess {
+            lastUsage = usage
+            lastUnknownMicroUSD = upperBound
+            costTotals.record(usage)
+        }
         lock.unlock()
 
         deadlineCancel?()
         retryCancel?()
         task?.cancel()
         if let budgetID {
-            runBudget.settle(requestID: budgetID, usage: usage)
+            if leftProcess {
+                _ = ledger.markUnknown(requestID: budgetID)
+            } else {
+                _ = ledger.releaseUnused(requestID: budgetID)
+            }
+            _ = ledger.releaseCallSlot(requestID: budgetID)
         }
         if let completion {
             deliver(completion, .failure(CloudPlannerFailure(
@@ -2057,84 +2192,218 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         activeBudgetID = nil
         let upperBound = activeUpperBound
         activeUpperBound = 0
-        let runBudget = budget
+        let leftProcess = activeRequestLeftProcess
+        activeRequestLeftProcess = false
         activeInFlight = false
         let usage = CloudPlannerUsage.unknown(
             costBasis: .meteredAPI,
             model: modelID,
-            estimatedUpperBoundMicroUSD: budgetID != nil ? upperBound : nil
+            estimatedUpperBoundMicroUSD: (budgetID != nil && leftProcess) ? upperBound : nil
         )
-        lastUsage = usage
-        costTotals.record(usage)
+        if budgetID != nil && leftProcess {
+            lastUsage = usage
+            lastUnknownMicroUSD = upperBound
+            costTotals.record(usage)
+        }
         lock.unlock()
 
         retryCancel?()
         task?.cancel()
         if let budgetID {
-            runBudget.settle(requestID: budgetID, usage: usage)
+            if leftProcess {
+                _ = ledger.markUnknown(requestID: budgetID)
+            } else {
+                _ = ledger.releaseUnused(requestID: budgetID)
+            }
+            _ = ledger.releaseCallSlot(requestID: budgetID)
         }
         if let completion {
             deliver(completion, .failure(CloudPlannerFailure(
                 kind: .timeout,
-                message: "Direct API request exceeded the total deadline."
+                message: "Direct API request exceeded the total deadline.",
+                refusalLimit: .runDeadlineExceeded
             )))
         }
     }
 
     // MARK: - Internal request & retry engine
 
+    private func scheduleRetryAfterWait(
+        wait: TimeInterval,
+        generation: Int,
+        attemptNumber: Int,
+        requestID: String,
+        runID: String,
+        bodyData: Data,
+        apiKey: String,
+        estimatedInputTokens: Int,
+        pendingHistory: [JSONValue],
+        deadlineAt: Double
+    ) {
+        let remaining = deadlineAt - clock()
+        if wait > remaining {
+            recordLedgerMetrics(refusal: .retryAfterPending)
+            finishAttempt(
+                generation: generation,
+                result: .failure(CloudPlannerFailure(
+                    kind: .rateLimited,
+                    retryAfterSeconds: wait,
+                    message: "Provider Retry-After wait does not fit the task deadline.",
+                    retryable: false,
+                    refusalLimit: .retryAfterPending
+                )),
+                usage: nil,
+                timings: nil
+            )
+            return
+        }
+        let cancelTimer = retryScheduler(max(0, wait)) { [weak self] in
+            guard let self, self.isCurrentAttempt(generation: generation) else { return }
+            self.lock.lock()
+            self.activeRetryCancel = nil
+            self.lock.unlock()
+            self.startAttempt(
+                generation: generation,
+                attemptNumber: attemptNumber,
+                requestID: requestID,
+                runID: runID,
+                bodyData: bodyData,
+                apiKey: apiKey,
+                estimatedInputTokens: estimatedInputTokens,
+                pendingHistory: pendingHistory,
+                deadlineAt: deadlineAt
+            )
+        }
+        lock.lock()
+        if activeInFlight && activeAttemptID == generation && !activeAttemptCancelled {
+            activeRetryCancel = cancelTimer
+            lock.unlock()
+        } else {
+            lock.unlock()
+            cancelTimer()
+        }
+    }
+
     private func startAttempt(
         generation: Int,
         attemptNumber: Int,
         requestID: String,
+        runID: String,
         bodyData: Data,
         apiKey: String,
-        runBudget: CloudPlannerBudget,
         estimatedInputTokens: Int,
         pendingHistory: [JSONValue],
         deadlineAt: Double
     ) {
         guard isCurrentAttempt(generation: generation) else { return }
 
+        // Check shared Retry-After gate before taking a slot or reserving.
+        let sharedWait = ledger.retryAfterRemainingSeconds()
+        if sharedWait > 0 {
+            scheduleRetryAfterWait(
+                wait: sharedWait,
+                generation: generation,
+                attemptNumber: attemptNumber,
+                requestID: requestID,
+                runID: runID,
+                bodyData: bodyData,
+                apiKey: apiKey,
+                estimatedInputTokens: estimatedInputTokens,
+                pendingHistory: pendingHistory,
+                deadlineAt: deadlineAt
+            )
+            return
+        }
+
+        if clock() > deadlineAt {
+            recordLedgerMetrics(refusal: .runDeadlineExceeded)
+            finishAttempt(
+                generation: generation,
+                result: .failure(mapRefusalToFailure(.runDeadlineExceeded)),
+                usage: nil,
+                timings: nil
+            )
+            return
+        }
+
         guard let upperBound = CloudPlannerPricing.worstCaseReservationMicroUSD(
             model: modelID,
             estimatedInputTokens: estimatedInputTokens,
             maxOutputTokens: Self.maxTokens
         ) else {
+            recordLedgerMetrics(refusal: .unknownPrice)
             finishAttempt(
                 generation: generation,
-                result: .failure(CloudPlannerFailure(
-                    kind: .unknownPrice,
-                    message: "No pinned price exists for this model."
-                )),
+                result: .failure(mapRefusalToFailure(.unknownPrice)),
                 usage: nil,
                 timings: nil
             )
             return
         }
 
-        let budgetID = "\(requestID)#a\(attemptNumber)"
-        guard runBudget.reserve(requestID: budgetID, upperBoundMicroUSD: upperBound) else {
+        // Globally unique attempt ID across runs and app launches (never reused).
+        let budgetID = "att-\(UUID().uuidString.lowercased())"
+        let estimatedTokens = estimatedInputTokens.addingReportingOverflow(Self.maxTokens)
+        guard !estimatedTokens.overflow else {
+            recordLedgerMetrics(refusal: .arithmeticOverflow)
             finishAttempt(
                 generation: generation,
-                result: .failure(CloudPlannerFailure(
-                    kind: .capExceeded,
-                    message: "Request refused before sending: run spend cap would be exceeded."
-                )),
+                result: .failure(mapRefusalToFailure(.arithmeticOverflow)),
                 usage: nil,
                 timings: nil
             )
             return
+        }
+
+        switch ledger.reserve(
+            requestID: budgetID,
+            runID: runID,
+            upperBoundMicroUSD: upperBound,
+            estimatedTokens: estimatedTokens.partialValue,
+            isRetry: attemptNumber > 1,
+            deadlineAt: deadlineAt
+        ) {
+        case .failure(let refusal):
+            if refusal == .retryAfterPending {
+                let wait = max(0, ledger.retryAfterRemainingSeconds())
+                scheduleRetryAfterWait(
+                    wait: wait,
+                    generation: generation,
+                    attemptNumber: attemptNumber,
+                    requestID: requestID,
+                    runID: runID,
+                    bodyData: bodyData,
+                    apiKey: apiKey,
+                    estimatedInputTokens: estimatedInputTokens,
+                    pendingHistory: pendingHistory,
+                    deadlineAt: deadlineAt
+                )
+                return
+            }
+            recordLedgerMetrics(refusal: refusal)
+            let detail = refusal == .storageUnavailable ? ledger.lastStorageError : nil
+            finishAttempt(
+                generation: generation,
+                result: .failure(mapRefusalToFailure(refusal, detail: detail)),
+                usage: nil,
+                timings: nil
+            )
+            return
+        case .success:
+            break
         }
 
         lock.lock()
         guard activeInFlight, activeAttemptID == generation, !activeAttemptCancelled else {
             lock.unlock()
-            runBudget.releaseUnused(requestID: budgetID)
+            _ = ledger.releaseUnused(requestID: budgetID)
+            _ = ledger.releaseCallSlot(requestID: budgetID)
             return
         }
         activeBudgetID = budgetID
         activeUpperBound = upperBound
+        activeRequestLeftProcess = true
+        lastReservedMicroUSD = upperBound
         lock.unlock()
 
         var urlRequest = URLRequest(url: Self.endpointURL)
@@ -2229,7 +2498,8 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                             model: accumulator.currentModel,
                             estimatedUpperBoundMicroUSD: upperBound
                         )
-                        runBudget.settle(requestID: budgetID, usage: usage)
+                        let settled = self.settleAttemptOnLedger(budgetID: budgetID, upperBound: upperBound, usage: usage)
+                        _ = settled
                         self.finishAttempt(
                             generation: generation,
                             result: .failure(newlyFailed),
@@ -2265,7 +2535,7 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                         model: accumulator.currentModel,
                         estimatedUpperBoundMicroUSD: upperBound
                     )
-                    runBudget.settle(requestID: budgetID, usage: usage)
+                    _ = self.settleAttemptOnLedger(budgetID: budgetID, upperBound: upperBound, usage: usage)
                     self.finishAttempt(
                         generation: generation,
                         result: .failure(existingError),
@@ -2292,7 +2562,8 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                         generation: generation,
                         attemptNumber: attemptNumber,
                         budgetID: budgetID,
-                        runBudget: runBudget,
+                        upperBound: upperBound,
+                        runID: runID,
                         failure: failure,
                         usage: usage,
                         timings: timings,
@@ -2322,7 +2593,8 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                         generation: generation,
                         attemptNumber: attemptNumber,
                         budgetID: budgetID,
-                        runBudget: runBudget,
+                        upperBound: upperBound,
+                        runID: runID,
                         failure: failure,
                         usage: usage,
                         timings: timings,
@@ -2344,7 +2616,7 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                         model: accumulator.currentModel,
                         estimatedUpperBoundMicroUSD: upperBound
                     )
-                    runBudget.settle(requestID: budgetID, usage: usage)
+                    _ = self.settleAttemptOnLedger(budgetID: budgetID, upperBound: upperBound, usage: usage)
                     self.finishAttempt(generation: generation, result: .failure(failure), usage: usage, timings: timings)
                     return
                 case .success(let remaining):
@@ -2355,7 +2627,7 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                                 model: accumulator.currentModel,
                                 estimatedUpperBoundMicroUSD: upperBound
                             )
-                            runBudget.settle(requestID: budgetID, usage: usage)
+                            _ = self.settleAttemptOnLedger(budgetID: budgetID, upperBound: upperBound, usage: usage)
                             self.finishAttempt(generation: generation, result: .failure(failure), usage: usage, timings: timings)
                             return
                         }
@@ -2369,7 +2641,7 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                         model: accumulator.currentModel,
                         estimatedUpperBoundMicroUSD: upperBound
                     )
-                    runBudget.settle(requestID: budgetID, usage: usage)
+                    _ = self.settleAttemptOnLedger(budgetID: budgetID, upperBound: upperBound, usage: usage)
                     self.finishAttempt(generation: generation, result: .failure(failure), usage: usage, timings: timings)
 
                 case .success(let assembled):
@@ -2377,6 +2649,7 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                     case .proposeStepGroup(_, _, let rawContent):
                         timings.firstValidTool = self.clock()
                         self.lock.lock()
+                        self.activeAcceptedProposal = true
                         self.history = pendingHistory
                         self.pendingAssistantContent = rawContent
                         self.lock.unlock()
@@ -2386,7 +2659,7 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                         self.pendingAssistantContent = rawContent
                         self.lock.unlock()
                     }
-                    runBudget.settle(requestID: budgetID, usage: assembled.usage)
+                    _ = self.settleAttemptOnLedger(budgetID: budgetID, upperBound: upperBound, usage: assembled.usage)
                     let outcome = CloudPlannerOutcome(
                         route: self.route,
                         response: assembled.response,
@@ -2425,11 +2698,40 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         }
     }
 
+    @discardableResult
+    private func settleAttemptOnLedger(
+        budgetID: String,
+        upperBound: Int,
+        usage: CloudPlannerUsage
+    ) -> CloudSpendSettlementResult {
+        let result: CloudSpendSettlementResult
+        if usage.known, usage.isFinal, usage.costMicroUSD != nil {
+            result = ledger.settle(requestID: budgetID, usage: usage)
+        } else {
+            result = ledger.markUnknown(requestID: budgetID)
+        }
+        _ = ledger.releaseCallSlot(requestID: budgetID)
+        switch result {
+        case .settled(let charged):
+            recordLedgerMetrics(settled: charged, conflict: false)
+        case .alreadySettled(let charged):
+            recordLedgerMetrics(settled: charged, conflict: false)
+        case .conflict(let kept, _):
+            recordLedgerMetrics(settled: kept, conflict: true)
+        case .markedUnknown:
+            recordLedgerMetrics(unknown: upperBound, conflict: false)
+        case .released, .ignored:
+            break
+        }
+        return result
+    }
+
     private func settleAndMaybeRetry(
         generation: Int,
         attemptNumber: Int,
         budgetID: String,
-        runBudget: CloudPlannerBudget,
+        upperBound: Int,
+        runID: String,
         failure: CloudPlannerFailure,
         usage: CloudPlannerUsage,
         timings: CloudPlannerTimings,
@@ -2441,20 +2743,28 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         deadlineAt: Double,
         allowRetry: Bool
     ) {
-        runBudget.settle(requestID: budgetID, usage: usage)
+        _ = settleAttemptOnLedger(budgetID: budgetID, upperBound: upperBound, usage: usage)
         guard isCurrentAttempt(generation: generation) else { return }
         lock.lock()
+        let alreadyAcceptedProposal = activeAcceptedProposal
         if activeAttemptID == generation {
             activeBudgetID = nil
             activeUpperBound = 0
+            activeRequestLeftProcess = false
         }
         lastUsage = usage
         lastTimings = timings
         costTotals.record(usage)
         lock.unlock()
 
-        if allowRetry && attemptNumber <= Self.maxRetries {
-            let wait = max(0, failure.retryAfterSeconds ?? 0)
+        if failure.retryable && (failure.kind == .rateLimited || failure.kind == .overloaded || failure.retryAfterSeconds != nil) {
+            let backoff = max(0, failure.retryAfterSeconds ?? CloudSpendLimits.defaultRetryDelaySeconds)
+            ledger.recordRetryAfter(delaySeconds: backoff)
+        }
+
+        if allowRetry && !alreadyAcceptedProposal && attemptNumber <= Self.maxRetries {
+            let requestedWait = max(0, failure.retryAfterSeconds ?? CloudSpendLimits.defaultRetryDelaySeconds)
+            let wait = max(requestedWait, ledger.retryAfterRemainingSeconds())
             let remaining = deadlineAt - clock()
             if wait <= remaining {
                 let cancelTimer = retryScheduler(wait) { [weak self] in
@@ -2466,9 +2776,9 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                         generation: generation,
                         attemptNumber: attemptNumber + 1,
                         requestID: requestID,
+                        runID: runID,
                         bodyData: bodyData,
                         apiKey: apiKey,
-                        runBudget: runBudget,
                         estimatedInputTokens: estimatedInputTokens,
                         pendingHistory: pendingHistory,
                         deadlineAt: deadlineAt
@@ -2484,6 +2794,21 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
                 }
                 return
             }
+            // Wait does not fit the deadline: fail immediately without sleeping.
+            let deadlineFailure = CloudPlannerFailure(
+                kind: failure.kind,
+                statusCode: failure.statusCode,
+                retryAfterSeconds: wait,
+                errorType: failure.errorType,
+                errorCode: failure.errorCode,
+                requestID: failure.requestID,
+                message: "Retry wait (\(String(format: "%.2f", wait))s) does not fit the task deadline.",
+                retryable: false,
+                refusalLimit: .runDeadlineExceeded
+            )
+            recordLedgerMetrics(refusal: .runDeadlineExceeded)
+            finishAttempt(generation: generation, result: .failure(deadlineFailure), usage: nil, timings: nil)
+            return
         }
         // Usage and timings were already recorded above; pass nil to avoid double counting.
         finishAttempt(generation: generation, result: .failure(failure), usage: nil, timings: nil)
@@ -2508,12 +2833,14 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         }
         let completion = activeCompletion
         let deadlineCancel = activeDeadlineCancel
+        let budgetID = activeBudgetID
         activeDeadlineCancel = nil
         activeCompletion = nil
         activeTask = nil
         activeRetryCancel = nil
         activeBudgetID = nil
         activeUpperBound = 0
+        activeRequestLeftProcess = false
         activeInFlight = false
         if let usage {
             lastUsage = usage
@@ -2524,6 +2851,9 @@ final class AnthropicDirectPlanner: CloudPlanner, CustomStringConvertible {
         }
         lock.unlock()
 
+        if let budgetID {
+            _ = ledger.releaseCallSlot(requestID: budgetID)
+        }
         deadlineCancel?()
         if let completion {
             deliver(completion, result)

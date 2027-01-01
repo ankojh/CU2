@@ -490,7 +490,7 @@ final class RunLog {
         }
     }
 
-    /// Content-free CU-16 planner telemetry for both CLI and direct API routes.
+    /// Content-free CU-16/CU-17 planner telemetry for both CLI and direct API routes.
     /// Never records prompts, screen text, headers, API keys, or tool arguments.
     func plannerAttempt(
         route: String,
@@ -500,7 +500,13 @@ final class RunLog {
         outcome: String,
         attempts: Int,
         planningTurn: Int,
-        errorKind: String? = nil
+        errorKind: String? = nil,
+        reservedMicroUSD: Int? = nil,
+        settledMicroUSD: Int? = nil,
+        unknownMicroUSD: Int? = nil,
+        refusalLimit: String? = nil,
+        callsInFlight: Int? = nil,
+        usageConflict: Bool? = nil
     ) {
         let time = clock()
         emit { run in
@@ -520,6 +526,12 @@ final class RunLog {
                 entry[key] = value
             }
             if let errorKind { entry["error_kind"] = errorKind }
+            if let reservedMicroUSD { entry["reserved_micro_usd"] = max(0, reservedMicroUSD) }
+            if let settledMicroUSD { entry["settled_micro_usd"] = max(0, settledMicroUSD) }
+            if let unknownMicroUSD { entry["unknown_micro_usd"] = max(0, unknownMicroUSD) }
+            if let refusalLimit { entry["refusal_limit"] = refusalLimit }
+            if let callsInFlight { entry["calls_in_flight"] = max(0, callsInFlight) }
+            if let usageConflict { entry["usage_conflict"] = usageConflict }
             return run.timed(entry)
         }
     }

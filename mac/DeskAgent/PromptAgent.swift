@@ -487,10 +487,14 @@ final class PromptAgent: ObservableObject {
     /// Returns true only when the owner explicitly opted in and the stored
     /// setting is a valid boolean. Defaults to false (signed-in CLI route).
     var directAPIEnabled: () -> Bool = { CloudPlannerSettings.isDirectAPIEnabled() }
+    /// Validates the stored daily spend cap before any direct API call or ledger access.
+    var directDailyCapProvider: () -> CloudPlannerSettings.DailyCapValidation = {
+        CloudPlannerSettings.dailyCapMicroUSD()
+    }
     /// Constructs the direct planner lazily. Never called when mode is off.
     var directPlannerFactory: (() -> AnthropicDirectPlanner)? = nil
     /// Hard per-run cap in micro-USD for direct API calls ($0.05 default).
-    var directAPIRunCapMicroUSD: Int = CloudPlannerBudget.defaultRunCapMicroUSD
+    var directAPIRunCapMicroUSD: Int = CloudSpendLimits.defaultRunCapMicroUSD
     /// Maximum model planning turns allowed in one direct API run.
     var directAPIMaxPlanningTurns: Int = 8
     /// Accessibility tree reader used to build baseline and per-step checks.
@@ -506,6 +510,9 @@ final class PromptAgent: ObservableObject {
     private(set) var lastPlannerCostTotals = CloudPlannerCostTotals()
     private(set) var lastDirectRunError: CloudPlannerFailure? = nil
     private var directPlanningTurnCount = 0
+    private var directAcceptedProposalCount = 0
+    private var directDispatchedWriteCount = 0
+    private var directVerifiedStepsCount = 0
     private var directFirstDispatch: Double? = nil
     private var directFirstVerifiedResult: Double? = nil
     /// Every message written for the current run (also after its echo), so a
@@ -3952,7 +3959,13 @@ final class PromptAgent: ObservableObject {
                     usage: planner.lastUsage ?? CloudPlannerUsage.unknown(costBasis: planner.costBasis),
                     outcome: "cancelled",
                     attempts: 1,
-                    planningTurn: directPlanningTurnCount
+                    planningTurn: directPlanningTurnCount,
+                    reservedMicroUSD: planner.lastReservedMicroUSD,
+                    settledMicroUSD: planner.lastSettledMicroUSD,
+                    unknownMicroUSD: planner.lastUnknownMicroUSD,
+                    refusalLimit: planner.lastRefusalLimit?.rawValue,
+                    callsInFlight: planner.ledger.callsInFlight,
+                    usageConflict: planner.lastUsageConflict
                 )
             }
         }
@@ -3991,11 +4004,51 @@ final class PromptAgent: ObservableObject {
         return true
     }
 
+    private func directProgressSuffix() -> String {
+        if directAcceptedProposalCount == 0 && directDispatchedWriteCount == 0 && directVerifiedStepsCount == 0 {
+            return " Nothing was done yet."
+        }
+        var parts: [String] = []
+        if directAcceptedProposalCount > 0 {
+            parts.append("\(directAcceptedProposalCount) step group\(directAcceptedProposalCount == 1 ? "" : "s") accepted")
+        }
+        if directDispatchedWriteCount > 0 {
+            parts.append("\(directDispatchedWriteCount) input\(directDispatchedWriteCount == 1 ? "" : "s") sent")
+        }
+        if directVerifiedStepsCount > 0 {
+            parts.append("\(directVerifiedStepsCount) verified")
+        }
+        return " Already done: \(parts.joined(separator: ", "))."
+    }
+
     private func startDirectPlanningRun(
         userText: String,
         attachedNotes: String,
         generation: Int
     ) {
+        // Validate the daily spend cap before touching the ledger file or calling the provider.
+        switch directDailyCapProvider() {
+        case .missing:
+            let failure = CloudPlannerFailure(
+                kind: .capExceeded,
+                message: "Direct API mode is suspended because no daily spend cap is saved. Turn it off and on again to confirm the limits.",
+                refusalLimit: .invalidCap
+            )
+            lastDirectRunError = failure
+            fail(failure.message)
+            return
+        case .invalid(let reason):
+            let failure = CloudPlannerFailure(
+                kind: .capExceeded,
+                message: "Direct API mode is suspended because the daily spend cap is invalid (\(reason))",
+                refusalLimit: .invalidCap
+            )
+            lastDirectRunError = failure
+            fail(failure.message)
+            return
+        case .valid:
+            break
+        }
         let targetWindow = windowGates.first?.windows().first(where: {
             $0.layer == 0 && $0.isOnScreen && $0.pid != getpid()
         })
@@ -4009,11 +4062,18 @@ final class PromptAgent: ObservableObject {
             return
         }
         activeDirectPlanner = planner
-        // Fresh budget per run while reusing the planner and its URLSession.
-        planner.resetRun(capMicroUSD: directAPIRunCapMicroUSD)
+        // Start a fresh run ID on the shared ledger while reusing the planner and its URLSession.
+        planner.startNewRun(
+            runID: "run-\(generation)-\(UUID().uuidString.lowercased())",
+            capMicroUSD: directAPIRunCapMicroUSD,
+            deadlineAt: planner.ledger.runDeadline()
+        )
         lastPlannerCostTotals = planner.costTotals
         directRunActive = true
         directPlanningTurnCount = 0
+        directAcceptedProposalCount = 0
+        directDispatchedWriteCount = 0
+        directVerifiedStepsCount = 0
         directFirstDispatch = nil
         directFirstVerifiedResult = nil
         lastDirectRunError = nil
@@ -4193,6 +4253,7 @@ final class PromptAgent: ObservableObject {
                 self.lastDirectRunError = failure
                 let timings = planner.lastTimings ?? CloudPlannerTimings()
                 let usage = planner.lastUsage ?? CloudPlannerUsage.unknown(costBasis: planner.costBasis)
+                let refusal = failure.refusalLimit ?? planner.lastRefusalLimit
                 self.log.plannerAttempt(
                     route: planner.route.rawValue,
                     costBasis: planner.costBasis.rawValue,
@@ -4201,9 +4262,23 @@ final class PromptAgent: ObservableObject {
                     outcome: failure.kind.rawValue,
                     attempts: 1,
                     planningTurn: turnNumber,
-                    errorKind: failure.kind.rawValue
+                    errorKind: failure.kind.rawValue,
+                    reservedMicroUSD: planner.lastReservedMicroUSD,
+                    settledMicroUSD: planner.lastSettledMicroUSD,
+                    unknownMicroUSD: planner.lastUnknownMicroUSD,
+                    refusalLimit: refusal?.rawValue,
+                    callsInFlight: planner.ledger.callsInFlight,
+                    usageConflict: planner.lastUsageConflict
                 )
-                self.fail(failure.message)
+                let message: String
+                if failure.kind == .connectionLost && (self.directAcceptedProposalCount > 0 || self.directFirstDispatch != nil) {
+                    message = "Connection lost; I stopped without repeating any action.\(self.directProgressSuffix())"
+                } else if refusal != nil || self.directDispatchedWriteCount > 0 {
+                    message = failure.message + self.directProgressSuffix()
+                } else {
+                    message = failure.message
+                }
+                self.fail(message)
 
             case .success(let outcome):
                 self.lastPlannerOutcome = outcome
@@ -4222,13 +4297,20 @@ final class PromptAgent: ObservableObject {
                         usage: outcome.usage,
                         outcome: outcomeLabel,
                         attempts: outcome.attempts,
-                        planningTurn: turnNumber
+                        planningTurn: turnNumber,
+                        reservedMicroUSD: planner.lastReservedMicroUSD,
+                        settledMicroUSD: planner.lastSettledMicroUSD,
+                        unknownMicroUSD: planner.lastUnknownMicroUSD,
+                        refusalLimit: planner.lastRefusalLimit?.rawValue,
+                        callsInFlight: planner.ledger.callsInFlight,
+                        usageConflict: planner.lastUsageConflict
                     )
                     self.message = text
                     self.finishLog(outcome: outcomeLabel, ok: !unsupported)
                     self.setPhase(unsupported ? .failed : .done)
 
                 case .proposeStepGroup(let toolUseID, let proposal, _):
+                    self.directAcceptedProposalCount += 1
                     let hostRequestID = "d-\(generation)-\(turnNumber)"
                     let hostIdemKey = "dk-\(generation)-\(turnNumber)-\(UUID().uuidString.lowercased().prefix(8))"
                     // The window may have moved since the run started.
@@ -4283,6 +4365,8 @@ final class PromptAgent: ObservableObject {
                            self.directFirstDispatch == nil {
                             self.directFirstDispatch = dispatchAttemptedAt
                         }
+                        self.directDispatchedWriteCount += stepResult.metrics.writeCalls
+                        self.directVerifiedStepsCount += stepResult.metrics.verifiedSteps
                         if stepResult.metrics.verifiedSteps > 0,
                            self.directFirstVerifiedResult == nil {
                             self.directFirstVerifiedResult = self.log.now()
@@ -4297,7 +4381,13 @@ final class PromptAgent: ObservableObject {
                             usage: outcome.usage,
                             outcome: stepResult.code,
                             attempts: outcome.attempts,
-                            planningTurn: turnNumber
+                            planningTurn: turnNumber,
+                            reservedMicroUSD: planner.lastReservedMicroUSD,
+                            settledMicroUSD: planner.lastSettledMicroUSD,
+                            unknownMicroUSD: planner.lastUnknownMicroUSD,
+                            refusalLimit: planner.lastRefusalLimit?.rawValue,
+                            callsInFlight: planner.ledger.callsInFlight,
+                            usageConflict: planner.lastUsageConflict
                         )
                         guard self.directRunActive, self.phase == .running, self.turnID == generation else {
                             return

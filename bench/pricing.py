@@ -598,11 +598,6 @@ class SpendCap:
         else:
             if type(actual_micro_usd) is not int or actual_micro_usd < 0:
                 raise ValueError("actual_micro_usd must be a non-negative integer")
-            if actual_micro_usd > reserved:
-                # Never allow actual observed charges to silently exceed the bound.
-                self._state["reserved_micro_usd"] = int(self._state["reserved_micro_usd"]) + (
-                    actual_micro_usd - reserved
-                )
             actual = actual_micro_usd
             estimated = actual
             entry["status"] = "settled"
