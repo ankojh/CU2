@@ -444,6 +444,24 @@ final class PromptAgent: ObservableObject {
     var instantVerifyAttemptOnce: Bool = false
     var instantDriverTimeout: TimeInterval = 4.0
     var instantInstalledAppsOverride: [String]? = nil
+    struct GroundingAppIdentity: Equatable {
+        let name: String
+        let bundleID: String
+        let bundlePath: String
+    }
+
+    let groundingEvidenceStore = GroundingEvidenceStore()
+    var groundingToolDispatcher: GroundingToolDispatching?
+    var groundingProcessStartNs: (pid_t) -> Int = { SceneReader.processLaunchTimeNs(pid: $0) }
+    var groundingAppIdentity: (pid_t) -> GroundingAppIdentity? = { pid in
+        guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        return GroundingAppIdentity(
+            name: app.localizedName ?? "",
+            bundleID: app.bundleIdentifier ?? "",
+            bundlePath: app.bundleURL?.path ?? ""
+        )
+    }
+    var groundingDriverTimeout: TimeInterval = 4.0
     /// Every message written for the current run (also after its echo), so a
     /// fresh engine can be given the request if the old one is lost.
     private var runSent: [Outgoing] = []
@@ -916,6 +934,7 @@ final class PromptAgent: ObservableObject {
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
         fastPathGrants.revokeAll()
+        groundingEvidenceStore.clear()
         cancelNoteLearning()
         liveRequestDriver.cancelUtterance()
         unfinishedContext = nil
@@ -1457,6 +1476,7 @@ final class PromptAgent: ObservableObject {
         driverResetGeneration += 1
         let generation = driverResetGeneration
         sceneReader.invalidate(reason: .takeover)
+        groundingEvidenceStore.clear()
         for gate in windowGates { gate.driverDidReset() }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let stop = Process()
@@ -1984,6 +2004,12 @@ final class PromptAgent: ObservableObject {
             if let wid = resolvedWid, wid != mapped.windowID { return nil }
             resolvedPid = Int64(mapped.pid)
             resolvedWid = Int64(mapped.windowID)
+        } else if let token = target.elementToken,
+                  let grounded = groundingEvidenceStore.target(for: token) {
+            if let pid = resolvedPid, pid != Int64(grounded.pid) { return nil }
+            if let wid = resolvedWid, wid != Int64(grounded.windowID) { return nil }
+            resolvedPid = Int64(grounded.pid)
+            resolvedWid = Int64(grounded.windowID)
         }
         guard let pid = resolvedPid, let wid = resolvedWid, pid > 0, wid > 0 else { return nil }
         return CommandTarget(
@@ -2020,7 +2046,38 @@ final class PromptAgent: ObservableObject {
         var role: String?
         var label: String?
         var isSecure = false
-        if let token = envelope.target.elementToken {
+        var isFormSubmit = false
+        if envelope.branch == ControlGroundingEnvelopeBuilder.branch {
+            let activeDriver = groundingToolDispatcher ?? (windowGates.first?.raiser as? GroundingToolDispatching)
+            if let grounded = groundingEvidenceStore.validatedEvidence(
+                for: envelope,
+                sessionEpoch: activeDriver?.connectionEpoch,
+                processStartNs: groundingProcessStartNs,
+                bundleID: { [weak self] targetPid in self?.groundingAppIdentity(targetPid)?.bundleID }
+            ) {
+                return FastPathTargetEvidence(
+                    bundleID: localBundle,
+                    role: grounded.role,
+                    label: grounded.label,
+                    isDocumentApp: isDocApp,
+                    documentHasText: docHasText,
+                    isProtectedOSApp: isProtectedOS,
+                    isOwnPanel: isOwnPanel,
+                    isSecureField: grounded.isSecureField,
+                    isFormSubmit: grounded.isFormSubmit,
+                    knownSnapshot: true
+                )
+            }
+            return FastPathTargetEvidence(
+                bundleID: localBundle,
+                isDocumentApp: isDocApp,
+                documentHasText: docHasText,
+                isProtectedOSApp: isProtectedOS,
+                isOwnPanel: isOwnPanel,
+                knownSnapshot: false,
+                staleHandle: true
+            )
+        } else if let token = envelope.target.elementToken {
             let info = speakingGate.tokenInfo(token)
             let snapTarget = windowGates.first?.snapshotTarget(for: token)
             let matchesTarget = snapTarget.map { mapped in
@@ -2031,13 +2088,14 @@ final class PromptAgent: ObservableObject {
                 role = info.role
                 label = info.label
                 isSecure = info.isSecure
+                isFormSubmit = false
             }
         }
         return FastPathTargetEvidence(
             bundleID: localBundle, role: role, label: label,
             isDocumentApp: isDocApp, documentHasText: docHasText,
             isProtectedOSApp: isProtectedOS, isOwnPanel: isOwnPanel,
-            isSecureField: isSecure, isFormSubmit: false, knownSnapshot: knownSnapshot
+            isSecureField: isSecure, isFormSubmit: isFormSubmit, knownSnapshot: knownSnapshot
         )
     }
 
@@ -2150,6 +2208,129 @@ final class PromptAgent: ObservableObject {
                 }
                 completion?(freshNotices)
             }
+        }
+    }
+
+    /// Real CU-11 grounding entry point off the cloud path.
+    /// Reads `get_window_state(include_screenshot: false, tree_format: "elements")`
+    /// through the ready-only driver connection, resolving app identity and window
+    /// ownership locally and applying excluded-app, Stop, and pause rules without
+    /// touching the cloud route's gate caches.
+    /// Nothing calls this in production yet.
+    func groundControl(
+        _ request: GroundingRequest,
+        pid: pid_t,
+        windowID: Int,
+        actionMayHaveBeenSent: Bool = false,
+        completion: @escaping (GroundingResult) -> Void
+    ) {
+        guard Thread.isMainThread else {
+            completion(.unavailable(code: "not_main_thread"))
+            return
+        }
+        let startedAt = log.now()
+        func finishUnavailable(_ code: String) {
+            groundingEvidenceStore.invalidateWindow(pid: pid, windowID: windowID)
+            let result = GroundingResult.unavailable(code: code)
+            log.grounding(
+                outcome: result.outcomeName,
+                code: result.code,
+                candidateCount: result.candidateCount,
+                reobserved: false,
+                narrowed: false,
+                durationMs: (log.now() - startedAt) * 1000.0
+            )
+            completion(result)
+        }
+        if paused {
+            finishUnavailable("paused")
+            return
+        }
+        if phase == .stopped {
+            finishUnavailable("stopped")
+            return
+        }
+        guard pid > 0, windowID > 0 else {
+            finishUnavailable("invalid_target")
+            return
+        }
+        guard let gate = windowGates.first else {
+            finishUnavailable("window_unverified")
+            return
+        }
+        guard gate.windows().contains(where: { $0.windowID == windowID && $0.pid == pid }) else {
+            finishUnavailable("window_owner_pid_mismatch")
+            return
+        }
+        guard let identity = groundingAppIdentity(pid) else {
+            finishUnavailable("app_identity_unavailable")
+            return
+        }
+        let resolvedName = identity.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBundleID = identity.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBundlePath = identity.bundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !resolvedName.isEmpty, !resolvedBundleID.isEmpty, !resolvedBundlePath.isEmpty else {
+            finishUnavailable("app_identity_unavailable")
+            return
+        }
+        if SceneReader.isExcludedTarget(
+            pid: pid,
+            name: resolvedName,
+            bundleID: resolvedBundleID,
+            bundlePath: resolvedBundlePath
+        ) {
+            finishUnavailable("excluded_app")
+            return
+        }
+        let driver = groundingToolDispatcher ?? (gate.raiser as? GroundingToolDispatching)
+        guard let driver, driver.isReadyForInstantCall else {
+            driver?.warmConnection()
+            finishUnavailable("driver_cold")
+            return
+        }
+        let startTurnID = turnID
+        let requireLiveTurn = turnLive || phase == .running
+        let docGate = documentGuards.first
+        let isDocApp = docGate?.isDocumentApp(pid: Int(pid), bundleID: resolvedBundleID) ?? false
+        let docHasText = isDocApp ? docGate?.documentHasText(pid: Int(pid), windowID: windowID) : nil
+        let isProtectedOS = FastPathClassifier.isProtectedOSBundle(resolvedBundleID)
+        let isOwnPanel = pid == getpid()
+        ControlGroundingCoordinator.run(
+            request: request,
+            pid: pid,
+            windowID: windowID,
+            bundleID: resolvedBundleID,
+            driver: driver,
+            store: groundingEvidenceStore,
+            processStartNs: groundingProcessStartNs,
+            isStopped: { [weak self] in
+                guard let self else { return true }
+                if self.phase == .stopped || self.turnID != startTurnID { return true }
+                if requireLiveTurn && (!self.turnLive || self.phase != .running) { return true }
+                return false
+            },
+            isPaused: { [weak self] in self?.paused ?? true },
+            timeout: min(groundingDriverTimeout, 1.5),
+            actionMayHaveBeenSent: actionMayHaveBeenSent,
+            isDocumentApp: isDocApp,
+            documentHasText: docHasText,
+            isProtectedOSApp: isProtectedOS,
+            isOwnPanel: isOwnPanel
+        ) { [weak self] result, coverage, reobserved, narrowed in
+            if let self {
+                self.log.grounding(
+                    outcome: result.outcomeName,
+                    code: result.code,
+                    candidateCount: result.candidateCount,
+                    reobserved: reobserved,
+                    narrowed: narrowed,
+                    durationMs: (self.log.now() - startedAt) * 1000.0,
+                    coverageTier: coverage?.tier.rawValue,
+                    elementCount: coverage?.elementCount,
+                    truncated: coverage?.isTruncated
+                )
+            }
+            completion(result)
         }
     }
 

@@ -384,6 +384,37 @@ final class RunLog {
         emit { $0.timed(["event": "interrupt", "at": time]) }
     }
 
+    /// Content-free CU-11 grounding log entry. Never accepts labels, values, or titles.
+    func grounding(
+        outcome: String,
+        code: String,
+        candidateCount: Int,
+        reobserved: Bool,
+        narrowed: Bool,
+        durationMs: Double,
+        coverageTier: String? = nil,
+        elementCount: Int? = nil,
+        truncated: Bool? = nil
+    ) {
+        let time = clock()
+        emit { run in
+            var entry: [String: Any] = [
+                "event": "grounding",
+                "at": time,
+                "outcome": outcome,
+                "code": code,
+                "candidate_count": candidateCount,
+                "reobserved": reobserved,
+                "narrowed": narrowed,
+                "duration_ms": max(0.0, durationMs),
+            ]
+            if let coverageTier { entry["coverage_tier"] = coverageTier }
+            if let elementCount { entry["element_count"] = elementCount }
+            if let truncated { entry["truncated"] = truncated }
+            return run.timed(entry)
+        }
+    }
+
     /// Ends the active run and waits until its file is complete on disk.
     func endRun(outcome: String, ok: Bool, messageChars: Int, message: String? = nil) {
         let at = clock()

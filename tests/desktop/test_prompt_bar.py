@@ -1681,6 +1681,7 @@ def harness_binary() -> Path:
             str(MAC / "FastPathAuth.swift"),
             str(MAC / "FastPathVerify.swift"),
             str(MAC / "InstantCommand.swift"),
+            str(MAC / "ControlGrounding.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
@@ -12315,3 +12316,892 @@ def test_cu10_reader_decision_thresholds_and_edge_cases(
     assert res["tab_unchanged"]["proven_absent"] is True
     assert res["scroll_point_scale2"] == {"x": 600.0, "y": 500.0}
     assert res["scroll_point_bad_scale"] is True
+
+
+# ---------------------------------------------------------------------------
+# CU-11: Choose a control from evidence before using pixels
+# ---------------------------------------------------------------------------
+
+
+def _cu11_elements_reply(
+    snapshot_id: str,
+    elements: list[dict[str, Any]],
+    *,
+    pid: int = 100,
+    window_id: int = 101,
+    truncated: bool = False,
+    elements_complete: bool | None = True,
+    truncation_reason: str | None = None,
+    degraded_reason: str | None = None,
+    tabs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "pid": pid,
+        "window_id": window_id,
+        "snapshot_id": snapshot_id,
+        "truncated": truncated,
+        "elements": elements,
+    }
+    if elements_complete is not None:
+        payload["elements_complete"] = elements_complete
+    if truncation_reason is not None:
+        payload["truncation_reason"] = truncation_reason
+    if degraded_reason is not None:
+        payload["degraded_reason"] = degraded_reason
+    if tabs is not None:
+        payload["tabs"] = tabs
+    return {"kind": "result", "payload": {"structuredContent": payload}}
+
+
+def _cu11_el(
+    index: int,
+    snapshot_id: str,
+    role: str,
+    label: str = "",
+    *,
+    actions: list[str] | None = None,
+    parent_index: int | None = None,
+    depth: int = 0,
+    enabled: bool = True,
+    value: str | None = None,
+    tab_id: str | None = None,
+    frame: dict[str, int | float] | None = None,
+) -> dict[str, Any]:
+    el: dict[str, Any] = {
+        "element_index": index,
+        "element_token": f"{snapshot_id}:{index}",
+        "role": role,
+        "label": label,
+        "actions": actions if actions is not None else (["AXPress"] if role == "AXButton" else []),
+        "frame": frame
+        if frame is not None
+        else {"x": 10 + index * 20, "y": 20, "width": 80, "height": 28},
+        "depth": depth,
+        "enabled": enabled,
+    }
+    if parent_index is not None:
+        el["parent_index"] = parent_index
+    if value is not None:
+        el["value"] = value
+    if tab_id is not None:
+        el["tab_id"] = tab_id
+    return el
+
+
+def _cu11_wait_run(agent: Agent, what: str = "grounding run") -> dict[str, Any]:
+    def probe() -> dict[str, Any] | None:
+        state = agent.send("groundingPoll")
+        return state if state["done"] else None
+
+    return dict(_wait(probe, what))
+
+
+def _cu11_install_live_world(agent: Agent) -> None:
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[
+            _window(101, 100, owner="Editor", title="Draft", x=0, y=0, width=800, height=600),
+            _window(201, 200, owner="Passwords", title="Vault", x=0, y=0, width=800, height=600),
+        ],
+        running_apps=[
+            {"pid": 100, "name": "Editor", "bundle": "com.example.Editor"},
+            {"pid": 200, "name": "Passwords", "bundle": "com.apple.Passwords"},
+        ],
+        panel_shield={"x": 20, "y": 20, "width": 160, "height": 120, "visible": True},
+    )
+    assert agent.send("fastPathInstallLiveGates") == {"ok": True}
+    agent.send("run", text="hang on the report")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the live turn")
+
+
+def test_cu11_grounding_registered_and_structure() -> None:
+    project = (MAC.parent / "DeskAgent.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+    assert "path = ControlGrounding.swift;" in project
+    assert "/* ControlGrounding.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* ControlGrounding.swift in Sources */," in project
+    pb_src = Path(__file__).read_text(encoding="utf-8")
+    assert 'str(MAC / "ControlGrounding.swift"),' in pb_src
+
+    cg_src = (MAC / "ControlGrounding.swift").read_text(encoding="utf-8")
+    fw_src = (MAC / "FrontWindow.swift").read_text(encoding="utf-8")
+    pa_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    fp_src = (MAC / "FastPathAuth.swift").read_text(encoding="utf-8")
+    assert "fileprivate init(" in cg_src
+    assert "var connectionEpoch: Int { generation }" in fw_src
+    for banned in (
+        "ControlGrounding",
+        "GroundingToolDispatching",
+        "GroundingRequest",
+        "GroundingObservation",
+        "GroundingResult",
+        "GroundedControlHandle",
+        "GroundingEvidenceStore",
+    ):
+        assert banned not in fw_src
+    # Removed forgery/test-only helpers (items 1 & 6).
+    for removed in (
+        "GroundingBrowserResult",
+        "browserLocator",
+        "resolveBrowser",
+        "browserResult(",
+        "resolveTab(",
+        "func logSummary(",
+    ):
+        assert removed not in cg_src
+        assert removed not in pa_src
+    # groundControl takes no caller-supplied identity params (item 5).
+    gc_sig = pa_src.split("func groundControl(", 1)[1].split(")", 1)[0]
+    for param in ("appName:", "bundleID:", "bundlePath:"):
+        assert param not in gc_sig
+    assert "func groundControl(" in pa_src
+    assert "Nothing calls this in production yet." in pa_src
+    assert "SceneReader.isExcludedTarget(" in pa_src
+    # Doc comment restored onto resolveInstantTarget (item 7).
+    assert (
+        "/// Picks the unambiguous frontmost on-screen window that is not DeskAgent's\n"
+        "    /// own panel, using local window and running-app data.\n"
+        "    private func resolveInstantTarget()"
+    ) in pa_src
+    # Hard stale_handle deny in FastPathClassifier (item 2).
+    assert 'return (.deny, "stale_handle")' in fp_src
+    assert '"include_screenshot": false' in cg_src
+    assert '"tree_format": "elements"' in cg_src
+
+
+def test_cu11_duplicate_save_buttons_and_ancestor_disambiguation(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    reply = _cu11_elements_reply(
+        "s1",
+        [
+            _cu11_el(0, "s1", "AXWindow", "Editor"),
+            _cu11_el(1, "s1", "AXGroup", "Main Toolbar", parent_index=0, depth=1),
+            _cu11_el(2, "s1", "AXButton", "Save", parent_index=1, depth=2, value="secret-val"),
+            _cu11_el(3, "s1", "AXGroup", "Export Sheet", parent_index=0, depth=1),
+            _cu11_el(4, "s1", "AXButton", "Save", parent_index=3, depth=2),
+        ],
+    )
+    dup = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Save", "action": "click"},
+        reply=reply,
+    )
+    assert dup["result"] == {
+        "outcome": "ambiguous",
+        "candidate_count": 2,
+        "code": "ambiguous_candidates",
+    }
+
+    scoped = agent.send(
+        "groundingResolvePure",
+        request={
+            "role": "AXButton",
+            "name": "Save",
+            "ancestorName": "Export Sheet",
+            "action": "click",
+        },
+        reply=reply,
+    )
+    assert scoped["result"]["outcome"] == "resolved"
+    assert scoped["result"]["element_token"] == "s1:4"
+    assert scoped["result"]["element_index"] == 4
+    assert scoped["result"]["evidence_known"] is True
+
+    # recordResolved refuses handles unless recordObservation already recorded the same binding.
+    rec = agent.send("groundingRecordResolvedCheck", handleKey=scoped["result"]["handle_key"])
+    assert rec == {
+        "ok": True,
+        "without_obs": False,
+        "wrong_epoch": False,
+        "with_matching_obs": True,
+    }
+
+
+def test_cu11_renamed_tab_pid_reuse_missing_replaced_and_driver_restart(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+
+    # Tab requested with no tabs in observation -> unavailable("tab_unverified").
+    no_tabs_reply = _cu11_elements_reply("t0", [_cu11_el(0, "t0", "AXButton", "Next Page")])
+    unverified = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Next Page", "targetTabID": "tab-42"},
+        reply=no_tabs_reply,
+    )
+    assert unverified["result"] == {"outcome": "unavailable", "code": "tab_unverified"}
+
+    # Requested tab present but inactive (tab-10 is active) -> stale("tab_not_active").
+    inactive_reply = _cu11_elements_reply(
+        "t1",
+        [_cu11_el(0, "t1", "AXButton", "Next Page", tab_id="tab-42")],
+        tabs=[
+            {"tab_id": "tab-10", "active": True, "title": "Old Title"},
+            {"tab_id": "tab-42", "active": False, "title": "Renamed Title"},
+        ],
+    )
+    inactive = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Next Page", "targetTabID": "tab-42"},
+        reply=inactive_reply,
+    )
+    assert inactive["result"] == {"outcome": "stale", "code": "tab_not_active"}
+
+    # Renamed tab matches by exact target tab_id when active, never by old title.
+    active_reply = _cu11_elements_reply(
+        "t2",
+        [_cu11_el(0, "t2", "AXButton", "Next Page", tab_id="tab-42")],
+        tabs=[
+            {"tab_id": "tab-10", "active": False, "title": "Old Title"},
+            {"tab_id": "tab-42", "active": True, "title": "Renamed Title"},
+        ],
+    )
+    by_title = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Next Page", "targetTabID": "Old Title"},
+        reply=active_reply,
+    )
+    assert by_title["result"] == {"outcome": "stale", "code": "tab_not_found"}
+
+    resolved = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Next Page", "targetTabID": "tab-42"},
+        reply=active_reply,
+        processStartNs=1000,
+        sessionEpoch=1,
+        revision=5,
+    )
+    assert resolved["result"]["outcome"] == "resolved"
+    assert resolved["result"]["tab_id"] == "tab-42"
+    hkey = resolved["result"]["handle_key"]
+
+    # Reused PID with a different process start time.
+    reused = agent.send(
+        "groundingValidateHandle",
+        handleKey=hkey,
+        processStartNs=2000,
+    )
+    assert reused == {"ok": True, "valid": False, "stale_code": "process_reused"}
+
+    # Control disappeared between observation and use.
+    missing = agent.send(
+        "groundingValidateHandle",
+        handleKey=hkey,
+        observationReply=_cu11_elements_reply("t2", []),
+        processStartNs=1000,
+        sessionEpoch=1,
+        revision=5,
+    )
+    assert missing == {"ok": True, "valid": False, "stale_code": "control_missing"}
+
+    # Old index now points to a different control.
+    replaced = agent.send(
+        "groundingValidateHandle",
+        handleKey=hkey,
+        observationReply=_cu11_elements_reply(
+            "t2",
+            [_cu11_el(0, "t2", "AXCheckBox", "Delete All", actions=["AXPress"])],
+        ),
+        processStartNs=1000,
+        sessionEpoch=1,
+        revision=5,
+    )
+    assert replaced == {"ok": True, "valid": False, "stale_code": "control_replaced"}
+
+    # Driver connection restart bumps epoch and invalidates handle.
+    epoch_mismatch = agent.send(
+        "groundingValidateHandle",
+        handleKey=hkey,
+        sessionEpoch=2,
+    )
+    assert epoch_mismatch == {"ok": True, "valid": False, "stale_code": "epoch_mismatch"}
+
+    # Real DriverMCPClient.connectionEpoch advances monotonically on reset().
+    epochs = agent.send("groundingDriverEpochTest")
+    assert epochs["ok"] is True
+    assert epochs["e0"] < epochs["e1"] < epochs["e2"]
+
+
+def test_cu11_blank_canvas_opaque_region_truncated_locked_not_actionable_and_not_found(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    _cu11_install_live_world(agent)
+
+    # Blank canvas (only containers) -> visual_needed.
+    blank = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Next Page"},
+        reply=_cu11_elements_reply(
+            "c1",
+            [
+                _cu11_el(0, "c1", "AXWindow", "Canvas"),
+                _cu11_el(1, "c1", "AXGroup", "", parent_index=0, depth=1),
+            ],
+        ),
+    )
+    assert blank["result"] == {"outcome": "visual_needed", "code": "blank_canvas"}
+    assert blank["coverage"]["tier"] == "weak"
+
+    # Drawing window with Close/Minimize, labelled toolbar, and large unlabelled leaf canvas.
+    drawing_reply = _cu11_elements_reply(
+        "op1",
+        [
+            _cu11_el(
+                0,
+                "op1",
+                "AXWindow",
+                "Drawing",
+                frame={"x": 0, "y": 0, "width": 1000, "height": 800},
+            ),
+            _cu11_el(
+                1,
+                "op1",
+                "AXButton",
+                "Close",
+                parent_index=0,
+                depth=1,
+                frame={"x": 10, "y": 8, "width": 14, "height": 14},
+            ),
+            _cu11_el(
+                2,
+                "op1",
+                "AXButton",
+                "Minimize",
+                parent_index=0,
+                depth=1,
+                frame={"x": 32, "y": 8, "width": 14, "height": 14},
+            ),
+            _cu11_el(
+                3,
+                "op1",
+                "AXToolbar",
+                "Tools",
+                parent_index=0,
+                depth=1,
+                frame={"x": 0, "y": 30, "width": 1000, "height": 50},
+            ),
+            _cu11_el(
+                4,
+                "op1",
+                "AXButton",
+                "Brush",
+                parent_index=3,
+                depth=2,
+                frame={"x": 12, "y": 36, "width": 60, "height": 32},
+            ),
+            _cu11_el(
+                5,
+                "op1",
+                "AXGroup",
+                "",
+                parent_index=0,
+                depth=1,
+                frame={"x": 0, "y": 80, "width": 1000, "height": 720},
+            ),
+        ],
+    )
+    opaque = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Export"},
+        reply=drawing_reply,
+    )
+    assert opaque["result"] == {"outcome": "visual_needed", "code": "opaque_region"}
+    assert opaque["coverage"]["tier"] == "complete"
+    assert opaque["coverage"]["opaque_region_fraction"] >= 0.40
+
+    # Unique match elsewhere in the same window still resolves.
+    brush = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Brush"},
+        reply=drawing_reply,
+    )
+    assert brush["result"]["outcome"] == "resolved"
+    assert brush["result"]["element_token"] == "op1:4"
+
+    # Matching control that is disabled or lacks a usable action -> not_actionable.
+    disabled = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Submit"},
+        reply=_cu11_elements_reply(
+            "na1",
+            [
+                _cu11_el(0, "na1", "AXWindow", "Form"),
+                _cu11_el(1, "na1", "AXButton", "Submit", parent_index=0, depth=1, enabled=False),
+            ],
+        ),
+    )
+    assert disabled["result"] == {"outcome": "unavailable", "code": "not_actionable"}
+
+    no_action = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Submit"},
+        reply=_cu11_elements_reply(
+            "na2",
+            [
+                _cu11_el(0, "na2", "AXWindow", "Form"),
+                _cu11_el(1, "na2", "AXButton", "Submit", parent_index=0, depth=1, actions=[]),
+            ],
+        ),
+    )
+    assert no_action["result"] == {"outcome": "unavailable", "code": "not_actionable"}
+
+    # Locked screen / launching app / refusal -> unavailable (never visual_needed).
+    for reason in ("screen_locked", "ax_app_launching", "ax_window_unresolved"):
+        degraded = agent.send(
+            "groundingResolvePure",
+            request={"role": "AXButton", "name": "Next Page"},
+            reply=_cu11_elements_reply("d1", [], degraded_reason=reason),
+        )
+        assert degraded["result"] == {"outcome": "unavailable", "code": reason}
+
+    refused = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Next Page"},
+        reply={
+            "kind": "rpcError",
+            "payload": {"code": "window_owner_pid_mismatch", "message": "pid mismatch"},
+        },
+    )
+    assert refused["result"] == {
+        "outcome": "unavailable",
+        "code": "window_owner_pid_mismatch",
+    }
+
+    # Well-covered tree with described content and no large opaque region -> not_found.
+    absent = agent.send(
+        "groundingResolvePure",
+        request={"role": "AXButton", "name": "Missing Control"},
+        reply=_cu11_elements_reply(
+            "f1",
+            [
+                _cu11_el(
+                    0,
+                    "f1",
+                    "AXWindow",
+                    "Editor",
+                    frame={"x": 0, "y": 0, "width": 800, "height": 600},
+                ),
+                _cu11_el(
+                    1,
+                    "f1",
+                    "AXButton",
+                    "Next Page",
+                    parent_index=0,
+                    depth=1,
+                    frame={"x": 20, "y": 20, "width": 100, "height": 30},
+                ),
+                _cu11_el(
+                    2,
+                    "f1",
+                    "AXStaticText",
+                    "Document body",
+                    parent_index=0,
+                    depth=1,
+                    frame={"x": 20, "y": 60, "width": 760, "height": 500},
+                ),
+            ],
+        ),
+    )
+    assert absent["result"] == {"outcome": "unavailable", "code": "not_found"}
+    assert absent["coverage"]["tier"] == "complete"
+
+    # Truncated tree narrowed once: still incomplete -> never resolved.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu11_elements_reply(
+                "tr1",
+                [_cu11_el(0, "tr1", "AXButton", "Next Page")],
+                truncated=True,
+                elements_complete=False,
+                truncation_reason="node_limit",
+            ),
+            _cu11_elements_reply(
+                "tr2",
+                [_cu11_el(0, "tr2", "AXButton", "Next Page")],
+                truncated=True,
+                elements_complete=False,
+                truncation_reason="node_limit",
+            ),
+        ],
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=101,
+    )
+    still_trunc = _cu11_wait_run(agent, "truncated narrow still incomplete")
+    assert still_trunc["result"] == {"outcome": "visual_needed", "code": "truncated_tree"}
+    assert len(still_trunc["state_calls"]) == 2
+    assert still_trunc["state_calls"][0]["arguments"]["include_screenshot"] is False
+    assert still_trunc["state_calls"][0]["arguments"]["tree_format"] == "elements"
+    assert "query" not in still_trunc["state_calls"][0]["arguments"]
+    assert still_trunc["state_calls"][1]["arguments"]["query"] == "Next Page"
+
+    # Truncated tree narrowed once -> complete single match resolves.
+    agent.send(
+        "groundingQueueReplies",
+        replies=[
+            _cu11_elements_reply(
+                "tr3",
+                [_cu11_el(0, "tr3", "AXButton", "Next Page")],
+                truncated=True,
+                elements_complete=False,
+            ),
+            _cu11_elements_reply(
+                "tr4",
+                [_cu11_el(0, "tr4", "AXButton", "Next Page")],
+                truncated=False,
+                elements_complete=True,
+            ),
+        ],
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=101,
+    )
+    narrowed_ok = _cu11_wait_run(agent, "truncated narrow succeeds")
+    assert narrowed_ok["result"]["outcome"] == "resolved"
+    assert narrowed_ok["result"]["element_token"] == "tr4:0"
+
+
+def test_cu11_dispatch_element_token_stale_grant_and_disappeared_control(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    _cu11_install_live_world(agent)
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        replies=[
+            _cu11_elements_reply(
+                "g1",
+                [
+                    _cu11_el(0, "g1", "AXWindow", "Draft"),
+                    _cu11_el(1, "g1", "AXButton", "Next Page", parent_index=0, depth=1),
+                    _cu11_el(2, "g1", "AXButton", "Send", parent_index=0, depth=1),
+                ],
+            ),
+        ],
+    )
+
+    # 1. Unique harmless button resolves and dispatches with element_token, no x/y.
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=101,
+    )
+    next_res = _cu11_wait_run(agent, "resolve Next Page")
+    assert next_res["result"]["outcome"] == "resolved"
+    for call in next_res["state_calls"]:
+        assert call["tool"] == "get_window_state"
+        assert call["arguments"]["include_screenshot"] is False
+        assert call["arguments"]["tree_format"] == "elements"
+
+    next_disp = agent.send("groundingDispatchHandle", handleKey=next_res["result"]["handle_key"])
+    assert next_disp["ok"] is True
+    assert next_disp["dispatch"]["ok"] is True
+    assert len(next_disp["sent_calls"]) == 1
+    sent_args = next_disp["sent_calls"][0]["arguments"]
+    assert sent_args["element_token"] == "g1:1"
+    assert "x" not in sent_args
+    assert "y" not in sent_args
+
+    # 2. Item 10: newer observation of same window no longer contains Next Page -> stale_handle.
+    agent.send(
+        "groundingQueueReplies",
+        replies=[
+            _cu11_elements_reply(
+                "g1b",
+                [
+                    _cu11_el(0, "g1b", "AXWindow", "Draft"),
+                    _cu11_el(1, "g1b", "AXButton", "Other", parent_index=0, depth=1),
+                ],
+            ),
+        ],
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=101,
+    )
+    gone_res = _cu11_wait_run(agent, "new observation drops Next Page")
+    assert gone_res["result"] == {"outcome": "unavailable", "code": "not_found"}
+    old_disp = agent.send("groundingDispatchHandle", handleKey=next_res["result"]["handle_key"])
+    assert old_disp["ok"] is True
+    assert old_disp["dispatch"]["ok"] is False
+    assert old_disp["dispatch"]["code"] == "stale_handle"
+    assert old_disp["sent_calls"] == []
+
+    # 3. Resolved "Send" without a grant is NOT dispatched.
+    agent.send(
+        "groundingQueueReplies",
+        replies=[
+            _cu11_elements_reply(
+                "g2",
+                [
+                    _cu11_el(0, "g2", "AXWindow", "Draft"),
+                    _cu11_el(1, "g2", "AXButton", "Send", parent_index=0, depth=1),
+                ],
+            ),
+        ],
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Send"},
+        pid=100,
+        windowID=101,
+    )
+    send_res = _cu11_wait_run(agent, "resolve Send")
+    assert send_res["result"]["outcome"] == "resolved"
+    send_disp = agent.send("groundingDispatchHandle", handleKey=send_res["result"]["handle_key"])
+    assert send_disp["ok"] is True
+    assert send_disp["dispatch"]["ok"] is False
+    assert send_disp["dispatch"]["code"] == "approval_required"
+    assert send_disp["sent_calls"] == []
+
+    # 4. Item 2: grant issued for "Send", then driver epoch changes -> stale_handle, no dispatch.
+    grant_epoch = agent.send("groundingIssueGrant", handleKey=send_res["result"]["handle_key"])
+    assert grant_epoch["grant_issued"] is True
+    agent.send("groundingRestartDriver")
+    stale_epoch_disp = agent.send(
+        "groundingDispatchHandle",
+        handleKey=send_res["result"]["handle_key"],
+        grantKey=grant_epoch["grant_key"],
+    )
+    assert stale_epoch_disp["ok"] is True
+    assert stale_epoch_disp["dispatch"]["ok"] is False
+    assert stale_epoch_disp["dispatch"]["code"] == "stale_handle"
+    assert stale_epoch_disp["sent_calls"] == []
+    assert stale_epoch_disp["remaining_grants"] == 0
+
+    # 5. Item 2: grant issued for "Send", then process start time changes -> stale_handle, no dispatch.
+    agent.send(
+        "groundingQueueReplies",
+        replies=[
+            _cu11_elements_reply(
+                "g3",
+                [
+                    _cu11_el(0, "g3", "AXWindow", "Draft"),
+                    _cu11_el(1, "g3", "AXButton", "Send", parent_index=0, depth=1),
+                ],
+            ),
+        ],
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Send"},
+        pid=100,
+        windowID=101,
+    )
+    send_res2 = _cu11_wait_run(agent, "resolve Send on new epoch")
+    assert send_res2["result"]["outcome"] == "resolved"
+    grant_pid = agent.send("groundingIssueGrant", handleKey=send_res2["result"]["handle_key"])
+    assert grant_pid["grant_issued"] is True
+    agent.send("groundingSetProcessStart", pid=100, startNs=9999)
+    stale_pid_disp = agent.send(
+        "groundingDispatchHandle",
+        handleKey=send_res2["result"]["handle_key"],
+        grantKey=grant_pid["grant_key"],
+    )
+    assert stale_pid_disp["ok"] is True
+    assert stale_pid_disp["dispatch"]["ok"] is False
+    assert stale_pid_disp["dispatch"]["code"] == "stale_handle"
+    assert stale_pid_disp["sent_calls"] == []
+    assert stale_pid_disp["remaining_grants"] == 0
+
+
+def test_cu11_reobserve_once_and_never_after_action_sent(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    _cu11_install_live_world(agent)
+
+    # Epoch bump on call 0 causes stale -> exactly one reobserve -> resolved.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        bumpEpochOnCallIndex=0,
+        processStarts={"100": 1000},
+        replies=[
+            _cu11_elements_reply("r1", [_cu11_el(0, "r1", "AXButton", "Next Page")]),
+            _cu11_elements_reply("r2", [_cu11_el(0, "r2", "AXButton", "Next Page")]),
+        ],
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=101,
+    )
+    reobs = _cu11_wait_run(agent, "reobserve once on stale")
+    assert reobs["result"]["outcome"] == "resolved"
+    assert reobs["result"]["element_token"] == "r2:0"
+    assert len(reobs["state_calls"]) == 2
+
+    # When actionMayHaveBeenSent=True, never reobserve on stale.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        bumpEpochOnCallIndex=0,
+        processStarts={"100": 1000},
+        replies=[
+            _cu11_elements_reply("r3", [_cu11_el(0, "r3", "AXButton", "Next Page")]),
+            _cu11_elements_reply("r4", [_cu11_el(0, "r4", "AXButton", "Next Page")]),
+        ],
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=101,
+        actionMayHaveBeenSent=True,
+    )
+    no_reobs = _cu11_wait_run(agent, "no reobserve after action sent")
+    assert no_reobs["result"] == {"outcome": "stale", "code": "epoch_mismatch"}
+    assert len(no_reobs["state_calls"]) == 1
+
+
+def test_cu11_privacy_excluded_app_real_runlog_cold_driver_and_cloud_cache_isolation(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    _cu11_install_live_world(agent)
+
+    # Seed cloud route cache with token cloud1:1 (label retains quotes from tree_markdown).
+    agent.send(
+        "groundingObserveCloud",
+        tool="get_window_state",
+        input={"pid": 100, "window_id": 101},
+        response={
+            "pid": 100,
+            "window_id": 101,
+            "snapshot_id": "cloud1",
+            "tree_markdown": '[1] AXButton "Show Details"\n',
+        },
+    )
+    before = agent.send("groundingSpeakingTokenInfo", token="cloud1:1")
+    assert before["known"] is True
+    assert before["label"] == '"Show Details"'
+
+    # Run CU-11 grounding observation with sensitive label, value, and tab title.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000, "200": 2000},
+        replies=[
+            _cu11_elements_reply(
+                "g_iso",
+                [_cu11_el(0, "g_iso", "AXButton", "SecretButtonLabel", value="top-secret-value")],
+                tabs=[{"tab_id": "tab-1", "active": True, "title": "SecretTabTitle"}],
+            ),
+        ],
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "SecretButtonLabel"},
+        pid=100,
+        windowID=101,
+    )
+    iso = _cu11_wait_run(agent, "isolated grounding observation")
+    assert iso["result"]["outcome"] == "resolved"
+    after = agent.send("groundingSpeakingTokenInfo", token="cloud1:1")
+    assert after == before
+    ground_in_cloud = agent.send("groundingSpeakingTokenInfo", token="g_iso:0")
+    assert ground_in_cloud["known"] is False
+
+    # Window owned by another PID never calls get_window_state.
+    agent.send("groundingInstall", warm=True, epoch=1, processStarts={"100": 1000, "200": 2000})
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=999,
+    )
+    wrong_owner = _cu11_wait_run(agent, "window owner mismatch refused")
+    assert wrong_owner["result"] == {"outcome": "unavailable", "code": "window_owner_pid_mismatch"}
+    assert wrong_owner["state_calls"] == []
+
+    # Missing process identity never calls get_window_state.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"100": 1000},
+        appIdentities={},
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=101,
+    )
+    no_ident = _cu11_wait_run(agent, "missing app identity refused")
+    assert no_ident["result"] == {"outcome": "unavailable", "code": "app_identity_unavailable"}
+    assert no_ident["state_calls"] == []
+
+    # Excluded app resolved from process identity never calls get_window_state.
+    agent.send(
+        "groundingInstall",
+        warm=True,
+        epoch=1,
+        processStarts={"200": 2000},
+        appIdentities={
+            "200": {
+                "name": "Passwords",
+                "bundleID": "com.apple.Passwords",
+                "bundlePath": "/System/Applications/Passwords.app",
+            }
+        },
+    )
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=200,
+        windowID=201,
+    )
+    excluded = _cu11_wait_run(agent, "excluded app refused")
+    assert excluded["result"] == {"outcome": "unavailable", "code": "excluded_app"}
+    assert excluded["state_calls"] == []
+
+    # Cold driver returns unavailable(driver_cold) and calls warmConnection once.
+    agent.send("groundingInstall", warm=False, epoch=1, processStarts={"100": 1000})
+    agent.send(
+        "groundingRun",
+        request={"role": "AXButton", "name": "Next Page"},
+        pid=100,
+        windowID=101,
+    )
+    cold = _cu11_wait_run(agent, "cold driver unavailable")
+    assert cold["result"] == {"outcome": "unavailable", "code": "driver_cold"}
+    assert cold["state_calls"] == []
+    assert cold["warm_calls"] == 1
+
+    # End the hanging turn, then verify grounding events contain no labels, values, or titles.
+    assert agent.send("stop")["phase"] == "stopped"
+
+    def logged_grounding() -> list[dict[str, Any]]:
+        entries = [e for path in _run_files(agent) for e in _read_log(path)]
+        return [e for e in entries if e.get("event") == "grounding"]
+
+    grounding_entries = _wait(logged_grounding, "grounding events in the run log")
+    blob = json.dumps(grounding_entries)
+    assert "SecretButtonLabel" not in blob
+    assert "top-secret-value" not in blob
+    assert "SecretTabTitle" not in blob

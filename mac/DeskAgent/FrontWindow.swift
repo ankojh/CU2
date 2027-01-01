@@ -225,6 +225,10 @@ final class DriverMCPClient: WindowRaising {
 
     // MARK: Ready-only instant dispatch
 
+    /// Monotonic epoch bumped on every teardown and relaunch so bound handles
+    /// invalidate when this driver connection restarts.
+    var connectionEpoch: Int { generation }
+
     var isReadyForInstantCall: Bool {
         initialized && process?.isRunning == true && input != nil
     }

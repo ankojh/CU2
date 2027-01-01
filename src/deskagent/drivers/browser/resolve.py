@@ -29,6 +29,7 @@ __all__ = [
     "LocatedTarget",
     "ResolutionError",
     "TargetResolver",
+    "map_grounding_outcome",
 ]
 
 IDENTITY_SCRIPT = r"""(el) => {
@@ -106,8 +107,51 @@ _EDITABLE_ROLES = frozenset({"textbox", "searchbox", "combobox"})
 class ResolutionError(DeskAgentError):
     """A local recipe no longer resolves to exactly one actionable control."""
 
-    def __init__(self, message: str, *, code: ErrorCode = ErrorCode.STALE) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: ErrorCode = ErrorCode.STALE,
+        candidate_count: int | None = None,
+    ) -> None:
         super().__init__(message, code=code)
+        self.candidate_count = candidate_count
+
+
+def map_grounding_outcome(
+    *,
+    located: LocatedTarget | None = None,
+    error: ResolutionError | None = None,
+) -> dict[str, Any]:
+    """Map a strict browser locator result to CU-11 grounding outcome names.
+
+    Emits only opaque tokens, structural metadata and stable codes; never emits
+    labels, values or page titles.
+    """
+    if located is not None and error is None:
+        return {
+            "outcome": "resolved",
+            "code": "browser_locator_unique",
+            "token": located.token,
+            "role": located.role,
+            "control_type": located.control_type,
+            "tab_id": located.recipe.tab_id,
+            "document_generation": located.recipe.document_generation,
+        }
+    if error is None:
+        return {"outcome": "unavailable", "code": "browser_unavailable"}
+    if error.code is ErrorCode.AMBIGUOUS:
+        count = error.candidate_count if error.candidate_count is not None else 2
+        return {
+            "outcome": "ambiguous",
+            "code": "browser_ambiguous",
+            "candidate_count": max(2, count),
+        }
+    if error.code is ErrorCode.STALE:
+        return {"outcome": "stale", "code": "browser_stale"}
+    if error.code is ErrorCode.REFUSAL:
+        return {"outcome": "unavailable", "code": "browser_refused"}
+    return {"outcome": "unavailable", "code": "browser_unavailable"}
 
 
 @dataclass
@@ -201,7 +245,11 @@ class TargetResolver:
             if count == 0:
                 raise ResolutionError("control is missing")
             if count > 1:
-                raise ResolutionError("multiple controls match", code=ErrorCode.AMBIGUOUS)
+                raise ResolutionError(
+                    "multiple controls match",
+                    code=ErrorCode.AMBIGUOUS,
+                    candidate_count=count,
+                )
             return locator, None
         row_count = await row.count()
         if row_count == 0 and refetch and recipe.row_key is not None:
@@ -210,13 +258,21 @@ class TargetResolver:
         if row_count == 0:
             raise ResolutionError("control row is missing")
         if row_count > 1:
-            raise ResolutionError("multiple rows match the business key", code=ErrorCode.AMBIGUOUS)
+            raise ResolutionError(
+                "multiple rows match the business key",
+                code=ErrorCode.AMBIGUOUS,
+                candidate_count=row_count,
+            )
         scoped = self._role_locator(row, recipe)
         scoped_count = await scoped.count()
         if scoped_count == 1:
             return scoped, row
         if scoped_count > 1:
-            raise ResolutionError("multiple controls match", code=ErrorCode.AMBIGUOUS)
+            raise ResolutionError(
+                "multiple controls match",
+                code=ErrorCode.AMBIGUOUS,
+                candidate_count=scoped_count,
+            )
         # The row key may live on the control itself rather than an ancestor;
         # intersect the exact role/name query with the exact row element.
         frame_locator = self._role_locator(frame, recipe)
@@ -228,7 +284,11 @@ class TargetResolver:
         if candidate_count == 0:
             raise ResolutionError("control is missing")
         if candidate_count > 1:
-            raise ResolutionError("multiple controls match", code=ErrorCode.AMBIGUOUS)
+            raise ResolutionError(
+                "multiple controls match",
+                code=ErrorCode.AMBIGUOUS,
+                candidate_count=candidate_count,
+            )
         try:
             inside = await candidate.evaluate(
                 ROW_MEMBERSHIP_SCRIPT,
@@ -289,6 +349,20 @@ class TargetResolver:
             raise ResolutionError("control is not actionable")
         return LocatedTarget(recipe=recipe, frame=frame, locator=locator, token=token)
 
+    async def locate_grounded(
+        self,
+        recipe: LocalRecipe,
+        *,
+        timeout_ms: int = 1500,
+        refetch: bool = True,
+    ) -> dict[str, Any]:
+        """Run strict `locate` without loosening rules and return a CU-11 outcome."""
+        try:
+            located = await self.locate(recipe, timeout_ms=timeout_ms, refetch=refetch)
+        except ResolutionError as exc:
+            return map_grounding_outcome(error=exc)
+        return map_grounding_outcome(located=located)
+
     async def _refetch_row(
         self,
         frame: Frame,
@@ -337,7 +411,11 @@ class TargetResolver:
         except PlaywrightError as exc:
             message = str(exc).lower()
             if "strict mode violation" in message:
-                raise ResolutionError("multiple controls match", code=ErrorCode.AMBIGUOUS) from exc
+                raise ResolutionError(
+                    "multiple controls match",
+                    code=ErrorCode.AMBIGUOUS,
+                    candidate_count=2,
+                ) from exc
             raise ResolutionError("control is not actionable") from exc
         except Exception as exc:
             raise ResolutionError("control is not actionable") from exc

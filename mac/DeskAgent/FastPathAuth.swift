@@ -201,19 +201,20 @@ struct FastPathTargetEvidence: Equatable {
     let isSecureField: Bool
     let isFormSubmit: Bool
     let knownSnapshot: Bool
+    let staleHandle: Bool
 
     init(
         bundleID: String? = nil, role: String? = nil, label: String? = nil,
         isDocumentApp: Bool = false, documentHasText: Bool? = nil,
         isProtectedOSApp: Bool = false, isOwnPanel: Bool = false,
         isSecureField: Bool = false, isFormSubmit: Bool = false,
-        knownSnapshot: Bool = false
+        knownSnapshot: Bool = false, staleHandle: Bool = false
     ) {
         self.bundleID = bundleID; self.role = role; self.label = label
         self.isDocumentApp = isDocumentApp; self.documentHasText = documentHasText
         self.isProtectedOSApp = isProtectedOSApp; self.isOwnPanel = isOwnPanel
         self.isSecureField = isSecureField; self.isFormSubmit = isFormSubmit
-        self.knownSnapshot = knownSnapshot
+        self.knownSnapshot = knownSnapshot; self.staleHandle = staleHandle
     }
 }
 
@@ -401,6 +402,11 @@ enum FastPathClassifier {
             || args["scope"] == .string("desktop")
             || args["coordinate_frame"] == .string("desktop") {
             return (.deny, "desktop_scope")
+        }
+        if envelope.branch == "grounding" {
+            guard let ev = evidence, ev.knownSnapshot, !ev.staleHandle else {
+                return (.deny, "stale_handle")
+            }
         }
         guard let ev = evidence else { return (.protected, "missing_evidence") }
         if ev.isOwnPanel { return (.deny, "own_panel") }

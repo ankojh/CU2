@@ -815,6 +815,121 @@ private final class FakeInstantDriver: InstantToolDispatching {
     }
 }
 
+/// Fake ready-only driver seam for CU-11 control grounding tests.
+private final class FakeGroundingDriver: GroundingToolDispatching {
+    var isReadyForInstantCall: Bool
+    var connectionEpoch: Int
+    var queuedReplies: [DriverToolReply] = []
+    var bumpEpochAfterReplyIndex: Int?
+    var bumpEpochOnCallIndex: Int?
+    private(set) var warmCalls = 0
+    private(set) var stateCalls: [[String: Any]] = []
+    private(set) var dispatchedCalls: [[String: Any]] = []
+
+    init(warm: Bool = true, epoch: Int = 1) {
+        self.isReadyForInstantCall = warm
+        self.connectionEpoch = epoch
+    }
+
+    func warmConnection() {
+        warmCalls += 1
+    }
+
+    func restart() {
+        connectionEpoch += 1
+    }
+
+    func recordDispatch(tool: String, arguments: [String: Any]) {
+        dispatchedCalls.append(["tool": tool, "arguments": arguments])
+    }
+
+    func callToolReplyIfReady(
+        _ name: String,
+        arguments: [String: Any],
+        timeout: TimeInterval,
+        completion: @escaping (DriverToolReply) -> Void
+    ) -> Bool {
+        let _ = timeout
+        guard isReadyForInstantCall else {
+            warmConnection()
+            return false
+        }
+        let callIndex = stateCalls.count
+        if name == "get_window_state" {
+            stateCalls.append(["tool": name, "arguments": arguments])
+        } else {
+            dispatchedCalls.append(["tool": name, "arguments": arguments])
+        }
+        if let bumpIdx = bumpEpochOnCallIndex, callIndex == bumpIdx {
+            connectionEpoch += 1
+        }
+        let reply: DriverToolReply = queuedReplies.isEmpty ? .noReply : queuedReplies.removeFirst()
+        let bumpAfter = (bumpEpochAfterReplyIndex == callIndex)
+        DispatchQueue.main.async { [weak self] in
+            if bumpAfter { self?.connectionEpoch += 1 }
+            completion(reply)
+        }
+        return true
+    }
+}
+
+private func fixtureGroundingSummary(
+    _ result: GroundingResult,
+    handleStore: inout [String: GroundedControlHandle],
+    evidenceStore: inout [String: FastPathTargetEvidence]
+) -> [String: Any] {
+    switch result {
+    case .resolved(let handle, let evidence):
+        let key = "h\(handleStore.count + 1)"
+        handleStore[key] = handle
+        evidenceStore[key] = evidence
+        return [
+            "outcome": "resolved",
+            "code": "resolved",
+            "handle_key": key,
+            "snapshot_id": handle.snapshotID,
+            "element_token": handle.elementToken,
+            "element_index": handle.elementIndex,
+            "session_epoch": handle.sessionEpoch,
+            "pid": Int(handle.pid),
+            "process_start_ns": handle.processStartNs,
+            "window_id": handle.windowID,
+            "bundle_id": handle.bundleID,
+            "observation_revision": Int(handle.observationRevision),
+            "role": handle.role,
+            "tab_id": handle.tabID ?? NSNull(),
+            "evidence_known": evidence.knownSnapshot,
+            "evidence_role": evidence.role ?? NSNull(),
+            "evidence_label": evidence.label ?? NSNull(),
+        ]
+    case .ambiguous(let count, let code):
+        return ["outcome": "ambiguous", "candidate_count": count, "code": code]
+    case .visualNeeded(let code):
+        return ["outcome": "visual_needed", "code": code]
+    case .unavailable(let code):
+        return ["outcome": "unavailable", "code": code]
+    case .stale(let code):
+        return ["outcome": "stale", "code": code]
+    }
+}
+
+private func fixtureDriverReply(from raw: [String: Any]) -> DriverToolReply {
+    let kind = (raw["kind"] as? String) ?? "result"
+    if kind == "noReply" { return .noReply }
+    if kind == "rpcError" { return .rpcError((raw["payload"] as? [String: Any]) ?? [:]) }
+    return .result((raw["payload"] as? [String: Any]) ?? [:])
+}
+
+private func fixtureGroundingRequest(from raw: [String: Any]) -> GroundingRequest {
+    GroundingRequest(
+        role: (raw["role"] as? String) ?? "AXButton",
+        name: (raw["name"] as? String) ?? "",
+        ancestorName: raw["ancestorName"] as? String,
+        action: (raw["action"] as? String) ?? "click",
+        targetTabID: raw["targetTabID"] as? String
+    )
+}
+
 /// Thread-safe fake state reader delegating comparison logic to InstantAccessibilityReader.
 private final class FakeInstantStateReader: InstantCommandStateReading {
     private let lock = NSLock()
@@ -1239,6 +1354,14 @@ enum Harness {
         var liveDocGate: DocumentGuard?
         var verifyJobs: [String: [String: Any]] = [:]
         var instantDriver: FakeInstantDriver?
+        var groundingDriver: FakeGroundingDriver?
+        var groundingHandles: [String: GroundedControlHandle] = [:]
+        var groundingEvidences: [String: FastPathTargetEvidence] = [:]
+        var groundingGrants: [String: FastPathGrant] = [:]
+        var groundingLastResult: [String: Any]?
+        var groundingDone = false
+        var groundingProcessStarts: [pid_t: Int] = [:]
+        var groundingAppIdentities: [pid_t: PromptAgent.GroundingAppIdentity] = [:]
         var instantReader: FakeInstantStateReader?
         var instantPanelKB: FakePanelKeyboard?
         let instantLock = NSLock()
@@ -3560,6 +3683,333 @@ enum Harness {
             case "instantDriverSetWarm":
                 instantDriver?.isReadyForInstantCall = (command["warm"] as? Bool) ?? false
                 return ["ok": true]
+            case "groundingInstall":
+                let warm = (command["warm"] as? Bool) ?? true
+                let epoch = fixtureInt(command["epoch"]) ?? 1
+                let drv = FakeGroundingDriver(warm: warm, epoch: epoch)
+                if let rawReplies = command["replies"] as? [[String: Any]] {
+                    drv.queuedReplies = rawReplies.map(fixtureDriverReply)
+                }
+                drv.bumpEpochAfterReplyIndex = fixtureInt(command["bumpEpochAfterReplyIndex"])
+                drv.bumpEpochOnCallIndex = fixtureInt(command["bumpEpochOnCallIndex"])
+                groundingDriver = drv
+                agent.groundingToolDispatcher = drv
+                groundingProcessStarts = [:]
+                if let starts = command["processStarts"] as? [String: Any] {
+                    for (k, v) in starts {
+                        if let p = Int32(k), let ns = fixtureInt(v) {
+                            groundingProcessStarts[p] = ns
+                        }
+                    }
+                }
+                agent.groundingProcessStartNs = { pid in
+                    groundingProcessStarts[pid] ?? 0
+                }
+                if let rawIdentities = command["appIdentities"] as? [String: [String: Any]] {
+                    groundingAppIdentities = [:]
+                    for (k, v) in rawIdentities {
+                        if let p = Int32(k) {
+                            groundingAppIdentities[p] = PromptAgent.GroundingAppIdentity(
+                                name: (v["name"] as? String) ?? "",
+                                bundleID: (v["bundleID"] as? String) ?? "",
+                                bundlePath: (v["bundlePath"] as? String) ?? ""
+                            )
+                        }
+                    }
+                    agent.groundingAppIdentity = { pid in
+                        groundingAppIdentities[pid]
+                    }
+                } else {
+                    groundingAppIdentities = [:]
+                    agent.groundingAppIdentity = { pid in
+                        guard let app = frontWorld?.runningApps.first(where: { $0.pid == pid }),
+                              let bundle = app.bundleID, !bundle.isEmpty else {
+                            return nil
+                        }
+                        return PromptAgent.GroundingAppIdentity(
+                            name: app.name,
+                            bundleID: bundle,
+                            bundlePath: "/Applications/\(app.name).app"
+                        )
+                    }
+                }
+                groundingLastResult = nil
+                groundingDone = false
+                return ["ok": true, "epoch": drv.connectionEpoch]
+            case "groundingSetProcessStart":
+                if let p = fixtureInt(command["pid"]), let ns = fixtureInt(command["startNs"]) {
+                    groundingProcessStarts[pid_t(p)] = ns
+                }
+                return ["ok": true]
+            case "groundingRestartDriver":
+                groundingDriver?.restart()
+                return ["ok": true, "epoch": groundingDriver?.connectionEpoch ?? 0]
+            case "groundingQueueReplies":
+                if let rawReplies = command["replies"] as? [[String: Any]] {
+                    groundingDriver?.queuedReplies.append(contentsOf: rawReplies.map(fixtureDriverReply))
+                }
+                return ["ok": true]
+            case "groundingRun":
+                guard let reqRaw = command["request"] as? [String: Any] else {
+                    return ["ok": false, "error": "missing request"]
+                }
+                let req = fixtureGroundingRequest(from: reqRaw)
+                let pid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let wid = fixtureInt(command["windowID"]) ?? 101
+                let actionMayHaveBeenSent = (command["actionMayHaveBeenSent"] as? Bool) ?? false
+                groundingLastResult = nil
+                groundingDone = false
+                agent.groundControl(
+                    req,
+                    pid: pid,
+                    windowID: wid,
+                    actionMayHaveBeenSent: actionMayHaveBeenSent
+                ) { result in
+                    groundingLastResult = fixtureGroundingSummary(
+                        result,
+                        handleStore: &groundingHandles,
+                        evidenceStore: &groundingEvidences
+                    )
+                    groundingDone = true
+                }
+                return ["ok": true]
+            case "groundingPoll":
+                return [
+                    "ok": true,
+                    "done": groundingDone,
+                    "result": groundingLastResult ?? NSNull(),
+                    "state_calls": groundingDriver?.stateCalls ?? [],
+                    "dispatched_calls": groundingDriver?.dispatchedCalls ?? [],
+                    "warm_calls": groundingDriver?.warmCalls ?? 0,
+                    "epoch": groundingDriver?.connectionEpoch ?? 0,
+                ]
+            case "groundingResolvePure":
+                guard let reqRaw = command["request"] as? [String: Any],
+                      let replyRaw = command["reply"] as? [String: Any] else {
+                    return ["ok": false, "error": "missing request or reply"]
+                }
+                let req = fixtureGroundingRequest(from: reqRaw)
+                let pid = pid_t(fixtureInt(command["pid"]) ?? 100)
+                let wid = fixtureInt(command["windowID"]) ?? 101
+                let bundleID = (command["bundleID"] as? String) ?? "com.apple.TextEdit"
+                let startNs = fixtureInt(command["processStartNs"]) ?? 1000
+                let epoch = fixtureInt(command["sessionEpoch"]) ?? 1
+                let rev = UInt64(fixtureInt(command["revision"]) ?? 1)
+                let query = command["query"] as? String
+                let obs = GroundingTreeParser.parse(
+                    reply: fixtureDriverReply(from: replyRaw),
+                    pid: pid,
+                    windowID: wid,
+                    bundleID: bundleID,
+                    processStartNs: startNs,
+                    sessionEpoch: epoch,
+                    revision: rev,
+                    query: query
+                )
+                let res = ControlGroundingResolver.resolve(request: req, observation: obs)
+                let cov = obs.coverage
+                return [
+                    "ok": true,
+                    "result": fixtureGroundingSummary(
+                        res,
+                        handleStore: &groundingHandles,
+                        evidenceStore: &groundingEvidences
+                    ),
+                    "coverage": [
+                        "tier": cov.tier.rawValue,
+                        "element_count": cov.elementCount,
+                        "labeled_count": cov.labeledCount,
+                        "non_container_count": cov.nonContainerCount,
+                        "interactive_count": cov.interactiveCount,
+                        "truncated": cov.isTruncated,
+                        "score": cov.score,
+                        "reason_code": cov.reasonCode,
+                        "opaque_region_fraction": cov.opaqueRegionFraction,
+                    ],
+                    "tab_ids": obs.tabs.map(\.tabID),
+                    "element_count": obs.elements.count,
+                ]
+            case "groundingValidateHandle":
+                guard let key = command["handleKey"] as? String,
+                      let handle = groundingHandles[key] else {
+                    return ["ok": false, "error": "missing handle"]
+                }
+                let staleCode: String?
+                if let obsReply = command["observationReply"] as? [String: Any] {
+                    let obs = GroundingTreeParser.parse(
+                        reply: fixtureDriverReply(from: obsReply),
+                        pid: pid_t(fixtureInt(command["pid"]) ?? Int(handle.pid)),
+                        windowID: fixtureInt(command["windowID"]) ?? handle.windowID,
+                        bundleID: (command["bundleID"] as? String) ?? handle.bundleID,
+                        processStartNs: fixtureInt(command["processStartNs"]) ?? handle.processStartNs,
+                        sessionEpoch: fixtureInt(command["sessionEpoch"]) ?? handle.sessionEpoch,
+                        revision: UInt64(fixtureInt(command["revision"]) ?? Int(handle.observationRevision))
+                    )
+                    staleCode = ControlGroundingValidator.validate(
+                        handle: handle,
+                        against: obs,
+                        expectedLabel: command["expectedLabel"] as? String
+                    )
+                } else {
+                    let ctx = GroundingHandleContext(
+                        sessionEpoch: fixtureInt(command["sessionEpoch"]) ?? handle.sessionEpoch,
+                        pid: pid_t(fixtureInt(command["pid"]) ?? Int(handle.pid)),
+                        processStartNs: fixtureInt(command["processStartNs"]) ?? handle.processStartNs,
+                        windowID: fixtureInt(command["windowID"]) ?? handle.windowID,
+                        bundleID: (command["bundleID"] as? String) ?? handle.bundleID,
+                        latestSnapshotID: command["latestSnapshotID"] as? String,
+                        latestObservationRevision: fixtureInt(command["latestObservationRevision"]).map(UInt64.init),
+                        presentTokens: (command["presentTokens"] as? [String]).map(Set.init),
+                        elementRoleAtIndex: command["elementRoleAtIndex"] as? String,
+                        elementLabelAtIndex: command["elementLabelAtIndex"] as? String,
+                        expectedLabel: command["expectedLabel"] as? String,
+                        activeTabID: command["activeTabID"] as? String
+                    )
+                    staleCode = ControlGroundingValidator.validate(handle: handle, against: ctx)
+                }
+                return [
+                    "ok": true,
+                    "valid": staleCode == nil,
+                    "stale_code": staleCode ?? NSNull(),
+                ]
+            case "groundingRecordResolvedCheck":
+                guard let key = command["handleKey"] as? String,
+                      let handle = groundingHandles[key],
+                      let evidence = groundingEvidences[key] else {
+                    return ["ok": false, "error": "missing handle"]
+                }
+                let freshStore = GroundingEvidenceStore()
+                let withoutObs = freshStore.recordResolved(handle: handle, evidence: evidence)
+                freshStore.recordObservation(
+                    snapshotID: handle.snapshotID,
+                    revision: handle.observationRevision,
+                    sessionEpoch: handle.sessionEpoch + 1,
+                    pid: handle.pid,
+                    windowID: handle.windowID
+                )
+                let wrongEpoch = freshStore.recordResolved(handle: handle, evidence: evidence)
+                freshStore.recordObservation(
+                    snapshotID: handle.snapshotID,
+                    revision: handle.observationRevision,
+                    sessionEpoch: handle.sessionEpoch,
+                    pid: handle.pid,
+                    windowID: handle.windowID
+                )
+                let withMatchingObs = freshStore.recordResolved(handle: handle, evidence: evidence)
+                return [
+                    "ok": true,
+                    "without_obs": withoutObs,
+                    "wrong_epoch": wrongEpoch,
+                    "with_matching_obs": withMatchingObs,
+                ]
+            case "groundingIssueGrant":
+                guard let key = command["handleKey"] as? String,
+                      let handle = groundingHandles[key] else {
+                    return ["ok": false, "error": "missing handle"]
+                }
+                let gen = Int64(agent.speechGeneration)
+                let rev: Int64 = 0
+                guard let envelope = ControlGroundingEnvelopeBuilder.clickEnvelope(
+                    from: handle,
+                    requestID: "ground-req-1",
+                    generation: gen,
+                    revision: rev,
+                    idempotencyKey: "ground:1"
+                ) else {
+                    return ["ok": false, "error": "envelope_build_failed"]
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                let epoch = agent.fastPathGrants.stopEpoch
+                let snap = frontWorld.flatMap { w in
+                    FastPathWindowSnapshot.capture(for: envelope.target, windows: w.windows, frontmostPid: w.frontPid)
+                }
+                guard let grant = agent.fastPathGrants.issue(
+                    for: envelope, status: .typed, generation: gen,
+                    revision: rev, expectedStopEpoch: epoch,
+                    stopped: false, windowSnapshot: snap, now: now, ttl: 5.0
+                ) else {
+                    return ["ok": true, "grant_issued": false]
+                }
+                let gkey = "g\(groundingGrants.count + 1)"
+                groundingGrants[gkey] = grant
+                return ["ok": true, "grant_issued": true, "grant_key": gkey, "remaining_grants": agent.fastPathGrants.count]
+            case "groundingDispatchHandle":
+                guard let key = command["handleKey"] as? String,
+                      let handle = groundingHandles[key] else {
+                    return ["ok": false, "error": "missing handle"]
+                }
+                let gen = Int64(agent.speechGeneration)
+                let rev: Int64 = 0
+                guard let envelope = ControlGroundingEnvelopeBuilder.clickEnvelope(
+                    from: handle,
+                    requestID: "ground-req-1",
+                    generation: gen,
+                    revision: rev,
+                    idempotencyKey: "ground:1"
+                ), let driverArgs = ControlGroundingEnvelopeBuilder.driverArguments(from: envelope) else {
+                    return ["ok": false, "error": "envelope_build_failed"]
+                }
+                let grant: FastPathGrant?
+                if let gkey = command["grantKey"] as? String {
+                    grant = groundingGrants.removeValue(forKey: gkey)
+                } else {
+                    grant = nil
+                }
+                var sentCalls: [[String: Any]] = []
+                let dispatcher = agent.makeFastPathOutcomeDispatcher(
+                    revisionForTarget: { _ in rev }
+                ) { env in
+                    if let args = ControlGroundingEnvelopeBuilder.driverArguments(from: env) {
+                        sentCalls.append(["tool": env.verb.rawValue, "arguments": args])
+                        groundingDriver?.recordDispatch(tool: env.verb.rawValue, arguments: args)
+                    }
+                    return .acknowledged
+                }
+                let outcome = dispatcher.dispatchWithOutcome(envelope: envelope, grant: grant)
+                return [
+                    "ok": true,
+                    "dispatch": outcome.summaryDictionary(),
+                    "driver_args": driverArgs,
+                    "sent_calls": sentCalls,
+                    "remaining_grants": agent.fastPathGrants.count,
+                ]
+            case "groundingSpeakingTokenInfo":
+                let token = (command["token"] as? String) ?? ""
+                let info = agent.speakingGate.tokenInfo(token)
+                let snap = frontWorld?.gate.snapshotTarget(for: token)
+                return [
+                    "ok": true,
+                    "known": info.known,
+                    "label": info.label ?? NSNull(),
+                    "role": info.role ?? NSNull(),
+                    "is_secure": info.isSecure,
+                    "snapshot_pid": snap.map { Int($0.pid) } ?? NSNull(),
+                    "snapshot_window_id": snap?.windowID ?? NSNull(),
+                ]
+            case "groundingObserveCloud":
+                let tool = (command["tool"] as? String) ?? "get_window_state"
+                let input = (command["input"] as? [String: Any]) ?? [:]
+                let response = command["response"]
+                agent.speakingGate.observe(tool: tool, input: input, response: response)
+                frontWorld?.gate.postToolUse(tool: tool, toolUseID: nil, input: input, response: response, completion: {})
+                return ["ok": true]
+            case "groundingPause":
+                agent.pause()
+                return ["ok": true]
+            case "groundingResume":
+                agent.resume()
+                return ["ok": true]
+            case "groundingStop":
+                agent.stop()
+                return ["ok": true]
+            case "groundingDriverEpochTest":
+                let client = DriverMCPClient(path: "/nonexistent/cua-driver")
+                let e0 = client.connectionEpoch
+                client.reset()
+                let e1 = client.connectionEpoch
+                client.reset()
+                let e2 = client.connectionEpoch
+                return ["ok": true, "e0": e0, "e1": e1, "e2": e2]
             default: fatalError("unknown command")
             }
             return state()
