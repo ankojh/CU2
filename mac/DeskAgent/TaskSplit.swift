@@ -1952,6 +1952,12 @@ final class TaskSplitRunner {
         return true
     }
 
+    /// The second part of an in-order split never starts; the running one goes on.
+    func dropQueuedPart() {
+        guard let second = goalSecond else { return }
+        _ = dropWaitingPart(goalID: second.id)
+    }
+
     private func childFinished(
         goal: TaskSplitGoal,
         outcome: TaskSplitChildOutcome,

@@ -1923,6 +1923,8 @@ def scenario_cu21(gen, tokens):
             while not is_interrupted(gen):
                 if os.path.exists(os.path.join(HOME, f"release_{label}")):
                     break
+                if os.path.exists(os.path.join(HOME, f"die_{label}")):
+                    os._exit(9)
                 time.sleep(0.02)
         if not is_interrupted(gen):
             results(tool_result(t["id"], content="ok", is_error=not r["allowed"]))

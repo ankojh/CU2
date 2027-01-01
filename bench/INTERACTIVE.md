@@ -68,3 +68,34 @@ or speech end. Speech onset is reported separately. All-attempt first latency
 charges failures at the deadline. Spend includes failures and is undefined
 per success when none verify. Missing or incompatible evidence blocks comparison.
 Complete reports remain exploratory. This pilot leaves release gates untouched.
+
+## Parallel mode scorecard
+
+`bench/parallel_scorecard.py` (`deskagent.parallel.v1`) and
+`bench/manifests/parallel.json` score the qualification gates across
+`baseline` (`a79a022`), `scene_batching` (`18c603d`), `serial`, `two_tasks`, and
+optional `four_read_only` (off by default, read-only cases only, never part of
+the other arms' verdicts). Cold starts, deterministic routes, hosted routes, and
+typed vs spoken inputs stay in separate cohorts.
+
+```sh
+python -m bench.parallel_scorecard --format markdown
+python -m bench.parallel_scorecard --seed 7 --pairs 100 --plan > parallel-jobs.jsonl
+# An external Mac runner executes parallel-jobs.jsonl and writes receipts.jsonl
+# (optional first line {"type":"header","spend_review":{...},"supporting_evidence":[...]}).
+python -m bench.parallel_scorecard --seed 7 --pairs 100 --evidence receipts.jsonl --format both
+python -m bench.parallel_scorecard --simulate
+```
+
+Statuses: `PASS` (all thresholds met with ≥100 paired live samples and a 95%
+paired interval excluding no improvement), `FAIL` (threshold missed, accuracy
+regression, or any isolation violation — one violation fails the arm across
+every cohort), `EXPLORATORY` (<100 paired samples), `SPEND_REVIEW` (higher
+spend than baseline without a recorded human review in the receipts header), and
+`BLOCKED` (no live evidence, simulated receipts, missing verification, or mixed
+builds/hosts). The committed no-evidence report lives in
+`bench/baselines/parallel-scorecard.md`. Today live qualification is **BLOCKED**:
+CU-04 driver proof, approved paid provider runs, and ≥100 paired live Mac
+fixture receipts per cohort are still missing. Supporting offline/simulation
+reports (`catalog_compare`, `provider_compare`, `cloud_speech_compare`, CU-31
+stress) never count as live Mac samples.

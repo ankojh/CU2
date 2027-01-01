@@ -735,14 +735,24 @@ enum CloudPlannerSettings {
     }
 
     /// Strictly reads a real boolean from `UserDefaults`. Missing, string,
-    /// integer, array, or dictionary values all return `false`.
-    static func isDirectAPIEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        guard let raw = defaults.object(forKey: directAPIEnabledKey) else { return false }
+    /// integer, array, or dictionary values return `defaultValue`.
+    static func strictBool(
+        forKey key: String,
+        defaultValue: Bool,
+        in defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard let raw = defaults.object(forKey: key) else { return defaultValue }
         guard let number = raw as? NSNumber,
               CFGetTypeID(number) == CFBooleanGetTypeID() else {
-            return false
+            return defaultValue
         }
         return number.boolValue
+    }
+
+    /// Strictly reads a real boolean from `UserDefaults`. Missing, string,
+    /// integer, array, or dictionary values all return `false`.
+    static func isDirectAPIEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        strictBool(forKey: directAPIEnabledKey, defaultValue: false, in: defaults)
     }
 
     static func setDirectAPIEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
@@ -787,6 +797,138 @@ enum CloudPlannerSettings {
         } else {
             defaults.removeObject(forKey: directDailyCapMicroUSDKey)
         }
+    }
+}
+
+// MARK: - Parallel mode switches (CU-32; a switch is a wish, never proof)
+
+struct ParallelSwitchStatus: Equatable {
+    let requested: Bool
+    let effective: Bool
+    let reason: String?
+}
+
+/// Independent strict-boolean switches for parallel mode.
+/// Cloud voice reuses `CloudSpeechSettings` via extension in `CloudSpeech.swift`
+/// so no second speech setting key exists and harnesses without `CloudSpeech.swift`
+/// continue to compile.
+enum ParallelModeSettings {
+    static let sceneBatchingEnabledKey = "parallelModeSceneBatchingEnabled"
+    static let backgroundWorkEnabledKey = "parallelModeBackgroundWorkEnabled"
+    static let concurrencyEnabledKey = "parallelModeConcurrencyEnabled"
+
+    /// Default is `true` (matches commit 18c603d). Only a real boolean `false` turns it off.
+    static func isSceneBatchingEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        CloudPlannerSettings.strictBool(
+            forKey: sceneBatchingEnabledKey,
+            defaultValue: true,
+            in: defaults
+        )
+    }
+
+    static func setSceneBatchingEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        if enabled {
+            defaults.removeObject(forKey: sceneBatchingEnabledKey)
+        } else {
+            defaults.set(false, forKey: sceneBatchingEnabledKey)
+        }
+    }
+
+    /// Default is `false`. Only a real boolean `true` requests background work.
+    static func isBackgroundWorkEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        CloudPlannerSettings.strictBool(
+            forKey: backgroundWorkEnabledKey,
+            defaultValue: false,
+            in: defaults
+        )
+    }
+
+    static func setBackgroundWorkEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        if enabled {
+            defaults.set(true, forKey: backgroundWorkEnabledKey)
+        } else {
+            defaults.removeObject(forKey: backgroundWorkEnabledKey)
+        }
+    }
+
+    /// Default is `false`. Only a real boolean `true` requests concurrency.
+    static func isConcurrencyEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        CloudPlannerSettings.strictBool(
+            forKey: concurrencyEnabledKey,
+            defaultValue: false,
+            in: defaults
+        )
+    }
+
+    static func setConcurrencyEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        if enabled {
+            defaults.set(true, forKey: concurrencyEnabledKey)
+        } else {
+            defaults.removeObject(forKey: concurrencyEnabledKey)
+        }
+    }
+
+    static func concurrencyStatus(
+        requested: Bool,
+        sessionsProven: Bool,
+        workerLimit: Int = 1,
+        turnedOff: Bool = false
+    ) -> ParallelSwitchStatus {
+        guard requested else {
+            return ParallelSwitchStatus(requested: false, effective: false, reason: "disabled")
+        }
+        guard sessionsProven else {
+            return ParallelSwitchStatus(
+                requested: true,
+                effective: false,
+                reason: "driver_sessions_unproven"
+            )
+        }
+        guard workerLimit > 1, !turnedOff else {
+            return ParallelSwitchStatus(
+                requested: true,
+                effective: false,
+                reason: turnedOff ? "concurrency_disabled" : "one_worker_limit"
+            )
+        }
+        return ParallelSwitchStatus(requested: true, effective: true, reason: nil)
+    }
+
+    static func concurrencyStatus(
+        in defaults: UserDefaults = .standard,
+        sessionsProven: Bool = false
+    ) -> ParallelSwitchStatus {
+        concurrencyStatus(
+            requested: isConcurrencyEnabled(in: defaults),
+            sessionsProven: sessionsProven
+        )
+    }
+
+    static func backgroundWorkStatus(
+        requested: Bool,
+        backgroundActionsProven: Bool
+    ) -> ParallelSwitchStatus {
+        guard requested else {
+            return ParallelSwitchStatus(requested: false, effective: false, reason: "disabled")
+        }
+        guard backgroundActionsProven else {
+            return ParallelSwitchStatus(
+                requested: true,
+                effective: false,
+                reason: "background_actions_unproven"
+            )
+        }
+        return ParallelSwitchStatus(requested: true, effective: true, reason: nil)
+    }
+
+    static func backgroundWorkStatus(
+        in defaults: UserDefaults = .standard,
+        backgroundActionsProven: Bool = false
+    ) -> ParallelSwitchStatus {
+        backgroundWorkStatus(
+            requested: isBackgroundWorkEnabled(in: defaults),
+            backgroundActionsProven: backgroundActionsProven
+        )
     }
 }
 

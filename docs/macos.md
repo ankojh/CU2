@@ -628,6 +628,25 @@ What it proves and does not prove:
   Secure Event Input and momentum scrolling, real macOS TCC permission prompts
   and revocation, and live provider network/billing behavior.
 
+## Parallel mode switches and rollback
+
+`ParallelModeSettings` (`CloudPlanner.swift`, with cloud voice forwarding to
+`CloudSpeechSettings` in `CloudSpeech.swift`) reads strict booleans for scene
+batching (default on), background work (default off), and concurrency (default
+off) without adding a second speech setting, menu item, prompt, or CLI flag.
+A switch is a wish rather than proof: `TaskCoordinator` keeps one worker and
+records `concurrency_blocked` / `driver_sessions_unproven` (or
+`background_blocked` / `background_actions_unproven`) until driver proof is
+passed in code (`driverSessionsProven` remains `false`). Calling
+`TaskCoordinator.disableConcurrency(reason:)` turns concurrency off at runtime:
+no new second task, split, or queued part starts; the focused task continues;
+the other task finishes an action it has already sent, once, and then stops
+with its grants, cards, cursors, reservations, and browser helper released and
+nothing queued for replay. An action that does not answer within
+`concurrencyDrainTimeout` (10 s) is stopped as with the Stop button and counts
+as unknown. The rules that keep two tasks apart stay on until the next start;
+only new work for the other task is refused, with a notice in the panel.
+
 ## Legacy host/worker internals (Advanced session)
 
 The older approval-based session under **DA > Advanced** still uses the

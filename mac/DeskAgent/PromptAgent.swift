@@ -1128,6 +1128,10 @@ final class PromptAgent: ObservableObject {
     private var stoppedUnanswered: Set<String> = []
     /// Allowed tool calls with no tool_result yet: tool call id -> tool name.
     private var inFlightActions: [String: String] = [:]
+    /// Set by `TaskCoordinator.disableConcurrency` while an already-sent action finishes.
+    private var concurrencyDrainReason: String?
+    private var concurrencyDrainTimer: DispatchWorkItem?
+    var drainingForConcurrencyOff: Bool { concurrencyDrainReason != nil }
     /// Whether an action of the current run has been allowed yet.
     private var allowedInRun = false
     /// Tools that only open or raise an app; they do not by themselves complete
@@ -1188,7 +1192,8 @@ final class PromptAgent: ObservableObject {
     /// Start the CLI ahead of time so the first prompt does not wait for it.
     /// Nothing is sent to the provider until a prompt is submitted.
     func prewarm() {
-        guard !shuttingDown, driverVerified == true, hasAccess == true else { return }
+        guard !shuttingDown, coordinator.mayStartWork(self),
+              driverVerified == true, hasAccess == true else { return }
         coordinator.ensureEnvironmentObservers()
         if actionMode == .foreground, coordinator.isSingleWorker {
             coordinator.discardSpareIfModelMismatches(desiredModel)
@@ -1484,6 +1489,7 @@ final class PromptAgent: ObservableObject {
     /// Adds a message to the current turn while running, or starts a new run
     /// when idle. This is what `run` and the mid-turn path both use.
     func add(_ text: String, context: String = "") {
+        guard coordinator.mayStartWork(self) else { return }
         let acceptedAt = log.now()
         cancelNoteLearning()
         let clean = LiveRequest.sanitize(text)
@@ -1632,6 +1638,7 @@ final class PromptAgent: ObservableObject {
     /// `ownNote` marks a message written by DeskAgent: its words never pick the model.
     private func enqueue(_ text: String, context: String, finishSpeechGeneration: Int? = nil,
                          acceptedAt: Double? = nil, ownNote: Bool = false, skipSplit: Bool = false) {
+        guard coordinator.mayStartWork(self) else { return }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let rawContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2073,6 +2080,7 @@ final class PromptAgent: ObservableObject {
     /// checks and held hooks. The denies go to the CLI before it has answered
     /// anything.
     private func revokeTurn(ownerStop: Bool, wasDirectRun: Bool, acting: Bool) -> TurnStop {
+        clearConcurrencyDrain()
         paused = false
         pauseReason = nil
         ownerPauseContext = nil
@@ -2175,6 +2183,89 @@ final class PromptAgent: ObservableObject {
         finishLog(outcome: "stopped", ok: false)
         setPhase(.stopped)
         prewarm()
+    }
+
+    /// Stops this non-focused worker because concurrency was rolled back.
+    /// Revokes grants, cards, queued work, held hooks, and pending lease waits at once.
+    /// If an action was already sent to the driver, lets it finish and record once,
+    /// then stops at that safe point without resetting the shared driver or repeating steps.
+    func stopForConcurrencyDisabled(reason: String, wasQueuedPart: Bool) {
+        let wasPaused = paused
+        continuingAfterStepUp = false
+        waitNotice = nil
+        fastPathGrants.revokeAll()
+        groundingEvidenceStore.clear()
+        visualCropStore.clear()
+        visualCropLedger.clear()
+        cancelNoteLearning()
+        outbox = []
+        sceneOutbox = []
+        preparingScene = false
+        unfinishedContext = nil
+        pendingInstantOpenSucceeded = false
+        foregroundPrompt = nil
+        backgroundWindowGate?.revokeActiveState()
+        paused = false
+        pauseReason = nil
+        ownerPauseContext = nil
+        gateRunner.cancelAll(reason: reason)
+        denyHeldHooks(reason: reason, code: "concurrency_disabled")
+        cancelPendingLeaseWaits(reason: reason, code: "concurrency_disabled")
+
+        guard phase == .running else {
+            backgroundTurnIdleWhilePaused = false
+            cancelPanelActions()
+            releaseAllWorkerLeases(outcome: .stopped)
+            if wasQueuedPart || wasPaused || isSplitChild {
+                message = reason
+                setPhase(.stopped)
+            }
+            return
+        }
+
+        if hasDriverWriteInFlight {
+            // Let already-sent actions finish and record once before ending the turn.
+            message = reason
+            startConcurrencyDrain(reason: reason)
+            activeStepGroupSession?.stopAfterCurrentStep()
+            finishConcurrencyDrainIfSettled()
+            return
+        }
+
+        endTurnForConcurrencyOff(reason: reason)
+    }
+
+    /// `turnEnded`: the CLI turn is over already, so there is nothing to interrupt.
+    private func endTurnForConcurrencyOff(reason: String, turnEnded: Bool = false) {
+        let wasDirectRun = endDirectRun(reason: reason)
+        var stopped = revokeTurn(ownerStop: true, wasDirectRun: wasDirectRun, acting: false)
+        if turnEnded { stopped.skipInterrupt = true }
+        finishStop(stopped, reason: reason, ownerStop: true)
+    }
+
+    /// Ends the turn once nothing it sent is still under way.
+    private func finishConcurrencyDrainIfSettled() {
+        guard let reason = concurrencyDrainReason, !hasDriverWriteInFlight else { return }
+        endTurnForConcurrencyOff(reason: reason)
+    }
+
+    private func clearConcurrencyDrain() {
+        concurrencyDrainReason = nil
+        concurrencyDrainTimer?.cancel()
+        concurrencyDrainTimer = nil
+    }
+
+    private func startConcurrencyDrain(reason: String) {
+        concurrencyDrainReason = reason
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.drainingForConcurrencyOff else { return }
+            // No answer in time: whether it took effect is unknown, as with Stop.
+            self.stop(reason: reason)
+        }
+        concurrencyDrainTimer = timer
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(0.05, coordinator.concurrencyDrainTimeout), execute: timer
+        )
     }
 
     /// Sends the CLI interrupt and tracks the old turn's result without
@@ -2654,6 +2745,12 @@ final class PromptAgent: ObservableObject {
     private func recoverAfterEngineLoss(_ current: ClaudeSession) {
         if session === current { endSession(current) }
         guard phase == .running else { return }
+        if let reason = concurrencyDrainReason {
+            // Nothing may be sent again; what was under way is unknown.
+            releaseAllHookLeases(outcome: .unknown)
+            endTurnForConcurrencyOff(reason: reason)
+            return
+        }
         if allowedInRun {
             fail("Claude Code stopped unexpectedly. The new request had already started, so it was stopped too. Try again.")
             prewarm()
@@ -2887,6 +2984,7 @@ final class PromptAgent: ObservableObject {
                      path: path, driverWarm: driverWarm)
         loggedModelResolution = false
         runLogged = true
+        coordinator.logBlockedParallelSwitchesIfNeeded(on: self)
     }
 
     func recordInstantOpen(_ name: String) -> String {
@@ -2949,6 +3047,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func resetTurn() {
+        clearConcurrencyDrain()
         waitNotice = nil
         instantOpening = false
         instantDispatchInFlight = false
@@ -3078,6 +3177,12 @@ final class PromptAgent: ObservableObject {
                     // A failed action may still have done part of its work.
                     releaseHookLease(key: id, outcome: isError ? .unknown : .normal)
                     log.actionEnd(id: id, ok: !isError, errorChars: length, errorCode: errorCode)
+                    if drainingForConcurrencyOff {
+                        finishConcurrencyDrainIfSettled()
+                        // Other actions sent in the same turn are still to be answered.
+                        if drainingForConcurrencyOff { continue }
+                        return
+                    }
                     self.handleStuckVerdict(verdict)
                 }
             }
@@ -3119,6 +3224,11 @@ final class PromptAgent: ObservableObject {
         // A native launch has no model turn. Old engine results cannot finish
         // it or discard sentences queued until the native completion arrives.
         guard !instantOpening else { return }
+        if let reason = concurrencyDrainReason {
+            releaseAllHookLeases(outcome: .unknown)
+            endTurnForConcurrencyOff(reason: reason, turnEnded: true)
+            return
+        }
         if awaitingInterruptResult {
             // The turn was stopped and no new request has been delivered yet:
             // any result arriving now belongs to the old turn. Drop it.
@@ -3973,6 +4083,7 @@ final class PromptAgent: ObservableObject {
                             durationMs: result.metrics.durationMs
                         )
                     }
+                    self.finishConcurrencyDrainIfSettled()
                 }
                 completion(result)
             }
@@ -4617,6 +4728,11 @@ final class PromptAgent: ObservableObject {
             // process that sent it, never on another process.
             current.replyHook(requestId: hook.requestId, decision: "deny", reason: "Stopped.")
             log.hookDenied(tool: tool, duration: 0, reason: "stopped")
+            return
+        }
+        if let reason = concurrencyDrainReason {
+            current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
+            log.hookDenied(tool: tool, duration: 0, reason: "concurrency_disabled")
             return
         }
         let startedAt = log.now()
@@ -5366,6 +5482,10 @@ final class PromptAgent: ObservableObject {
         budget: TaskSplitChildBudget?,
         onFinished: @escaping (TaskSplitChildOutcome) -> Void
     ) {
+        guard coordinator.mayStartWork(self) else {
+            onFinished(TaskSplitChildOutcome(state: .notStarted(reason: "concurrency disabled")))
+            return
+        }
         activeSplitGoal = goal
         activeSplitEffect = goal.effect
         activeSplitChildBudget = budget
@@ -5593,6 +5713,7 @@ final class PromptAgent: ObservableObject {
             message = message.isEmpty ? joined : message + "\n\n" + joined
         }
         phase = next
+        if next != .running { clearConcurrencyDrain() }
         if next == .running, activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Running a prompt")

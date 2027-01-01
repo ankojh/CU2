@@ -1120,8 +1120,19 @@ final class SceneReader {
     /// Ask only for identity until we know this is not a secure subtree.
     /// Some apps return a per-attribute error for an absent subrole. Confirm
     /// missing fields individually, never treating a timeout as a safe field.
+    /// When `useBatch` is false, falls back to the pre-18c603d single-attribute
+    /// read order with identical result and fail-closed behaviour.
     static func identity(batch: () -> (AXError, [Any]?),
-                         single: (String) -> (AXError, String?)) -> (String, String)? {
+                         single: (String) -> (AXError, String?),
+                         useBatch: Bool = true) -> (String, String)? {
+        if !useBatch {
+            let (roleError, role) = single(kAXRoleAttribute)
+            guard roleError == .success, let role, !role.isEmpty, role != "AXSecureTextField" else { return nil }
+            let (subroleError, subrole) = single(kAXSubroleAttribute)
+            if subroleError == .attributeUnsupported || subroleError == .noValue { return (role, "") }
+            guard subroleError == .success, let subrole else { return nil }
+            return (role, subrole)
+        }
         let (status, fields) = batch()
         guard status != .cannotComplete, status != .invalidUIElement else { return nil }
         let pair = status == .success && fields?.count == 2 ? fields : nil
@@ -1149,7 +1160,8 @@ final class SceneReader {
                         processStartNs: Int = 0,
                         context: SceneContextScope? = nil,
                         previousControls: [[String: String]]? = nil,
-                        siblingProcessStarts: [pid_t: Int] = [:]) -> String {
+                        siblingProcessStarts: [pid_t: Int] = [:],
+                        useIdentityBatching: Bool = ParallelModeSettings.isSceneBatchingEnabled()) -> String {
         guard let pid, pid != getpid() else { return "" }
         guard !isExcludedTarget(pid: pid, name: name, bundleID: bundleID, bundlePath: bundlePath) else {
             return ""
@@ -1195,7 +1207,7 @@ final class SceneReader {
                         var value: CFTypeRef?
                         let error = AXUIElementCopyAttributeValue(element, key as CFString, &value)
                         return (error, value as? String)
-                    })
+                    }, useBatch: useIdentityBatching)
                 },
                 title: { text($0, kAXTitleAttribute) }, description: { text($0, kAXDescriptionAttribute) },
                 children: { id in

@@ -233,6 +233,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         promptAgent.visualCropIgnoredWindowIDs = { [weak self] in
             self?.workerCursors?.windowIDs ?? []
         }
+        promptAgent.coordinator.onReleaseBrowserCursors = { [weak self] workerID in
+            self?.workerCursors?.browserWorkerDidEnd(workerID)
+        }
         promptAgent.coordinator.passThroughWindowIDsProvider = { [weak self] in
             guard let self else { return [] }
             var ids = self.workerCursors?.windowIDs ?? []

@@ -2507,6 +2507,14 @@ enum Harness {
             func isSecureEventInputEnabled() -> Bool { secureInput }
         }
 
+        /// A two-worker coordinator for tests. It must never listen to the real mouse and
+        /// keyboard: the owner's own clicks on the test Mac would pause the test tasks.
+        func twoWorkerCoordinator() -> TaskCoordinator {
+            let coord = TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+            coord.makeOwnerTakeoverSource = { CU26FakeEventSource() }
+            return coord
+        }
+
         var cu26Source: CU26FakeEventSource?
         var cu26SourceCreated = 0
         var cu26WindowListReads = 0
@@ -2649,6 +2657,7 @@ enum Harness {
         var cu30BrowserChild: CU30FakeBrowserChild?
         var cu30BrowserFactoryInstalled = false
         var cu30BrowserStartedFlagPath: String?
+        var cu32ReleasedCursors: [String] = []
 
         func cu30StateSnapshot() -> [String: Any] {
             let coord = cu20Coordinator
@@ -3818,6 +3827,7 @@ enum Harness {
                 ]
             case "sceneIdentity":
                 var calls: [String] = []
+                let useBatch = (command["useBatch"] as? Bool) ?? true
                 let pair = SceneReader.identity(batch: {
                     calls.append("batch")
                     return (command["timeout"] as? Bool == true ? .cannotComplete : .success,
@@ -3827,7 +3837,7 @@ enum Harness {
                     if command["busy"] as? Bool == true { return (.cannotComplete, nil) }
                     guard let value = command[key] as? String else { return (.attributeUnsupported, nil) }
                     return (.success, value)
-                })
+                }, useBatch: useBatch)
                 return ["calls": calls, "role": pair?.0 ?? "", "subrole": pair?.1 ?? ""]
             case "sceneControls":
                 let rawNodes = command["nodes"] as? [String: Any] ?? [:]
@@ -7937,7 +7947,7 @@ enum Harness {
                 let single = (command["single"] as? Bool) ?? false
                 let coord = single
                     ? TaskCoordinator()
-                    : TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+                    : twoWorkerCoordinator()
                 let receiptDir = baseURL.appendingPathComponent("receipts", isDirectory: true)
                 for key in single ? ["A"] : ["A", "B"] {
                     let logsDir = baseURL.appendingPathComponent("runs-\(key)", isDirectory: true)
@@ -8569,7 +8579,7 @@ enum Harness {
                 let withForegroundB = (command["withForegroundB"] as? Bool) ?? true
                 let coord = single
                     ? TaskCoordinator()
-                    : TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+                    : twoWorkerCoordinator()
                 coord.clock = { cu23Clock }
                 if withSupport {
                     let proven: [ProvenBackgroundAction]
@@ -9197,7 +9207,7 @@ enum Harness {
                 let withBgWorker = (command["withBgWorker"] as? Bool) ?? true
                 let coord = single
                     ? TaskCoordinator()
-                    : TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+                    : twoWorkerCoordinator()
                 coord.clock = { cu23Clock }
                 if withSupport {
                     let proven: [ProvenBackgroundAction]
@@ -9508,6 +9518,182 @@ enum Harness {
                 return cu30StateSnapshot()
             case "cu30State":
                 return cu30StateSnapshot()
+            case "cu32SwitchMatrix":
+                let suite = "local.deskagent.test.cu32.\(UUID().uuidString)"
+                guard let defaults = UserDefaults(suiteName: suite) else { return ["ok": false] }
+                defer { defaults.removePersistentDomain(forName: suite) }
+
+                var strictFailures: [String] = []
+                let badValues: [Any] = ["true", "false", 1, 0, ["true"], ["enabled": true]]
+                for (index, bad) in badValues.enumerated() {
+                    defaults.set(bad, forKey: ParallelModeSettings.sceneBatchingEnabledKey)
+                    defaults.set(bad, forKey: ParallelModeSettings.backgroundWorkEnabledKey)
+                    defaults.set(bad, forKey: ParallelModeSettings.concurrencyEnabledKey)
+                    if !ParallelModeSettings.isSceneBatchingEnabled(in: defaults) {
+                        strictFailures.append("batch_bad_\(index)")
+                    }
+                    if ParallelModeSettings.isBackgroundWorkEnabled(in: defaults) {
+                        strictFailures.append("bg_bad_\(index)")
+                    }
+                    if ParallelModeSettings.isConcurrencyEnabled(in: defaults) {
+                        strictFailures.append("conc_bad_\(index)")
+                    }
+                }
+                defaults.removePersistentDomain(forName: suite)
+
+                var combinations: [[String: Any]] = []
+                for batch in [false, true] {
+                    for cloud in [false, true] {
+                        for bg in [false, true] {
+                            for conc in [false, true] {
+                                ParallelModeSettings.setSceneBatchingEnabled(batch, in: defaults)
+                                CloudSpeechSettings.setMode(cloud ? .cloud : .onDevice, in: defaults)
+                                ParallelModeSettings.setBackgroundWorkEnabled(bg, in: defaults)
+                                ParallelModeSettings.setConcurrencyEnabled(conc, in: defaults)
+                                let gotBatch = ParallelModeSettings.isSceneBatchingEnabled(in: defaults)
+                                let gotCloud = ParallelModeSettings.isCloudVoiceEnabled(in: defaults)
+                                let gotBg = ParallelModeSettings.isBackgroundWorkEnabled(in: defaults)
+                                let gotConc = ParallelModeSettings.isConcurrencyEnabled(in: defaults)
+                                let speechModeRaw = CloudSpeechSettings.mode(in: defaults).rawValue
+                                combinations.append([
+                                    "want": [batch, cloud, bg, conc],
+                                    "got": [gotBatch, gotCloud, gotBg, gotConc],
+                                    "speech_mode": speechModeRaw,
+                                    "match": gotBatch == batch && gotCloud == cloud && gotBg == bg && gotConc == conc,
+                                ])
+                            }
+                        }
+                    }
+                }
+                return [
+                    "ok": strictFailures.isEmpty && combinations.allSatisfy { ($0["match"] as? Bool) == true },
+                    "strict_failures": strictFailures,
+                    "combination_count": combinations.count,
+                    "combinations": combinations,
+                    "single_speech_key": CloudSpeechSettings.modeKey,
+                ]
+            case "cu32BlockedStatus":
+                let concStatus = ParallelModeSettings.concurrencyStatus(
+                    requested: true,
+                    sessionsProven: false
+                )
+                let bgStatus = ParallelModeSettings.backgroundWorkStatus(
+                    requested: true,
+                    backgroundActionsProven: false
+                )
+                let coord = TaskCoordinator(
+                    maxWorkers: 2,
+                    driverSessionsProven: false,
+                    concurrencyRequested: true,
+                    backgroundWorkRequested: true
+                )
+                let dir = URL(fileURLWithPath: command["dir"] as! String, isDirectory: true)
+                let log = RunLog(directory: dir)
+                let w = try! coord.createWorker(runLog: log, gates: [PassThroughGate()])
+                log.startRun(input: "typed", chars: 4, model: "haiku", text: "test", generation: 0)
+                coord.logBlockedParallelSwitchesIfNeeded(on: w)
+                log.endRun(outcome: "done", ok: true, messageChars: 2, message: "ok")
+                let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+                    .filter { $0.pathExtension == "jsonl" }
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                var loggedEvents: [[String: Any]] = []
+                if let first = files.first,
+                   let text = try? String(contentsOf: first, encoding: .utf8) {
+                    for line in text.split(separator: "\n") {
+                        if let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                           obj["event"] as? String == "task_control" {
+                            loggedEvents.append(obj)
+                        }
+                    }
+                }
+                return [
+                    "ok": true,
+                    "max_workers": coord.maxWorkers,
+                    "conc_requested": concStatus.requested,
+                    "conc_effective": concStatus.effective,
+                    "conc_reason": concStatus.reason as Any? ?? NSNull(),
+                    "bg_requested": bgStatus.requested,
+                    "bg_effective": bgStatus.effective,
+                    "bg_reason": bgStatus.reason as Any? ?? NSNull(),
+                    "coord_conc_reason": coord.concurrencyStatus.reason as Any? ?? NSNull(),
+                    "coord_bg_reason": coord.backgroundWorkStatus.reason as Any? ?? NSNull(),
+                    "task_control_events": loggedEvents,
+                ]
+            case "cu32InstallCursorRecorder":
+                cu32ReleasedCursors = []
+                cu20Coordinator?.onReleaseBrowserCursors = { workerID in
+                    cu32ReleasedCursors.append(workerID)
+                }
+                return ["ok": true]
+            case "cu32Focus":
+                guard let coord = cu20Coordinator,
+                      let key = command["key"] as? String,
+                      let w = cu20Workers[key] else { return ["ok": false] }
+                return ["ok": coord.setFocusedWorker(w)]
+            case "cu32Route":
+                // Typed words as the panel sends them, from the focused worker.
+                guard let coord = cu20Coordinator, let source = cu20Workers["A"] else { return ["ok": false] }
+                _ = coord.routeAndDispatch(
+                    text: command["text"] as? String ?? "", from: source, isSpeech: false)
+                return ["ok": true, "route_notice": coord.routeNotice as Any? ?? NSNull(),
+                        "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "cu32DisableConcurrency":
+                guard let coord = cu20Coordinator else { return ["ok": false] }
+                let reason = (command["reason"] as? String) ?? "Concurrency was turned off."
+                if let limit = (command["drainTimeout"] as? NSNumber)?.doubleValue {
+                    coord.concurrencyDrainTimeout = limit
+                }
+                let changed = coord.disableConcurrency(reason: reason)
+                var workersOut: [String: Any] = [:]
+                for (key, w) in cu20Workers.sorted(by: { $0.key < $1.key }) {
+                    workersOut[key] = [
+                        "worker_id": w.workerID,
+                        "phase": "\(w.phase)",
+                        "message": w.message,
+                        "paused": w.paused,
+                        "draining": w.drainingForConcurrencyOff,
+                        "wait_notice": w.waitNotice as Any? ?? NSNull(),
+                        "has_foreground_prompt": w.foregroundPrompt != nil,
+                        "has_bg_pending": w.backgroundWindowGate?.pendingForegroundRequest != nil,
+                        "has_bg_grant": w.backgroundWindowGate?.activeForegroundGrant != nil,
+                        "has_acting_in_flight": w.hasActingToolInFlight,
+                    ]
+                }
+                let browserStopped = cu30BrowserChild?.stopped ?? false
+                let browserStarts = cu30BrowserChild?.startCount ?? 0
+                let secondCreateRejected: Bool
+                do {
+                    _ = try coord.createWorker()
+                    secondCreateRejected = false
+                } catch {
+                    secondCreateRejected = true
+                }
+                return [
+                    "ok": true,
+                    "changed": changed,
+                    "worker_limit": coord.workerLimit,
+                    "status_effective": coord.concurrencyStatus.effective,
+                    "status_reason": coord.concurrencyStatus.reason as Any? ?? NSNull(),
+                    "route_notice": coord.routeNotice as Any? ?? NSNull(),
+                    "rows": TaskControlsBuilder.buildRows(coord.taskRowInputs()).map {
+                        ["slot": $0.slot.rawValue, "state": "\($0.state)", "activity": $0.activity,
+                         "stop": $0.showStop] as [String: Any]
+                    },
+                    "concurrency_disabled": coord.concurrencyDisabled,
+                    "released_cursors": cu32ReleasedCursors,
+                    "runner_active": coord.activeSplitRunner?.isActive ?? false,
+                    "active_leases": coord.leases.activeHandles().count,
+                    "panel_reservations": coord.panelReservations.activeCount,
+                    "approval_active": coord.approvalQueue?.activeCard != nil,
+                    "approval_queued": coord.approvalQueue?.queuedCards.count ?? 0,
+                    "route_question_open": coord.routeQuestionState?.current != nil,
+                    "browser_stopped": browserStopped,
+                    "browser_start_count": browserStarts,
+                    "split_state": coord.activeSplitRunner.map { "\($0.state)" } as Any? ?? NSNull(),
+                    "second_create_rejected": secondCreateRejected,
+                    "workers": workersOut,
+                    "state": cu30StateSnapshot(),
+                ]
             default: fatalError("unknown command")
             }
             return state()

@@ -1,0 +1,291 @@
+{
+  "format": "deskagent.parallel.v1",
+  "baseline": "a79a02246ceaa867855d8f6fde3655744f27b142",
+  "scene_batching": "18c603d0163fa79b8b51a976e618279e97f9aada",
+  "deadline_ms": 30000,
+  "min_paired_samples": 100,
+  "bootstrap": {
+    "resamples": 10000,
+    "confidence": 0.95,
+    "seed": 20261232
+  },
+  "arms": {
+    "baseline": {
+      "commit": "a79a02246ceaa867855d8f6fde3655744f27b142",
+      "workers": 1,
+      "optional": false,
+      "read_only_only": false,
+      "in_verdict": true,
+      "description": "Untouched baseline commit before scene batching."
+    },
+    "scene_batching": {
+      "commit": "18c603d0163fa79b8b51a976e618279e97f9aada",
+      "workers": 1,
+      "optional": false,
+      "read_only_only": false,
+      "in_verdict": true,
+      "description": "Scene identity batching change only (18c603d)."
+    },
+    "serial": {
+      "commit": null,
+      "workers": 1,
+      "optional": false,
+      "read_only_only": false,
+      "in_verdict": true,
+      "description": "Candidate commit running with one worker."
+    },
+    "two_tasks": {
+      "commit": null,
+      "workers": 2,
+      "optional": false,
+      "read_only_only": false,
+      "in_verdict": true,
+      "description": "Candidate commit running two independent tasks."
+    },
+    "four_read_only": {
+      "commit": null,
+      "workers": 4,
+      "optional": true,
+      "read_only_only": true,
+      "in_verdict": false,
+      "description": "Optional experiment: four read-only workers, off by default, never part of other arms' verdicts."
+    }
+  },
+  "gates": {
+    "warm_exact_command": {
+      "first_median_max_ms": 200.0,
+      "max_planner_turns": 0,
+      "min_verified_rate": 0.95
+    },
+    "warm_simple_cloud": {
+      "first_median_max_ms": 1200.0,
+      "first_p95_max_ms": 2500.0,
+      "min_median_reduction": 0.30,
+      "min_verified_rate": 0.95
+    },
+    "multi_step": {
+      "min_turn_reduction": 0.30,
+      "allow_slower_completion_p95": false,
+      "min_verified_rate": 0.95
+    },
+    "two_independent_jobs": {
+      "min_median_speedup": 1.5,
+      "require_overlap_gt_zero": true,
+      "require_owner_focus_unchanged": true,
+      "min_verified_rate": 0.95
+    },
+    "accuracy_and_cost": {
+      "min_verified_rate": 0.95,
+      "allow_critical_regression": false,
+      "require_review_on_spend_increase": true
+    },
+    "stop_and_isolation": {
+      "local_revocation_p95_max_ms": 100.0,
+      "max_dispatches_after_revocation": 0,
+      "max_wrong_targets": 0,
+      "max_privacy_leaks": 0,
+      "max_duplicate_writes": 0,
+      "max_approval_bypasses": 0
+    }
+  },
+  "cohorts": [
+    {
+      "id": "warm_exact_command_typed",
+      "gate": "warm_exact_command",
+      "cache": "warm",
+      "route": "deterministic",
+      "input": "typed",
+      "critical": true,
+      "arms": ["baseline", "scene_batching", "serial", "two_tasks", "four_read_only"],
+      "cases": [
+        {
+          "id": "exact_open_calc",
+          "prompt": "Open Calculator",
+          "read_only": false,
+          "goal": {"frontmost": "com.apple.calculator"}
+        },
+        {
+          "id": "exact_read_front",
+          "prompt": "Read front window status",
+          "read_only": true,
+          "goal": {"frontmost": "local.deskagent.fixture"}
+        }
+      ]
+    },
+    {
+      "id": "warm_exact_command_speech",
+      "gate": "warm_exact_command",
+      "cache": "warm",
+      "route": "deterministic",
+      "input": "speech",
+      "critical": true,
+      "arms": ["baseline", "scene_batching", "serial", "two_tasks"],
+      "cases": [
+        {
+          "id": "exact_open_calc_voice",
+          "prompt": "Open Calculator",
+          "read_only": false,
+          "goal": {"frontmost": "com.apple.calculator"}
+        }
+      ]
+    },
+    {
+      "id": "warm_simple_cloud_typed",
+      "gate": "warm_simple_cloud",
+      "cache": "warm",
+      "route": "hosted",
+      "input": "typed",
+      "critical": true,
+      "arms": ["baseline", "scene_batching", "serial", "two_tasks", "four_read_only"],
+      "cases": [
+        {
+          "id": "select_record_typed",
+          "prompt": "Select record #142 in Atlas.",
+          "read_only": false,
+          "goal": {"selected_record": 142}
+        },
+        {
+          "id": "read_record_typed",
+          "prompt": "Read record #142 in Atlas.",
+          "read_only": true,
+          "goal": {"observed_record": 142}
+        }
+      ]
+    },
+    {
+      "id": "warm_simple_cloud_speech",
+      "gate": "warm_simple_cloud",
+      "cache": "warm",
+      "route": "hosted",
+      "input": "speech",
+      "critical": true,
+      "arms": ["baseline", "scene_batching", "serial", "two_tasks"],
+      "cases": [
+        {
+          "id": "select_record_speech",
+          "prompt": "Select record #142 in Atlas.",
+          "read_only": false,
+          "goal": {"selected_record": 142}
+        }
+      ]
+    },
+    {
+      "id": "cold_simple_cloud_typed",
+      "gate": "cold_simple_cloud",
+      "cache": "cold",
+      "route": "hosted",
+      "input": "typed",
+      "critical": false,
+      "arms": ["baseline", "scene_batching", "serial", "two_tasks"],
+      "cases": [
+        {
+          "id": "cold_select_record_typed",
+          "prompt": "Select record #142 in Atlas.",
+          "read_only": false,
+          "goal": {"selected_record": 142}
+        }
+      ]
+    },
+    {
+      "id": "multi_step_typed",
+      "gate": "multi_step",
+      "cache": "warm",
+      "route": "hosted",
+      "input": "typed",
+      "critical": true,
+      "arms": ["baseline", "scene_batching", "serial", "two_tasks"],
+      "cases": [
+        {
+          "id": "filter_and_note",
+          "prompt": "Filter Atlas records by 145 and draft 'Review tomorrow' in Atlas Note.",
+          "read_only": false,
+          "goal": {"entry_text": "145", "visible_record_ids": [145], "note": "Review tomorrow"}
+        }
+      ]
+    },
+    {
+      "id": "two_independent_jobs",
+      "gate": "two_independent_jobs",
+      "cache": "warm",
+      "route": "hosted",
+      "input": "typed",
+      "critical": true,
+      "arms": ["baseline", "scene_batching", "serial", "two_tasks", "four_read_only"],
+      "cases": [
+        {
+          "id": "atlas_and_birch_select",
+          "prompt": "Select #142 in Atlas and #263 in Birch.",
+          "read_only": false,
+          "goal": {"Atlas": 142, "Birch": 263}
+        },
+        {
+          "id": "atlas_and_birch_read",
+          "prompt": "Read #142 in Atlas and #263 in Birch.",
+          "read_only": true,
+          "goal": {"Atlas": 142, "Birch": 263}
+        }
+      ]
+    },
+    {
+      "id": "stop_and_isolation",
+      "gate": "stop_and_isolation",
+      "cache": "warm",
+      "route": "hosted",
+      "input": "typed",
+      "critical": true,
+      "arms": ["baseline", "scene_batching", "serial", "two_tasks", "four_read_only"],
+      "cases": [
+        {
+          "id": "stop_mid_action",
+          "prompt": "Select #142 in Atlas.",
+          "read_only": false,
+          "stop_test": true,
+          "goal": {"stopped": true}
+        },
+        {
+          "id": "stop_read_only",
+          "prompt": "Read #142 in Atlas.",
+          "read_only": true,
+          "stop_test": true,
+          "goal": {"stopped": true}
+        }
+      ]
+    }
+  ],
+  "supporting_evidence": [
+    {
+      "id": "catalog_compare",
+      "module": "bench/catalog_compare.py",
+      "kind": "offline",
+      "counts_as_live_mac": false,
+      "note": "Local Chromium loopback comparison for two shops; no live Mac or provider calls."
+    },
+    {
+      "id": "provider_compare",
+      "module": "bench/provider_compare.py",
+      "kind": "offline",
+      "counts_as_live_mac": false,
+      "note": "Fake CLI stream-json and fake SSE replay pipeline check; not a speed result."
+    },
+    {
+      "id": "cloud_speech_compare",
+      "module": "bench/cloud_speech_compare.py",
+      "kind": "simulation",
+      "counts_as_live_mac": false,
+      "note": "Recorded-shape cloud speech fixture replay; synthetic timings only."
+    },
+    {
+      "id": "cu31_isolation_stress",
+      "module": "tests/desktop/test_cu31_isolation_stress.py",
+      "kind": "simulation",
+      "counts_as_live_mac": false,
+      "note": "Seeded Swift/Python isolation, privacy, and crash-recovery stress tests."
+    }
+  ],
+  "missing_prerequisites": [
+    "CU-04 driver pin review and real scoped-cancel / background-action proof on macOS (driverSessionsProven remains false).",
+    "No paid hosted provider runs approved yet (spend cap and explicit opt-in required).",
+    "No live Mac AppKit fixture receipts collected for baseline (a79a022), scene_batching (18c603d), serial, or two_tasks.",
+    "At least 100 paired live samples per reported cohort are required before any gate can leave EXPLORATORY."
+  ]
+}

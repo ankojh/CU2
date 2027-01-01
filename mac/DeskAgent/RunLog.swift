@@ -332,6 +332,7 @@ final class RunLog {
         "driver_not_ready", "lease_busy", "lease_revoked", "lease_needs_look", "lease_expired",
         "bg_tool_unsupported", "bg_tool_needs_fg", "bg_tool_blocked", "bg_click_bad_arg",
         "bg_missing_target", "bg_read_bad_target", "bg_process_changed", "bg_window_missing",
+        "concurrency_disabled",
         "bg_window_pid_mismatch", "bg_window_not_normal", "bg_window_offscreen",
         "bg_overlay_or_modal", "bg_overlay_unknown", "bg_stale_token", "bg_token_mismatch",
         "bg_element_disabled", "bg_element_secure", "bg_no_axpress", "bg_app_unknown",
@@ -405,6 +406,7 @@ final class RunLog {
         "stop_all", "stop_task_a", "stop_task_b",
         "card_shown", "card_answered", "card_declined", "card_expired",
         "card_refused", "card_cancelled",
+        "concurrency_blocked", "background_blocked", "concurrency_disabled",
     ]
 
     static let taskControlReasonCodes: Set<String> = [
@@ -412,7 +414,9 @@ final class RunLog {
         "no_active_card", "wrong_id", "already_used", "too_soon",
         "click_before_shown", "invalid_binding", "stopped", "paused_by_owner",
         "redirected", "approved", "denied", "foreground_once", "guarded_session",
-        "slot_a", "slot_b", "unknown",
+        "slot_a", "slot_b",
+        "driver_sessions_unproven", "background_actions_unproven", "rollback",
+        "unknown",
     ]
 
     /// Content-free CU-28 routing/stop/approval telemetry: fixed codes only.

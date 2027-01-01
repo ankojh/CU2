@@ -95,8 +95,37 @@ final class TaskCoordinator {
     /// in which case it is capped at 2.
     let maxWorkers: Int
     let driverSessionsProven: Bool
+    /// Raw wish from `ParallelModeSettings` (or explicit constructor override).
+    let concurrencyRequested: Bool
+    let backgroundWorkRequested: Bool
+    private(set) var concurrencyDisabled = false
+    private(set) var concurrencyDisableReason: String?
+    /// The worker that goes on after `disableConcurrency`.
+    private weak var retainedWorker: PromptAgent?
+    /// How long an action that was already sent may take to finish after
+    /// `disableConcurrency` before its task is stopped like with the Stop button.
+    var concurrencyDrainTimeout: TimeInterval = 10.0
+    /// How many workers may exist for new work.
+    var workerLimit: Int { concurrencyDisabled ? 1 : maxWorkers }
+    private var loggedBlockedSwitches = false
 
     var isSingleWorker: Bool { maxWorkers <= 1 }
+
+    var concurrencyStatus: ParallelSwitchStatus {
+        ParallelModeSettings.concurrencyStatus(
+            requested: concurrencyRequested,
+            sessionsProven: driverSessionsProven,
+            workerLimit: maxWorkers,
+            turnedOff: concurrencyDisabled
+        )
+    }
+
+    var backgroundWorkStatus: ParallelSwitchStatus {
+        ParallelModeSettings.backgroundWorkStatus(
+            requested: backgroundWorkRequested,
+            backgroundActionsProven: backgroundActionSupport != nil
+        )
+    }
 
     private final class WeakWorker {
         weak var agent: PromptAgent?
@@ -174,6 +203,8 @@ final class TaskCoordinator {
     var mixedQueueWaitTimeout: TimeInterval = 30.0
     /// Invoked once by `stopAll` on the main thread (used by `App.swift` to invalidate local approvals).
     var onEmergencyStop: (() -> Void)?
+    /// Invoked when rollback releases a worker's or browser split child's cursor overlay.
+    var onReleaseBrowserCursors: ((String) -> Void)?
 
     // MARK: - CU-27 Task split (two workers only; never instantiated with one worker)
 
@@ -292,7 +323,25 @@ final class TaskCoordinator {
     /// Production defaults to a single worker with unproven driver sessions.
     /// Raising the limit requires passing both `maxWorkers: 2` and
     /// `driverSessionsProven: true` explicitly in code.
-    init(maxWorkers: Int = 1, driverSessionsProven: Bool = false) {
+    convenience init(maxWorkers: Int = 1, driverSessionsProven: Bool = false) {
+        self.init(
+            maxWorkers: maxWorkers,
+            driverSessionsProven: driverSessionsProven,
+            concurrencyRequested: nil,
+            backgroundWorkRequested: nil
+        )
+    }
+
+    init(
+        maxWorkers: Int,
+        driverSessionsProven: Bool,
+        concurrencyRequested: Bool?,
+        backgroundWorkRequested: Bool?
+    ) {
+        let wantsConcurrency = concurrencyRequested ?? (maxWorkers > 1 || ParallelModeSettings.isConcurrencyEnabled())
+        let wantsBackground = backgroundWorkRequested ?? ParallelModeSettings.isBackgroundWorkEnabled()
+        self.concurrencyRequested = wantsConcurrency
+        self.backgroundWorkRequested = wantsBackground
         if maxWorkers > 1 && driverSessionsProven {
             self.maxWorkers = min(maxWorkers, 2)
         } else {
@@ -416,6 +465,22 @@ final class TaskCoordinator {
         }
     }
 
+    /// Records blocked switch requests once when a run log is open.
+    /// Complete no-op at defaults so the single-worker baseline emits zero extra lines.
+    func logBlockedParallelSwitchesIfNeeded(on worker: PromptAgent) {
+        guard !loggedBlockedSwitches else { return }
+        var loggedAny = false
+        if concurrencyRequested && !driverSessionsProven {
+            worker.logTaskControl(code: "concurrency_blocked", reason: "driver_sessions_unproven")
+            loggedAny = true
+        }
+        if backgroundWorkRequested && backgroundActionSupport == nil {
+            worker.logTaskControl(code: "background_blocked", reason: "background_actions_unproven")
+            loggedAny = true
+        }
+        if loggedAny { loggedBlockedSwitches = true }
+    }
+
     /// Creates and registers a new worker if the coordinator limit allows.
     /// Refuses before allocating a worker or gates when the limit is reached.
     func createWorker(
@@ -430,8 +495,8 @@ final class TaskCoordinator {
         if actionMode == .background && backgroundActionSupport == nil {
             throw TaskCoordinatorError.backgroundActionsUnsupported
         }
-        guard activeWorkers().count < maxWorkers else {
-            throw TaskCoordinatorError.workerLimitReached(limit: maxWorkers)
+        guard activeWorkers().count < workerLimit else {
+            throw TaskCoordinatorError.workerLimitReached(limit: workerLimit)
         }
         let identity = allocateIdentity(actionMode: actionMode)
         let log = runLog ?? RunLog(
@@ -577,6 +642,8 @@ final class TaskCoordinator {
         guard !isSingleWorker else { return [] }
         var rows = activeWorkers().compactMap { worker -> TaskRowInput? in
             guard let slot = assignSlotIfNeeded(for: worker) else { return nil }
+            // A task that was turned off keeps its row only while it ends and to say why.
+            guard mayStartWork(worker) || [.running, .stopped, .failed].contains(worker.phase) else { return nil }
             let terminal: TaskRowState?
             switch worker.phase {
             case .done: terminal = .done
@@ -627,7 +694,7 @@ final class TaskCoordinator {
     func routeTargets() -> [TaskRouteTarget] {
         guard !isSingleWorker else { return [] }
         var targets = activeWorkers().compactMap { worker -> TaskRouteTarget? in
-            guard let slot = assignSlotIfNeeded(for: worker) else { return nil }
+            guard let slot = assignSlotIfNeeded(for: worker), mayStartWork(worker) else { return nil }
             let hasApproval = hasPendingApproval(for: worker)
             return TaskRouteTarget(
                 slot: slot,
@@ -861,7 +928,7 @@ final class TaskCoordinator {
             logTaskControl(code: slot == .a ? "route_task_a" : "route_task_b", reason: origin, on: source)
             if refusesForBrowserPart(slot) {
                 // The words reached nobody; the notice says so.
-            } else if let target = worker(for: slot) {
+            } else if let target = worker(for: slot), !refusesForDisabledTask(target, slot: slot) {
                 routeNotice = nil
                 if dispatch(
                     text: routedText,
@@ -963,7 +1030,8 @@ final class TaskCoordinator {
         case .sent(let chosen, let text, let pendingInterrupt):
             routeNotice = nil
             logTaskControl(code: chosen == .a ? "route_answered_a" : "route_answered_b", reason: "question")
-            if !refusesForBrowserPart(chosen), let target = worker(for: chosen) {
+            if !refusesForBrowserPart(chosen), let target = worker(for: chosen),
+               !refusesForDisabledTask(target, slot: chosen) {
                 dispatch(
                     text: text,
                     to: target,
@@ -1167,7 +1235,7 @@ final class TaskCoordinator {
             return true
         }
         pruneDeadWorkers()
-        guard workers.contains(where: { $0.agent === worker }) else { return false }
+        guard workers.contains(where: { $0.agent === worker }), mayStartWork(worker) else { return false }
         focus(worker)
         return true
     }
@@ -1635,7 +1703,7 @@ final class TaskCoordinator {
         focusedWorker: PromptAgent,
         runOriginal: @escaping () -> Void
     ) -> Bool {
-        guard !isSingleWorker else { return false }
+        guard !concurrencyDisabled, !isSingleWorker else { return false }
         guard !shuttingDown, !stopAllInProgress else { return false }
         guard activeSplitRunner?.isActive != true else { return false }
         guard !focusedWorker.isSplitChild else { return false }
@@ -2105,6 +2173,83 @@ final class TaskCoordinator {
             writeKey = procKey
         }
         return TaskSplitTargetResolution(processKey: procKey, isKnown: true, writeKey: writeKey)
+    }
+
+    // MARK: - CU-32 Runtime concurrency rollback
+
+    /// Turns concurrency off while running, until the next start. The focused task
+    /// goes on; the other one finishes an action it has already sent, once, and
+    /// stops there. No second worker, split or queued part starts from here on.
+    /// `maxWorkers` stays as it was: the rules that keep two tasks apart must hold
+    /// while the other task still finishes, so only new work is refused.
+    /// Idempotent, ignored while `stopAll` runs, and a no-op with one worker.
+    @discardableResult
+    func disableConcurrency(reason: String = "Parallel mode was turned off.") -> Bool {
+        guard !isSingleWorker, !concurrencyDisabled, !stopAllInProgress, !shuttingDown else { return false }
+        let keep = focusedWorker ?? activeWorkers().first
+        concurrencyDisabled = true
+        concurrencyDisableReason = reason
+        retainedWorker = keep
+
+        let queuedNative = queuedNativeWorker
+        cancelMixedQueueWaitTimer()
+        queuedNative?.setWaitNotice(nil)
+        queuedNativeWorker = nil
+
+        if let runner = activeSplitRunner, runner.state == .planning {
+            // Neither part started yet: the request runs as one ordinary task.
+            if activeSplitFocusedWorker === keep {
+                runner.abandonPlanning()
+            } else {
+                runner.stopAll(reason: reason)
+            }
+        } else {
+            // The running parts end below or by themselves and are joined as usual.
+            activeSplitRunner?.dropQueuedPart()
+            if let browser = activeBrowserSplit {
+                if browser.started {
+                    browser.child.stop(reason: reason)
+                } else {
+                    activeBrowserSplit = nil
+                }
+                onReleaseBrowserCursors?(browser.goal.id)
+                if let realBrowser = browser.child as? BrowserSplitChild,
+                   realBrowser.childID != browser.goal.id {
+                    onReleaseBrowserCursors?(realBrowser.childID)
+                }
+            }
+        }
+
+        if case .droppedEscape(let notice) = routeQuestionState?.cancelForEscape() ?? .ignored {
+            routeNotice = notice
+        }
+        for other in activeWorkers() where other !== keep {
+            if other.phase == .running || other.paused || other === queuedNative {
+                let name = assignSlotIfNeeded(for: other)?.displayName ?? "The other task"
+                routeNotice = "\(name) was stopped. \(reason)"
+            }
+            approvalQueue?.cancelWorker(workerID: other.workerID, reason: .stopped)
+            onReleaseBrowserCursors?(other.workerID)
+            other.stopForConcurrencyDisabled(reason: reason, wasQueuedPart: other === queuedNative)
+        }
+        keep?.logTaskControl(code: "concurrency_disabled", reason: "rollback")
+        updateOwnerTakeoverState()
+        onTaskControlsChanged?()
+        return true
+    }
+
+    /// False for the other worker once concurrency was turned off: it may finish
+    /// what it has sent but gets no new work before the next start.
+    func mayStartWork(_ worker: PromptAgent) -> Bool {
+        guard concurrencyDisabled else { return true }
+        return (retainedWorker ?? focusedWorker ?? worker) === worker
+    }
+
+    /// Says so in the panel when words are meant for a task that was turned off.
+    private func refusesForDisabledTask(_ target: PromptAgent, slot: TaskSlot) -> Bool {
+        guard !mayStartWork(target) else { return false }
+        routeNotice = "\(slot.displayName) is off. \(concurrencyDisableReason ?? "")"
+        return true
     }
 
     // MARK: - Global Stop and shutdown

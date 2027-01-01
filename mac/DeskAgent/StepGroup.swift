@@ -682,6 +682,7 @@ final class StepGroupSession {
     private var cancelled = false
     private var activeToken = 0
     private var currentStepDispatched = false
+    private var stopsAfterCurrentStep = false
     private var currentStepTimer: DispatchWorkItem?
     private var activeDispatchReply: ((FastPathDriverOutcome) -> Void)?
     private var activeSignalRelay: ChangeSignalRelay?
@@ -929,7 +930,8 @@ final class StepGroupSession {
                 }
                 // This step's effect is settled; the next one has not been sent.
                 self.currentStepDispatched = false
-                let surroundCode = self.checkSurroundings(checkBounds: true)
+                let endsHere = self.stopsAfterCurrentStep && index + 1 < self.plan.steps.count
+                let surroundCode = endsHere ? "stopped" : self.checkSurroundings(checkBounds: true)
                 if let surroundCode {
                     self.recordStop(
                         code: surroundCode,
@@ -944,6 +946,15 @@ final class StepGroupSession {
             operatorReport: operatorReport
         ) { [weak self] batchResult in
             self?.handleBatchComplete(batchResult)
+        }
+    }
+
+    /// Lets a step that was already sent finish and be checked, and sends no other.
+    func stopAfterCurrentStep() {
+        if currentStepDispatched {
+            stopsAfterCurrentStep = true
+        } else {
+            cancel(code: "stopped")
         }
     }
 

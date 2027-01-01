@@ -349,6 +349,19 @@ enum CloudSpeechSettings {
     }
 }
 
+// MARK: - Parallel mode cloud voice forwarding (no second storage key)
+
+extension ParallelModeSettings {
+    /// Reuses `CloudSpeechSettings.mode` directly so there is only one speech setting.
+    static func speechMode(in defaults: UserDefaults = .standard) -> SpeechInputMode {
+        CloudSpeechSettings.mode(in: defaults)
+    }
+
+    static func isCloudVoiceEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        CloudSpeechSettings.mode(in: defaults) == .cloud
+    }
+}
+
 // MARK: - Typed-Only Source & Mode Factory (never imports Speech)
 
 final class TypedOnlySpeechSource: SpeechSource, SpeechStatusSource, SpeechStateSource {
