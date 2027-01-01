@@ -1,19 +1,32 @@
 # CU-04 · Cua Driver session evidence
 
-Observed on BMBP (`macOS 27.2.1`, build `26B131`, arm64) at `66b2136` + uncommitted CU-04 probe (`exit 2`, `reason: CuaSchemaMismatch`).
+Observed on BMBP (macOS 27.3.1, arm64) on 2027-01-01 at `f6c6dd5` plus the shared-daemon probe (`exit 0`, `observations collected`). Reading only: no clicks, typing or screenshots.
 
-| Check | macOS 0.55.0 | Evidence required |
-| --- | --- | --- |
-| Signed installation | PASS (live BMBP) | Developer ID `com.trycua.driver`, team `YCK386LBJ7`, executable SHA-256 `cfcbf081f6aece19c723eb9b83b20ef94fcbf477ba5df33a9b35ff9f7fb6e250`, size `53103856`, `signature_valid: true`, `release_identity: true` |
-| MCP stdio 2024-11-05 | **BLOCKED (5/7 schema mismatch)** | `list_windows` and `zoom` match [profiles/desktop.json](../profiles/desktop.json). `click`, `get_window_state`, `press_key`, `scroll` and `type_text` mismatch the signed `0.55.0` binary (details below). |
-| Sessions and snapshots | BLOCKED live | Stopped before tool calls by fail-closed schema check. Distinct proxy processes/labels, session IDs, snapshot IDs and stale A token refusal in B remain unmeasured live. |
-| Targeting and overlap | BLOCKED live | Stopped before `get_window_state`. Both disposable fixtures launched cleanly and passed initial focus/pointer sampling. |
-| A closes, B survives | BLOCKED live | Stopped before read/batch/idle close trials. |
-| Focus and pointer | BLOCKED live | Initial samples passed; post-read samples did not run. |
-| Cursor visibility | BLOCKED | Independently note visible overlays before and after each stderr phase marker. In `0.55.0`, `get_agent_cursor_state` and `set_agent_cursor_*` take `session` only; `click` and `scroll` omit `cursor_id`. |
-| Native batch, writes, daemon isolation | Disabled | `0.55.0` advertises `run_steps` (`07874d328bc63bb8aab04e21adaa5671e08b109e325da026364dee51c667fa7e`) with `steps[].expect`/`wait_for`, max 64 steps, and `start_session`/`get_session`/`list_sessions`/`end_session`, none allowlisted in CU2. |
+| Check | Result on macOS 0.55.0 |
+| --- | --- |
+| Signed installation | PASS. Developer ID `com.trycua.driver`, team `YCK386LBJ7`, executable SHA-256 `cfcbf081f6aece19c723eb9b83b20ef94fcbf477ba5df33a9b35ff9f7fb6e250` |
+| Tool definitions | PASS for `list_windows`, `get_window_state` and `zoom` against the separate macOS pins. `click`, `type_text`, `press_key` and `scroll` are not reviewed and stay refused. |
+| One shared daemon | PASS. Every proxy used one daemon, as in the app, and its PID stayed the same after every close. |
+| Targeting | PASS. Each transport read a fresh challenge from its own window. |
+| Overlap | PASS. Reads from both transports were pending at the same time. |
+| A closes, B survives | PASS during a read, during a batch of reads and while idle. |
+| Snapshots | PASS. IDs are distinct. CU2 refuses A's stale token in B locally; the driver's own refusal was not tried. |
+| Session IDs | BLOCKED. Replies carry no `session_id`, so only labels and transports were distinct. |
+| Focus and pointer | Unchanged at the samples. |
+| Cursor visibility | BLOCKED. Not observed. |
+| Writes, native batch, scoped cancellation of input | BLOCKED. Not tried. |
+
+Reply shape: `elements` rows carry `label`, `title`, `description`, `role`, `actions`, `enabled`, `frame` and `element_token`; static text is in `observations`. Without a screenshot the reply has no `window_bounds`, `coordinate_frame` or `frame_scale`.
+
+The first run that day stopped with `KeyError`: the probe expected `window_bounds` without a screenshot. It also showed that a proxy with a private `HOME` starts its own daemon, which outlives the proxy. `CuaClient.close()` now stops that private daemon.
+
+Known limit: with the default macOS temporary folder the private socket path of `CuaClient` is 118 characters, over the system's 104-character limit. One definitions-only start there ended with `CUA MCP session ended`, most likely for this reason. Pass a short `temp_root`, as the probe does. Only the probe, benchmarks and tests start `CuaClient`; the app and its Advanced session do not.
+
+These results do not enable a second task. Input from two sessions remains unproven.
 
 ## Observed `0.55.0` schema mismatch on BMBP
+
+The pinned column below is the Linux build's definition. The macOS build of the same release differs in five tools (first seen on 2026-12-31).
 
 `serverInfo`: `{"name": "cua-driver", "version": "0.55.0"}`. Only `get_window_state` would be called by the probe; no tool calls ran.
 
@@ -42,4 +55,4 @@ xcodebuild -project mac/DeskAgent.xcodeproj -scheme Fixture -configuration Debug
 DESKAGENT_MAC_LIVE=1 .venv/bin/python -m bench.driver_probe --live
 ```
 
-One run holds the session lease, launches two disposable fixtures and uses at most two proxies at once. Limits are 5 s per fixture startup, 2 s per fixture request, 4 s per MCP handshake request and 3 s per tool call (at most 13). No screenshots requested, global input, model calls or spend. Cleanup closes owned proxies and fixtures without resetting the shared daemon. Keep the JSON with the checkout revision and OS build. Exit 2 means blocked or incomplete cancellation. Exit 0 means observations collected. Retain each BLOCKED cell.
+One run holds the session lease, launches two disposable fixtures and uses at most two proxies at once. Limits are 5 s per fixture startup, 2 s per fixture request, 4 s per MCP handshake request and 3 s per tool call (at most 13). No screenshots requested, global input, model calls or spend. The probe uses one daemon under its own temporary `HOME`, and cleanup stops it together with the proxies and fixtures. The app's daemon is not touched. Keep the JSON with the checkout revision and OS build. Exit 2 means blocked or incomplete cancellation. Exit 0 means observations collected. Retain each BLOCKED cell.

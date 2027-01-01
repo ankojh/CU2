@@ -6,7 +6,9 @@ import argparse
 import http.client
 import json
 import os
+import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -110,6 +112,7 @@ class ProbeClient(CuaClient):
             manifest, executable=executable, temp_root=root, default_timeout_s=3, start_timeout_s=4
         )
         self.row = row
+        self.shared_home = root / "home"
         self.handles = HandleStore(self.session_label)
         self.sent = threading.Event()
         self.calls = 0
@@ -117,6 +120,14 @@ class ProbeClient(CuaClient):
         self.server_ids: set[str | None] = set()
         self.snapshots: set[str] = set()
         self.verified = 0
+
+    def _create_private_session(self) -> tuple[Path, dict[str, str]]:
+        """Like the app, every proxy uses one daemon, which the driver finds through HOME."""
+        session_dir, env = super()._create_private_session()
+        config = self.shared_home / ".cua-driver"
+        config.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (config / "config.json").write_text('{"telemetry_enabled": false}\n')
+        return session_dir, {**env, "HOME": str(self.shared_home)}
 
     def _verify_and_pin_tools(self, tools: Sequence[Any]) -> None:
         self.row["observed_schema_sha256"] = {
@@ -150,6 +161,17 @@ class ProbeClient(CuaClient):
         )
         data = result.structured
         require(result.ok and not result.images, "AX read")
+        # Key names and counts only, to compare the reply's shape with what CU2 expects.
+        listed = data.get("elements")
+        rows = [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
+        mine = [e for e in rows if label in (e.get("label"), e.get("description"))]
+        self.row["reply"] = {
+            "keys": sorted(data),
+            "elements": len(rows),
+            "challenge_controls": len(mine),
+            "control_keys": sorted({key for e in mine for key in e}),
+            "control_actions": sorted({str(a) for e in mine for a in e.get("actions") or ()}),
+        }
         require(
             data.get("window_id") == window
             and ("pid" not in data or data["pid"] == pid)
@@ -170,7 +192,8 @@ class ProbeClient(CuaClient):
             "stale snapshot",
         )
         self.snapshots.add(snapshot_id)
-        bounds = data["window_bounds"]
+        # The macOS build reports window bounds only together with a screenshot.
+        bounds = data.get("window_bounds") or {"width": 1, "height": 1}
         snapshot = self.handles.issue_snapshot(
             pid=pid,
             window_id=window,
@@ -274,6 +297,18 @@ def measure(
                     row["session_ids"] = "distinct reported IDs"
 
 
+def driver(cli: str, home: Path, command: str) -> str:
+    done = subprocess.run(
+        [cli, command],
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    return done.stdout + done.stderr
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
@@ -288,6 +323,7 @@ def main() -> int:
         "focus": BLOCKED,
         "pointer": BLOCKED,
         "cursor_visibility": BLOCKED,
+        "daemon": BLOCKED,
         "daemon_isolation": BLOCKED,
         "native_batch": "unsupported by CU2",
         "writes": BLOCKED,
@@ -318,12 +354,24 @@ def main() -> int:
             left, right = (fixture(stack, root, n, report) for n in (1, 2))
             left()
             right()
-            measure(
-                lambda row: ProbeClient(manifest, installed.cli_path, root, row),
-                left,
-                right,
-                report,
-            )
+            stack.callback(driver, installed.cli_path, root / "home", "stop")
+            pids: list[str] = []
+
+            def sample() -> None:
+                found = re.search(
+                    r"pid\D{0,3}(\d+)", driver(installed.cli_path, root / "home", "status")
+                )
+                pids.append(found[1] if found else BLOCKED)
+
+            def client(row: Report) -> ProbeClient:
+                if row is not report["transports"]["B"]:
+                    sample()
+                return ProbeClient(manifest, installed.cli_path, root, row)
+
+            measure(client, left, right, report)
+            sample()
+            if len(set(pids)) == 1 and BLOCKED not in pids:
+                report["daemon"] = "one shared daemon survived every close"
             left()
             right()
             report["focus"] = report["pointer"] = "unchanged at samples"
@@ -333,6 +381,8 @@ def main() -> int:
         report["reason"] = str(exc)
     except Exception as exc:
         report["reason"] = type(exc).__name__
+        if isinstance(exc, KeyError):
+            report["missing_key"] = str(exc.args[0])
     print(json.dumps(report, indent=2, sort_keys=True))
     return 2 if report["status"] == BLOCKED else 0
 

@@ -1353,7 +1353,17 @@ def test_macos_build_allows_only_reviewed_reads(
     monkeypatch.setattr(CuaClient, "_resolve_executable", lambda self: fake.executable)
     client = _start_fake_client(fake, tmp_path)
     token = "s00000001:7"
+    stops: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(
+        cua.subprocess,
+        "run",
+        lambda argv, *, env, **_kwargs: stops.append((argv, env["HOME"])),
+    )
     with client:
+        # The macOS proxy leaves a daemon behind in this client's private home.
+        assert client._session_dir is not None
+        home = client._session_dir / "home"
+        (home / "Library" / "Caches" / "cua-driver").mkdir(parents=True)
         assert client.active_tools == frozenset(reads)
         assert client.list_windows().ok
         assert client.get_window_state(pid=1, window_id=2, include_screenshot=False).ok
@@ -1367,6 +1377,8 @@ def test_macos_build_allows_only_reviewed_reads(
                 call()
     sent = [m["params"]["name"] for m in _fake_records(fake) if m["method"] == "tools/call"]
     assert sent == ["list_windows", "get_window_state"]
+    assert stops == [([str(fake.executable), "stop"], str(home))]
+    assert not home.exists()
 
     # The driver refuses the same input as a clean refusal, never as "maybe happened".
     driver, obs, _window, scope, spy = _synthetic_driver(

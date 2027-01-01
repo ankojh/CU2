@@ -1280,6 +1280,7 @@ class CuaClient:
         self._closed = False
         self._started = False
         self._session_dir: Path | None = None
+        self._executable: Path | None = None
         self._server_info: dict[str, Any] = {}
         self._active_tools: frozenset[str] = frozenset()
         self._all_tools: tuple[str, ...] = ()
@@ -1413,6 +1414,7 @@ class CuaClient:
             executable = self._resolve_executable()
             session_dir, env = self._create_private_session()
             self._session_dir = session_dir
+            self._executable = executable
             try:
                 process = subprocess.Popen(
                     [str(executable), *self.manifest.mcp_argv],
@@ -1514,6 +1516,30 @@ class CuaClient:
             active.add(name)
         self._all_tools = tuple(sorted(by_name))
         self._active_tools = frozenset(active)
+
+    def _stop_private_daemon(self) -> None:
+        """On macOS the proxy starts a daemon that outlives it; stop only our own.
+
+        The driver finds its daemon through HOME, and HOME is private to this client,
+        so this never reaches the daemon that the DeskAgent app shares.
+        """
+        with self._state_lock:
+            directory, executable = self._session_dir, self._executable
+        if directory is None or executable is None or os.uname().sysname != "Darwin":
+            return
+        home = directory / "home"
+        if not (home / "Library" / "Caches" / "cua-driver").is_dir():
+            return
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [str(executable), "stop"],
+                env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
 
     def _cleanup_session_dir(self) -> None:
         with self._state_lock:
@@ -1711,6 +1737,7 @@ class CuaClient:
                 self._process = None
             if reader is not None and reader is not threading.current_thread():
                 reader.join(timeout=1.0)
+            self._stop_private_daemon()
             self._cleanup_session_dir()
 
     def __enter__(self) -> CuaClient:
