@@ -213,7 +213,9 @@ enum DrawGeometry {
             flattenCubic(mapping.screen(box: p1), mapping.screen(box: c1),
                          mapping.screen(box: c2), mapping.screen(box: p2),
                          tolerance: flattenTolerance, depth: 0, into: &flat)
-            appendDeduplicated(flat.dropFirst(), to: &out)
+            // flattenCubic leaves the start point out, and a straight segment is
+            // only its end point: dropping one here would lose the segment.
+            appendDeduplicated(flat[...], to: &out)
             if out.count > maxFlattenedPoints {
                 throw DrawError("too_complex", "Those points need too many curve segments to draw. Use fewer points.")
             }

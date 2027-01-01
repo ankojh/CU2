@@ -5568,6 +5568,12 @@ def test_draw_geometry_table(make_agent: Callable[..., Agent], tmp_path: Path) -
     for knot in knots:
         assert min(_dist(p, knot) for p in smooth_points) <= 2.2
     _assert_spaced(smooth_points, "points-smooth")
+    # Two points (or points in a row) make straight segments, not a single dot.
+    for straight in ([[100, 100], [900, 500]], [[100, 100], [500, 300], [900, 500]]):
+        line = plan([{"points": straight}])["subpaths"][0]
+        assert _dist(line[0], straight[0]) <= 0.05
+        assert _dist(line[-1], straight[-1]) <= 0.05
+        _assert_spaced(line, "points-straight")
 
     def polyline_distance(point: list[float]) -> float:
         return min(
