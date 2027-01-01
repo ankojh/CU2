@@ -47,6 +47,8 @@ final class PromptAgent: ObservableObject {
     /// One-use draw permits issued when the gates allow a `draw` call in the
     /// live turn; the draw service consumes a matching one before drawing.
     var drawPermits: DrawPermitStore?
+    /// Single-use authorization grants for the typed fast path (CU-08).
+    let fastPathGrants = FastPathGrantStore()
     /// True when a draw was refused because DeskAgent itself lacks Accessibility.
     @Published private(set) var drawAccessMissing = false
     /// Briefly true after speech that was not a request stayed on this Mac.
@@ -138,6 +140,7 @@ final class PromptAgent: ObservableObject {
         inFlightApps = [:]
         resetTurn()
         turnID += 1
+        fastPathGrants.revokeAll()
         gateRunner.cancelAll(reason: reason)
         denyHeldHooks(reason: reason)
         if acting { beginDriverReset() }
@@ -188,6 +191,7 @@ final class PromptAgent: ObservableObject {
             RunLog.appName(tool: "click", input: ["pid": Int(pid)])
         }
         clickGate.panel = { [weak self] in self?.panelShield }
+        fastPathGrants.onRevoke = { [weak self] in self?.drawPermits?.removeAll() }
     }
 
     /// Default gate list is wired in `init(runLog:gates:)`.
@@ -206,6 +210,7 @@ final class PromptAgent: ObservableObject {
     }
 
     private func cancelPanelActions() {
+        fastPathGrants.revokeAll()
         drawPermits?.removeAll()
         cancelDrawing?()
         for gate in actionEndGates { gate.cancelAllActions() }
@@ -525,6 +530,7 @@ final class PromptAgent: ObservableObject {
         guard phase == .running, !paused else { return }
         paused = true
         sceneReader.invalidate(reason: .takeover)
+        fastPathGrants.revokeAll()
         drawPermits?.removeAll()
         for gate in windowGates { gate.cancelWatchers(clearLookAgain: false) }
     }
@@ -635,6 +641,7 @@ final class PromptAgent: ObservableObject {
     func interruptSpeechBatch() {
         guard phase == .running else { return }
         log.interrupt()
+        fastPathGrants.revokeAll()
         gateRunner.cancelAll(reason: "The owner is correcting the request. Read the new words before continuing.")
         let interruptible: Set<String> = ["type_text", "set_value", "click", "double_click", "right_click", "drag", "draw", "run_steps", "press_key", "hotkey", "scroll", "invoke_menu"]
         let interrupted = inFlightActions.values.contains { interruptible.contains($0) }
@@ -883,6 +890,7 @@ final class PromptAgent: ObservableObject {
     /// conversation. Pending gate checks and later actions from this turn are
     /// denied at once, before any reply from the CLI.
     func stop(reason: String = "Stopped.") {
+        fastPathGrants.revokeAll()
         cancelNoteLearning()
         liveRequestDriver.cancelUtterance()
         unfinishedContext = nil
@@ -1362,6 +1370,7 @@ final class PromptAgent: ObservableObject {
     func batchWasInterrupted() {
         guard phase == .running else { return }
         sceneReader.invalidate(reason: .focusChange)
+        fastPathGrants.revokeAll()
         drawPermits?.removeAll()
         beginDriverReset()
         add("[DeskAgent stopped that batch because another window of the same app came to the front. Look at the window again before the next action.]")
@@ -1401,6 +1410,7 @@ final class PromptAgent: ObservableObject {
         stepByTool = [:]
         message = ""
         turnID += 1
+        fastPathGrants.revokeAll()
         sceneReader.invalidate(reason: .stop)
         guard !carried.isEmpty else {
             fail("Claude Code stopped unexpectedly. Try again.")
@@ -1924,6 +1934,136 @@ final class PromptAgent: ObservableObject {
             }
         }
         scheduleWatchdog()
+    }
+
+    private var documentGuards: [DocumentGuard] {
+        gates.compactMap { $0 as? DocumentGuard }
+    }
+
+    private var panelClickGates: [PanelClickGate] {
+        gates.compactMap { $0 as? PanelClickGate }
+    }
+
+    /// Resolves `(pid, windowID)` using the live `FrontWindowGate` snapshot cache.
+    /// Returns `nil` when absent or conflicting with the observed snapshot.
+    private func resolveFastPathTarget(_ target: CommandTarget) -> CommandTarget? {
+        var resolvedPid = target.pid
+        var resolvedWid = target.windowID
+        if let token = target.elementToken,
+           let mapped = windowGates.first?.snapshotTarget(for: token) {
+            if let pid = resolvedPid, pid_t(pid) != mapped.pid { return nil }
+            if let wid = resolvedWid, wid != mapped.windowID { return nil }
+            resolvedPid = Int64(mapped.pid)
+            resolvedWid = Int64(mapped.windowID)
+        }
+        guard let pid = resolvedPid, let wid = resolvedWid, pid > 0, wid > 0 else { return nil }
+        return CommandTarget(
+            kind: target.kind, pid: pid, windowID: wid,
+            elementToken: target.elementToken, frameID: target.frameID,
+            bundleID: target.bundleID, tabID: target.tabID
+        )
+    }
+
+    /// Builds trusted local evidence strictly from the agent's live gates.
+    /// Unknown facts remain `nil` (classified as protected). Uses read-only
+    /// `DocumentGuard.documentHasText` (never `DocumentGuard.check`), which runs
+    /// before grant consumption and the final check-to-dispatch step.
+    private func resolveFastPathEvidence(for envelope: CommandEnvelope) -> FastPathTargetEvidence {
+        let resolved = resolveFastPathTarget(envelope.target)
+        let pid = resolved?.pid ?? envelope.target.pid
+        let wid = resolved?.windowID ?? envelope.target.windowID
+        let isOwnPanel = pid.map { pid_t($0) == getpid() } ?? false
+        let localBundle: String?
+        if envelope.verb == .launchApp {
+            // The app about to open is the one the command names; it may not be running yet.
+            if case .string(let id)? = envelope.args["bundle_id"] { localBundle = id } else { localBundle = nil }
+        } else {
+            localBundle = pid.flatMap { windowGates.first?.bundleID(forPid: pid_t($0)) }
+        }
+        let isProtectedOS = localBundle.map(FastPathClassifier.isProtectedOSBundle) ?? false
+        let docGate = documentGuards.first
+        let isDocApp = docGate?.isDocumentApp(pid: pid.map(Int.init), bundleID: localBundle) ?? false
+        let docHasText: Bool? = (isDocApp && FastPathClassifier.checksDocumentState(envelope.verb))
+            ? docGate?.documentHasText(pid: pid.map(Int.init), windowID: wid.map(Int.init))
+            : nil
+
+        var knownSnapshot = false
+        var role: String?
+        var label: String?
+        var isSecure = false
+        if let token = envelope.target.elementToken {
+            let info = speakingGate.tokenInfo(token)
+            let snapTarget = windowGates.first?.snapshotTarget(for: token)
+            let matchesTarget = snapTarget.map { mapped in
+                (pid == nil || Int64(mapped.pid) == pid) && (wid == nil || Int64(mapped.windowID) == wid)
+            } ?? false
+            knownSnapshot = info.known && matchesTarget
+            if knownSnapshot {
+                role = info.role
+                label = info.label
+                isSecure = info.isSecure
+            }
+        }
+        return FastPathTargetEvidence(
+            bundleID: localBundle, role: role, label: label,
+            isDocumentApp: isDocApp, documentHasText: docHasText,
+            isProtectedOSApp: isProtectedOS, isOwnPanel: isOwnPanel,
+            isSecureField: isSecure, isFormSubmit: false, knownSnapshot: knownSnapshot
+        )
+    }
+
+    /// Builds the CU-08 single main-thread choke point wired to this agent's
+    /// live gates, Stop state, generations, revisions, window checks, panel
+    /// click shielding, and single-use grant stores. Production callers cannot
+    /// inject evidence. CU-10 will be its first production caller.
+    func makeFastPathDispatcher(
+        revisionForTarget: ((CommandTarget) -> Int64)? = nil,
+        dispatch: @escaping FastPathDispatcher.DriverDispatch
+    ) -> FastPathDispatcher {
+        FastPathDispatcher(
+            stopState: { [weak self] in
+                guard let self else { return true }
+                return !self.turnLive || self.phase != .running
+            },
+            isPaused: { [weak self] in self?.paused ?? true },
+            isSpeaking: { [weak self] in self?.speakingGate.isSpeaking ?? false },
+            currentGeneration: { [weak self] in Int64(self?.speechGeneration ?? 0) },
+            currentRevision: { [weak self] target in
+                if let revisionForTarget { return revisionForTarget(target) }
+                return Int64(self?.turnID ?? 0)
+            },
+            targetResolver: { [weak self] target in
+                self?.resolveFastPathTarget(target)
+            },
+            evidenceResolver: { [weak self] envelope in
+                self?.resolveFastPathEvidence(for: envelope)
+            },
+            frontWindowCheck: { [weak self] target in
+                guard let self, let pid = target.pid, let wid = target.windowID,
+                      let gate = self.windowGates.first else { return false }
+                return gate.isInFront(FrontWindowGate.ResolvedTarget(pid: pid_t(pid), windowID: Int(wid)))
+            },
+            windowSnapshot: { [weak self] target in
+                guard let self, let gate = self.windowGates.first else { return nil }
+                return FastPathWindowSnapshot.capture(
+                    for: target, windows: gate.windows(), frontmostPid: gate.frontmostPid()
+                )
+            },
+            grantStore: fastPathGrants,
+            drawPermits: drawPermits,
+            panelReserve: { [weak self] env, resolvedTarget, resolvedStepTargets, key in
+                guard let self, let clickGate = self.panelClickGates.first,
+                      let bridged = FastPathPanelBridge.toolAndArguments(
+                          for: env, resolvedTarget: resolvedTarget, resolvedStepTargets: resolvedStepTargets
+                      ) else { return }
+                let state = ActionState(stopped: false, toolUseID: key, startedAt: ProcessInfo.processInfo.systemUptime)
+                try? clickGate.check(tool: bridged.tool, arguments: bridged.arguments, state: state) { _ in }
+            },
+            panelRelease: { [weak self] key in
+                self?.panelActionEnded(toolUseID: key)
+            },
+            dispatchDriver: dispatch
+        )
     }
 
     // MARK: - Gates

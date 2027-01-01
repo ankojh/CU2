@@ -1,0 +1,46 @@
+{
+  "v": 1,
+  "description": "Shared Python/Swift canonical digest vectors for validated CU-07 CommandEnvelope values and expanded batch steps.",
+  "cases": [
+    {
+      "name": "click_node",
+      "raw_json": "{\"v\":1,\"request\":\"req-1\",\"branch\":\"main\",\"generation\":2,\"target\":{\"kind\":\"node\",\"pid\":100,\"window_id\":101,\"element_token\":\"snap1:1\",\"frame_id\":null,\"bundle_id\":\"com.example.App\",\"tab_id\":null},\"revision\":3,\"verb\":\"click\",\"args\":{\"name\":\"Next\",\"role\":\"AXButton\"},\"expected_change\":{\"kind\":\"state_change\",\"summary\":\"page advances\"},\"deadline_ms\":5000,\"idempotency_key\":\"idem-1\"}",
+      "envelope_sha256": "80e60f0de31bd64d33908e044e0add6d5cd015d497e8f11dbb7eb78dd3d4c31a",
+      "args_sha256": "337110bbb36e72ba991e052fb5450d35cfd7f857ea1e4626abba378c99779ea5"
+    },
+    {
+      "name": "type_text_utf8_submit",
+      "raw_json": "{\"v\":1,\"request\":\"req-2\",\"branch\":\"main\",\"generation\":1,\"target\":{\"kind\":\"window\",\"pid\":100,\"window_id\":101,\"element_token\":null,\"frame_id\":null,\"bundle_id\":null,\"tab_id\":null},\"revision\":4,\"verb\":\"type_text\",\"args\":{\"text\":\"café 😀\",\"submit\":true},\"expected_change\":{\"kind\":\"text_present\",\"summary\":\"greeting\"},\"deadline_ms\":4000,\"idempotency_key\":\"idem-2\"}",
+      "envelope_sha256": "1bc37993c1b1f963f9b01c0dd93e71d6f193f0a9c0b76a572c5bd4a5a1d31dbe",
+      "args_sha256": "0b28b92b06aafeef02f33fbcd4d7af33ec49d5b4bf4b72eee80e8c74d95ad168"
+    },
+    {
+      "name": "drag_int_coords",
+      "raw_json": "{\"v\":1,\"request\":\"req-3\",\"branch\":\"main\",\"generation\":0,\"target\":{\"kind\":\"window\",\"pid\":100,\"window_id\":101,\"element_token\":null,\"frame_id\":null,\"bundle_id\":null,\"tab_id\":null},\"revision\":1,\"verb\":\"drag\",\"args\":{\"from_x\":0,\"from_y\":1,\"to_x\":100,\"to_y\":200.5},\"expected_change\":null,\"deadline_ms\":3000,\"idempotency_key\":\"idem-3\"}",
+      "envelope_sha256": "15b0fc679a6573d09f5fc4ae98ec04bffef39fd1abf97f67b43f24525fcbe881",
+      "args_sha256": "9b8b8e85f7b9cc9c899d7b5095cb9948eb6a74a0b8b239320f294787532daf5e"
+    },
+    {
+      "name": "drag_normalized_float_coords",
+      "raw_json": "{\"v\":1,\"request\":\"req-3\",\"branch\":\"main\",\"generation\":0,\"target\":{\"kind\":\"window\",\"pid\":100,\"window_id\":101,\"element_token\":null,\"frame_id\":null,\"bundle_id\":null,\"tab_id\":null},\"revision\":1,\"verb\":\"drag\",\"args\":{\"from_x\":-0.0,\"from_y\":1.0,\"to_x\":100.0,\"to_y\":200.5},\"expected_change\":null,\"deadline_ms\":3000,\"idempotency_key\":\"idem-3\"}",
+      "envelope_sha256": "15b0fc679a6573d09f5fc4ae98ec04bffef39fd1abf97f67b43f24525fcbe881",
+      "args_sha256": "9b8b8e85f7b9cc9c899d7b5095cb9948eb6a74a0b8b239320f294787532daf5e"
+    },
+    {
+      "name": "observe_null_expected",
+      "raw_json": "{\"v\":1,\"request\":\"req-4\",\"branch\":\"main\",\"generation\":0,\"target\":{\"kind\":\"window\",\"pid\":100,\"window_id\":101,\"element_token\":null,\"frame_id\":null,\"bundle_id\":null,\"tab_id\":null},\"revision\":0,\"verb\":\"observe\",\"args\":{\"include_screenshot\":false,\"source_tool\":\"get_window_state\"},\"expected_change\":null,\"deadline_ms\":2000,\"idempotency_key\":\"idem-4\"}",
+      "envelope_sha256": "307eb458221d4c73a6590fa205ff28626a8cbd28e356da91d11a509f7e9e0b70",
+      "args_sha256": "2083256dc0abd87694216dfb19cab4e6d8594af15cafabe6c18adfa103bc5524"
+    },
+    {
+      "name": "batch_with_protected_step",
+      "raw_json": "{\"v\":1,\"request\":\"req-5\",\"branch\":\"main\",\"generation\":3,\"target\":{\"kind\":\"window\",\"pid\":100,\"window_id\":101,\"element_token\":null,\"frame_id\":null,\"bundle_id\":null,\"tab_id\":null},\"revision\":5,\"verb\":\"batch\",\"args\":{\"steps\":[{\"verb\":\"scroll\",\"target\":{\"kind\":\"none\",\"pid\":null,\"window_id\":null,\"element_token\":null,\"frame_id\":null,\"bundle_id\":null,\"tab_id\":null},\"args\":{\"direction\":\"down\",\"amount\":2}},{\"verb\":\"type_text\",\"target\":{\"kind\":\"node\",\"pid\":100,\"window_id\":101,\"element_token\":\"snap1:7\",\"frame_id\":null,\"bundle_id\":\"com.apple.Mail\",\"tab_id\":null},\"args\":{\"text\":\"hello\",\"submit\":true}}]},\"expected_change\":{\"kind\":\"state_change\",\"summary\":\"draft updated\"},\"deadline_ms\":7000,\"idempotency_key\":\"idem-batch-1\"}",
+      "envelope_sha256": "1a29c1453318e374e51cdb6481c00b85fd62133502f7c2f094f28970182d7ebd",
+      "args_sha256": "165bb5b7037cf554ec025e63307657f6207d38b5dccdd65bb67275f8b3a4ec10",
+      "step_digests": [
+        "1597f17f6db2dfb3bbe6e2d1846bf2883ea4c7f504e4fa1c20cef20116720fa6",
+        "8ef0af9cbcb37967af5e8305fc8ebd94f848be71c6845c0908f40aadad15292b"
+      ]
+    }
+  ]
+}

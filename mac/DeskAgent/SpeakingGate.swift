@@ -13,6 +13,8 @@ final class SpeakingGate: ActionGate {
     var budget: () -> TimeInterval = { ActionGateRunner.limit }
     private let now: () -> TimeInterval
     private var labels: [String: String] = [:]
+    private var roles: [String: String] = [:]
+    private var secureTokens: Set<String> = []
     private var knownTokens: Set<String> = []
     private var snapshotTargets: [String: [String: Any]] = [:]
     var isDocumentTarget: ([String: Any]) -> Bool = { _ in false }
@@ -33,6 +35,10 @@ final class SpeakingGate: ActionGate {
         let remaining = min(holdLimit, max(0, budget() - 1)) - (now() - state.startedAt)
         guard remaining > 0.02 else { onHold?(false); completion(.deny(Self.holdReason)); return }
         completion(.wait(min(0.05, remaining)))
+    }
+    static let riskyActionWords: Set<String> = ["send", "post", "publish", "submit", "buy", "pay", "delete", "remove", "overwrite", "replace", "sign", "log", "out", "logout", "settings", "preferences", "confirm", "ok", "save", "continue", "apply", "order", "checkout", "unsubscribe", "discard", "erase", "trash", "clear", "empty", "reset", "accept", "agree", "allow", "yes", "done", "share", "upload", "transfer", "book", "reserve", "call", "reply", "archive"]
+    func tokenInfo(_ token: String) -> (known: Bool, label: String?, role: String?, isSecure: Bool) {
+        (knownTokens.contains(token), labels[token], roles[token], secureTokens.contains(token))
     }
     private static let reads: Set<String> = [
         "list_windows", "list_apps", "get_window_state", "get_desktop_state", "get_browser_state",
@@ -89,8 +95,7 @@ final class SpeakingGate: ActionGate {
             let labelWithoutCapabilities = label.replacingOccurrences(of: #"(?i)\b(?:custom_actions|actions)\s*=\s*\[[^\]]*\]"#, with: "", options: .regularExpression)
             let expanded = labelWithoutCapabilities.replacingOccurrences(of: #"([a-z])([A-Z])"#, with: "$1 $2", options: .regularExpression)
             let words = Set(LiveRequest.words(expanded))
-            let risky: Set<String> = ["send", "post", "publish", "submit", "buy", "pay", "delete", "remove", "overwrite", "replace", "sign", "log", "out", "logout", "settings", "preferences", "confirm", "ok", "save", "continue", "apply", "order", "checkout", "unsubscribe", "discard", "erase", "trash", "clear", "empty", "reset", "accept", "agree", "allow", "yes", "done", "share", "upload", "transfer", "book", "reserve", "call", "reply", "archive"]
-            guard words.isDisjoint(with: risky) else { return false }
+            guard words.isDisjoint(with: Self.riskyActionWords) else { return false }
             // Known labels without risky words permit reversible navigation.
             // Missing labels and unresolved/pixel targets remain uncertain.
             return !words.isEmpty
@@ -111,12 +116,16 @@ final class SpeakingGate: ActionGate {
         let ns = markdown as NSString
         for match in regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length)) {
             let row = ns.substring(with: match.range(at: 1))
-            knownTokens.insert("\(snapshot):\(row)")
+            let token = "\(snapshot):\(row)"
+            let role = ns.substring(with: match.range(at: 2))
+            knownTokens.insert(token)
+            roles[token] = role
+            if role == "AXSecureTextField" { secureTokens.insert(token) }
             let rest = ns.substring(with: match.range(at: 3))
             // Keep every label/id/value word: dropping metadata could hide Send.
             let hasLabel = rest.range(of: #""[^"]+"|\([^)]+\)|\[id=[^\] ]+"#, options: .regularExpression) != nil
             let label = rest.trimmingCharacters(in: .whitespacesAndNewlines)
-            if hasLabel { labels["\(snapshot):\(row)"] = label }
+            if hasLabel { labels[token] = label }
         }
     }
     /// Replace the token cache on every read; stale tokens cannot borrow a label
@@ -124,6 +133,8 @@ final class SpeakingGate: ActionGate {
     func observe(tool: String, input: [String: Any], response: Any?) {
         guard ["get_window_state", "get_browser_state", "get_desktop_state"].contains(tool) else { return }
         labels.removeAll()
+        roles.removeAll()
+        secureTokens.removeAll()
         knownTokens.removeAll()
         snapshotTargets.removeAll()
         func visit(_ value: Any, context: [String: Any]) {
@@ -137,11 +148,19 @@ final class SpeakingGate: ActionGate {
                    let markdown = dict["tree_markdown"] as? String {
                     parseTree(snapshot: snapshot, markdown: markdown)
                 }
-                if let token = dict["element_token"] as? String,
-                   let label = (dict["name"] ?? dict["label"] ?? dict["title"]) as? String {
-                    labels[token] = label
-                    knownTokens.insert(token)
-                    if let snapshot = token.components(separatedBy: ":").first { snapshotTargets[snapshot] = target }
+                if let token = dict["element_token"] as? String {
+                    if let label = (dict["name"] ?? dict["label"] ?? dict["title"]) as? String {
+                        labels[token] = label
+                        knownTokens.insert(token)
+                        if let snapshot = token.components(separatedBy: ":").first { snapshotTargets[snapshot] = target }
+                    }
+                    if let role = dict["role"] as? String {
+                        roles[token] = role
+                        if role == "AXSecureTextField" { secureTokens.insert(token) }
+                    }
+                    if (dict["secure"] as? Bool) == true || (dict["is_secure"] as? Bool) == true {
+                        secureTokens.insert(token)
+                    }
                 }
                 for child in dict.values { visit(child, context: target) }
             } else if let array = value as? [Any] { array.forEach { visit($0, context: context) } }

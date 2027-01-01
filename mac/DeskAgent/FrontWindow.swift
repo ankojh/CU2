@@ -893,6 +893,15 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
 
     // MARK: Front check (in-process, cheap)
 
+    func snapshotTarget(for token: String) -> ResolvedTarget? {
+        guard let snapshot = Self.snapshotID(from: token) else { return nil }
+        return snapshots[snapshot]
+    }
+
+    func bundleID(forPid pid: pid_t) -> String? {
+        runningApps().first(where: { $0.pid == pid })?.bundleID
+    }
+
     /// True when the target window is the window in front of its app on its display, the
     /// app is frontmost, and the window is on screen (not minimised, hidden or on another Space).
     /// A window above the target always counts as not in front unless it is a sheet

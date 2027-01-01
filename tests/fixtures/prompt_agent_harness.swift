@@ -850,6 +850,8 @@ enum Harness {
         var frontWorld: FakeFrontWorld?
         var panelShield: FakePanelMouseShield?
         var clickGate: PanelClickGate?
+        var liveDocGate: DocumentGuard?
+        var liveDocProbeCount = 0
         var gateCalls: [[String: Any]] = []
         let sceneReads = SceneReadFixture()
         var sceneScope = SceneScopeFixture()
@@ -972,6 +974,272 @@ enum Harness {
                 systemLeftButtonDown: { leftButtonDown },
                 guardEnvironment: guardEnvironment)
             return (plan, runtime)
+        }
+
+        func harnessEvidence(_ raw: [String: Any]?) -> FastPathTargetEvidence? {
+            guard let raw else { return nil }
+            return FastPathTargetEvidence(
+                bundleID: raw["bundle_id"] as? String,
+                role: raw["role"] as? String,
+                label: raw["label"] as? String,
+                isDocumentApp: raw["is_document_app"] as? Bool ?? false,
+                documentHasText: raw["document_has_text"] as? Bool,
+                isProtectedOSApp: raw["is_protected_os_app"] as? Bool ?? false,
+                isOwnPanel: raw["is_own_panel"] as? Bool ?? false,
+                isSecureField: raw["is_secure_field"] as? Bool ?? false,
+                isFormSubmit: raw["is_form_submit"] as? Bool ?? false,
+                knownSnapshot: raw["known_snapshot"] as? Bool ?? false
+            )
+        }
+
+        func harnessWindows(_ raw: [[String: Any]]?) -> [FrontWindowInfo] {
+            guard let raw else { return [] }
+            return raw.compactMap { entry in
+                guard let wid = fixtureInt(entry["window_id"]),
+                      let pid = fixtureInt(entry["pid"]) else { return nil }
+                let x = fixtureDouble(entry["x"]) ?? 0
+                let y = fixtureDouble(entry["y"]) ?? 0
+                let w = fixtureDouble(entry["width"]) ?? 800
+                let h = fixtureDouble(entry["height"]) ?? 600
+                return FrontWindowInfo(
+                    windowID: wid,
+                    pid: pid_t(pid),
+                    layer: fixtureInt(entry["layer"]) ?? 0,
+                    bounds: CGRect(x: x, y: y, width: w, height: h),
+                    isOnScreen: entry["is_on_screen"] as? Bool ?? true,
+                    ownerName: entry["owner_name"] as? String,
+                    title: entry["title"] as? String,
+                    zIndex: nil
+                )
+            }
+        }
+
+        func runFastPathScenario(_ command: [String: Any]) -> [String: Any] {
+            guard let raw = command["raw"] as? String,
+                  let issueEnv = try? CommandEnvelope.parse(Data(raw.utf8)) else {
+                return ["ok": false, "error": "invalid_raw"]
+            }
+            let dispatchRaw = (command["dispatchRaw"] as? String) ?? raw
+            guard let dispatchEnv = try? CommandEnvelope.parse(Data(dispatchRaw.utf8)) else {
+                return ["ok": false, "error": "invalid_dispatch_raw"]
+            }
+            let status = FastPathEnvelopeStatus(rawValue: command["status"] as? String ?? "typed") ?? .typed
+            let ev = harnessEvidence(command["evidence"] as? [String: Any])
+            var stepEv: [Int: FastPathTargetEvidence] = [:]
+            if let rawSteps = command["stepEvidence"] as? [String: Any] {
+                for (k, v) in rawSteps {
+                    if let idx = Int(k), let d = v as? [String: Any], let parsed = harnessEvidence(d) {
+                        stepEv[idx] = parsed
+                    }
+                }
+            }
+            let baseWindows = harnessWindows(command["windows"] as? [[String: Any]])
+            let postWindows = (command["windowsAfter"] as? [[String: Any]]).map { harnessWindows($0) } ?? baseWindows
+            let frontBefore = fixtureInt(command["frontmostPid"]).map { pid_t($0) } ?? issueEnv.target.pid.map { pid_t($0) }
+            let frontAfter = fixtureInt(command["frontmostPidAfter"]).map { pid_t($0) } ?? frontBefore
+            let issueNow = fixtureDouble(command["issueNow"]) ?? 10.0
+            let dispatchNow = fixtureDouble(command["dispatchNow"]) ?? 10.05
+            let ttl = fixtureDouble(command["ttl"]) ?? FastPathGrantStore.defaultTTL
+            let issueGen = Int64(fixtureInt(command["generation"]) ?? Int(issueEnv.generation))
+            let issueRev = Int64(fixtureInt(command["revision"]) ?? Int(issueEnv.revision))
+            let dispatchGen = Int64(fixtureInt(command["generationAfter"]) ?? Int(issueGen))
+            let dispatchRev = Int64(fixtureInt(command["revisionAfter"]) ?? Int(issueRev))
+            let stoppedBefore = command["stoppedBeforeIssue"] as? Bool ?? false
+            let stoppedAfter = command["stoppedAfterIssue"] as? Bool ?? false
+            let pausedAfter = command["paused"] as? Bool ?? false
+            let speakingAfter = command["speaking"] as? Bool ?? false
+            let issueGrantFlag = command["issueGrant"] as? Bool ?? true
+            let issueBatchSteps = command["issueStepGrants"] as? [Int] ?? []
+            let reuseAttempt = command["reuse"] as? Bool ?? false
+            let raceConsume = command["raceConsume"] as? Bool ?? false
+            let stopBeforeGrant = command["stopThenAllow"] as? Bool ?? false
+            let startedAt = fixtureDouble(command["startedAt"]) ?? issueNow
+            let deadlineAt = fixtureDouble(command["deadlineAt"])
+
+            let store = FastPathGrantStore()
+            let drawStore = DrawPermitStore()
+            store.onRevoke = { drawStore.removeAll() }
+
+            let preEpoch = store.stopEpoch
+            if stopBeforeGrant { store.revokeAll() }
+
+            let skipSnapshot = command["skipWindowSnapshot"] as? Bool ?? false
+            let baseline = skipSnapshot ? nil : FastPathWindowSnapshot.capture(
+                for: issueEnv.target,
+                windows: baseWindows,
+                frontmostPid: frontBefore
+            )
+            var grant: FastPathGrant?
+            if issueGrantFlag {
+                grant = store.issue(
+                    for: issueEnv,
+                    status: status,
+                    generation: issueGen,
+                    revision: issueRev,
+                    expectedStopEpoch: preEpoch,
+                    stopped: stoppedBefore,
+                    windowSnapshot: baseline,
+                    now: issueNow,
+                    ttl: ttl
+                )
+            }
+            var stepGrants: [Int: FastPathGrant] = [:]
+            let expanded = issueEnv.expandedBatchSteps() ?? []
+            for idx in issueBatchSteps where idx >= 0 && idx < expanded.count {
+                let step = expanded[idx]
+                let stepSnap = skipSnapshot ? nil : FastPathWindowSnapshot.capture(
+                    for: step.target,
+                    windows: baseWindows,
+                    frontmostPid: frontBefore
+                )
+                if let g = store.issue(
+                    for: step,
+                    status: .typed,
+                    generation: issueGen,
+                    revision: issueRev,
+                    expectedStopEpoch: preEpoch,
+                    stopped: stoppedBefore,
+                    windowSnapshot: stepSnap,
+                    now: issueNow,
+                    ttl: ttl
+                ) {
+                    stepGrants[idx] = g
+                }
+            }
+            if command["passBatchGrantAsStep"] as? Bool == true, let grant {
+                for idx in 0..<expanded.count { stepGrants[idx] = grant }
+            }
+            if stoppedAfter { store.revokeAll() }
+
+            let gate = FrontWindowGate()
+            gate.windows = { postWindows }
+            gate.frontmostPid = { frontAfter }
+            gate.screens = { [CGRect(x: 0, y: 0, width: 1440, height: 900)] }
+
+            var stepEvidenceByDigest: [String: FastPathTargetEvidence] = [:]
+            if let dispatchSteps = dispatchEnv.expandedBatchSteps() {
+                for (idx, step) in dispatchSteps.enumerated() {
+                    if let d = step.canonicalDigest(), let sev = stepEv[idx] {
+                        stepEvidenceByDigest[d] = sev
+                    }
+                }
+            }
+
+            var dispatchCount = 0
+            let dispatcher = FastPathDispatcher(
+                stopState: { stoppedAfter },
+                isPaused: { pausedAfter },
+                isSpeaking: { speakingAfter },
+                currentGeneration: { dispatchGen },
+                currentRevision: { _ in dispatchRev },
+                nowUptime: { dispatchNow },
+                evidenceResolver: { env in
+                    if env.verb != .batch, let d = env.canonicalDigest(), let sev = stepEvidenceByDigest[d] {
+                        return sev
+                    }
+                    return ev
+                },
+                frontWindowCheck: { target in
+                    guard let pid = target.pid, let wid = target.windowID else { return false }
+                    return gate.isInFront(FrontWindowGate.ResolvedTarget(pid: pid_t(pid), windowID: Int(wid)))
+                },
+                windowSnapshot: { target in
+                    FastPathWindowSnapshot.capture(for: target, windows: postWindows, frontmostPid: frontAfter)
+                },
+                grantStore: store,
+                drawPermits: drawStore,
+                dispatchDriver: { _ in
+                    dispatchCount += 1
+                    return true
+                }
+            )
+
+            if raceConsume, let g = grant {
+                let group = DispatchGroup()
+                let lock = NSLock()
+                var successes = 0
+                for _ in 0..<8 {
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let out = store.consume(
+                            grant: g,
+                            for: dispatchEnv,
+                            generation: dispatchGen,
+                            revision: dispatchRev,
+                            stopped: stoppedAfter,
+                            now: dispatchNow
+                        )
+                        if case .success = out {
+                            lock.lock()
+                            successes += 1
+                            lock.unlock()
+                        }
+                        group.leave()
+                    }
+                }
+                group.wait()
+                return [
+                    "ok": true,
+                    "race_successes": successes,
+                    "remaining_grants": store.count,
+                ]
+            }
+
+            if let iterations = fixtureInt(command["benchmarkIterations"]), iterations > 0 {
+                var samplesUs: [Double] = []
+                samplesUs.reserveCapacity(iterations)
+                for _ in 0..<iterations {
+                    let t0 = ProcessInfo.processInfo.systemUptime
+                    _ = dispatcher.dispatch(
+                        envelope: dispatchEnv,
+                        status: status,
+                        startedAt: t0,
+                        deadlineAt: t0 + 10.0
+                    )
+                    let t1 = ProcessInfo.processInfo.systemUptime
+                    samplesUs.append((t1 - t0) * 1_000_000.0)
+                }
+                samplesUs.sort()
+                let p95Index = min(samplesUs.count - 1, Int(Double(samplesUs.count - 1) * 0.95))
+                return [
+                    "ok": true,
+                    "iterations": iterations,
+                    "dispatch_count": dispatchCount,
+                    "p50_us": samplesUs[samplesUs.count / 2],
+                    "p95_us": samplesUs[p95Index],
+                    "max_us": samplesUs[samplesUs.count - 1],
+                ]
+            }
+
+            let first = dispatcher.dispatch(
+                envelope: dispatchEnv,
+                status: status,
+                grant: grant,
+                stepGrants: stepGrants,
+                startedAt: startedAt,
+                deadlineAt: deadlineAt
+            )
+            var out: [String: Any] = [
+                "ok": true,
+                "grant_issued": grant != nil,
+                "first": first.summaryDictionary(),
+                "dispatch_count": dispatchCount,
+                "remaining_grants": store.count,
+                "draw_permits": drawStore.count,
+            ]
+            if reuseAttempt {
+                let second = dispatcher.dispatch(
+                    envelope: dispatchEnv,
+                    status: status,
+                    grant: grant,
+                    stepGrants: stepGrants,
+                    startedAt: startedAt,
+                    deadlineAt: deadlineAt
+                )
+                out["second"] = second.summaryDictionary()
+                out["dispatch_count"] = dispatchCount
+            }
+            return out
         }
 
         func perform(_ command: [String: Any]) -> [String: Any] {
@@ -1935,6 +2203,278 @@ enum Harness {
             case "claudeStreamTerminate":
                 streamSession?.terminate()
                 return ["ok": true]
+            case "fastPathDigest":
+                guard let raw = command["raw"] as? String else {
+                    return ["ok": false, "error_code": "invalid_json"]
+                }
+                do {
+                    let env = try CommandEnvelope.parse(Data(raw.utf8))
+                    let steps = env.expandedBatchSteps()
+                    return [
+                        "ok": true,
+                        "envelope_sha256": env.canonicalDigest() ?? "",
+                        "args_sha256": FastPathCanonical.argsDigest(env.args) ?? "",
+                        "step_digests": steps?.compactMap { $0.canonicalDigest() } ?? [],
+                        "batch_invalid": env.verb == .batch && steps == nil,
+                    ]
+                } catch let error as CommandEnvelopeError {
+                    return ["ok": false, "error_code": error.code.rawValue, "message": error.message]
+                } catch {
+                    return ["ok": false, "error_code": "invalid_json", "message": "\(error)"]
+                }
+            case "fastPathApprovalVector":
+                guard let display = command["display"] as? [String: Any],
+                      let digest = FastPathCanonical.digestAny(display) else {
+                    return ["ok": false, "error": "digest_failed"]
+                }
+                return ["ok": true, "display_sha256": digest]
+            case "fastPathClassify":
+                guard let raw = command["raw"] as? String,
+                      let env = try? CommandEnvelope.parse(Data(raw.utf8)) else {
+                    return ["ok": false, "error_code": "invalid_json"]
+                }
+                let status = FastPathEnvelopeStatus(rawValue: command["status"] as? String ?? "typed") ?? .typed
+                let ev = harnessEvidence(command["evidence"] as? [String: Any])
+                var stepEv: [Int: FastPathTargetEvidence] = [:]
+                if let rawSteps = command["stepEvidence"] as? [String: Any] {
+                    for (k, v) in rawSteps {
+                        if let idx = Int(k), let dict = v as? [String: Any],
+                           let parsed = harnessEvidence(dict) {
+                            stepEv[idx] = parsed
+                        }
+                    }
+                }
+                let result = FastPathClassifier.classify(
+                    envelope: env, status: status, targetEvidence: ev, stepEvidence: stepEv
+                )
+                return [
+                    "ok": true,
+                    "classification": result.summaryDictionary(),
+                    "protected_step_digests": result.protectedSteps.map(\.digest),
+                ]
+            case "fastPathApprovalDisplay":
+                guard let raw = command["raw"] as? String,
+                      let env = try? CommandEnvelope.parse(Data(raw.utf8)) else {
+                    return ["ok": false, "error_code": "invalid_json"]
+                }
+                let ev = harnessEvidence(command["evidence"] as? [String: Any])
+                var protectedStep: FastPathProtectedStep?
+                var stepEv: FastPathTargetEvidence?
+                if let idx = fixtureInt(command["protectedStepIndex"]) {
+                    var stepEvMap: [Int: FastPathTargetEvidence] = [:]
+                    if let rawStepEv = command["stepEvidence"] as? [String: Any],
+                       let parsed = harnessEvidence(rawStepEv) {
+                        stepEvMap[idx] = parsed
+                        stepEv = parsed
+                    }
+                    let cls = FastPathClassifier.classify(
+                        envelope: env, status: .typed, targetEvidence: ev, stepEvidence: stepEvMap
+                    )
+                    protectedStep = cls.protectedSteps.first(where: { $0.index == idx })
+                }
+                let display = FastPathApprovalDisplay.build(
+                    envelope: env,
+                    evidence: ev,
+                    protectedStep: protectedStep,
+                    stepEvidence: stepEv,
+                    account: command["account"] as? String ?? "local",
+                    policyRevision: fixtureInt(command["policyRevision"]) ?? 1
+                )
+                return [
+                    "ok": true,
+                    "display": display,
+                    "display_sha256": FastPathCanonical.digestAny(display) ?? "",
+                    "log_summary": FastPathApprovalDisplay.logSummary(envelope: env),
+                ]
+            case "fastPathScenario":
+                return runFastPathScenario(command)
+            case "fastPathAgentRevoke":
+                let action = command["action"] as? String ?? "stop"
+                let envRaw = command["raw"] as? String ?? ""
+                guard let env = try? CommandEnvelope.parse(Data(envRaw.utf8)) else {
+                    return ["ok": false, "error": "invalid_envelope"]
+                }
+                let epoch = agent.fastPathGrants.stopEpoch
+                let snap = FastPathWindowSnapshot.capture(
+                    for: env.target,
+                    windows: [FrontWindowInfo(
+                        windowID: Int(env.target.windowID ?? 101),
+                        pid: pid_t(env.target.pid ?? 100),
+                        layer: 0,
+                        bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                        isOnScreen: true, ownerName: nil, title: nil, zIndex: nil
+                    )],
+                    frontmostPid: env.target.pid.map { pid_t($0) }
+                )
+                let grant = agent.fastPathGrants.issue(
+                    for: env,
+                    status: .typed,
+                    generation: env.generation,
+                    revision: env.revision,
+                    expectedStopEpoch: epoch,
+                    stopped: false,
+                    windowSnapshot: snap,
+                    now: ProcessInfo.processInfo.systemUptime,
+                    ttl: 5.0
+                )
+                let beforeCount = agent.fastPathGrants.count
+                let drawStore = agent.drawPermits ?? DrawPermitStore()
+                agent.drawPermits = drawStore
+                if let dp = DrawPermit.from(arguments: ["pid": 100, "window_id": 101]) {
+                    drawStore.issue(dp)
+                }
+                switch action {
+                case "stop": agent.stop()
+                case "pause": agent.pause()
+                case "newConversation": agent.newConversation()
+                case "batchWasInterrupted": agent.batchWasInterrupted()
+                default: agent.fastPathGrants.revokeAll()
+                }
+                let afterCount = agent.fastPathGrants.count
+                let drawAfter = drawStore.count
+                var dispatched = 0
+                let dispatcher = agent.makeFastPathDispatcher { _ in
+                    dispatched += 1
+                    return true
+                }
+                let res = dispatcher.dispatch(
+                    envelope: env,
+                    grant: grant
+                )
+                return [
+                    "ok": true,
+                    "grants_before": beforeCount,
+                    "grants_after": afterCount,
+                    "draw_permits_after": drawAfter,
+                    "dispatched": dispatched,
+                    "result": res.summaryDictionary(),
+                ]
+            case "fastPathInstallLiveGates":
+                guard let world = frontWorld, let click = clickGate else {
+                    return ["ok": false, "error": "missing_front_world"]
+                }
+                let docs = DocumentGuard()
+                let docHasTextRaw = command["docHasText"] as? [String: Any] ?? [:]
+                var docHasText: [Int: Bool] = [:]
+                for (k, v) in docHasTextRaw {
+                    if let wid = Int(k), let b = v as? Bool { docHasText[wid] = b }
+                }
+                docs.windows = { [weak world] in Set((world?.windows ?? []).map(\.windowID)) }
+                docs.pidForWindow = { [weak world] wid in
+                    world?.windows.first(where: { $0.windowID == wid }).map { Int($0.pid) }
+                }
+                docs.isDocument = { [weak world, weak agent] args in
+                    if let bundle = args["bundle_id"] as? String {
+                        return agent?.speakingGate.isDocumentTarget(["bundle_id": bundle]) ?? false
+                    }
+                    if let pid = (args["pid"] as? NSNumber)?.int32Value,
+                       let bundle = world?.gate.bundleID(forPid: pid) {
+                        return agent?.speakingGate.isDocumentTarget(["bundle_id": bundle]) ?? false
+                    }
+                    return agent?.speakingGate.isDocumentTarget(args) ?? false
+                }
+                docs.hasText = { _, wid in
+                    liveDocProbeCount += 1
+                    return docHasText[wid]
+                }
+                docs.beginRun()
+                liveDocGate = docs
+                liveDocProbeCount = 0
+                agent.gates = [agent.speakingGate, docs, world.gate, click]
+                return ["ok": true]
+            case "fastPathObserve":
+                let tool = command["tool"] as? String ?? "get_window_state"
+                let input = command["input"] as? [String: Any] ?? [:]
+                let response = command["response"] as? [String: Any]
+                agent.speakingGate.observe(tool: tool, input: input, response: response)
+                liveDocGate?.observe(tool: tool, input: input, response: response)
+                frontWorld?.gate.postToolUse(
+                    tool: tool, toolUseID: nil, input: input, response: response, completion: {}
+                )
+                clickGate?.postToolUse(
+                    tool: tool, toolUseID: nil, input: input, response: response, completion: {}
+                )
+                return ["ok": true]
+            case "fastPathLiveDispatch":
+                guard let raw = command["raw"] as? String,
+                      let env = try? CommandEnvelope.parse(Data(raw.utf8)) else {
+                    return ["ok": false, "error": "invalid_envelope"]
+                }
+                agent.speechGeneration = Int(env.generation)
+                let world = frontWorld
+                let driverReturns = command["driverReturns"] as? Bool ?? true
+                let issueGrantFlag = command["issueGrant"] as? Bool ?? false
+                let now = ProcessInfo.processInfo.systemUptime
+                let epoch = agent.fastPathGrants.stopEpoch
+                func snapTarget(_ target: CommandTarget) -> CommandTarget {
+                    if target.pid != nil && target.windowID != nil { return target }
+                    if let tok = target.elementToken,
+                       let mapped = world?.gate.snapshotTarget(for: tok) {
+                        return CommandTarget(
+                            kind: target.kind, pid: Int64(mapped.pid), windowID: Int64(mapped.windowID),
+                            elementToken: target.elementToken, frameID: target.frameID,
+                            bundleID: target.bundleID, tabID: target.tabID
+                        )
+                    }
+                    return target
+                }
+                var grant: FastPathGrant?
+                if issueGrantFlag {
+                    let st = snapTarget(env.target)
+                    let snap = world.flatMap { w in
+                        FastPathWindowSnapshot.capture(for: st, windows: w.windows, frontmostPid: w.frontPid)
+                    }
+                    grant = agent.fastPathGrants.issue(
+                        for: env, status: .typed, generation: Int64(agent.speechGeneration),
+                        revision: env.revision, expectedStopEpoch: epoch,
+                        stopped: false, windowSnapshot: snap, now: now, ttl: 5.0
+                    )
+                }
+                var dispatched = 0
+                var duringPanel: [String: Any] = [:]
+                let dispatcher = agent.makeFastPathDispatcher(
+                    revisionForTarget: { _ in env.revision },
+                    dispatch: { _ in
+                        dispatched += 1
+                        duringPanel = panelShield?.snapshot() ?? [:]
+                        duringPanel["clickActiveCount"] = clickGate?.activeCount ?? 0
+                        duringPanel["clickIgnoringMouse"] = clickGate?.isIgnoringMouse ?? false
+                        return driverReturns
+                    }
+                )
+                let res = dispatcher.dispatch(envelope: env, grant: grant)
+                var afterPanel = panelShield?.snapshot() ?? [:]
+                afterPanel["clickActiveCount"] = clickGate?.activeCount ?? 0
+                afterPanel["clickIgnoringMouse"] = clickGate?.isIgnoringMouse ?? false
+                var docCheckResult = ""
+                if command["verifyDocWarningIntact"] as? Bool == true, let docs = liveDocGate {
+                    let args: [String: Any] = [
+                        "pid": Int(env.target.pid ?? 0),
+                        "window_id": Int(env.target.windowID ?? 0),
+                        "text": "overwrite",
+                    ]
+                    docs.check(
+                        tool: "type_text", arguments: args,
+                        state: ActionState(stopped: false, toolUseID: "check-1", startedAt: now)
+                    ) { decision in
+                        switch decision {
+                        case .deny(let reason): docCheckResult = "deny:\(reason)"
+                        case .allow: docCheckResult = "allow"
+                        default: docCheckResult = "other"
+                        }
+                    }
+                }
+                return [
+                    "ok": true,
+                    "grant_issued": grant != nil,
+                    "dispatched": dispatched,
+                    "result": res.summaryDictionary(),
+                    "remaining_grants": agent.fastPathGrants.count,
+                    "during_panel": duringPanel,
+                    "after_panel": afterPanel,
+                    "doc_probe_calls": liveDocProbeCount,
+                    "doc_check_result": docCheckResult,
+                ]
             default: fatalError("unknown command")
             }
             return state()

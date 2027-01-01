@@ -18,8 +18,22 @@ final class DocumentGuard: ActionGate {
     private var warned: Set<Int> = []
     private var created: Set<Int> = []
     private var tokens: [String: [String: Any]] = [:]
-    func beginRun() { existing = windows().subtracting(created); warned = []; warnedApps = [] }
-    func newConversation() { created = []; warned = []; warnedApps = []; tokens = [:] }
+    private var runStarted = false
+    func beginRun() { existing = windows().subtracting(created); warned = []; warnedApps = []; runStarted = true }
+    func newConversation() { created = []; warned = []; warnedApps = []; tokens = [:]; runStarted = false }
+    func isExistingDocumentWindow(_ windowID: Int) -> Bool { existing.contains(windowID) }
+    func isDocumentApp(pid: Int?, bundleID: String?) -> Bool {
+        if let bundleID, !bundleID.isEmpty { return isDocument(["bundle_id": bundleID]) }
+        if let pid { return isDocument(["pid": pid]) }
+        return false
+    }
+    /// Read-only content check (never updates `warned`, `warnedApps`, or `created`).
+    /// May invoke `hasText` (`DocumentGuard.probe`, ~120 ms cap) for pre-existing windows.
+    func documentHasText(pid: Int?, windowID: Int?) -> Bool? {
+        guard runStarted, let pid, let windowID else { return nil }
+        guard existing.contains(windowID) else { return false }
+        return hasText(pid, windowID)
+    }
 
     func check(tool: String, arguments: [String: Any], state: ActionState,
                completion: @escaping (GateDecision) -> Void) {

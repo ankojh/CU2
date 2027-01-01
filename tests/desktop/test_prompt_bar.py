@@ -1678,6 +1678,7 @@ def harness_binary() -> Path:
             str(MAC / "LiveRequestDriver.swift"),
             str(MAC / "ClaudeSession.swift"),
             str(MAC / "CommandEnvelope.swift"),
+            str(MAC / "FastPathAuth.swift"),
             str(MAC / "ActionGate.swift"),
             str(MAC / "FrontWindow.swift"),
             str(MAC / "PanelPlacement.swift"),
@@ -9558,3 +9559,1318 @@ def test_hook_translator_preserves_meaning_and_limits(agent: Agent) -> None:
         assert (res["status"], res["reason"]) == ("legacy_untyped", "malformed_legacy_batch"), (
             payload
         )
+
+
+def test_cu08_fast_path_auth_registered_and_choke_point_structure() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert "path = FastPathAuth.swift;" in project
+    assert "/* FastPathAuth.swift in Sources */ = {isa = PBXBuildFile;" in project
+    assert "/* FastPathAuth.swift in Sources */," in project
+
+    auth_src = (MAC / "FastPathAuth.swift").read_text(encoding="utf-8")
+    # Consume must remove the grant from liveGrants BEFORE validating any field.
+    consume_start = auth_src.index("func consume(")
+    consume_end = auth_src.index("func revokeAll()", consume_start)
+    consume_body = auth_src[consume_start:consume_end]
+    remove_idx = consume_body.index("liveGrants.removeValue(forKey: key)")
+    assert remove_idx < consume_body.index("record.revoked")
+    assert remove_idx < consume_body.index("now <= record.expiresAt")
+    assert remove_idx < consume_body.index("record.envelopeDigest == envDigest")
+
+    # Single choke point dispatch must have zero async hops or awaits.
+    dispatch_start = auth_src.index("func dispatch(")
+    dispatch_end = auth_src.index("private func verifyWindowState(")
+    dispatch_body = auth_src[dispatch_start:dispatch_end]
+    assert "await " not in dispatch_body
+    assert "DispatchQueue." not in dispatch_body
+    assert "let ok = dispatchDriver(envelope)" in dispatch_body
+
+    # dispatch() must not accept caller-supplied evidence.
+    sig = auth_src[dispatch_start : auth_src.index("-> FastPathDispatchResult", dispatch_start)]
+    assert "targetEvidence" not in sig
+    assert "stepEvidence" not in sig
+
+    # Existing foreground route remains intact and live gates are wired.
+    pa_src = (MAC / "PromptAgent.swift").read_text(encoding="utf-8")
+    assert "func makeFastPathDispatcher(" in pa_src
+    assert "speakingGate.tokenInfo(" in pa_src
+    assert "documentHasText(" in pa_src
+    assert "FastPathPanelBridge.toolAndArguments(" in pa_src
+    assert "fastPathGrants.revokeAll()" in pa_src
+    assert "fastPathGrants.onRevoke = { [weak self] in self?.drawPermits?.removeAll() }" in pa_src
+    sg_src = (MAC / "SpeakingGate.swift").read_text(encoding="utf-8")
+    assert "static let riskyActionWords" in sg_src
+    dg_src = (MAC / "DocumentGuard.swift").read_text(encoding="utf-8")
+    assert "func isExistingDocumentWindow(" in dg_src
+    assert "func documentHasText(" in dg_src
+
+
+def test_cu08_shared_digest_vectors_in_swift(make_agent: Callable[..., Agent]) -> None:
+    agent = make_agent()
+    digest_fixture = json.loads(
+        (REPO_ROOT / "tests/fixtures/command_envelope_digest_vectors.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    for case in digest_fixture["cases"]:
+        res = agent.send("fastPathDigest", raw=case["raw_json"])
+        assert res["ok"] is True, case["name"]
+        assert res["envelope_sha256"] == case["envelope_sha256"], case["name"]
+        assert res["args_sha256"] == case["args_sha256"], case["name"]
+        if "step_digests" in case:
+            assert res["step_digests"] == case["step_digests"], case["name"]
+
+    approval_fixture = json.loads(
+        (REPO_ROOT / "tests/fixtures/approval_display_vector.json").read_text(encoding="utf-8")
+    )
+    ap_res = agent.send("fastPathApprovalVector", display=approval_fixture["display"])
+    assert ap_res["ok"] is True
+    assert ap_res["display_sha256"] == approval_fixture["display_sha256"]
+
+
+def _cu08_env(**overrides: Any) -> dict[str, Any]:
+    target = overrides.pop(
+        "target",
+        {
+            "kind": "node",
+            "pid": 100,
+            "window_id": 101,
+            "element_token": "snap1:1",
+            "frame_id": "frame-1",
+            "bundle_id": "com.example.App",
+            "tab_id": "tab-1",
+        },
+    )
+    env: dict[str, Any] = {
+        "v": 1,
+        "request": "req-cu08",
+        "branch": "main",
+        "generation": 2,
+        "target": target,
+        "revision": 3,
+        "verb": "click",
+        "args": {"name": "Send", "role": "AXButton"},
+        "expected_change": {"kind": "state_change", "summary": "planner prose ignored"},
+        "deadline_ms": 5000,
+        "idempotency_key": "idem-cu08",
+    }
+    env.update(overrides)
+    return env
+
+
+def _cu08_json(env: dict[str, Any]) -> str:
+    return json.dumps(env, separators=(",", ":"), ensure_ascii=False)
+
+
+def _cu08_win(wid: int = 101, pid: int = 100, layer: int = 0, **extra: Any) -> dict[str, Any]:
+    w: dict[str, Any] = {
+        "window_id": wid,
+        "pid": pid,
+        "layer": layer,
+        "x": 0,
+        "y": 0,
+        "width": 800,
+        "height": 600,
+        "is_on_screen": True,
+    }
+    w.update(extra)
+    return w
+
+
+def test_cu08_grant_binding_mutations_denied(make_agent: Callable[..., Agent]) -> None:
+    agent = make_agent()
+    base = _cu08_env(
+        verb="type_text",
+        args={"text": "alice@example.com", "submit": True},
+    )
+    ev = {
+        "bundle_id": "com.example.Mail",
+        "role": "AXTextField",
+        "label": "To",
+        "known_snapshot": True,
+    }
+    wins = [_cu08_win()]
+
+    # Positive control: exact match succeeds once.
+    ok_res = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(base),
+        evidence=ev,
+        windows=wins,
+        frontmostPid=100,
+    )
+    assert ok_res["first"]["ok"] is True
+    assert ok_res["dispatch_count"] == 1
+
+    mutations: list[tuple[str, dict[str, Any]]] = [
+        ("substituted_recipient", {**base, "args": {"text": "eve@example.com", "submit": True}}),
+        ("verb_change", {**base, "verb": "set_value", "args": {"value": "alice@example.com"}}),
+        ("arg_submit_flip", {**base, "args": {"text": "alice@example.com", "submit": False}}),
+        ("target_kind", {**base, "target": {**base["target"], "kind": "window"}}),
+        ("target_pid", {**base, "target": {**base["target"], "pid": 200}}),
+        ("target_window", {**base, "target": {**base["target"], "window_id": 202}}),
+        ("target_token", {**base, "target": {**base["target"], "element_token": "snap1:2"}}),
+        ("target_frame", {**base, "target": {**base["target"], "frame_id": "frame-2"}}),
+        ("target_bundle", {**base, "target": {**base["target"], "bundle_id": "com.other.App"}}),
+        ("target_tab", {**base, "target": {**base["target"], "tab_id": "tab-2"}}),
+        ("generation", {**base, "generation": 9}),
+        ("revision", {**base, "revision": 4}),
+        ("branch", {**base, "branch": "alt"}),
+        ("request", {**base, "request": "req-other"}),
+        ("deadline_ms", {**base, "deadline_ms": 6000}),
+        ("idempotency_key", {**base, "idempotency_key": "idem-other"}),
+        ("expected_change", {**base, "expected_change": None}),
+    ]
+    for label, mutated in mutations:
+        res = agent.send(
+            "fastPathScenario",
+            raw=_cu08_json(base),
+            dispatchRaw=_cu08_json(mutated),
+            evidence=ev,
+            windows=wins,
+            frontmostPid=100,
+            generationAfter=mutated["generation"],
+            revisionAfter=mutated["revision"],
+        )
+        assert res["first"]["ok"] is False, label
+        assert res["dispatch_count"] == 0, label
+        assert res["remaining_grants"] == 0, label
+
+
+def test_cu08_single_use_expiry_and_stop_races(make_agent: Callable[..., Agent]) -> None:
+    agent = make_agent()
+    env = _cu08_env()
+    ev = {
+        "bundle_id": "com.example.App",
+        "role": "AXButton",
+        "label": "Send",
+        "known_snapshot": True,
+    }
+    wins = [_cu08_win()]
+
+    # Reuse denied on second dispatch.
+    reuse = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(env),
+        evidence=ev,
+        windows=wins,
+        frontmostPid=100,
+        reuse=True,
+    )
+    assert reuse["first"]["ok"] is True
+    assert reuse["second"]["ok"] is False
+    assert reuse["second"]["code"] == "grant_reused"
+    assert reuse["dispatch_count"] == 1
+
+    # Concurrent consume race across 8 threads allows at most one success.
+    race = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(env),
+        evidence=ev,
+        windows=wins,
+        frontmostPid=100,
+        raceConsume=True,
+    )
+    assert race["race_successes"] == 1
+    assert race["remaining_grants"] == 0
+
+    # Expiry while callback is pending (ttl=0.25s, dispatch after 0.30s).
+    expired = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(env),
+        evidence=ev,
+        windows=wins,
+        frontmostPid=100,
+        issueNow=10.0,
+        dispatchNow=10.30,
+        ttl=0.25,
+    )
+    assert expired["first"]["ok"] is False
+    assert expired["first"]["code"] == "grant_expired"
+    assert expired["dispatch_count"] == 0
+
+    # Stop racing Allow: Allow then Stop then Dispatch -> zero dispatches.
+    allow_then_stop = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(env),
+        evidence=ev,
+        windows=wins,
+        frontmostPid=100,
+        stoppedAfterIssue=True,
+    )
+    assert allow_then_stop["first"]["ok"] is False
+    assert allow_then_stop["first"]["code"] == "stopped"
+    assert allow_then_stop["dispatch_count"] == 0
+
+    # Stop racing Allow: Stop then late Allow callback -> grant refused, zero dispatches.
+    stop_then_allow = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(env),
+        evidence=ev,
+        windows=wins,
+        frontmostPid=100,
+        stopThenAllow=True,
+    )
+    assert stop_then_allow["grant_issued"] is False
+    assert stop_then_allow["first"]["ok"] is False
+    assert stop_then_allow["dispatch_count"] == 0
+
+    # PromptAgent.stop / newConversation revoke grants and draw permits.
+    for action in ("stop", "newConversation", "revokeAll"):
+        rev = agent.send(
+            "fastPathAgentRevoke",
+            action=action,
+            raw=_cu08_json(env),
+            evidence=ev,
+        )
+        assert rev["grants_before"] == 1
+        assert rev["grants_after"] == 0, action
+        assert rev["draw_permits_after"] == 0, action
+        assert rev["dispatched"] == 0, action
+
+
+def test_cu08_batch_nested_effects_and_untyped_denied(make_agent: Callable[..., Agent]) -> None:
+    agent = make_agent()
+    benign_batch = _cu08_env(
+        verb="batch",
+        args={
+            "steps": [
+                {
+                    "verb": "scroll",
+                    "target": {
+                        "kind": "window",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": None,
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    "args": {"direction": "down", "amount": 2},
+                }
+            ]
+        },
+    )
+    base_ev = {"bundle_id": "com.example.App", "known_snapshot": True}
+    wins = [_cu08_win()]
+
+    # Benign batch runs without a grant.
+    ok_batch = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(benign_batch),
+        evidence=base_ev,
+        windows=wins,
+        frontmostPid=100,
+        issueGrant=False,
+    )
+    assert ok_batch["first"]["ok"] is True
+    assert ok_batch["dispatch_count"] == 1
+
+    # Protected step hidden inside a batch is denied when only the batch is approved.
+    hidden_batch = _cu08_env(
+        verb="batch",
+        args={
+            "steps": [
+                {
+                    "verb": "scroll",
+                    "target": {
+                        "kind": "window",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": None,
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    "args": {"direction": "down", "amount": 1},
+                },
+                {
+                    "verb": "click",
+                    "target": {
+                        "kind": "node",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": "snap1:9",
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    "args": {"name": "Delete", "role": "AXButton"},
+                },
+            ]
+        },
+    )
+    step_ev = {
+        "1": {
+            "bundle_id": "com.example.App",
+            "role": "AXButton",
+            "label": "Delete",
+            "known_snapshot": True,
+        }
+    }
+    denied_no_step = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(hidden_batch),
+        evidence=base_ev,
+        stepEvidence=step_ev,
+        windows=wins,
+        frontmostPid=100,
+        issueGrant=True,
+        passBatchGrantAsStep=True,
+    )
+    assert denied_no_step["first"]["ok"] is False
+    assert denied_no_step["dispatch_count"] == 0
+
+    # Supplying the step's own grant allows dispatch once.
+    allowed_with_step = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(hidden_batch),
+        evidence=base_ev,
+        stepEvidence=step_ev,
+        windows=wins,
+        frontmostPid=100,
+        issueGrant=False,
+        issueStepGrants=[1],
+    )
+    assert allowed_with_step["first"]["ok"] is True
+    assert allowed_with_step["dispatch_count"] == 1
+
+    # Missing step evidence cannot borrow benign role/label from baseEvidence.
+    borrowed = agent.send(
+        "fastPathClassify",
+        raw=_cu08_json(hidden_batch),
+        evidence={
+            "bundle_id": "com.example.App",
+            "role": "AXButton",
+            "label": "Next",
+            "known_snapshot": True,
+        },
+    )
+    assert borrowed["classification"]["effect"] == "protected"
+    assert borrowed["classification"]["protected_step_indices"] == [1]
+
+    # Unknown and legacy_untyped are never harmless on the fast path.
+    for status in ("unknown_untyped", "legacy_untyped"):
+        untyped = agent.send(
+            "fastPathClassify",
+            raw=_cu08_json(_cu08_env(verb="observe", args={})),
+            status=status,
+        )
+        assert untyped["classification"]["effect"] == "deny"
+        assert untyped["classification"]["code"] == status
+
+
+def test_cu08_evidence_classification_allowed_and_denied(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    cases: list[tuple[str, dict[str, Any], dict[str, Any] | None, str]] = [
+        # Allowed cases (so denying everything cannot pass)
+        ("observe_read", _cu08_env(verb="observe", args={}), None, "read"),
+        (
+            "scroll_known",
+            _cu08_env(
+                verb="scroll",
+                target={
+                    "kind": "window",
+                    "pid": 100,
+                    "window_id": 101,
+                    "element_token": None,
+                    "frame_id": None,
+                    "bundle_id": "com.example.App",
+                    "tab_id": None,
+                },
+                args={"direction": "down"},
+            ),
+            {"bundle_id": "com.example.App"},
+            "reversible_draft",
+        ),
+        (
+            "click_benign_ax",
+            _cu08_env(args={"name": "Next Page", "role": "AXButton"}),
+            {
+                "bundle_id": "com.example.App",
+                "role": "AXButton",
+                "label": "Next Page",
+                "known_snapshot": True,
+            },
+            "reversible_draft",
+        ),
+        (
+            "type_empty_doc",
+            _cu08_env(verb="type_text", args={"text": "draft line"}),
+            {
+                "bundle_id": "com.apple.TextEdit",
+                "role": "AXTextArea",
+                "is_document_app": True,
+                "document_has_text": False,
+                "known_snapshot": True,
+            },
+            "reversible_draft",
+        ),
+        (
+            "cmd_n_safe",
+            _cu08_env(verb="hotkey", args={"keys": ["cmd", "n"]}),
+            {"bundle_id": "com.apple.TextEdit", "known_snapshot": True},
+            "reversible_draft",
+        ),
+        # Protected / denied cases
+        (
+            "missing_evidence",
+            _cu08_env(args={"name": "Next Page"}),
+            None,
+            "protected",
+        ),
+        (
+            "unknown_token",
+            _cu08_env(args={"name": "Next Page"}),
+            {
+                "bundle_id": "com.example.App",
+                "role": "AXButton",
+                "label": "Next Page",
+                "known_snapshot": False,
+            },
+            "protected",
+        ),
+        (
+            "missing_local_label_spoof",
+            _cu08_env(args={"name": "Next Page"}),
+            {"bundle_id": "com.example.App", "role": "AXButton", "known_snapshot": True},
+            "protected",
+        ),
+        (
+            "pixel_click",
+            _cu08_env(args={"x": 40, "y": 40}),
+            {
+                "bundle_id": "com.example.App",
+                "role": "AXButton",
+                "label": "Next Page",
+                "known_snapshot": True,
+            },
+            "protected",
+        ),
+        (
+            "doc_with_text",
+            _cu08_env(verb="type_text", args={"text": "overwrite"}),
+            {
+                "bundle_id": "com.apple.TextEdit",
+                "role": "AXTextArea",
+                "is_document_app": True,
+                "document_has_text": True,
+                "known_snapshot": True,
+            },
+            "protected",
+        ),
+        (
+            "doc_unknown_text_state",
+            _cu08_env(verb="type_text", args={"text": "maybe overwrite"}),
+            {
+                "bundle_id": "com.apple.TextEdit",
+                "role": "AXTextArea",
+                "is_document_app": True,
+                "known_snapshot": True,
+            },
+            "protected",
+        ),
+        (
+            "password_field",
+            _cu08_env(verb="type_text", args={"text": "hunter2"}),
+            {
+                "bundle_id": "com.example.App",
+                "role": "AXSecureTextField",
+                "is_secure_field": True,
+                "known_snapshot": True,
+            },
+            "deny",
+        ),
+        (
+            "protected_os_app",
+            _cu08_env(args={"name": "Tab 2"}),
+            {
+                "bundle_id": "com.apple.SystemSettings",
+                "role": "AXButton",
+                "label": "Tab 2",
+                "known_snapshot": True,
+            },
+            "protected",
+        ),
+        (
+            "own_panel",
+            _cu08_env(args={"name": "Tab 2"}),
+            {"bundle_id": "local.deskagent", "is_own_panel": True, "known_snapshot": True},
+            "deny",
+        ),
+        (
+            "launch_with_url",
+            _cu08_env(
+                verb="launch_app",
+                target={
+                    "kind": "app",
+                    "pid": None,
+                    "window_id": None,
+                    "element_token": None,
+                    "frame_id": None,
+                    "bundle_id": "com.apple.Safari",
+                    "tab_id": None,
+                },
+                args={"bundle_id": "com.apple.Safari", "url": "https://example.com"},
+            ),
+            {"bundle_id": "com.apple.Safari"},
+            "protected",
+        ),
+        (
+            "invoke_menu",
+            _cu08_env(verb="invoke_menu", args={"path": ["File", "Save"]}),
+            {"bundle_id": "com.example.App", "known_snapshot": True},
+            "protected",
+        ),
+        (
+            "drag_protected",
+            _cu08_env(
+                verb="drag",
+                args={"from_x": 10, "from_y": 10, "to_x": 90, "to_y": 90},
+            ),
+            {"bundle_id": "com.example.App", "known_snapshot": True},
+            "protected",
+        ),
+        (
+            "risky_button_label",
+            _cu08_env(args={"name": "Send"}),
+            {
+                "bundle_id": "com.example.App",
+                "role": "AXButton",
+                "label": "Send",
+                "known_snapshot": True,
+            },
+            "protected",
+        ),
+    ]
+    for name, env, ev, expected_effect in cases:
+        # Name the app that is really there, so only the rule under test decides.
+        if ev is not None:
+            env["target"]["bundle_id"] = ev["bundle_id"]
+        res = agent.send("fastPathClassify", raw=_cu08_json(env), evidence=ev)
+        assert res["classification"]["effect"] == expected_effect, name
+
+
+def test_cu08_modal_front_window_change_and_display_redaction(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    env = _cu08_env()
+    ev = {
+        "bundle_id": "com.example.App",
+        "role": "AXButton",
+        "label": "Send",
+        "known_snapshot": True,
+    }
+    base_wins = [_cu08_win(wid=101, pid=100)]
+
+    # Unexpected modal appearing above target invalidates grant.
+    modal = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(env),
+        evidence=ev,
+        windows=base_wins,
+        windowsAfter=[_cu08_win(wid=999, pid=100, width=220, height=140), *base_wins],
+        frontmostPid=100,
+        frontmostPidAfter=100,
+    )
+    assert modal["first"]["ok"] is False
+    assert modal["dispatch_count"] == 0
+
+    # Changed frontmost app between approval and dispatch invalidates grant.
+    switched = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(env),
+        evidence=ev,
+        windows=base_wins,
+        frontmostPid=100,
+        frontmostPidAfter=200,
+    )
+    assert switched["first"]["ok"] is False
+    assert switched["dispatch_count"] == 0
+
+    # Shifted window geometry for pixel-coordinate click invalidates grant.
+    px_env = _cu08_env(args={"x": 20, "y": 20})
+    shifted = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(px_env),
+        evidence=ev,
+        windows=base_wins,
+        windowsAfter=[_cu08_win(wid=101, pid=100, x=50, y=50)],
+        frontmostPid=100,
+        frontmostPidAfter=100,
+    )
+    assert shifted["first"]["ok"] is False
+    assert shifted["first"]["code"] == "stale_geometry"
+    assert shifted["dispatch_count"] == 0
+
+    # Approval display shows real sanitized values locally; logs stay content-free;
+    # planner prose stays out of both.
+    canary_text = "CANARY_TYPED_SECRET_9911"
+    canary_planner = "PLANNER_SPOOF_SAFE_SUMMARY"
+    disp_env = _cu08_env(
+        verb="type_text",
+        args={"text": canary_text, "submit": True},
+        expected_change={"kind": "text_present", "summary": canary_planner},
+    )
+    disp = agent.send("fastPathApprovalDisplay", raw=_cu08_json(disp_env), evidence=ev)
+    assert disp["ok"] is True
+    display_blob = json.dumps(disp["display"])
+    log_blob = json.dumps(disp["log_summary"])
+    assert canary_planner not in display_blob
+    assert canary_planner not in log_blob
+    assert canary_text in display_blob
+    assert disp["display"]["resolved_values"]["local_label"] == "Send"
+    assert canary_text not in log_blob
+    assert len(disp["display_sha256"]) == 64
+
+    # Truncated long text reports truncation and full byte length.
+    long_text = "A" * 620
+    long_disp = agent.send(
+        "fastPathApprovalDisplay",
+        raw=_cu08_json(_cu08_env(verb="type_text", args={"text": long_text, "submit": True})),
+        evidence=ev,
+    )
+    rv = long_disp["display"]["resolved_values"]
+    assert rv["text_truncated"] is True
+    assert rv["text_bytes"] == 620
+    assert "620 bytes" in rv["text"]
+
+    # set_value, hotkey, invoke_menu, launch_app urls, and batch protected step.
+    sv = agent.send(
+        "fastPathApprovalDisplay",
+        raw=_cu08_json(_cu08_env(verb="set_value", args={"value": "alice@example.com"})),
+        evidence=ev,
+    )
+    assert sv["display"]["resolved_values"]["value"] == "alice@example.com"
+    assert "alice@example.com" not in json.dumps(sv["log_summary"])
+
+    hk = agent.send(
+        "fastPathApprovalDisplay",
+        raw=_cu08_json(_cu08_env(verb="hotkey", args={"keys": ["cmd", "shift", "d"]})),
+        evidence=ev,
+    )
+    assert hk["display"]["resolved_values"]["keys"] == ["cmd", "shift", "d"]
+
+    mn = agent.send(
+        "fastPathApprovalDisplay",
+        raw=_cu08_json(_cu08_env(verb="invoke_menu", args={"path": ["File", "Export", "PDF"]})),
+        evidence=ev,
+    )
+    assert mn["display"]["resolved_values"]["menu_path"] == ["File", "Export", "PDF"]
+
+    la = agent.send(
+        "fastPathApprovalDisplay",
+        raw=_cu08_json(
+            _cu08_env(
+                verb="launch_app",
+                target={
+                    "kind": "app",
+                    "pid": None,
+                    "window_id": None,
+                    "element_token": None,
+                    "frame_id": None,
+                    "bundle_id": "com.apple.Safari",
+                    "tab_id": None,
+                },
+                args={
+                    "bundle_id": "com.apple.Safari",
+                    "urls": ["https://a.example", "https://b.example"],
+                },
+            )
+        ),
+        evidence={"bundle_id": "com.apple.Safari"},
+    )
+    assert la["display"]["resolved_values"]["urls"] == ["https://a.example", "https://b.example"]
+    assert "https://a.example" in la["display"]["recipient"]
+    assert "https://b.example" in la["display"]["recipient"]
+    assert "example" not in json.dumps(la["log_summary"])
+
+    batch_env = _cu08_env(
+        verb="batch",
+        args={
+            "steps": [
+                {
+                    "verb": "scroll",
+                    "target": {
+                        "kind": "window",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": None,
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    "args": {"direction": "down"},
+                },
+                {
+                    "verb": "type_text",
+                    "target": {
+                        "kind": "node",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": "snap1:2",
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    "args": {"text": "nested-secret", "submit": True},
+                },
+            ]
+        },
+    )
+    bdisp = agent.send(
+        "fastPathApprovalDisplay",
+        raw=_cu08_json(batch_env),
+        evidence={"bundle_id": "com.example.App"},
+        protectedStepIndex=1,
+        stepEvidence={
+            "bundle_id": "com.example.App",
+            "role": "AXTextField",
+            "label": "Reply",
+            "known_snapshot": True,
+        },
+    )
+    brv = bdisp["display"]["resolved_values"]
+    assert brv["protected_step_index"] == 1
+    assert brv["protected_step_verb"] == "type_text"
+    assert brv["protected_step"]["resolved_values"]["text"] == "nested-secret"
+    assert brv["protected_step"]["resolved_values"]["local_label"] == "Reply"
+    assert "nested-secret" not in json.dumps(bdisp["log_summary"])
+
+
+def test_cu08_fast_path_local_check_p95_timing(
+    make_agent: Callable[..., Agent], record_property: Callable[[str, object], None]
+) -> None:
+    agent = make_agent()
+    env = _cu08_env(args={"name": "Next Page", "role": "AXButton"})
+    ev = {
+        "bundle_id": "com.example.App",
+        "role": "AXButton",
+        "label": "Next Page",
+        "known_snapshot": True,
+    }
+    res = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(env),
+        evidence=ev,
+        windows=[_cu08_win()],
+        frontmostPid=100,
+        benchmarkIterations=200,
+    )
+    assert res["dispatch_count"] == 200
+    record_property("cu08_local_check_p50_us", round(res["p50_us"], 1))
+    record_property("cu08_local_check_p95_us", round(res["p95_us"], 1))
+    record_property("cu08_local_check_max_us", round(res["max_us"], 1))
+    assert res["p95_us"] < 100_000.0
+
+
+def test_cu08_round1_batch_window_snapshot_label_and_bring_to_front(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    wins_front = [_cu08_win(wid=101, pid=100)]
+    wins_behind = [_cu08_win(wid=202, pid=200), _cu08_win(wid=101, pid=100)]
+
+    # Item 1: step grant for non-protected batch step index is denied and discarded.
+    hidden_batch = _cu08_env(
+        verb="batch",
+        args={
+            "steps": [
+                {
+                    "verb": "scroll",
+                    "target": {
+                        "kind": "window",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": None,
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    "args": {"direction": "down"},
+                },
+                {
+                    "verb": "click",
+                    "target": {
+                        "kind": "node",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": "snap1:9",
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    "args": {"name": "Delete", "role": "AXButton"},
+                },
+            ]
+        },
+    )
+    extra_step_grant = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(hidden_batch),
+        evidence={"bundle_id": "com.example.App"},
+        stepEvidence={
+            "1": {
+                "bundle_id": "com.example.App",
+                "role": "AXButton",
+                "label": "Delete",
+                "known_snapshot": True,
+            }
+        },
+        windows=wins_front,
+        frontmostPid=100,
+        issueGrant=False,
+        issueStepGrants=[0, 1],
+    )
+    assert extra_step_grant["first"]["ok"] is False
+    assert extra_step_grant["first"]["code"] == "unexpected_step_grant"
+    assert extra_step_grant["dispatch_count"] == 0
+    assert extra_step_grant["remaining_grants"] == 0
+
+    # Item 3: bring_to_front works when target is behind another window.
+    btf = _cu08_env(
+        verb="bring_to_front",
+        target={
+            "kind": "window",
+            "pid": 100,
+            "window_id": 101,
+            "element_token": None,
+            "frame_id": None,
+            "bundle_id": "com.example.App",
+            "tab_id": None,
+        },
+        args={},
+    )
+    btf_res = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(btf),
+        evidence={"bundle_id": "com.example.App"},
+        windows=wins_behind,
+        frontmostPid=200,
+        issueGrant=False,
+    )
+    assert btf_res["first"]["ok"] is True
+    assert btf_res["dispatch_count"] == 1
+
+    # Item 5: unprotected batch step aimed at a background window is denied (not_front).
+    cross_win_batch = _cu08_env(
+        verb="batch",
+        args={
+            "steps": [
+                {
+                    "verb": "scroll",
+                    "target": {
+                        "kind": "window",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": None,
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    "args": {"direction": "down"},
+                },
+                {
+                    "verb": "scroll",
+                    "target": {
+                        "kind": "window",
+                        "pid": 200,
+                        "window_id": 202,
+                        "element_token": None,
+                        "frame_id": None,
+                        "bundle_id": "com.other.App",
+                        "tab_id": None,
+                    },
+                    "args": {"direction": "up"},
+                },
+            ]
+        },
+    )
+    cross_res = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(cross_win_batch),
+        evidence={"bundle_id": "com.example.App"},
+        stepEvidence={"1": {"bundle_id": "com.other.App"}},
+        windows=[_cu08_win(wid=101, pid=100), _cu08_win(wid=202, pid=200)],
+        frontmostPid=100,
+        issueGrant=False,
+    )
+    assert cross_res["first"]["ok"] is False
+    assert cross_res["first"]["code"] == "not_front"
+    assert cross_res["dispatch_count"] == 0
+
+    # Item 6: nil windowSnapshot is refused when issuing a grant for a windowed target.
+    no_snap = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(_cu08_env()),
+        evidence={
+            "bundle_id": "com.example.App",
+            "role": "AXButton",
+            "label": "Send",
+            "known_snapshot": True,
+        },
+        windows=wins_front,
+        frontmostPid=100,
+        skipWindowSnapshot=True,
+    )
+    assert no_snap["grant_issued"] is False
+    assert no_snap["first"]["ok"] is False
+    assert no_snap["dispatch_count"] == 0
+
+    # Item 6: target without pid/window_id is denied when snapshot cannot resolve it.
+    no_win_target = _cu08_env(
+        verb="click",
+        target={
+            "kind": "node",
+            "pid": None,
+            "window_id": None,
+            "element_token": "snap1:1",
+            "frame_id": None,
+            "bundle_id": "com.example.App",
+            "tab_id": None,
+        },
+        args={"name": "Next Page"},
+    )
+    no_win_res = agent.send(
+        "fastPathScenario",
+        raw=_cu08_json(no_win_target),
+        evidence={
+            "bundle_id": "com.example.App",
+            "role": "AXButton",
+            "label": "Next Page",
+            "known_snapshot": True,
+        },
+        windows=wins_front,
+        frontmostPid=100,
+        issueGrant=False,
+    )
+    assert no_win_res["first"]["ok"] is False
+    assert no_win_res["first"]["code"] == "missing_target"
+
+    # Item 8: planner label or bundle mismatch is classified protected.
+    label_mismatch = agent.send(
+        "fastPathClassify",
+        raw=_cu08_json(_cu08_env(args={"name": "Safe Next"})),
+        evidence={
+            "bundle_id": "com.example.App",
+            "role": "AXButton",
+            "label": "Delete",
+            "known_snapshot": True,
+        },
+    )
+    assert label_mismatch["classification"]["effect"] == "protected"
+    assert label_mismatch["classification"]["code"] == "label_mismatch"
+
+    bundle_mismatch = agent.send(
+        "fastPathClassify",
+        raw=_cu08_json(_cu08_env(args={"name": "Next Page"})),
+        evidence={
+            "bundle_id": "com.apple.TextEdit",
+            "role": "AXButton",
+            "label": "Next Page",
+            "known_snapshot": True,
+        },
+    )
+    assert bundle_mismatch["classification"]["effect"] == "protected"
+    assert bundle_mismatch["classification"]["code"] == "bundle_mismatch"
+
+    # Item 8: quoted local AX label still matches unquoted planner name.
+    quoted_match = agent.send(
+        "fastPathClassify",
+        raw=_cu08_json(_cu08_env(args={"name": "Next Page"})),
+        evidence={
+            "bundle_id": "com.example.App",
+            "role": "AXButton",
+            "label": '"Next Page"',
+            "known_snapshot": True,
+        },
+    )
+    assert quoted_match["classification"]["effect"] == "reversible_draft"
+
+    # Real tree rows carry an id after the quoted name; the risky words in it still count.
+    for label, effect in (
+        ('"Next Page" [id=next]', "reversible_draft"),
+        ('"Next Page" [id=delete]', "protected"),
+    ):
+        row = agent.send(
+            "fastPathClassify",
+            raw=_cu08_json(_cu08_env(args={"name": "Next Page"})),
+            evidence={
+                "bundle_id": "com.example.App",
+                "role": "AXButton",
+                "label": label,
+                "known_snapshot": True,
+            },
+        )
+        assert row["classification"]["effect"] == effect, label
+
+    # A batch that writes a screenshot file needs its own grant, and that grant
+    # does not cover a protected step inside the same batch.
+    read_step = {**hidden_batch["args"]["steps"][0], "verb": "observe", "args": {}}
+    writes = {"screenshot_out_file": "/tmp/cu08.png"}
+    for steps, with_grant, code in (
+        ([read_step], False, "approval_required"),
+        ([read_step], True, None),
+        (hidden_batch["args"]["steps"], True, "missing_step_grant"),
+    ):
+        written = agent.send(
+            "fastPathScenario",
+            raw=_cu08_json(_cu08_env(verb="batch", args={"steps": steps, "observe": writes})),
+            evidence={"bundle_id": "com.example.App"},
+            windows=wins_front,
+            frontmostPid=100,
+            issueGrant=with_grant,
+        )
+        assert written["first"].get("code") == code, written
+        assert written["dispatch_count"] == (1 if code is None else 0)
+
+
+def test_cu08_live_gates_through_make_fast_path_dispatcher(
+    make_agent: Callable[..., Agent],
+) -> None:
+    agent = make_agent()
+    # Install real FrontWindowGate, PanelClickGate (overlapping window 101), and DocumentGuard.
+    _front_world(
+        agent,
+        front_pid=100,
+        windows=[
+            _window(101, 100, owner="App", title="Main", x=0, y=0, width=800, height=600),
+            _window(201, 200, owner="TextEdit", title="Doc", x=0, y=0, width=800, height=600),
+        ],
+        running_apps=[
+            {"pid": 100, "name": "App", "bundle": "com.example.App"},
+            {"pid": 200, "name": "TextEdit", "bundle": "com.apple.TextEdit"},
+        ],
+        panel_shield={"x": 20, "y": 20, "width": 160, "height": 120, "visible": True},
+    )
+    assert agent.send("fastPathInstallLiveGates", docHasText={"201": True}) == {"ok": True}
+
+    # Start a real running turn so PromptAgent.turnLive && phase == .running.
+    agent.send("run", text="hang on the report")
+    agent.until(lambda s: s["steps"] == ["Opening Notes"], "the live turn")
+
+    # Feed real observed snapshot into speakingGate, DocumentGuard, FrontWindowGate, PanelClickGate.
+    agent.send(
+        "fastPathObserve",
+        tool="get_window_state",
+        input={"pid": 100, "window_id": 101},
+        response={
+            "pid": 100,
+            "window_id": 101,
+            "snapshot_id": "s1",
+            "frame_scale": 1.0,
+            "tree_markdown": (
+                '[1] AXButton "Next Page"\n'
+                '[2] AXButton "Send"\n'
+                '[3] AXTextField "Name"\n'
+                '[4] AXSecureTextField "Password"\n'
+            ),
+        },
+    )
+
+    # 1. Benign click from live observed snapshot runs without a grant.
+    ok_click = agent.send(
+        "fastPathLiveDispatch",
+        raw=_cu08_json(
+            _cu08_env(
+                target={
+                    "kind": "node",
+                    "pid": 100,
+                    "window_id": 101,
+                    "element_token": "s1:1",
+                    "frame_id": None,
+                    "bundle_id": "com.example.App",
+                    "tab_id": None,
+                },
+                args={"name": "Next Page"},
+            )
+        ),
+    )
+    assert ok_click["result"]["ok"] is True
+    assert ok_click["dispatched"] == 1
+
+    # 2. Planner label mismatch against live observed label requires a grant.
+    mismatch_click = agent.send(
+        "fastPathLiveDispatch",
+        raw=_cu08_json(
+            _cu08_env(
+                target={
+                    "kind": "node",
+                    "pid": 100,
+                    "window_id": 101,
+                    "element_token": "s1:1",
+                    "frame_id": None,
+                    "bundle_id": "com.example.App",
+                    "tab_id": None,
+                },
+                args={"name": "Something Else"},
+            )
+        ),
+    )
+    assert mismatch_click["result"]["ok"] is False
+    assert mismatch_click["result"]["code"] == "approval_required"
+    assert mismatch_click["dispatched"] == 0
+
+    # 3. Risky live observed button requires a grant.
+    send_click = agent.send(
+        "fastPathLiveDispatch",
+        raw=_cu08_json(
+            _cu08_env(
+                target={
+                    "kind": "node",
+                    "pid": 100,
+                    "window_id": 101,
+                    "element_token": "s1:2",
+                    "frame_id": None,
+                    "bundle_id": "com.example.App",
+                    "tab_id": None,
+                },
+                args={"name": "Send"},
+            )
+        ),
+    )
+    assert send_click["result"]["ok"] is False
+    assert send_click["result"]["code"] == "approval_required"
+
+    # 4. Secure field observed in live snapshot is denied even with a grant.
+    pw = agent.send(
+        "fastPathLiveDispatch",
+        raw=_cu08_json(
+            _cu08_env(
+                verb="type_text",
+                target={
+                    "kind": "node",
+                    "pid": 100,
+                    "window_id": 101,
+                    "element_token": "s1:4",
+                    "frame_id": None,
+                    "bundle_id": "com.example.App",
+                    "tab_id": None,
+                },
+                args={"text": "secret"},
+            )
+        ),
+        issueGrant=True,
+    )
+    assert pw["result"]["ok"] is False
+    assert pw["result"]["code"] == "password_field"
+    assert pw["dispatched"] == 0
+    assert pw["remaining_grants"] == 0
+
+    # 5. Pixel click over panel reserves PanelClickGate during dispatch and releases on return & failure.
+    for driver_ok in (True, False):
+        px = agent.send(
+            "fastPathLiveDispatch",
+            raw=_cu08_json(
+                _cu08_env(
+                    target={
+                        "kind": "window",
+                        "pid": 100,
+                        "window_id": 101,
+                        "element_token": None,
+                        "frame_id": None,
+                        "bundle_id": "com.example.App",
+                        "tab_id": None,
+                    },
+                    args={"x": 50, "y": 50},
+                )
+            ),
+            issueGrant=True,
+            driverReturns=driver_ok,
+        )
+        assert px["during_panel"]["clickActiveCount"] == 1
+        assert px["during_panel"]["clickIgnoringMouse"] is True
+        assert px["after_panel"]["clickActiveCount"] == 0
+        assert px["after_panel"]["clickIgnoringMouse"] is False
+        assert px["result"]["ok"] is driver_ok
+
+    # 6. Nil pid/window_id resolved from observed snapshot token s1:1 dispatches.
+    resolved_click = agent.send(
+        "fastPathLiveDispatch",
+        raw=_cu08_json(
+            _cu08_env(
+                target={
+                    "kind": "node",
+                    "pid": None,
+                    "window_id": None,
+                    "element_token": "s1:1",
+                    "frame_id": None,
+                    "bundle_id": "com.example.App",
+                    "tab_id": None,
+                },
+                args={"name": "Next Page"},
+            )
+        ),
+    )
+    assert resolved_click["result"]["ok"] is True
+    assert resolved_click["dispatched"] == 1
+
+    # Opening an app by bundle ID needs no grant; System Settings, a URL or a second name does.
+    for args, ok in (
+        ({"bundle_id": "com.example.Other"}, True),
+        ({"bundle_id": "com.apple.systempreferences"}, False),
+        ({"bundle_id": "com.example.Other", "name": "Terminal"}, False),
+        ({"bundle_id": "com.example.Other", "url": "https://example.com"}, False),
+    ):
+        opened = agent.send(
+            "fastPathLiveDispatch",
+            raw=_cu08_json(
+                _cu08_env(
+                    verb="launch_app",
+                    target={
+                        "kind": "app",
+                        "pid": None,
+                        "window_id": None,
+                        "element_token": None,
+                        "frame_id": None,
+                        "bundle_id": args["bundle_id"],
+                        "tab_id": None,
+                    },
+                    args=args,
+                )
+            ),
+        )
+        assert opened["result"]["ok"] is ok, args
+        assert opened["dispatched"] == int(ok), args
+
+    # 7. Existing document window with text requires a grant AND leaves DocumentGuard's warning intact.
+    agent.send("frontSwap", frontPid=200)
+    agent.send(
+        "fastPathObserve",
+        tool="get_window_state",
+        input={"pid": 200, "window_id": 201},
+        response={
+            "pid": 200,
+            "window_id": 201,
+            "snapshot_id": "s2",
+            "frame_scale": 1.0,
+            "tree_markdown": '[1] AXTextArea ""\n',
+        },
+    )
+    doc_res = agent.send(
+        "fastPathLiveDispatch",
+        raw=_cu08_json(
+            _cu08_env(
+                verb="type_text",
+                target={
+                    "kind": "node",
+                    "pid": 200,
+                    "window_id": 201,
+                    "element_token": "s2:1",
+                    "frame_id": None,
+                    "bundle_id": "com.apple.TextEdit",
+                    "tab_id": None,
+                },
+                args={"text": "overwrite"},
+            )
+        ),
+        verifyDocWarningIntact=True,
+    )
+    assert doc_res["result"]["ok"] is False
+    assert doc_res["result"]["code"] == "approval_required"
+    assert doc_res["dispatched"] == 0
+    assert doc_res["doc_probe_calls"] >= 1
+    assert doc_res["doc_check_result"].startswith("deny:")

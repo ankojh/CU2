@@ -7,8 +7,11 @@ Shares the exact wire format, bounds, closed verb enum and rejection codes with
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
+import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -49,6 +52,11 @@ __all__ = [
     "CommandVerb",
     "ExpectedChange",
     "ExpectedChangeKind",
+    "canonical_args_digest",
+    "canonical_value_bytes",
+    "command_envelope_canonical_bytes",
+    "command_envelope_digest",
+    "expand_batch_steps",
     "parse_command_envelope",
 ]
 
@@ -281,6 +289,44 @@ class CommandEnvelope:
             "deadline_ms": self.deadline_ms,
             "idempotency_key": self.idempotency_key,
         }
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Return a full plain-JSON mapping of every validated envelope field."""
+        expected: dict[str, Any] | None = None
+        if self.expected_change is not None:
+            expected = {
+                "kind": self.expected_change.kind.value,
+                "summary": self.expected_change.summary,
+            }
+        return {
+            "v": self.v,
+            "request": self.request,
+            "branch": self.branch,
+            "generation": self.generation,
+            "target": {
+                "kind": self.target.kind.value,
+                "pid": self.target.pid,
+                "window_id": self.target.window_id,
+                "element_token": self.target.element_token,
+                "frame_id": self.target.frame_id,
+                "bundle_id": self.target.bundle_id,
+                "tab_id": self.target.tab_id,
+            },
+            "revision": self.revision,
+            "verb": self.verb.value,
+            "args": self.args,
+            "expected_change": expected,
+            "deadline_ms": self.deadline_ms,
+            "idempotency_key": self.idempotency_key,
+        }
+
+    def canonical_bytes(self) -> bytes:
+        """Return cross-language canonical bytes shared with Swift Approval/FastPathAuth."""
+        return command_envelope_canonical_bytes(self)
+
+    def canonical_digest(self) -> str:
+        """Return lowercase SHA-256 hex digest of the full validated envelope."""
+        return command_envelope_digest(self)
 
 
 def _is_strict_number(value: Any) -> bool:
@@ -870,3 +916,140 @@ def parse_command_envelope(payload: str | bytes | bytearray) -> CommandEnvelope:
         deadline_ms=deadline_ms,
         idempotency_key=idempotency_key,
     )
+
+
+def _append_canonical_value(out: bytearray, value: Any) -> None:
+    """Cross-language canonical encoding shared with ``Approval.swift`` and ``FastPathAuth.swift``.
+
+    Format:
+    - null -> ``b"N"``
+    - bool -> ``b"T"`` / ``b"F"``
+    - int -> ``b"I"`` + ASCII decimal
+    - float -> finite integral in [-2^53, 2^53] (including -0.0) normalized to
+      ``b"I"`` + ASCII int; otherwise ``b"D"`` + big-endian IEEE-754 double
+    - str -> ``b"S"`` + uint32-be UTF-8 byte length + UTF-8 bytes
+    - mapping -> ``b"M"`` + uint32-be entry count + entries sorted by UTF-8 key
+    - list/tuple -> ``b"L"`` + uint32-be element count + encoded elements
+    """
+    if value is None:
+        out.extend(b"N")
+    elif type(value) is bool:
+        out.extend(b"T" if value else b"F")
+    elif type(value) is int:
+        out.extend(b"I" + str(value).encode("ascii"))
+    elif type(value) is float:
+        if not math.isfinite(value):
+            raise CommandEnvelopeError(
+                CommandEnvelopeErrorCode.NON_FINITE_NUMBER,
+                "canonical float must be finite",
+            )
+        if value.is_integer() and -9_007_199_254_740_992.0 <= value <= 9_007_199_254_740_992.0:
+            out.extend(b"I" + str(int(value)).encode("ascii"))
+        else:
+            out.extend(b"D" + struct.pack(">d", value))
+    elif isinstance(value, str):
+        raw = value.encode("utf-8", "strict")
+        out.extend(b"S" + len(raw).to_bytes(4, "big") + raw)
+    elif isinstance(value, Mapping):
+        items: list[tuple[bytes, str, Any]] = []
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise CommandEnvelopeError(
+                    CommandEnvelopeErrorCode.INVALID_FIELD,
+                    "canonical mapping keys must be strings",
+                )
+            items.append((key.encode("utf-8", "strict"), key, item))
+        items.sort(key=lambda pair: pair[0])
+        out.extend(b"M" + len(items).to_bytes(4, "big"))
+        for _, key, item in items:
+            _append_canonical_value(out, key)
+            _append_canonical_value(out, item)
+    elif isinstance(value, (list, tuple)):
+        out.extend(b"L" + len(value).to_bytes(4, "big"))
+        for item in value:
+            _append_canonical_value(out, item)
+    else:
+        raise CommandEnvelopeError(
+            CommandEnvelopeErrorCode.INVALID_ARGS,
+            "value cannot be canonically encoded",
+        )
+
+
+def canonical_value_bytes(value: Any) -> bytes:
+    """Encode a validated JSON value using the shared Swift/Python canonical format."""
+    out = bytearray()
+    _append_canonical_value(out, value)
+    return bytes(out)
+
+
+def command_envelope_canonical_bytes(envelope: CommandEnvelope) -> bytes:
+    """Return canonical bytes covering every field of a validated ``CommandEnvelope``."""
+    return canonical_value_bytes(envelope.to_canonical_dict())
+
+
+def command_envelope_digest(envelope: CommandEnvelope) -> str:
+    """Return lowercase SHA-256 hex digest of a validated ``CommandEnvelope``."""
+    return hashlib.sha256(command_envelope_canonical_bytes(envelope)).hexdigest()
+
+
+def canonical_args_digest(args: Mapping[str, Any]) -> str:
+    """Return lowercase SHA-256 hex digest of canonicalized command arguments."""
+    return hashlib.sha256(canonical_value_bytes(dict(args))).hexdigest()
+
+
+def _step_idempotency_key(parent_key: str, index: int) -> str:
+    if len(parent_key) <= 120:
+        return f"{parent_key}:step:{index}"
+    digest = hashlib.sha256(parent_key.encode("utf-8")).hexdigest()[:32]
+    return f"s{index}:{digest}"
+
+
+def expand_batch_steps(envelope: CommandEnvelope) -> list[CommandEnvelope]:
+    """Expand a ``batch`` envelope into one validated synthetic envelope per step.
+
+    Raises ``CommandEnvelopeError`` if any step is invalid rather than skipping it,
+    so indices stay aligned and no step escapes classification.
+    Each step receives its own deterministic ``idempotency_key`` and inherits
+    ``envelope.target`` only when the step target kind is ``none``.
+    """
+    if envelope.verb != CommandVerb.BATCH:
+        return []
+    raw_steps = envelope.args.get("steps")
+    if not isinstance(raw_steps, list):
+        raise CommandEnvelopeError(
+            CommandEnvelopeErrorCode.INVALID_ARGS, "batch steps must be an array"
+        )
+    out: list[CommandEnvelope] = []
+    for index, raw_step in enumerate(raw_steps):
+        if not isinstance(raw_step, dict):
+            raise CommandEnvelopeError(
+                CommandEnvelopeErrorCode.INVALID_ARGS, f"batch step {index} must be an object"
+            )
+        for field in ("verb", "target", "args"):
+            if field not in raw_step:
+                raise CommandEnvelopeError(
+                    CommandEnvelopeErrorCode.INVALID_ARGS,
+                    f"batch step {index} missing required field {field!r}",
+                )
+        step_verb = _parse_verb(raw_step["verb"])
+        step_target = _parse_target(raw_step["target"])
+        effective_target = (
+            envelope.target if step_target.kind == CommandTargetKind.NONE else step_target
+        )
+        step_args = _validate_args(step_verb, raw_step["args"], allow_batch=False)
+        out.append(
+            CommandEnvelope(
+                v=envelope.v,
+                request=envelope.request,
+                branch=envelope.branch,
+                generation=envelope.generation,
+                target=effective_target,
+                revision=envelope.revision,
+                verb=step_verb,
+                args=step_args,
+                expected_change=None,
+                deadline_ms=envelope.deadline_ms,
+                idempotency_key=_step_idempotency_key(envelope.idempotency_key, index),
+            )
+        )
+    return out
