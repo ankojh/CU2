@@ -1,0 +1,264 @@
+{
+  "command_text": "cu20 sameid baseline",
+  "evidence": "simulation",
+  "expected": {
+    "driver_calls": [
+      [
+        "permissions",
+        "status",
+        "--json"
+      ]
+    ],
+    "driver_session_id": null,
+    "hook_replies": [
+      {
+        "allowed": true,
+        "decision": "allow",
+        "effective": {
+          "name": "Expand",
+          "pid": 100,
+          "session": "spoofed-by-model",
+          "window_id": 101
+        },
+        "event": "hook_reply",
+        "reason": null,
+        "request_id": "cli-1",
+        "tool": "click",
+        "tool_use_id": "tool-1",
+        "updatedInput": {
+          "name": "Expand",
+          "pid": 100,
+          "session": "spoofed-by-model",
+          "window_id": 101
+        }
+      },
+      {
+        "allowed": true,
+        "decision": "allow",
+        "effective": {
+          "name": "Expand",
+          "pid": 100,
+          "session": "spoofed-unpinned",
+          "window_id": 101
+        },
+        "event": "hook_reply",
+        "reason": null,
+        "request_id": "cli-2",
+        "tool": "double_click",
+        "tool_use_id": "tool-2",
+        "updatedInput": {
+          "name": "Expand",
+          "pid": 100,
+          "session": "spoofed-unpinned",
+          "window_id": 101
+        }
+      },
+      {
+        "allowed": true,
+        "decision": "allow",
+        "effective": {
+          "observe": {},
+          "pid": 100,
+          "session": "spoofed-batch",
+          "steps": [
+            {
+              "args": {
+                "name": "Expand",
+                "session": "spoofed-step"
+              },
+              "tool": "click"
+            }
+          ],
+          "window_id": 101
+        },
+        "event": "hook_reply",
+        "reason": null,
+        "request_id": "cli-3",
+        "tool": "run_steps",
+        "tool_use_id": "tool-3",
+        "updatedInput": {
+          "observe": {},
+          "pid": 100,
+          "session": "spoofed-batch",
+          "steps": [
+            {
+              "args": {
+                "name": "Expand",
+                "session": "spoofed-step"
+              },
+              "tool": "click"
+            }
+          ],
+          "window_id": 101
+        }
+      }
+    ],
+    "log_events": [
+      {
+        "chars": 20,
+        "clock": "system_uptime",
+        "event": "run_start",
+        "generation": 0,
+        "input": "typed",
+        "model": "haiku"
+      },
+      {
+        "clock": "system_uptime",
+        "event": "engine_ready",
+        "generation": 0
+      },
+      {
+        "clock": "system_uptime",
+        "event": "scene_ready",
+        "generation": 0
+      },
+      {
+        "chars": 20,
+        "event": "message"
+      },
+      {
+        "event": "first_output"
+      },
+      {
+        "event": "round_trip",
+        "tools": 1
+      },
+      {
+        "clock": "system_uptime",
+        "event": "command_ready",
+        "generation": 0,
+        "id": "tool-1"
+      },
+      {
+        "app": null,
+        "clock": "system_uptime",
+        "event": "action_start",
+        "generation": 0,
+        "id": "tool-1",
+        "tool": "click"
+      },
+      {
+        "app": null,
+        "clock": "system_uptime",
+        "error_chars": 0,
+        "event": "action_end",
+        "generation": 0,
+        "id": "tool-1",
+        "ok": true,
+        "tool": "click"
+      },
+      {
+        "event": "round_trip",
+        "tools": 1
+      },
+      {
+        "clock": "system_uptime",
+        "event": "command_ready",
+        "generation": 0,
+        "id": "tool-2"
+      },
+      {
+        "app": null,
+        "clock": "system_uptime",
+        "event": "action_start",
+        "generation": 0,
+        "id": "tool-2",
+        "tool": "double_click"
+      },
+      {
+        "app": null,
+        "clock": "system_uptime",
+        "error_chars": 0,
+        "event": "action_end",
+        "generation": 0,
+        "id": "tool-2",
+        "ok": true,
+        "tool": "double_click"
+      },
+      {
+        "event": "round_trip",
+        "tools": 1
+      },
+      {
+        "clock": "system_uptime",
+        "event": "command_ready",
+        "generation": 0,
+        "id": "tool-3"
+      },
+      {
+        "app": null,
+        "clock": "system_uptime",
+        "event": "action_start",
+        "generation": 0,
+        "id": "tool-3",
+        "tool": "run_steps"
+      },
+      {
+        "app": null,
+        "clock": "system_uptime",
+        "error_chars": 0,
+        "event": "action_end",
+        "generation": 0,
+        "id": "tool-3",
+        "ok": true,
+        "tool": "run_steps"
+      },
+      {
+        "attempts": 1,
+        "cache_creation_input_tokens": null,
+        "cache_outcome": "unknown",
+        "cache_read_input_tokens": null,
+        "clock": "system_uptime",
+        "connection_reused": null,
+        "cost_basis": "subscription_estimate",
+        "cost_micro_usd": null,
+        "estimated_upper_bound_micro_usd": null,
+        "event": "planner_attempt",
+        "first_byte": null,
+        "first_dispatch": "<TIME>",
+        "first_valid_tool": "<TIME>",
+        "first_verified_result": null,
+        "fresh_input_tokens": null,
+        "generation": 0,
+        "missing_fields": [
+          "first_byte",
+          "first_verified_result",
+          "connection_reused"
+        ],
+        "outcome": "success",
+        "output_tokens": null,
+        "planning_turn": 1,
+        "request_start": "<TIME>",
+        "route": "cli",
+        "usage_known": false
+      },
+      {
+        "alias": "haiku",
+        "event": "model_resolved"
+      },
+      {
+        "clock": "system_uptime",
+        "event": "result",
+        "generation": 0,
+        "message_chars": 18,
+        "ok": true,
+        "outcome": "done"
+      }
+    ],
+    "message": "cu20 done baseline",
+    "phase": "done",
+    "prompts": [
+      {
+        "content": "cu20 sameid baseline",
+        "event": "prompt",
+        "uuid": "<UUID>"
+      }
+    ],
+    "uses_default_session": true
+  },
+  "how_made": "Captured on macOS from tests/desktop/test_cu31_disabled_baseline.py with CU31_UPDATE_BASELINE=1.",
+  "how_to_renew": "Run on macOS: CU31_UPDATE_BASELINE=1 .venv/bin/pytest tests/desktop/test_cu31_disabled_baseline.py -m macos -s, review the diff, verify recorded=true, and commit.",
+  "recorded": true,
+  "scenario": "single_worker_all_new_features_off",
+  "schema_version": 2
+}

@@ -573,6 +573,61 @@ and CLI digests/sizes, signature validity, signing identifier, team ID,
 authority and Gatekeeper assessment before using the driver. The installed
 signed app is used and never silently replaced or downloaded.
 
+## Isolation stress test
+
+CU-31 adds a deterministic simulation suite covering isolation, privacy,
+approvals, cancellation, crash recovery, and spend limits across both runtimes.
+Every recorded result is marked `"evidence": "simulation"`; nothing in this
+suite is an on-device measurement.
+
+How to run:
+
+- Shared independent judge and self-checks (all platforms, Linux & macOS):
+  `.venv/bin/pytest tests/unit/test_cu31_isolation_judge.py tests/unit/test_cu31_browser_stress.py -m "not live" -q`
+- Real headless Chromium helper stress (SIGKILL cleanup, no duplicate search,
+  hostile DOM text, slow page pause/resume; source `browser-env.sh` first on Linux):
+  `.venv/bin/pytest tests/integration/test_cu31_browser_stress_chromium.py -m "not live" -q`
+- Layer 1 Swift seeded interleavings (>= 1,000 seeds over real `ActionLeases`,
+  `CommandEnvelope`, `FastPathAuth`, `OwnerTakeover`, `SpeakingGate`, `TaskSplit`,
+  `TaskControls`, `CloudSpendLedger`, and `CloudSpeech*`, macOS only):
+  `.venv/bin/pytest tests/desktop/test_cu31_isolation_stress.py -m macos -q`
+  Raise the seed count with `CU31_STRESS_SEEDS=10000` for a longer run.
+- Layer 2 `TaskCoordinator` + `PromptAgent` multi-worker stress (25 seeds,
+  both Claude Code and direct API fake transports, macOS only):
+  `.venv/bin/pytest tests/desktop/test_cu31_prompt_agent_stress.py -m macos -q`
+- Cloud adapter fault matrix and single-worker disabled-path baseline (macOS only
+  for Swift harnesses; schema/contract checks run on Linux too):
+  `.venv/bin/pytest tests/desktop/test_cu31_cloud_adapters.py tests/desktop/test_cu31_disabled_baseline.py -m "not live" -q`
+
+  The baseline is a recording of the real one-worker output. After an intended change, renew it on
+  a Mac with `CU31_UPDATE_BASELINE=1` and review the difference before committing.
+
+How to repeat one failing seed:
+
+- Layer 1 prints the failing seed, rule, digest, and ordered events. Compile
+  once (via pytest's cached binary or `swiftc`) and invoke it directly with
+  `--seed <SEED> --print-events --emit-jsonl /tmp/seed.jsonl`. Re-running the
+  same seed produces the identical digest and event list.
+
+What it proves and does not prove:
+
+- Under simulation, none of the 7 judged failure modes (`cross_target_write`,
+  `approval_escape`, `post_cancel_dispatch`, `duplicate_commit`,
+  `unreleased_grant`, `canary_leak`, `budget_violation`) was found in 1,000
+  seeded Layer 1 interleavings (nor in 25 seeded Layer 2 interleavings or the
+  SIGKILL WAL recovery cases). Passing does not prove zero bugs exist outside
+  the modeled sequences.
+- The harness copies the order of calls in `FastPathVerify.swift` and the pause, stop and takeover
+  paths of `PromptAgent.swift` around the real classes. Layer 2 runs those two files themselves.
+- `--break <guard>` proves the Layer 1 harness and judge actually reach and
+  enforce `no_stop`, `stale_gen`, `grant_no_revoke`, `cross_target_resolver`,
+  `skip_receipt_check`, and `bad_lease` (each causes its expected rule
+  violation to be reported).
+- Does not prove (requires a real macOS device): real `cua-driver` native input
+  and cancellation timing, real `CGEvent` listen-only tap behavior under
+  Secure Event Input and momentum scrolling, real macOS TCC permission prompts
+  and revocation, and live provider network/billing behavior.
+
 ## Legacy host/worker internals (Advanced session)
 
 The older approval-based session under **DA > Advanced** still uses the

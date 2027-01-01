@@ -2668,3 +2668,132 @@ def test_unknown_usage_accounts_for_reservation_bounds_duplicate_and_reconcile_r
         assert snapshot.remaining_micro_usd == DEFAULT_TASK_CAP_MICRO_USD - 180
     finally:
         reopened_partial.close()
+
+
+@pytest.mark.parametrize(
+    ("lane", "op", "effect"),
+    [
+        ("browser", "fill", "draft"),
+        ("desktop", "fill", "draft"),
+        ("desktop", "click", "commit"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("phase", "expected_state"),
+    [
+        ("prepared", ActionState.PREPARED),
+        ("issuing", ActionState.ISSUING),
+        ("ack", ActionState.ACK),
+    ],
+)
+def test_cu31_sigkill_draft_and_desktop_phases_no_repeat_when_unknown(
+    tmp_path: Path,
+    lane: str,
+    op: str,
+    effect: str,
+    phase: str,
+    expected_state: ActionState,
+) -> None:
+    # Breaks if SIGKILL recovery repeats an ISSUING/ACK action or blocks re-running
+    # a PREPARED action that was certainly never sent.
+    data_dir = tmp_path / "state"
+    marker = tmp_path / "ready"
+    worker = textwrap.dedent(
+        """\
+        import sys
+        import time
+        from pathlib import Path
+
+        from deskagent.contracts import Intent
+        from deskagent.state import FakeKeychain, Journal
+
+        data_dir, marker, phase, run_id, action_id, scope_id, lane, op, effect = sys.argv[1:10]
+        intent = Intent.model_validate(
+            {
+                "run_id": run_id,
+                "action_id": action_id,
+                "epoch": 0,
+                "lane": lane,
+                "op": op,
+                "target": "win_10_field_1",
+                "bindings": {"value": "draft"},
+                "scope_id": scope_id,
+                "revision": 0,
+                "before": [],
+                "after": [],
+                "effect": effect,
+                "deadline_ns": 1000,
+            }
+        )
+        journal = Journal(data_dir=data_dir, keychain=FakeKeychain())
+        receipt = journal.begin(intent)
+        if phase == "issuing":
+            journal.advance(receipt.id, "PREPARED", "ISSUING")
+        elif phase == "ack":
+            journal.advance(receipt.id, "PREPARED", "ISSUING")
+            journal.advance(
+                receipt.id, "ISSUING", "ACK", {"code": "OK", "effect": "confirmed"}
+            )
+        Path(marker).write_text("ready", encoding="utf-8")
+        time.sleep(60)
+        """
+    )
+    action_id = new_uuid4()
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            worker,
+            str(data_dir),
+            str(marker),
+            phase,
+            RUN_ID,
+            action_id,
+            SCOPE_ID,
+            lane,
+            op,
+            effect,
+        ],
+        env=_child_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_for_marker(proc, marker)
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+
+    journal = _journal(data_dir)
+    try:
+        assert journal.get_receipt(action_id).state is expected_state
+        report = journal.recover(SCOPE_ID)
+        retry_intent = _intent(
+            action_id=new_uuid4(),
+            run_id=RUN_ID,
+            scope_id=SCOPE_ID,
+            target="win_10_field_1",
+            op=op,
+            lane=lane,
+            effect=effect,
+        )
+        if expected_state is ActionState.PREPARED:
+            assert [item.id for item in report.abandoned] == [action_id]
+            assert report.unresolved == ()
+            assert journal.get_receipt(action_id).state is ActionState.FAILED
+            # Certainly not sent: a fresh attempt on the same target is allowed.
+            fresh = journal.begin(retry_intent)
+            assert fresh.state is ActionState.PREPARED
+        else:
+            assert report.abandoned == ()
+            assert [item.id for item in report.unresolved] == [action_id]
+            assert journal.get_receipt(action_id).state is expected_state
+            # Outcome unknown: repeating a write on the same target is refused.
+            with pytest.raises(ConflictingUnresolvedWrite):
+                journal.begin(retry_intent)
+    finally:
+        journal.close()
