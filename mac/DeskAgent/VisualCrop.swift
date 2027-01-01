@@ -1667,6 +1667,7 @@ enum VisualCropValidator {
         turnID: Int,
         latestSnapshot: (snapshotID: String, revision: UInt64, sessionEpoch: Int)?,
         driverPIDs: Set<pid_t> = [],
+        ignoredWindowIDs: Set<Int> = [],
         selfPid: pid_t = getpid()
     ) -> String? {
         guard let globalPoint = transform.globalPoint(
@@ -1730,6 +1731,9 @@ enum VisualCropValidator {
             if driverPIDs.contains(earlier.pid) {
                 continue
             }
+            if earlier.pid == selfPid && ignoredWindowIDs.contains(earlier.windowID) {
+                continue
+            }
             guard earlier.bounds.width > 0, earlier.bounds.height > 0 else { continue }
             if earlier.bounds.contains(globalPoint) {
                 return earlier.pid == selfPid ? "occluded_own_panel" : "occluded"
@@ -1752,6 +1756,7 @@ enum VisualCropValidator {
         turnID: Int,
         latestSnapshot: (snapshotID: String, revision: UInt64, sessionEpoch: Int)?,
         driverPIDs: Set<pid_t> = [],
+        ignoredWindowIDs: Set<Int> = [],
         selfPid: pid_t = getpid()
     ) -> String? {
         guard let mapped = transform.mapPixel(x: cropX, y: cropY) else {
@@ -1770,6 +1775,7 @@ enum VisualCropValidator {
             turnID: turnID,
             latestSnapshot: latestSnapshot,
             driverPIDs: driverPIDs,
+            ignoredWindowIDs: ignoredWindowIDs,
             selfPid: selfPid
         )
     }

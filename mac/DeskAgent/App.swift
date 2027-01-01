@@ -132,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let keyStore = KeyStore()
     private let sessionController = SessionController()
     private let browserTargetBounds = BrowserTargetBoundsStore()
+    private var workerCursors: WorkerCursorController?
     private let promptAgent = PromptAgent()
     #if DESKAGENT_DEV_HARNESS
     private lazy var devSpeechFile = DevSpeechFile.requested()
@@ -218,6 +219,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMenu()
         proposalPort = ProposalPort.listen()
         wireCallbacks()
+        let cursors = WorkerCursorController(
+            panelWindowIDs: { [weak self] in
+                guard let self, self.promptBar.isVisible, let wid = self.promptBar.windowID else {
+                    return []
+                }
+                return [wid]
+            }
+        )
+        browserTargetBounds.setObserver(cursors)
+        workerCursors = cursors
+        promptAgent.visualCropIgnoredWindowIDs = { [weak self] in
+            self?.workerCursors?.windowIDs ?? []
+        }
         installObservers()
         refreshPermissionBaseline()
         permissions.recheckCuaIdentity()
@@ -423,6 +437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
         promptBar.voice.stopListening(reason: .quit)
+        browserTargetBounds.reset()
         promptAgent.coordinator.shutdown()
         drawService?.stop()
         drawService = nil
@@ -944,6 +959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func finishStop(reason: String) {
+        browserTargetBounds.stop()
         approvalController.invalidate(reason: reason)
         inputWatch.setApprovalModeFenced(false)
         sessionController.finishStop(reason: reason)

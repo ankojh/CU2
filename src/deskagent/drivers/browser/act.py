@@ -498,15 +498,18 @@ class BrowserDriver:
             return
         timeout_ms = max(1, min(150, remaining_ms))
         timeout_s = timeout_ms / 1000.0 + 0.05
+        deadline = time.monotonic() + timeout_s
+
+        def _left_ms() -> int:
+            return int((deadline - time.monotonic()) * 1000)
+
         try:
             session = self._session
             if session is None or session.closed:
                 return
             tab_id = session.tab_id
-            box = await asyncio.wait_for(
-                target.locator.bounding_box(timeout=timeout_ms),
-                timeout=timeout_s,
-            )
+            async with asyncio.timeout(timeout_s):
+                box = await target.locator.bounding_box(timeout=timeout_ms)
             if not isinstance(box, Mapping):
                 return
             vals = (box.get("x"), box.get("y"), box.get("width"), box.get("height"))
@@ -524,12 +527,41 @@ class BrowserDriver:
                 or fh > 100_000
             ):
                 return
-            window_rect: dict[str, float] | None = None
+            headed_info: tuple[dict[str, float], int, dict[str, float]] | None = None
             if not self.headless:
-                with contextlib.suppress(TimeoutError):
-                    window_rect = await asyncio.wait_for(
-                        session.browser_window_rect(timeout_ms=timeout_ms), timeout=timeout_s
-                    )
+                window_rect: dict[str, float] | None = None
+                browser_pid: int | None = None
+                viewport_size: dict[str, float] | None = None
+                try:
+                    remaining_s = deadline - time.monotonic()
+                    if remaining_s > 0:
+                        async with asyncio.timeout(remaining_s):
+                            left = _left_ms()
+                            if left > 0:
+                                window_rect = await session.browser_window_rect(timeout_ms=left)
+                            if window_rect is not None:
+                                left = _left_ms()
+                                if left > 0:
+                                    browser_pid = await session.browser_pid(timeout_ms=left)
+                            if window_rect is not None and browser_pid is not None:
+                                left = _left_ms()
+                                if left > 0:
+                                    viewport_size = await session.browser_viewport_size(
+                                        timeout_ms=left
+                                    )
+                except TimeoutError:
+                    pass
+                except Exception:
+                    self._bounds_report_errors += 1
+                    window_rect = None
+                    browser_pid = None
+                    viewport_size = None
+                if (
+                    window_rect is not None
+                    and browser_pid is not None
+                    and viewport_size is not None
+                ):
+                    headed_info = (window_rect, browser_pid, viewport_size)
             self._bounds_seq += 1
             payload: dict[str, Any] = {
                 "type": "browser_target_bounds",
@@ -544,8 +576,10 @@ class BrowserDriver:
             }
             if self._worker_label is not None:
                 payload["worker"] = self._worker_label
-            if window_rect is not None:
-                payload["window_rect"] = window_rect
+            if headed_info is not None:
+                payload["window_rect"] = headed_info[0]
+                payload["browser_pid"] = headed_info[1]
+                payload["viewport_size"] = headed_info[2]
             callback(payload)
         except Exception:
             self._bounds_report_errors += 1

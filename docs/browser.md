@@ -209,10 +209,37 @@ prompt bar or single-task `OperatorSession`.
   carry only `worker`, `status`, `error_code`, `tab_id`, `run_id`, `query`,
   `verdicts`, `receipt_ids`, `profile_clean` and `cleanup_error`.
 - Optional target bounds reporting emits `browser_target_bounds` events via the
-  existing `event` notification using Playwright's element bounding box (and
-  CDP window bounds only when headed; omitted in headless mode), with no page
-  text, label, URL or query. Reporting errors never stop or delay a search.
-  On macOS, `BrowserTargetBoundsStore` in `mac/DeskAgent/Bridge.swift` validates
-  these events strictly and stores only the latest entry per active worker for
-  CU-25; nothing is drawn yet. `browser_worker_started` makes a worker active,
-  and `browser_worker_ended` clears its entry.
+  existing `event` notification using Playwright's element bounding box (and,
+  only when headed, CDP `window_rect`, `browser_pid` from
+  `SystemInfo.getProcessInfo`, and `viewport_size` from `Page.getLayoutMetrics`,
+  all three together or omitted together; headless events stay unchanged), with
+  no page text, label, URL or query. Reporting stays inside the existing time
+  limit and errors never stop or delay a search. On macOS,
+  `BrowserTargetBoundsStore` in `mac/DeskAgent/Bridge.swift` validates these
+  events strictly and stores only the latest entry per active worker.
+  `browser_worker_started` makes a worker active, and `browser_worker_ended`
+  clears its entry.
+- **Worker cursors (CU-25):** Only browser workers get a cursor from this
+  ticket. Because `bench/DRIVER_PROBE.md` does not prove Cua Driver session
+  cursors (`0.55.0` omits `cursor_id` from `click` and `scroll`), driver
+  cursors are left untouched and ordinary desktop tasks show no cursor here, so
+  a task never shows two pointers. For headed browser workers,
+  `WorkerCursorController` (`mac/DeskAgent/WorkerCursorController.swift`, backed
+  by pure geometry in `mac/DeskAgent/WorkerCursors.swift`) lazily creates at
+  most two small borderless, non-activating, click-through overlay panels on the
+  first valid position (`Task A cursor` circle badge, `Task B cursor` diamond
+  badge, high-contrast strokes for light and dark pages, `sharingType = .none`,
+  no `canJoinAllSpaces`, excluded from the window menu and Mission Control's
+  cycle, no shadow or animation). A position is shown only when the event is
+  under 10 s old, matches one on-screen layer-0 window of `browser_pid` within
+  2 pt, has plausible viewport-in-window offsets (viewport fits, width diff
+  ≤ 2 pt, top offset ≤ 300 pt), has not resized since matching, lies inside the
+  page and a display, and is not covered by another normal-level window or
+  DeskAgent's own panel; otherwise the panel is ordered out. Window bounds are
+  polled on the main run loop at most 10 times a second (without reading titles
+  or requesting permissions) and only while a worker has trackable headed
+  bounds; with no browser pair running, no window, timer or window-list call
+  exists. Letters A and B persist across restarts of the same worker name until
+  session reset, and a third worker name is refused. `VisualCropValidator`
+  ignores only exact cursor panel window IDs so they are never mistaken for
+  DeskAgent's panel.

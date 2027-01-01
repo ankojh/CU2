@@ -864,6 +864,7 @@ final class PromptAgent: ObservableObject {
             .runningApplications(withBundleIdentifier: "com.trycua.driver")
             .map(\.processIdentifier))
     }
+    var visualCropIgnoredWindowIDs: () -> Set<Int> = { [] }
     var visualCropProcessingQueue: DispatchQueue = DispatchQueue.global(qos: .userInitiated)
     var groundingToolDispatcher: GroundingToolDispatching?
     var groundingProcessStartNs: (pid_t) -> Int = { SceneReader.processLaunchTimeNs(pid: $0) }
@@ -2932,7 +2933,8 @@ final class PromptAgent: ObservableObject {
                           pid: crop.binding.pid,
                           windowID: crop.binding.windowID
                       ),
-                      driverPIDs: visualCropDriverPIDs()
+                      driverPIDs: visualCropDriverPIDs(),
+                      ignoredWindowIDs: visualCropIgnoredWindowIDs()
                   ) == nil else {
                 return FastPathTargetEvidence(
                     bundleID: localBundle,

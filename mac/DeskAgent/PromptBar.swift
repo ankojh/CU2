@@ -157,6 +157,11 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
     var isVisible: Bool { panel.isVisible }
 
+    var windowID: Int? {
+        let number = panel.windowNumber
+        return number > 0 ? number : nil
+    }
+
     #if DESKAGENT_DEV_HARNESS
     // No access probe, prewarm or agent run in the isolated speech check.
     func showForSpeechCheck() {

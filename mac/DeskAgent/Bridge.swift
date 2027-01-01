@@ -963,18 +963,38 @@ struct BrowserRect: Equatable {
     let height: Double
 }
 
-/// Latest validated target bounds reported by one active browser worker (CU-24).
+/// Validated viewport size in CSS pixels reported by a headed browser worker (CU-25).
+struct BrowserSize: Equatable {
+    let width: Double
+    let height: Double
+}
+
+/// Latest validated target bounds reported by one active browser worker (CU-24/CU-25).
 /// Stores geometry and opaque identifiers only — never page text, labels, URLs or queries.
+/// In headed mode, `windowRect`, `browserPID` and `viewportSize` are all present together;
+/// in headless mode, all three are nil.
 struct BrowserTargetBounds: Equatable {
     let worker: String
     let tabID: String
     let seq: Int64
     let viewportRect: BrowserRect
     let windowRect: BrowserRect?
+    let browserPID: pid_t?
+    let viewportSize: BrowserSize?
 }
 
-/// Strict validator and per-worker store for `browser_target_bounds` events (CU-24).
-/// Invalid events are dropped without breaking the bridge. Nothing is drawn yet (CU-25).
+/// Observer notified outside the store lock when browser workers start, report bounds,
+/// end, stop, or when the session resets (CU-25).
+protocol BrowserTargetBoundsObserver: AnyObject {
+    func browserWorkerDidStart(_ worker: String)
+    func browserWorkerDidUpdateBounds(_ bounds: BrowserTargetBounds)
+    func browserWorkerDidEnd(_ worker: String)
+    func browserWorkersDidStop()
+    func browserWorkersDidReset()
+}
+
+/// Strict validator and per-worker store for `browser_target_bounds` events (CU-24/CU-25).
+/// Invalid events are dropped without breaking the bridge.
 final class BrowserTargetBoundsStore {
     static let maxWorkers = 2
     static let maxCoordinate: Double = 100_000.0
@@ -985,13 +1005,24 @@ final class BrowserTargetBoundsStore {
     static let eventTypeWorkerEnded = "browser_worker_ended"
 
     private static let baseKeys: Set<String> = ["type", "worker", "tab_id", "seq", "viewport_rect"]
-    private static let extendedKeys: Set<String> = ["type", "worker", "tab_id", "seq", "viewport_rect", "window_rect"]
+    private static let extendedKeys: Set<String> = [
+        "type", "worker", "tab_id", "seq", "viewport_rect",
+        "window_rect", "browser_pid", "viewport_size",
+    ]
     private static let rectKeys: Set<String> = ["x", "y", "width", "height"]
+    private static let sizeKeys: Set<String> = ["width", "height"]
     private static let workerKeys: Set<String> = ["type", "worker"]
 
     private let lock = NSLock()
     private var activeWorkers = Set<String>()
     private var latest: [String: BrowserTargetBounds] = [:]
+    private weak var observer: BrowserTargetBoundsObserver?
+
+    func setObserver(_ observer: BrowserTargetBoundsObserver?) {
+        lock.lock()
+        self.observer = observer
+        lock.unlock()
+    }
 
     private static func isBoolean(_ value: Any) -> Bool {
         guard let number = value as? NSNumber else { return false }
@@ -1030,6 +1061,15 @@ final class BrowserTargetBoundsStore {
         return Int64(exactly: d)
     }
 
+    private static func strictBrowserPID(_ value: Any) -> pid_t? {
+        if isBoolean(value) { return nil }
+        guard let number = value as? NSNumber else { return nil }
+        let d = number.doubleValue
+        guard d.isFinite, d == floor(d), d >= 1.0, d <= Double(Int32.max) else { return nil }
+        guard let pid = pid_t(exactly: d), pid > 0, pid != getpid() else { return nil }
+        return pid
+    }
+
     private static func parseRect(_ value: Any) -> BrowserRect? {
         guard let dict = value as? [String: Any], Set(dict.keys) == rectKeys else { return nil }
         guard let rawX = dict["x"], let rawY = dict["y"],
@@ -1049,28 +1089,62 @@ final class BrowserTargetBoundsStore {
         return BrowserRect(x: x, y: y, width: width, height: height)
     }
 
+    private static func parseSize(_ value: Any) -> BrowserSize? {
+        guard let dict = value as? [String: Any], Set(dict.keys) == sizeKeys else { return nil }
+        guard let rawW = dict["width"], let rawH = dict["height"],
+              let width = strictFiniteDouble(rawW),
+              let height = strictFiniteDouble(rawH) else {
+            return nil
+        }
+        guard width > 0.0, width <= maxDimension,
+              height > 0.0, height <= maxDimension else {
+            return nil
+        }
+        return BrowserSize(width: width, height: height)
+    }
+
     @discardableResult
     func registerWorker(_ worker: String) -> Bool {
         guard Self.isValidWorkerLabel(worker) else { return false }
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         if !activeWorkers.contains(worker) && activeWorkers.count >= Self.maxWorkers {
+            lock.unlock()
             return false
         }
         activeWorkers.insert(worker)
         latest.removeValue(forKey: worker)
+        let currentObserver = observer
+        lock.unlock()
+        currentObserver?.browserWorkerDidStart(worker)
         return true
     }
 
     func endWorker(_ worker: String) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         activeWorkers.remove(worker)
         latest.removeValue(forKey: worker)
+        let currentObserver = observer
+        lock.unlock()
+        currentObserver?.browserWorkerDidEnd(worker)
+    }
+
+    /// Ends every worker after a stop. Events still on their way are then ignored.
+    func stop() {
+        lock.lock()
+        activeWorkers.removeAll()
+        latest.removeAll()
+        let currentObserver = observer
+        lock.unlock()
+        currentObserver?.browserWorkersDidStop()
     }
 
     func reset() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         activeWorkers.removeAll()
         latest.removeAll()
+        let currentObserver = observer
+        lock.unlock()
+        currentObserver?.browserWorkersDidReset()
     }
 
     @discardableResult
@@ -1095,28 +1169,44 @@ final class BrowserTargetBoundsStore {
             return false
         }
         let windowRect: BrowserRect?
-        if let rawWindow = body["window_rect"] {
-            guard let parsed = Self.parseRect(rawWindow) else {
+        let browserPID: pid_t?
+        let viewportSize: BrowserSize?
+        if keys == Self.extendedKeys {
+            guard let rawWindow = body["window_rect"], let parsedWindow = Self.parseRect(rawWindow),
+                  let rawPID = body["browser_pid"], let parsedPID = Self.strictBrowserPID(rawPID),
+                  let rawSize = body["viewport_size"], let parsedSize = Self.parseSize(rawSize) else {
                 return false
             }
-            windowRect = parsed
+            windowRect = parsedWindow
+            browserPID = parsedPID
+            viewportSize = parsedSize
         } else {
             windowRect = nil
+            browserPID = nil
+            viewportSize = nil
         }
-        lock.lock(); defer { lock.unlock() }
-        guard activeWorkers.contains(worker) else {
-            return false
-        }
-        if let existing = latest[worker], seq <= existing.seq {
-            return false
-        }
-        latest[worker] = BrowserTargetBounds(
+        let entry = BrowserTargetBounds(
             worker: worker,
             tabID: tabID,
             seq: seq,
             viewportRect: viewportRect,
-            windowRect: windowRect
+            windowRect: windowRect,
+            browserPID: browserPID,
+            viewportSize: viewportSize
         )
+        lock.lock()
+        guard activeWorkers.contains(worker) else {
+            lock.unlock()
+            return false
+        }
+        if let existing = latest[worker], seq <= existing.seq {
+            lock.unlock()
+            return false
+        }
+        latest[worker] = entry
+        let currentObserver = observer
+        lock.unlock()
+        currentObserver?.browserWorkerDidUpdateBounds(entry)
         return true
     }
 

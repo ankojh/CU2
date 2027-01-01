@@ -1227,6 +1227,7 @@ class BrowserSession:
         self._context: BrowserContext | None = None
         self._page: Page | None = None
         self._cdp_session: Any = None
+        self._browser_pid: int | None = None
         self._proxy: AllowlistProxy | None = None
         self._session_root: Path | None = None
         self._chromium_profile: Path | None = None
@@ -2370,32 +2371,25 @@ class BrowserSession:
             return None
         timeout_s = max(0.01, min(timeout_ms, 500) / 1000.0)
         try:
-            if self._cdp_session is None:
-                self._cdp_session = await asyncio.wait_for(
-                    self._context.new_cdp_session(self._page),
-                    timeout=timeout_s,
-                )
-            result = await asyncio.wait_for(
-                self._cdp_session.send("Browser.getWindowForTarget"),
-                timeout=timeout_s,
-            )
+            async with asyncio.timeout(timeout_s):
+                if self._cdp_session is None:
+                    self._cdp_session = await self._context.new_cdp_session(self._page)
+                result = await self._cdp_session.send("Browser.getWindowForTarget")
+                if not isinstance(result, Mapping):
+                    return None
+                raw_bounds = result.get("bounds")
+                if not isinstance(raw_bounds, Mapping):
+                    window_id = result.get("windowId")
+                    if type(window_id) is not int:
+                        return None
+                    bounds_reply = await self._cdp_session.send(
+                        "Browser.getWindowBounds", {"windowId": window_id}
+                    )
+                    raw_bounds = (
+                        bounds_reply.get("bounds") if isinstance(bounds_reply, Mapping) else None
+                    )
         except Exception:
             return None
-        if not isinstance(result, Mapping):
-            return None
-        raw_bounds = result.get("bounds")
-        if not isinstance(raw_bounds, Mapping):
-            window_id = result.get("windowId")
-            if type(window_id) is not int:
-                return None
-            try:
-                bounds_reply = await asyncio.wait_for(
-                    self._cdp_session.send("Browser.getWindowBounds", {"windowId": window_id}),
-                    timeout=timeout_s,
-                )
-            except Exception:
-                return None
-            raw_bounds = bounds_reply.get("bounds") if isinstance(bounds_reply, Mapping) else None
         if not isinstance(raw_bounds, Mapping):
             return None
         left = raw_bounds.get("left")
@@ -2418,6 +2412,83 @@ class BrowserSession:
         ):
             return None
         return {"x": fx, "y": fy, "width": fw, "height": fh}
+
+    async def browser_pid(self, *, timeout_ms: int = 150) -> int | None:
+        """Return Chromium's browser-process PID from CDP when headed, else None.
+
+        Read once per session via ``SystemInfo.getProcessInfo`` (the single entry
+        with ``type == "browser"``). Never called in headless mode.
+        """
+        if self.config.headless or self._closed or self._browser is None:
+            return None
+        if self._browser_pid is not None:
+            return self._browser_pid
+        timeout_s = max(0.01, min(timeout_ms, 500) / 1000.0)
+        try:
+            async with asyncio.timeout(timeout_s):
+                cdp = await self._browser.new_browser_cdp_session()
+                try:
+                    result = await cdp.send("SystemInfo.getProcessInfo")
+                finally:
+                    with contextlib.suppress(Exception):
+                        await cdp.detach()
+        except Exception:
+            return None
+        if not isinstance(result, Mapping):
+            return None
+        process_info = result.get("processInfo")
+        if not isinstance(process_info, list):
+            return None
+        matches = [
+            entry
+            for entry in process_info
+            if isinstance(entry, Mapping) and entry.get("type") == "browser"
+        ]
+        if len(matches) != 1:
+            return None
+        raw_pid = matches[0].get("id")
+        if type(raw_pid) is not int or raw_pid <= 0 or raw_pid > 2_147_483_647:
+            return None
+        if raw_pid == os.getpid():
+            return None
+        self._browser_pid = raw_pid
+        return raw_pid
+
+    async def browser_viewport_size(self, *, timeout_ms: int = 150) -> dict[str, float] | None:
+        """Return the visible page size in CSS pixels from CDP when headed, else None.
+
+        Uses ``Page.getLayoutMetrics`` (``cssVisualViewport``) on the session's
+        private page CDP session. Never called in headless mode.
+        """
+        if self.config.headless or self._closed or self._context is None or self._page is None:
+            return None
+        if self._page.is_closed():
+            return None
+        timeout_s = max(0.01, min(timeout_ms, 500) / 1000.0)
+        try:
+            async with asyncio.timeout(timeout_s):
+                if self._cdp_session is None:
+                    self._cdp_session = await self._context.new_cdp_session(self._page)
+                result = await self._cdp_session.send("Page.getLayoutMetrics")
+        except Exception:
+            return None
+        if not isinstance(result, Mapping):
+            return None
+        viewport = result.get("cssVisualViewport")
+        if not isinstance(viewport, Mapping):
+            return None
+        raw_width = viewport.get("clientWidth")
+        raw_height = viewport.get("clientHeight")
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) for v in (raw_width, raw_height)
+        ):
+            return None
+        fw, fh = float(raw_width), float(raw_height)
+        if not (math.isfinite(fw) and math.isfinite(fh)):
+            return None
+        if fw <= 0 or fh <= 0 or fw > 100_000 or fh > 100_000:
+            return None
+        return {"width": fw, "height": fh}
 
     async def _teardown(self) -> None:
         try:
@@ -2449,6 +2520,7 @@ class BrowserSession:
             raise
         finally:
             self._cdp_session = None
+            self._browser_pid = None
             self._context = None
             self._browser = None
             self._playwright = None

@@ -1224,15 +1224,332 @@ async def test_bounds_events_are_strict_private_free_and_errors_do_not_disturb_s
         assert len(events) == 4
 
 
+@pytest.mark.asyncio
+async def test_headed_bounds_emit_all_three_keys_and_cache_browser_pid() -> None:
+    # Breaks if headed reports omit browser_pid/viewport_size or re-read browser_pid every event.
+    from deskagent.contracts.types import Scope
+    from deskagent.drivers.browser.act import BrowserDriver
+    from deskagent.drivers.browser.session import BrowserSession, BrowserSessionConfig
+
+    fake_pid = os.getpid() + 10_000
+    calls: dict[str, int] = {"process_info": 0, "layout_metrics": 0, "window_bounds": 0}
+
+    class FakeBrowserCDP:
+        async def send(self, method: str, params: Any = None) -> dict[str, Any]:
+            del params
+            assert method == "SystemInfo.getProcessInfo"
+            calls["process_info"] += 1
+            return {
+                "processInfo": [
+                    {"type": "renderer", "id": fake_pid + 1},
+                    {"type": "browser", "id": fake_pid},
+                ]
+            }
+
+        async def detach(self) -> None:
+            return None
+
+    class FakeBrowser:
+        async def new_browser_cdp_session(self) -> FakeBrowserCDP:
+            return FakeBrowserCDP()
+
+    class FakePageCDP:
+        async def send(self, method: str, params: Any = None) -> dict[str, Any]:
+            del params
+            if method == "Browser.getWindowForTarget":
+                calls["window_bounds"] += 1
+                return {"bounds": {"left": 100, "top": 200, "width": 1280, "height": 900}}
+            if method == "Page.getLayoutMetrics":
+                calls["layout_metrics"] += 1
+                return {"cssVisualViewport": {"clientWidth": 1280, "clientHeight": 820}}
+            raise AssertionError(f"unexpected CDP method: {method}")
+
+    class FakeContext:
+        async def new_cdp_session(self, page: Any) -> FakePageCDP:
+            del page
+            return FakePageCDP()
+
+    class FakePage:
+        def is_closed(self) -> bool:
+            return False
+
+    class FakeLocator:
+        async def bounding_box(self, timeout: int = 150) -> dict[str, float]:
+            del timeout
+            return {"x": 20.0, "y": 40.0, "width": 120.0, "height": 32.0}
+
+    class FakeTarget:
+        locator = FakeLocator()
+
+    session = BrowserSession(
+        BrowserSessionConfig(origins=("http://127.0.0.1:9999",), headless=False)
+    )
+    session._browser = FakeBrowser()  # type: ignore[assignment]
+    session._context = FakeContext()  # type: ignore[assignment]
+    session._page = FakePage()  # type: ignore[assignment]
+    session._tab_id = "tab-headed-1"
+    session._started = True
+
+    emitted: list[dict[str, Any]] = []
+    driver = BrowserDriver(
+        headless=False,
+        worker_label="browser-a",
+        on_target_bounds=emitted.append,
+    )
+    driver._session = session
+    driver._scope = Scope.model_validate(
+        {
+            "v": 1,
+            "id": new_uuid4(),
+            "account": "tenant-test",
+            "roots": [],
+            "origins": ["http://127.0.0.1:9999"],
+            "windows": [],
+            "policy_rev": 1,
+        }
+    )
+
+    await driver._emit_target_bounds(FakeTarget(), remaining_ms=5000)
+    await driver._emit_target_bounds(FakeTarget(), remaining_ms=5000)
+    assert len(emitted) == 2
+    assert calls["process_info"] == 1  # cached once per session
+    assert calls["window_bounds"] == 2
+    assert calls["layout_metrics"] == 2
+    for idx, item in enumerate(emitted, start=1):
+        assert set(item.keys()) == {
+            "type",
+            "worker",
+            "tab_id",
+            "seq",
+            "viewport_rect",
+            "window_rect",
+            "browser_pid",
+            "viewport_size",
+        }
+        assert item["seq"] == idx
+        assert item["window_rect"] == {"x": 100.0, "y": 200.0, "width": 1280.0, "height": 900.0}
+        assert item["browser_pid"] == fake_pid
+        assert item["viewport_size"] == {"width": 1280.0, "height": 820.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        "own_pid",
+        "bool_pid",
+        "duplicate_browser",
+        "missing_css_visual",
+        "window_rect_none",
+        "pid_raises",
+    ],
+)
+async def test_headed_bounds_partial_or_failing_cdp_omits_all_three_keys(
+    failure_mode: str,
+) -> None:
+    # Breaks if any partial subset of headed keys leaks when one CDP call fails or returns invalid data.
+    from deskagent.drivers.browser.act import BrowserDriver
+    from deskagent.drivers.browser.session import BrowserSession, BrowserSessionConfig
+
+    fake_pid = os.getpid() + 10_000
+
+    class FakeBrowserCDP:
+        async def send(self, method: str, params: Any = None) -> dict[str, Any]:
+            del method, params
+            if failure_mode == "own_pid":
+                return {"processInfo": [{"type": "browser", "id": os.getpid()}]}
+            if failure_mode == "bool_pid":
+                return {"processInfo": [{"type": "browser", "id": True}]}
+            if failure_mode == "duplicate_browser":
+                return {
+                    "processInfo": [
+                        {"type": "browser", "id": fake_pid},
+                        {"type": "browser", "id": fake_pid + 1},
+                    ]
+                }
+            if failure_mode == "pid_raises":
+                raise RuntimeError("cdp failure")
+            return {"processInfo": [{"type": "browser", "id": fake_pid}]}
+
+        async def detach(self) -> None:
+            return None
+
+    class FakeBrowser:
+        async def new_browser_cdp_session(self) -> FakeBrowserCDP:
+            return FakeBrowserCDP()
+
+    class FakePageCDP:
+        async def send(self, method: str, params: Any = None) -> dict[str, Any]:
+            del params
+            if method == "Browser.getWindowForTarget":
+                if failure_mode == "window_rect_none":
+                    return {}
+                return {"bounds": {"left": 100, "top": 200, "width": 1280, "height": 900}}
+            if failure_mode == "missing_css_visual":
+                return {"layoutViewport": {"clientWidth": 1280, "clientHeight": 820}}
+            return {"cssVisualViewport": {"clientWidth": 1280, "clientHeight": 820}}
+
+    class FakeContext:
+        async def new_cdp_session(self, page: Any) -> FakePageCDP:
+            del page
+            return FakePageCDP()
+
+    class FakePage:
+        def is_closed(self) -> bool:
+            return False
+
+    class FakeLocator:
+        async def bounding_box(self, timeout: int = 150) -> dict[str, float]:
+            del timeout
+            return {"x": 20.0, "y": 40.0, "width": 120.0, "height": 32.0}
+
+    class FakeTarget:
+        locator = FakeLocator()
+
+    session = BrowserSession(
+        BrowserSessionConfig(origins=("http://127.0.0.1:9999",), headless=False)
+    )
+    session._browser = FakeBrowser()  # type: ignore[assignment]
+    session._context = FakeContext()  # type: ignore[assignment]
+    session._page = FakePage()  # type: ignore[assignment]
+    session._tab_id = "tab-headed-fail"
+    session._started = True
+
+    emitted: list[dict[str, Any]] = []
+    driver = BrowserDriver(
+        headless=False,
+        worker_label="browser-a",
+        on_target_bounds=emitted.append,
+    )
+    driver._session = session
+    await driver._emit_target_bounds(FakeTarget(), remaining_ms=5000)
+    assert len(emitted) == 1
+    assert set(emitted[0].keys()) == {"type", "worker", "tab_id", "seq", "viewport_rect"}
+    assert "window_rect" not in emitted[0]
+    assert "browser_pid" not in emitted[0]
+    assert "viewport_size" not in emitted[0]
+
+
+@pytest.mark.asyncio
+async def test_headed_bounds_slow_cdp_stays_within_time_limit() -> None:
+    # Breaks if window_rect, browser_pid and viewport_size each get a separate full timeout.
+    from deskagent.drivers.browser.act import BrowserDriver
+    from deskagent.drivers.browser.session import BrowserSession, BrowserSessionConfig
+
+    class SlowSession(BrowserSession):
+        async def browser_window_rect(self, *, timeout_ms: int = 150) -> dict[str, float] | None:
+            del timeout_ms
+            await asyncio.sleep(0.15)
+            return {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
+
+        async def browser_pid(self, *, timeout_ms: int = 150) -> int | None:
+            del timeout_ms
+            await asyncio.sleep(0.15)
+            return os.getpid() + 10_000
+
+        async def browser_viewport_size(self, *, timeout_ms: int = 150) -> dict[str, float] | None:
+            del timeout_ms
+            await asyncio.sleep(0.15)
+            return {"width": 800.0, "height": 520.0}
+
+    class FakeLocator:
+        async def bounding_box(self, timeout: int = 150) -> dict[str, float]:
+            del timeout
+            return {"x": 10.0, "y": 20.0, "width": 50.0, "height": 20.0}
+
+    class FakeTarget:
+        locator = FakeLocator()
+
+    session = SlowSession(BrowserSessionConfig(origins=("http://127.0.0.1:9999",), headless=False))
+    session._tab_id = "tab-slow"
+    session._started = True
+
+    emitted: list[dict[str, Any]] = []
+    driver = BrowserDriver(
+        headless=False,
+        worker_label="browser-a",
+        on_target_bounds=emitted.append,
+    )
+    driver._session = session
+    t0 = time.monotonic()
+    await driver._emit_target_bounds(FakeTarget(), remaining_ms=5000)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.35, f"slow CDP exceeded shared report budget: {elapsed:.3f}s"
+    assert len(emitted) == 1
+    assert set(emitted[0].keys()) == {"type", "worker", "tab_id", "seq", "viewport_rect"}
+
+
+@pytest.mark.asyncio
+async def test_browser_session_headless_never_reads_pid_or_viewport_size() -> None:
+    # Breaks if headless mode invokes CDP for browser_pid or browser_viewport_size.
+    from deskagent.drivers.browser.session import BrowserSession, BrowserSessionConfig
+
+    class ExplodingBrowser:
+        async def new_browser_cdp_session(self) -> Any:
+            raise AssertionError("headless mode must not open browser CDP session")
+
+    class ExplodingContext:
+        async def new_cdp_session(self, page: Any) -> Any:
+            del page
+            raise AssertionError("headless mode must not open page CDP session")
+
+    session = BrowserSession(
+        BrowserSessionConfig(origins=("http://127.0.0.1:9999",), headless=True)
+    )
+    session._browser = ExplodingBrowser()  # type: ignore[assignment]
+    session._context = ExplodingContext()  # type: ignore[assignment]
+    session._started = True
+    assert await session.browser_pid() is None
+    assert await session.browser_viewport_size() is None
+    assert await session.browser_window_rect() is None
+
+
 @pytest.mark.macos
 def test_swift_browser_target_bounds_store() -> None:
-    # Breaks if Swift validation accepts invalid/stale/unknown/ended bounds events.
+    # Breaks if Swift validation accepts invalid/stale/unknown/ended/partial bounds events.
     swiftc = require_swiftc()
     binary = cached_swift_harness(
         swiftc,
         [
             str(REPO_ROOT / "mac/DeskAgent/Bridge.swift"),
             str(REPO_ROOT / "tests/fixtures/browser_target_bounds_harness.swift"),
+        ],
+    )
+    proc = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() == "OK"
+
+
+@pytest.mark.macos
+def test_swift_worker_cursors_geometry() -> None:
+    # Breaks if pure cursor geometry miscomputes display moves, offsets, occlusion, resize or expiry.
+    swiftc = require_swiftc()
+    binary = cached_swift_harness(
+        swiftc,
+        [
+            str(REPO_ROOT / "mac/DeskAgent/Bridge.swift"),
+            str(REPO_ROOT / "mac/DeskAgent/PanelPlacement.swift"),
+            str(REPO_ROOT / "mac/DeskAgent/WorkerCursors.swift"),
+            str(REPO_ROOT / "tests/fixtures/worker_cursors_harness.swift"),
+        ],
+    )
+    proc = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() == "OK"
+
+
+@pytest.mark.macos
+def test_swift_worker_cursor_panels() -> None:
+    # Breaks if cursor panels intercept clicks, take focus, leak timers, or stay visible after end/stop/reset/expiry.
+    swiftc = require_swiftc()
+    binary = cached_swift_harness(
+        swiftc,
+        [
+            str(REPO_ROOT / "mac/DeskAgent/Bridge.swift"),
+            str(REPO_ROOT / "mac/DeskAgent/PanelPlacement.swift"),
+            str(REPO_ROOT / "mac/DeskAgent/WorkerCursors.swift"),
+            str(REPO_ROOT / "mac/DeskAgent/WorkerCursorController.swift"),
+            str(REPO_ROOT / "tests/fixtures/worker_cursor_panels_harness.swift"),
         ],
     )
     proc = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
