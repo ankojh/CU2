@@ -23,8 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..contracts.actions import ErrorCode, ResultStatus, Step, StepArg, StepOp
-from ..contracts.errors import DeskAgentError, StopRequested
+from ..contracts.actions import ResultStatus, Step, StepArg, StepOp
+from ..contracts.errors import DeskAgentError, ErrorCode, StopRequested
 from ..contracts.types import (
     Check,
     JsonScalar,
@@ -136,6 +136,7 @@ class BrowserSearchSpec:
     assertion_wait_ms: int = DEFAULT_ASSERTION_WAIT_MS
     deadline_ms: int = 15000
     upstream_overrides: Mapping[str, str] = field(default_factory=dict)
+    window_frame: tuple[int, int, int, int] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.label, str) or not _WORKER_LABEL_RE.fullmatch(self.label):
@@ -181,9 +182,10 @@ class BrowserSearchResult:
     cleanup_error: str | None = None
 
 
-def _build_task(scope: Scope, spec: BrowserSearchSpec) -> Task:
+def _build_task(scope: Scope, spec: BrowserSearchSpec, *, query: str | None = None) -> Task:
+    active_query = spec.query if query is None else query
     slots: dict[str, Slot] = {
-        "query": Slot.model_validate({"kind": "text", "value": spec.query, "origin": "user"})
+        "query": Slot.model_validate({"kind": "text", "value": active_query, "origin": "user"})
     }
     for name, value in spec.extra_slots.items():
         if name == "query":
@@ -283,6 +285,10 @@ class BrowserSearchWorker:
         self._needs_reobserve = False
         self._expected_query: str | None = None
         self._resume_event: asyncio.Event | None = None
+        self._active_query: str = spec.query
+        self._pending_query: str | None = None
+        self._correction_event: asyncio.Event | None = None
+        self._finishing = False
         self._profile_clean = True
         self._cleanup_error: str | None = None
         self._profile_dir: Path | None = None
@@ -304,6 +310,7 @@ class BrowserSearchWorker:
             assertion_wait_ms=spec.assertion_wait_ms,
             run_id=self.run_id,
             upstream_overrides=dict(spec.upstream_overrides),
+            window_frame=spec.window_frame,
             worker_label=self.label,
             on_target_bounds=self._emit_event if notify_host is not None else None,
         )
@@ -429,6 +436,104 @@ class BrowserSearchWorker:
                     loop.call_soon_threadsafe(event.set)
         return True
 
+    def correct_query(self, new_query: str) -> str:
+        """Replace this worker's query mid-search with a defined status code.
+
+        Returns one of ``"accepted"``, ``"queued_paused"``, ``"invalid_query"``,
+        ``"stopped"``, or ``"finished"``. Never loses a correction silently and
+        never touches sibling workers or extends this worker's deadline.
+        """
+        if not isinstance(new_query, str) or not new_query.strip():
+            return "invalid_query"
+        with self._lock:
+            if self.controller.stopped or self._parent_controller.stopped:
+                return "stopped"
+            if self._closed or self._result is not None or self._finishing:
+                return "finished"
+            self._pending_query = new_query
+            if self._paused:
+                return "queued_paused"
+            loop = self._loop
+            event = self._correction_event
+        if loop is not None and event is not None:
+            try:
+                same_loop = asyncio.get_running_loop() is loop
+            except RuntimeError:
+                same_loop = False
+            if same_loop:
+                event.set()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(event.set)
+        return "accepted"
+
+    def _has_pending_query(self) -> bool:
+        with self._lock:
+            return self._pending_query is not None
+
+    def _consume_pending_query(self) -> str | None:
+        with self._lock:
+            pending = self._pending_query
+            if pending is None:
+                return None
+            self._pending_query = None
+            self._active_query = pending
+            self._expected_query = None
+            self._needs_reobserve = False
+            event = self._correction_event
+        if event is not None:
+            event.clear()
+        return pending
+
+    def _try_mark_finishing(self) -> bool:
+        with self._lock:
+            if self._pending_query is not None:
+                return False
+            self._finishing = True
+            return True
+
+    async def _await_step_or_correction(
+        self,
+        coro: Any,
+    ) -> tuple[bool, Any]:
+        """Run *coro* until it finishes or a new query correction arrives.
+
+        Returns ``(corrected, value)``. When interrupted by a correction, the
+        in-flight task is cancelled cleanly without tripping the stop controller.
+        """
+        with self._lock:
+            if self._pending_query is not None:
+                if hasattr(coro, "close"):
+                    coro.close()
+                return True, None
+            event = self._correction_event
+        if event is None:
+            return False, await coro
+        work_task: asyncio.Task[Any] = asyncio.create_task(coro)
+        corr_task: asyncio.Task[bool] = asyncio.create_task(event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {work_task, corr_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if corr_task in done:
+                if not work_task.done():
+                    work_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait({work_task}, timeout=1.0)
+                return True, None
+            corr_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await corr_task
+            return False, work_task.result()
+        except asyncio.CancelledError:
+            for t in (work_task, corr_task):
+                if not t.done():
+                    t.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait({work_task, corr_task}, timeout=1.0)
+            raise
+
     async def _wait_if_paused(self, deadline_ns: int) -> bool:
         waited = False
         while True:
@@ -471,6 +576,10 @@ class BrowserSearchWorker:
             return None, None
         obs = await self.driver.observe(self.scope, deadline_ns)
         if expected_query is not None:
+            with self._lock:
+                has_correction = self._pending_query is not None
+            if has_correction:
+                return obs, None
             query_ref = _find_unique_ref(
                 obs, role=self.spec.query_role, label=self.spec.query_label
             )
@@ -485,15 +594,18 @@ class BrowserSearchWorker:
             self._needs_reobserve = False
         return obs, None
 
+    def _pause_pending(self) -> bool:
+        with self._lock:
+            return self._paused or self._needs_reobserve
+
     async def _run_step(
         self,
         obs: Observation,
         task: Task,
         step: Step,
     ) -> tuple[ResultStatus, ErrorCode, str | None, bool]:
-        with self._lock:
-            if self._paused or self._needs_reobserve:
-                return ResultStatus.REFUSED, ErrorCode.INTERRUPTED, None, True
+        if self._pause_pending():
+            return ResultStatus.REFUSED, ErrorCode.INTERRUPTED, None, True
         intent = self.driver.resolve(step, obs, task)
         surface = self.driver.policy_surface(obs, self.scope, intent, task)
         decision = classify(intent, task, surface)
@@ -502,22 +614,17 @@ class BrowserSearchWorker:
         if decision.requires_approval:
             # Typed isolated browser search permits only read/draft steps.
             return ResultStatus.REFUSED, ErrorCode.REFUSAL, None, False
-        with self._lock:
-            if self._paused or self._needs_reobserve:
-                return ResultStatus.REFUSED, ErrorCode.INTERRUPTED, None, True
+        if self._pause_pending():
+            return ResultStatus.REFUSED, ErrorCode.INTERRUPTED, None, True
         permit = authorize(intent, None, decision=decision, authority=self.authority)
-        with self._lock:
-            if self._paused or self._needs_reobserve:
-                self.authority.revoke_all()
-                return ResultStatus.REFUSED, ErrorCode.INTERRUPTED, None, True
+        if self._pause_pending():
+            self.authority.revoke_all()
+            return ResultStatus.REFUSED, ErrorCode.INTERRUPTED, None, True
         result = await self.driver.dispatch(intent, permit)
         # Only a step that was never sent may run again after a pause. One with an
         # unknown outcome may have reached the page already.
-        if result.status == ResultStatus.REFUSED:
-            with self._lock:
-                paused_interrupted = self._paused or self._needs_reobserve
-            if paused_interrupted:
-                return result.status, result.code, result.evidence_ref, True
+        if result.status == ResultStatus.REFUSED and self._pause_pending():
+            return result.status, result.code, result.evidence_ref, True
         return result.status, result.code, result.evidence_ref, False
 
     async def _execute_search(self) -> BrowserSearchResult:
@@ -530,7 +637,8 @@ class BrowserSearchWorker:
             self.controller.require_active(self.controller.epoch)
             if self._parent_controller.stopped:
                 raise StopRequested("parent stop latch is asserted")
-            task = _build_task(self.scope, self.spec)
+            active_query = self._active_query
+            task = _build_task(self.scope, self.spec, query=active_query)
             deadline_ns = self.controller.now_ns() + self.spec.deadline_ms * 1_000_000
             await self._sync_after_pause(deadline_ns, require_started=False)
             await self.driver.start(self.scope)
@@ -542,104 +650,161 @@ class BrowserSearchWorker:
                 return self._build_result("BLOCKED", "blocked", tab_id, (), ())
             self.controller.require_active(self.controller.epoch)
 
-            untouched: str | None = None
-            first_look = True
             while True:
-                await self._wait_if_paused(deadline_ns)
-                with self._lock:
-                    self._needs_reobserve = False
-                obs = await self.driver.observe(self.scope, deadline_ns)
-                query_ref = _find_unique_ref(
-                    obs, role=self.spec.query_role, label=self.spec.query_label
-                )
-                if query_ref is None:
-                    return self._build_result("FAILED", "target_not_found", tab_id, (), ())
-                # Never type over a text that the owner entered during a pause.
-                current = await self.driver.read_field_value(query_ref, deadline_ns)
-                if first_look:
-                    untouched, first_look = current, False
-                elif current is None or current != untouched:
-                    return self._build_result("FAILED", "owner_changed", tab_id, (), ())
-                fill_step = Step(
-                    op=StepOp.FILL,
-                    target=query_ref,
-                    args=[StepArg(name="value", slot="query")],
-                    x=None,
-                    y=None,
-                )
-                fill_status, fill_code, fill_receipt, retry_for_pause = await self._run_step(
-                    obs, task, fill_step
-                )
-                if retry_for_pause:
-                    continue
-                break
-            _append_receipt(receipts, fill_receipt)
-            if session.event_counts.get("blocked_navigation", 0) > 0:
-                return self._build_result("BLOCKED", "blocked", tab_id, (), tuple(receipts))
-            failure = _step_failure(fill_status, fill_code)
-            if failure is not None:
-                return self._build_result(*failure, tab_id, (), tuple(receipts))
-            with self._lock:
-                self._expected_query = self.spec.query
+                pending = self._consume_pending_query()
+                if pending is not None:
+                    active_query = pending
+                    task = _build_task(self.scope, self.spec, query=active_query)
+                    receipts.clear()
+                    verdicts.clear()
+                    session._clear_search_capture()
 
-            while True:
-                self.controller.require_active(self.controller.epoch)
-                fresh_obs, change_code = await self._sync_after_pause(deadline_ns)
-                if change_code is not None:
-                    return self._build_result("FAILED", change_code, tab_id, (), tuple(receipts))
-                obs = (
-                    fresh_obs
-                    if fresh_obs is not None
-                    else await self.driver.observe(self.scope, deadline_ns)
-                )
-                with self._lock:
-                    if self._paused or self._needs_reobserve:
-                        continue
-                search_ref = _find_unique_ref(
-                    obs, role=self.spec.search_role, label=self.spec.search_label
-                )
-                if search_ref is None:
-                    return self._build_result(
-                        "FAILED", "target_not_found", tab_id, (), tuple(receipts)
+                corrected = False
+                untouched: str | None = None
+                first_look = True
+                while True:
+                    await self._wait_if_paused(deadline_ns)
+                    pending = self._consume_pending_query()
+                    if pending is not None:
+                        active_query = pending
+                        task = _build_task(self.scope, self.spec, query=active_query)
+                        receipts.clear()
+                        verdicts.clear()
+                        session._clear_search_capture()
+                        first_look = True
+                    with self._lock:
+                        self._needs_reobserve = False
+                    obs = await self.driver.observe(self.scope, deadline_ns)
+                    query_ref = _find_unique_ref(
+                        obs, role=self.spec.query_role, label=self.spec.query_label
                     )
-                search_step = Step(op=StepOp.CLICK, target=search_ref, args=[], x=None, y=None)
-                search_status, search_code, search_receipt, retry_for_pause = await self._run_step(
-                    obs, task, search_step
-                )
-                if retry_for_pause:
+                    if query_ref is None:
+                        return self._build_result("FAILED", "target_not_found", tab_id, (), ())
+                    # Never type over a text that the owner entered during a pause.
+                    current = await self.driver.read_field_value(query_ref, deadline_ns)
+                    if first_look:
+                        untouched, first_look = current, False
+                    elif current is None or current != untouched:
+                        return self._build_result("FAILED", "owner_changed", tab_id, (), ())
+                    fill_step = Step(
+                        op=StepOp.FILL,
+                        target=query_ref,
+                        args=[StepArg(name="value", slot="query")],
+                        x=None,
+                        y=None,
+                    )
+                    interrupted, step_out = await self._await_step_or_correction(
+                        self._run_step(obs, task, fill_step)
+                    )
+                    if interrupted:
+                        corrected = True
+                        break
+                    fill_status, fill_code, fill_receipt, retry_for_pause = step_out
+                    if retry_for_pause:
+                        continue
+                    break
+                if corrected:
                     continue
-                break
-            _append_receipt(receipts, search_receipt)
-            if session.event_counts.get("blocked_navigation", 0) > 0:
-                return self._build_result("BLOCKED", "blocked", tab_id, (), tuple(receipts))
-            failure = _step_failure(search_status, search_code)
-            if failure is not None:
-                return self._build_result(*failure, tab_id, (), tuple(receipts))
+                _append_receipt(receipts, fill_receipt)
+                if session.event_counts.get("blocked_navigation", 0) > 0:
+                    return self._build_result("BLOCKED", "blocked", tab_id, (), tuple(receipts))
+                if self._has_pending_query():
+                    continue
+                failure = _step_failure(fill_status, fill_code)
+                if failure is not None:
+                    return self._build_result(*failure, tab_id, (), tuple(receipts))
+                with self._lock:
+                    self._expected_query = active_query
 
-            self.controller.require_active(self.controller.epoch)
-            all_pass = True
-            for check in self.spec.checks:
-                _, change_code = await self._sync_after_pause(deadline_ns)
-                if change_code is not None:
-                    return self._build_result("FAILED", change_code, tab_id, (), tuple(receipts))
-                verdict = await self.driver.read(check, deadline_ns)
-                verdicts.append(verdict)
-                if verdict.state == VerdictState.PASS:
-                    _append_receipt(receipts, verdict.evidence_ref)
+                while True:
+                    self.controller.require_active(self.controller.epoch)
+                    fresh_obs, change_code = await self._sync_after_pause(deadline_ns)
+                    if self._has_pending_query():
+                        corrected = True
+                        break
+                    if change_code is not None:
+                        return self._build_result(
+                            "FAILED", change_code, tab_id, (), tuple(receipts)
+                        )
+                    obs = (
+                        fresh_obs
+                        if fresh_obs is not None
+                        else await self.driver.observe(self.scope, deadline_ns)
+                    )
+                    if self._has_pending_query():
+                        corrected = True
+                        break
+                    if self._pause_pending():
+                        continue
+                    search_ref = _find_unique_ref(
+                        obs, role=self.spec.search_role, label=self.spec.search_label
+                    )
+                    if search_ref is None:
+                        return self._build_result(
+                            "FAILED", "target_not_found", tab_id, (), tuple(receipts)
+                        )
+                    search_step = Step(op=StepOp.CLICK, target=search_ref, args=[], x=None, y=None)
+                    interrupted, step_out = await self._await_step_or_correction(
+                        self._run_step(obs, task, search_step)
+                    )
+                    if interrupted:
+                        corrected = True
+                        break
+                    search_status, search_code, search_receipt, retry_for_pause = step_out
+                    if retry_for_pause:
+                        continue
+                    break
+                if corrected:
+                    continue
+                _append_receipt(receipts, search_receipt)
+                if session.event_counts.get("blocked_navigation", 0) > 0:
+                    return self._build_result("BLOCKED", "blocked", tab_id, (), tuple(receipts))
+                if self._has_pending_query():
+                    continue
+                failure = _step_failure(search_status, search_code)
+                if failure is not None:
+                    return self._build_result(*failure, tab_id, (), tuple(receipts))
+
+                self.controller.require_active(self.controller.epoch)
+                all_pass = True
+                for check in self.spec.checks:
+                    _, change_code = await self._sync_after_pause(deadline_ns)
+                    if self._has_pending_query():
+                        corrected = True
+                        break
+                    if change_code is not None:
+                        return self._build_result(
+                            "FAILED", change_code, tab_id, (), tuple(receipts)
+                        )
+                    interrupted, verdict = await self._await_step_or_correction(
+                        self.driver.read(check, deadline_ns)
+                    )
+                    if interrupted:
+                        corrected = True
+                        break
+                    verdicts.append(verdict)
+                    if verdict.state == VerdictState.PASS:
+                        _append_receipt(receipts, verdict.evidence_ref)
+                    else:
+                        all_pass = False
+                if corrected:
+                    continue
+                self.controller.require_active(self.controller.epoch)
+                if not self._try_mark_finishing():
+                    continue
+                if session.event_counts.get("blocked_navigation", 0) > 0:
+                    # The page tried to leave its origins while its result was read.
+                    status = "BLOCKED"
+                    error_code = "blocked"
+                elif all_pass:
+                    status = "VERIFIED"
+                    error_code = None
                 else:
-                    all_pass = False
-            self.controller.require_active(self.controller.epoch)
-            if session.event_counts.get("blocked_navigation", 0) > 0:
-                # The page tried to leave its origins while its result was read.
-                status = "BLOCKED"
-                error_code = "blocked"
-            elif all_pass:
-                status = "VERIFIED"
-                error_code = None
-            else:
-                status = "FAILED"
-                error_code = "verification_failed"
-            return self._build_result(status, error_code, tab_id, tuple(verdicts), tuple(receipts))
+                    status = "FAILED"
+                    error_code = "verification_failed"
+                return self._build_result(
+                    status, error_code, tab_id, tuple(verdicts), tuple(receipts)
+                )
         except asyncio.CancelledError:
             if self.controller.stopped or self._parent_controller.stopped:
                 return self._build_result(
@@ -674,6 +839,9 @@ class BrowserSearchWorker:
             return self._build_result(
                 "FAILED", "failed", self.tab_id, tuple(verdicts), tuple(receipts)
             )
+        finally:
+            with self._lock:
+                self._finishing = True
 
     def _build_result(
         self,
@@ -689,7 +857,7 @@ class BrowserSearchWorker:
             error_code=error_code,
             tab_id=tab_id,
             run_id=self.run_id,
-            query=self.spec.query,
+            query=self._active_query,
             verdicts=verdicts,
             receipt_ids=receipt_ids,
             profile_clean=self._profile_clean,
@@ -717,9 +885,13 @@ class BrowserSearchWorker:
         # The search has its own task, so that a stop ends the search and never
         # the cleanup that follows it.
         resume_event = asyncio.Event()
+        correction_event = asyncio.Event()
         with self._lock:
             self._loop = asyncio.get_running_loop()
             self._resume_event = resume_event
+            self._correction_event = correction_event
+            if self._pending_query is not None:
+                correction_event.set()
             if self._paused:
                 resume_event.clear()
             else:

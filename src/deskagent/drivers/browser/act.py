@@ -374,6 +374,7 @@ class BrowserDriver:
         upstream_overrides: Mapping[str, str] | None = None,
         worker_label: str | None = None,
         on_target_bounds: Callable[[dict[str, Any]], None] | None = None,
+        window_frame: tuple[int, int, int, int] | None = None,
     ) -> None:
         if type(target_wait_ms) is not int or target_wait_ms <= 0:
             raise BrowserConfigurationError("target_wait_ms must be a positive integer")
@@ -438,6 +439,7 @@ class BrowserDriver:
         self._expected_tenant: str | None = None
         self._closed = False
         self._upstream_overrides = validate_upstream_overrides(upstream_overrides)
+        self._window_frame = window_frame
 
     @classmethod
     def for_orders(cls, **kwargs: Any) -> BrowserDriver:
@@ -512,10 +514,22 @@ class BrowserDriver:
                 box = await target.locator.bounding_box(timeout=timeout_ms)
             if not isinstance(box, Mapping):
                 return
-            vals = (box.get("x"), box.get("y"), box.get("width"), box.get("height"))
-            if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in vals):
+            raw_x = box.get("x")
+            raw_y = box.get("y")
+            raw_w = box.get("width")
+            raw_h = box.get("height")
+            if (
+                isinstance(raw_x, bool)
+                or isinstance(raw_y, bool)
+                or isinstance(raw_w, bool)
+                or isinstance(raw_h, bool)
+                or not isinstance(raw_x, (int, float))
+                or not isinstance(raw_y, (int, float))
+                or not isinstance(raw_w, (int, float))
+                or not isinstance(raw_h, (int, float))
+            ):
                 return
-            fx, fy, fw, fh = (float(v) for v in vals)
+            fx, fy, fw, fh = float(raw_x), float(raw_y), float(raw_w), float(raw_h)
             if not all(math.isfinite(v) for v in (fx, fy, fw, fh)):
                 return
             if (
@@ -614,6 +628,7 @@ class BrowserDriver:
                 target_wait_ms=self._target_wait_ms,
                 assertion_wait_ms=self._assertion_wait_ms,
                 upstream_overrides=self._upstream_overrides,
+                window_frame=self._window_frame,
             )
             session = BrowserSession(config)
             session.measure_page_top = self._on_target_bounds is not None

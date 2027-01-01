@@ -1099,8 +1099,20 @@ class BrowserSessionConfig:
     viewport_width: int = 1280
     viewport_height: int = 900
     upstream_overrides: Mapping[str, str] = field(default_factory=dict)
+    # Left, top, page width and page height of a visible window, so that two
+    # windows can stand side by side. Headless sessions ignore it.
+    window_frame: tuple[int, int, int, int] | None = None
 
     def __post_init__(self) -> None:
+        if self.window_frame is not None:
+            if len(self.window_frame) != 4 or any(
+                type(value) is not int or not low <= value <= 10_000
+                for value, low in zip(self.window_frame, (0, 0, 500, 300), strict=True)
+            ):
+                raise BrowserConfigurationError("window_frame must be left, top, width and height")
+            if not self.headless:
+                object.__setattr__(self, "viewport_width", self.window_frame[2])
+                object.__setattr__(self, "viewport_height", self.window_frame[3])
         object.__setattr__(
             self,
             "upstream_overrides",
@@ -1210,6 +1222,13 @@ _CHROMIUM_PROFILE_RE = re.compile(
 )
 
 
+def _strict_finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    converted = float(value)
+    return converted if math.isfinite(converted) else None
+
+
 class BrowserSession:
     """One dedicated browser context and tab with a strict origin boundary."""
 
@@ -1260,6 +1279,9 @@ class BrowserSession:
         self._closed_pages = 0
         self._browser_env_snapshot: dict[str, str | float | bool] = {}
         self._launch_args = tuple(_BROWSER_ARGS)
+        if config.window_frame is not None and not config.headless:
+            left, top = config.window_frame[:2]
+            self._launch_args += (f"--window-position={left},{top}",)
         # Set by a driver that reports target bounds; only then is the page's
         # place inside its window measured.
         self.measure_page_top = False
@@ -2424,15 +2446,11 @@ class BrowserSession:
             return None
         if not isinstance(raw_bounds, Mapping):
             return None
-        left = raw_bounds.get("left")
-        top = raw_bounds.get("top")
-        width = raw_bounds.get("width")
-        height = raw_bounds.get("height")
-        vals = (left, top, width, height)
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in vals):
-            return None
-        fx, fy, fw, fh = (float(v) for v in vals)
-        if not all(math.isfinite(v) for v in (fx, fy, fw, fh)):
+        fx = _strict_finite_float(raw_bounds.get("left"))
+        fy = _strict_finite_float(raw_bounds.get("top"))
+        fw = _strict_finite_float(raw_bounds.get("width"))
+        fh = _strict_finite_float(raw_bounds.get("height"))
+        if fx is None or fy is None or fw is None or fh is None:
             return None
         if (
             fw <= 0
@@ -2467,9 +2485,10 @@ class BrowserSession:
                         await cdp.detach()
         except Exception:
             return None
-        if not isinstance(result, Mapping):
+        raw_result: Any = result
+        if not isinstance(raw_result, Mapping):
             return None
-        process_info = result.get("processInfo")
+        process_info = raw_result.get("processInfo")
         if not isinstance(process_info, list):
             return None
         matches = [
@@ -2511,13 +2530,10 @@ class BrowserSession:
         viewport = result.get("cssVisualViewport")
         if not isinstance(viewport, Mapping):
             return None
-        raw_width = viewport.get("clientWidth")
-        raw_height = viewport.get("clientHeight")
-        if any(
-            isinstance(v, bool) or not isinstance(v, (int, float)) for v in (raw_width, raw_height)
-        ):
+        fw = _strict_finite_float(viewport.get("clientWidth"))
+        fh = _strict_finite_float(viewport.get("clientHeight"))
+        if fw is None or fh is None:
             return None
-        fw, fh = float(raw_width), float(raw_height)
         if self._page_top is not None and self._window_height is not None:
             fh = self._window_height - self._page_top
         if not (math.isfinite(fw) and math.isfinite(fh)):

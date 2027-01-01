@@ -245,3 +245,55 @@ prompt bar or single-task `OperatorSession`.
   session reset, and a third worker name is refused. `VisualCropValidator`
   ignores only exact cursor panel window IDs so they are never mistaken for
   DeskAgent's panel.
+
+## Two-cursor catalog comparison (CU-29)
+
+Bench-only comparison runner exercising two isolated `BrowserSearchWorker`
+instances against two in-memory loopback catalog shops with independent prices,
+shipping rules, revision numbers, and fault switches (`bench/apps/catalog/`).
+Packaged profiles under `profiles/` and the single-task path do not change.
+
+```sh
+.venv/bin/python -m bench.catalog_compare --mode both
+.venv/bin/python -m bench.catalog_compare --mode pair --json /tmp/cu29.json
+.venv/bin/python -m bench.catalog_compare --mode pair --headed --search-delay-ms 1500 --cursor-host /path/to/catalog_cursor_host
+```
+
+On the isolated Linux host, source `browser-env.sh` before running Chromium.
+
+- **Independent readers and money:** `CatalogReader` (`bench/apps/catalog/reader.py`)
+  checks origin, tab ID, query, catalog revision, and that the rendered DOM
+  agrees with `/api/catalog` out-of-page, returning typed `CatalogOffer` values
+  with cleaned display names (control/bidi/script tags stripped, max 80 chars).
+  Money is integer minor units plus currency (no floats). `0` and `"free"` are
+  zero; missing, empty, `"TBD"`, `"calculated at checkout"`, floats, booleans,
+  and unreadable values are *unknown* (never zero). Different currencies are
+  never added or compared.
+- **Single deterministic answer:** `compare_offers` builds the answer purely
+  from the two quotes with `model_calls: 0`. When a fee is unknown, it prints
+  `"at least …"` and names a cheaper shop only if its known total is strictly
+  below the other shop's known part. Stale, failed, stopped, unverified, tied,
+  currency-mismatch, and non-comparable results name no winner.
+- **Mid-search correction:** `BrowserSearchWorker.correct_query(new_query)`
+  replaces only that worker's query (dropping prior receipts/evidence and
+  ignoring late responses from the old query) within its existing deadline.
+  It returns `"accepted"`, `"queued_paused"` (applied on resume),
+  `"invalid_query"`, `"stopped"`, or `"finished"`, and never touches the
+  sibling worker.
+- **Metrics:** Each run reports `makespan_ms` (first worker start to finished
+  answer), `real_overlap_ms` (measured overlap between `browser_worker_started`
+  and `browser_worker_ended` on one `monotonic_ns` clock; `0.0` in serial
+  mode), per-worker duration, `interventions`, `model_calls` (counted at the
+  answer step and reported as `0`, with no savings claim), requests per shop,
+  `carts`, `checkouts` (must be `0`), and `answer_correct` scored against each
+  shop's ground truth. No speed-up is claimed from a single run.
+- **Visible runs:** the two windows stand side by side
+  (`BrowserSearchSpec.window_frame`), since a covered target gets no cursor.
+  `--search-delay-ms` makes both shops answer later so that a person can watch;
+  the delay is printed and is part of every time.
+- **Mac cursor host:** `tests/fixtures/catalog_cursor_host.swift` reads
+  `browser_worker_started`, `browser_target_bounds`, and `browser_worker_ended`
+  JSON lines from stdin, feeds the real `BrowserTargetBoundsStore` and
+  `WorkerCursorController`, and emits a JSON summary of whether each cursor was
+  shown, over which window IDs, and for how long (no titles or text, no
+  permissions, ends cleanly when stdin closes, including on a partial line).
