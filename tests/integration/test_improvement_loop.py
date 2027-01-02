@@ -1212,3 +1212,102 @@ def test_delayed_window_must_keep_the_raise_fallback(tmp_path: Path, old: str) -
     broken = patched[:start] + patched[start:].replace(old, "true", 1)
     tree(tmp_path, FRONT_REL, broken)
     assert not run_trusted_functional_gate(tmp_path, proposal_for(FRONT_REL))[0]
+
+
+def _enable_request(world: World) -> Path:
+    state = world.config.state_dir
+    state.mkdir(exist_ok=True)
+    config = state / "handoff.json"
+    config.write_text(json.dumps({"url": "https://hooks.example.invalid/secret"}))
+    config.chmod(0o600)
+    return state / "requests"
+
+
+def test_only_send_opaque_request_after_local_improvement(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    transport = MagicMock()
+    transport.return_value.getresponse.return_value.status = 202
+    monkeypatch.setattr("http.client.HTTPSConnection", transport)
+    target = _enable_request(world)
+    world.cycle()
+    transport.assert_not_called()
+    world.telemetry()
+    result = world.cycle()
+    assert "improvement_request_sent" in result.notes
+    world.cycle()
+    transport.assert_called_once()
+    call = transport.return_value.request.call_args
+    payload = json.loads(call.args[2])
+    assert set(payload) == {"event", "request_id"}
+    rid = payload["request_id"]
+    assert call.args[3]["Idempotency-Key"] == rid
+    assert (target / f"{rid}.sent").exists()
+    assert (
+        json.loads((target / f"{rid}.json").read_bytes())["candidate_sha"] == result.candidate_sha
+    )
+    assert "secret" not in str(result.to_dict())
+
+
+@pytest.mark.parametrize("mode", ["off", "pause", "dirty", "failed", "capped", "offline"])
+def test_no_traycer_on_routine_or_ineligible_cycles(
+    world: World, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from unittest.mock import MagicMock
+
+    from deskagent.improvement import handoff
+
+    post = MagicMock()
+    monkeypatch.setattr(handoff, "_post", post)
+    if mode != "off":
+        _enable_request(world)
+    if mode == "pause":
+        (world.config.state_dir / "PAUSE_EDITS").touch()
+    world.telemetry(source_rev="aabbccd-dirty" if mode == "dirty" else "unknown")
+    world.cycle(
+        max_candidates_per_day=int(mode != "capped"),
+        fetch_remote=mode != "offline",
+        bench=(10, 15 if mode == "failed" else 1),
+    )
+    post.assert_not_called()
+
+
+def test_request_failure_bounded_and_does_not_break_cycle(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    from deskagent.improvement import handoff
+
+    post = MagicMock(side_effect=TimeoutError("private-url"))
+    monkeypatch.setattr(handoff, "_post", post)
+    _enable_request(world)
+    world.telemetry()
+    for _ in range(5):
+        res = world.cycle()
+        assert res.status == "ok" and "private-url" not in str(res)
+    assert post.call_count == 3
+    assert len(world.branches()) == 1
+
+
+@pytest.mark.parametrize("code,expected", [(202, True), (302, False), (401, False)])
+def test_conditional_webhook_for_unhandled_repeat_issue(
+    world: World, monkeypatch: pytest.MonkeyPatch, code: int, expected: bool
+) -> None:
+    from unittest.mock import MagicMock
+
+    transport = MagicMock()
+    transport.return_value.getresponse.return_value.status = code
+    monkeypatch.setattr("http.client.HTTPSConnection", transport)
+    _enable_request(world)
+    world.telemetry(source_rev="abcdeff")
+    world.cycle(provider=lambda *_: None)
+    transport.assert_not_called()
+    world.telemetry(source_rev="abcdeff")
+    result = world.cycle(provider=lambda *_: None)
+    assert ("improvement_request_sent" in result.notes) == expected
+    transport.assert_called_once()
+    assert result.candidate_status == "no_proposal"
+    assert not world.branches()

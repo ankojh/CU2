@@ -310,3 +310,37 @@ rollback suppresses that feature on future bases and writes the mini's local
 `disabled_features.json`. This affects consumers of that file only. Reverting
 a release on another host still requires the normal application release process.
 The timer never pushes, merges or replaces a running app.
+
+## Optional Mac mini requests for code changes
+
+The MacBook runs the app, redacts locally and sends batches over pinned SSH.
+The mini's systemd timer pulls batches from its own inbox, updates SQLite, fetches
+the repository and tests supported edits locally. No Traycer account or process
+is needed for these steps. The MacBook does not need to accept incoming SSH.
+
+To enable a handoff, provision the approved HTTPS webhook in the mini's
+owner-only state directory as `handoff.json` (0600, never commit it).
+The JSON object takes a `url` and, for header authentication, a `header`
+(Authorization or X-*) and its `value`. Use the authentication method provided
+for that webhook. Remove the file to turn off requests. URLs, response bodies
+and credentials must stay out of logs, tickets and Git.
+
+The mini can request review of a locally tested change, or implementation when
+no built-in fix fits a repeated issue on an identified build. The latter needs
+five observations and at least one second of estimated excess delay or three
+failures/timeouts. Interruptions alone do not qualify. A new request requires
+matching fresh observations and a successful fetch. Dirty builds, paused edits
+and disabled features suppress dispatch. Use separate state with no webhook for
+test data. A request contains only an event name and opaque request ID on the
+wire. A private snapshot is kept in `requests/<id>.json`. The mini attempts at
+most one new request per UTC day with up to three deliveries that day. It
+rechecks the base and finding before retrying. A 2xx response records delivery.
+The receiver must deduplicate by ID, including after a lost acknowledgement.
+
+On receipt, validate the ID as 24 lowercase hex characters and check the local
+snapshot, current day's journal, pause state, current evidence, and base SHA.
+Ignore stale or completed requests. Work on a separate improvement branch,
+test the change on the relevant OS, and push only that branch after passing
+verification. Record the disposition in `requests/<id>.result.json`. A push
+does not count as deployment. Mark a release only after the installed build
+has been verified, then compare matched live measurements.

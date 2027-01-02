@@ -45,6 +45,7 @@ from .analyzer import (
     recompute_affected_runs,
 )
 from .digest import write_digest_artifacts
+from .handoff import request_improvement
 from .research import fetch_arxiv_research, lookup_research, seed_baseline_research
 from .schema import (
     DEFAULT_AGGREGATE_RETENTION_DAYS,
@@ -1557,6 +1558,31 @@ def run_cycle(
                     )
                 elif base_sha is not None and not issues:
                     candidate_status = "idle_no_issues"
+
+            if (
+                base_sha
+                and fetch_status == "ok"
+                and config.max_candidates_per_day > 0
+                and not regressed
+                and (config.state_dir / "handoff.json").exists()
+                and not store.get_flag("disabled_features", [])
+            ):
+                try:
+                    handoff = request_improvement(
+                        config.state_dir,
+                        issues,
+                        base_sha=base_sha,
+                        candidate_sha=candidate_sha,
+                        status=candidate_status,
+                        store=store,
+                        fresh=set(ingest.affected_runs),
+                        now=ref_utc,
+                    )
+                    if handoff:
+                        notes.append(handoff)
+                except Exception:
+                    # A webhook error must neither leak secrets nor invalidate local results.
+                    notes.append("improvement_request_deferred")
 
             return CycleResult(
                 status="ok",
