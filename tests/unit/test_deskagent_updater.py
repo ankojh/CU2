@@ -197,6 +197,8 @@ class Harness:
             if self.open_returncode == 0 and self.open_starts_app:
                 self.app_pid = "9999"
             return updater.CommandResult(self.open_returncode, "", "")
+        if args[0] == "chflags":
+            return updater.CommandResult(0, "", "")
         if args[:2] == ["codesign", "--verify"]:
             if any(a.startswith("-R=") for a in args):
                 return updater.CommandResult(self.codesign_req_verify_returncode, "", "")
@@ -2882,6 +2884,79 @@ def test_backup_that_cannot_be_moved_leaves_the_app_in_place(
     mac.now += 7200
     status = updater.run_update(mac.config(runner=runner))
     assert (status["state"], status["installed"]) == ("up_to_date", head2[:12])
+
+
+@pytest.mark.parametrize("app_in_place", [True, False])
+def test_backup_locked_in_finder_is_unlocked_and_restored(
+    mac: Harness, monkeypatch: pytest.MonkeyPatch, app_in_place: bool
+) -> None:
+    head1 = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    if app_in_place:
+        _make_app(mac.app, head1[:12], b"new " + SPEECH)
+        (mac.app / "Contents" / "MacOS" / "DeskAgent").unlink()
+    pending = _write_pending(
+        mac, phase="swapping", target_rev=head1, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = None
+    real_rename = os.rename
+    is_locked = True
+
+    def rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if is_locked and Path(src) == backup_app:
+            raise PermissionError(1, "Operation not permitted")
+        real_rename(src, dst, *args, **kwargs)
+
+    def runner(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        nonlocal is_locked
+        if cmd[0] == "chflags":
+            assert list(cmd) == ["chflags", "nouchg", str(backup_app), str(backup_dir)]
+            is_locked = False
+            return updater.CommandResult(0, "", "")
+        return mac.run(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(os, "rename", rename)
+    updater.run_update(mac.config(runner=runner))
+    assert mac.installed_revision() == mac.base[:12]
+    assert _app_can_start(mac.app)
+    assert not pending.exists()
+
+
+def test_bundle_that_failed_verification_is_never_started_again(
+    mac: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head1 = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head1[:12], b"tampered " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head1, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = None
+    mac.codesign_verify_returncode = 1
+    real_rename = os.rename
+
+    def immovable(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(src) == backup_app:
+            raise PermissionError(1, "Operation not permitted")
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", immovable)
+    mac.update()
+    assert not any(args[0] == "open" for args, _ in mac.calls)
+    assert pending.exists() and backup_app.is_dir()
+    assert any(args[0] == "chflags" for args, _ in mac.calls)
+    assert mac.installed_revision() == head1[:12]
 
 
 def test_lasting_signature_timeouts_do_not_block_a_newer_release(mac: Harness) -> None:

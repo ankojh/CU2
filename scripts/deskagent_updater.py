@@ -1459,6 +1459,20 @@ def _stop_app_process(config: UpdaterConfig, pid: int, run: CommandRunner) -> bo
     return any(_find_app_pid(config, run) is None for _ in range(2))
 
 
+def _rename_unlocked(source: Path, target: Path, run: CommandRunner) -> None:
+    """Rename a backup, clearing Finder's Locked flag if that is what stops it."""
+    try:
+        os.rename(source, target)
+    except PermissionError:
+        run(
+            ["chflags", "nouchg", str(source), str(source.parent)],
+            None,
+            _base_env(),
+            CMD_TIMEOUT_SECONDS,
+        )
+        os.rename(source, target)
+
+
 def _restore_backup_app(
     config: UpdaterConfig,
     pending_file: Path,
@@ -1525,10 +1539,10 @@ def _restore_backup_app(
         failed_target_rev=failed_target_rev,
     )
     try:
-        os.rename(backup_app, config.app_path)
+        _rename_unlocked(backup_app, config.app_path, run)
     except OSError:
-        # The backup cannot be moved (for example locked in Finder). Put the
-        # displaced app back instead of leaving no app in place.
+        # The backup cannot be moved at all. Put the displaced app back instead
+        # of leaving no app in place.
         if displaced_app is None or not displaced_app.is_dir():
             raise
         os.rename(displaced_app, config.app_path)
@@ -1545,7 +1559,9 @@ def _restore_backup_app(
             tried_both=True,
             failed_target_rev=failed_target_rev,
         )
-        return _launch_and_confirm_app(config, run), True
+        # That copy was replaced for a reason: start it only if it is intact.
+        healthy = _check_bundle_health(config, config.app_path, run) == "good"
+        return healthy and _launch_and_confirm_app(config, run), True
     if backup_dir is not None:
         with contextlib.suppress(OSError):
             backup_dir.rmdir()
@@ -2405,8 +2421,15 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         except Exception:
             os.close(lock_fd)
             raise
-    # Only a real recovery attempt ends the streak, not a cycle that just waits.
-    if not failed_with_exception and not waiting and internal.get("recovery_error_attempts"):
+    # Only a real recovery attempt ends the streak, not a cycle that waits for the
+    # backoff or for a running task ("ready").
+    busy = recovered is not None and recovered.status.get("state") == "ready"
+    if (
+        not failed_with_exception
+        and not waiting
+        and not busy
+        and internal.get("recovery_error_attempts")
+    ):
         internal["recovery_error_attempts"] = 0
         with contextlib.suppress(OSError):
             _save_state(config, internal)
