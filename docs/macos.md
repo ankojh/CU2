@@ -259,9 +259,9 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   - Spoken words reach a task live only while nothing runs. Otherwise they are
     held until the sentence is complete and its task is known.
   - Corrections routed to B go through B's own queue, leaving A's run, open approval
-    card, speech generation, and leases untouched. Speaking still holds risky
-    steps of both workers (`ownerIsSpeaking`), while a speech interrupt goes
-    only to the routed task once it is known.
+    card, speech generation, and leases untouched. Speaking holds no
+    step of either worker, and a speech interrupt goes only to the routed task
+    once it is known.
 - **One approval card at a time (`TaskApprovalQueue`):** the queue serializes
   both **Bring forward once** requests and the guarded session's approval
   sheet so two approval prompts never appear together. Each card carries a
@@ -406,8 +406,8 @@ qualified separately. Replace this paragraph with its verified owner-facing
 description once accepted: starting useful reversible actions while you are
 still speaking, later words and corrections steering the running task, spoken
 stop words, and any limits found in its live report. Speaking never holds a
-step back: work goes on while you talk. Until then, follow the base speech behaviour above (words
-appear as you speak; Stop always works).
+step back: work goes on while you talk. Until then, follow the base speech
+behaviour above (words appear as you speak; Stop always works).
 
 ## How the app is put together
 

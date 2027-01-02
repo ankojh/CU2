@@ -5069,7 +5069,7 @@ final class PromptAgent: ObservableObject {
                 let duration = gateAt - startedAt
                 let isCurrentTurn = self.turnID == expectedTurnID
                 // Speech may begin while front-window raising is asynchronous.
-                // Re-enter from the speaking gate with the original deadline.
+                // Run the gates again with the original deadline.
                 if result.allowed, isCurrentTurn, self.turnLive, self.phase == .running,
                    self.speechGeneration != checkedSpeechGeneration {
                     self.runGates(for: hook, tool: tool, session: current,
@@ -5439,8 +5439,8 @@ final class PromptAgent: ObservableObject {
             // Newer owner messages are already waiting: say briefly what was
             // stuck, then carry each message on as its own Outgoing in a
             // normal new run with a reset detector and a clean engine. Keep
-            // finishSpeechGeneration and includeScene so the speaking gate
-            // opens only when the matching finished message is acknowledged.
+            // finishSpeechGeneration and includeScene so speech counts as
+            // over only when the matching finished message is acknowledged.
             var seen: Set<String> = []
             let carried = waiting
                 .filter { seen.insert($0.uuid).inserted }

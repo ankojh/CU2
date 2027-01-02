@@ -156,9 +156,8 @@ final class TaskCoordinator {
     weak var panelKeyboard: PanelKeyboardState?
     weak var panelShield: PanelMouseShield?
 
-    /// Shared owner-speaking state so speech directed at the focused worker
-    /// still holds risky steps on every other worker without bumping their
-    /// speech generation.
+    /// Whether the owner is speaking to the focused worker. It holds no step and
+    /// leaves the other workers' speech generation alone.
     private(set) var ownerIsSpeaking = false
 
     /// Driver daemon lifecycle (shared across all workers in this process).
