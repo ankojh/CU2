@@ -58,6 +58,7 @@ INSTALL_TIMEOUT_SECONDS = 180.0
 CMD_TIMEOUT_SECONDS = 15.0
 # A deep check hashes the whole bundle, including Python and the browser.
 VERIFY_TIMEOUT_SECONDS = 120.0
+RECOVERY_ERRORS_BEFORE_NEWER_RELEASE = 3
 
 STATUS_FILENAME = "status.json"
 STATE_FILENAME = "state.json"
@@ -2282,23 +2283,36 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             installed_safe = read_bundle_revision(config.app_path)
         except Exception:
             installed_safe = None
+        interrupted: str | None = None
+        with contextlib.suppress(Exception):
+            raw_target = (_read_json_dict(pending_file) or {}).get("target_rev")
+            interrupted = raw_target if isinstance(raw_target, str) else None
         try:
-            return _write_status(
-                config,
-                state="failed",
-                installed=installed_safe,
-                available=internal.get("target_sha"),
-                build_kind=internal.get("ready_build_kind"),
-                last_error="install_interrupted",
-                reason=msg,
-                attempts=attempts,
-                next_retry_at=next_retry,
-                last_checked_at=checked_at,
-                last_installed_at=internal.get("last_installed_at"),
-                now=now,
+            # An error that keeps coming back must not hold up later releases for
+            # good. The installer backs up the app in place before replacing it.
+            recovered = _RecoveryResult(
+                status=_write_status(
+                    config,
+                    state="failed",
+                    installed=installed_safe,
+                    available=internal.get("target_sha"),
+                    build_kind=internal.get("ready_build_kind"),
+                    last_error="install_interrupted",
+                    reason=msg,
+                    attempts=attempts,
+                    next_retry_at=next_retry,
+                    last_checked_at=checked_at,
+                    last_installed_at=internal.get("last_installed_at"),
+                    now=now,
+                ),
+                allow_newer_release=(
+                    attempts >= RECOVERY_ERRORS_BEFORE_NEWER_RELEASE and config.app_path.is_dir()
+                ),
+                interrupted_target=interrupted,
             )
-        finally:
+        except Exception:
             os.close(lock_fd)
+            raise
     open_recovery: _RecoveryResult | None = None
     if recovered is not None:
         if not recovered.allow_newer_release:

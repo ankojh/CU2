@@ -2803,3 +2803,29 @@ def test_unexpected_exception_in_recovery_reports_failed_with_next_retry(
     monkeypatch.undo()
     status2 = mac.update()
     assert status2.get("locked_out") is not True
+
+
+def test_lasting_recovery_error_does_not_block_a_newer_release(
+    mac: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head1 = mac.publish()
+    _make_app(mac.app, head1[:12], b"new " + SPEECH)
+    pending = _write_pending(mac, phase="launching", target_rev=head1)
+    real = updater._recover_pending_install
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        if pending.exists():
+            raise RuntimeError("boom")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(updater, "_recover_pending_install", boom)
+    for _ in range(3):
+        assert mac.update()["state"] == "failed"
+        assert mac.installs() == []
+        mac.now += 7200
+
+    head2 = mac.publish()
+    status = mac.update()
+
+    assert (status["state"], status["installed"]) == ("up_to_date", head2[:12])
+    assert not pending.exists()
