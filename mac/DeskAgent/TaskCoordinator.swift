@@ -1751,7 +1751,7 @@ final class TaskCoordinator {
                 guard let self, !self.shuttingDown, !self.isSingleWorker else { return nil }
                 if let override = self.makeSplitSecondWorker {
                     guard let second = override(), second !== focusedWorker else { return nil }
-                    return PromptAgentSplitChild(second, context: context, origin: parentOrigin)
+                    return PromptAgentSplitChild(second, context: context, origin: parentOrigin, retain: true)
                 }
                 if let existing = self.activeWorkers().first(where: {
                     $0 !== focusedWorker && $0.phase != .running && !$0.paused && !$0.isShuttingDown
@@ -2064,7 +2064,8 @@ final class TaskCoordinator {
 
         // Case 1: Independent + proven background -> overlap both simultaneously.
         if let bgWorker = backgroundWorker {
-            let nativeChild = PromptAgentSplitChild(bgWorker, context: context, origin: parentOrigin)
+            let nativeChild = PromptAgentSplitChild(
+                bgWorker, context: context, origin: parentOrigin, retain: bgWorker !== focusedWorker)
             let togetherFirst: TaskSplitChild = goalA.id == browserGoal.id ? browserChild : nativeChild
             let togetherSecond: TaskSplitChild = goalA.id == browserGoal.id ? nativeChild : browserChild
             notifyTaskControlsChanged()
@@ -2089,7 +2090,8 @@ final class TaskCoordinator {
                 clearActiveBrowserSplit()
                 return nil
             }
-            let nativeChild = PromptAgentSplitChild(fgWorker, context: context, origin: parentOrigin)
+            let nativeChild = PromptAgentSplitChild(
+                fgWorker, context: context, origin: parentOrigin, retain: fgWorker !== focusedWorker)
             notifyTaskControlsChanged()
             return TaskSplitRunnerPlan(
                 decision: decision,
@@ -2108,7 +2110,8 @@ final class TaskCoordinator {
             clearActiveBrowserSplit()
             return nil
         }
-        let nativeChild = PromptAgentSplitChild(fgWorker, context: context, origin: parentOrigin)
+        let nativeChild = PromptAgentSplitChild(
+                fgWorker, context: context, origin: parentOrigin, retain: fgWorker !== focusedWorker)
         let waitReason = isIndependent
             ? "Waiting for the browser lookup to finish before bringing \(appLabel) forward."
             : "Waiting for the browser lookup to verify its result before drafting in \(appLabel)."
