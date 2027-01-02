@@ -210,7 +210,8 @@ CREATE TABLE IF NOT EXISTS ingestion_health (
     unknown_events INTEGER NOT NULL DEFAULT 0,
     pruned_files INTEGER NOT NULL DEFAULT 0,
     replaced_files INTEGER NOT NULL DEFAULT 0,
-    backfill_truncated INTEGER NOT NULL DEFAULT 0
+    backfill_truncated INTEGER NOT NULL DEFAULT 0,
+    rejected_non_user INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS patterns (
@@ -381,6 +382,14 @@ class ImprovementStore:
         for col_name, col_type in additions:
             if col_name not in cols:
                 self._conn.execute(f"ALTER TABLE candidates ADD COLUMN {col_name} {col_type}")
+        health_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(ingestion_health)").fetchall()
+        }
+        if "rejected_non_user" not in health_cols:
+            self._conn.execute(
+                "ALTER TABLE ingestion_health ADD COLUMN rejected_non_user INTEGER NOT NULL DEFAULT 0"
+            )
 
     def _secure_files(self) -> None:
         for suffix in ("", "-wal", "-shm", "-journal"):
@@ -473,6 +482,30 @@ class ImprovementStore:
                                 total_invalid_batches = total_invalid_batches + 1
                             """,
                             (host,),
+                        )
+                    if prune_processed:
+                        quarantine = ensure_private_dir(inbox_dir / ".quarantine" / host)
+                        with contextlib.suppress(OSError):
+                            os.replace(batch_path, quarantine / batch_path.name)
+                    continue
+
+                non_user_count = sum(1 for item in batch["events"] if item.get("origin") != "user")
+                if non_user_count:
+                    batches_invalid += 1
+                    with self.transaction() as conn:
+                        conn.execute(
+                            "INSERT INTO invalid_batches(host, batch_name, reason, recorded_at) VALUES(?,?,?,?)",
+                            (host, batch_path.name[:80], "non_user_origin", now_iso),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO ingestion_health(host, total_invalid_batches, rejected_non_user)
+                            VALUES(?, 1, ?)
+                            ON CONFLICT(host) DO UPDATE SET
+                                total_invalid_batches = total_invalid_batches + 1,
+                                rejected_non_user = rejected_non_user + excluded.rejected_non_user
+                            """,
+                            (host, non_user_count),
                         )
                     if prune_processed:
                         quarantine = ensure_private_dir(inbox_dir / ".quarantine" / host)

@@ -15,9 +15,10 @@ BMBP (macOS, awake)
   ~/Library/Application Support/DeskAgent/runs/*.jsonl   (read-only, never modified)
         │
         ▼
-  scripts/improvement_sender.py (LaunchAgent every 300s)
+  scripts/improvement_sender.py (LaunchAgent WatchPaths throttle 60s + every 300s)
   - separate owner-only state dir (dev/ino + byte offset + durable bounded outbox)
   - strict JSONL parse, content-free v1 sanitization, HMAC-SHA256 ID remapping
+  - sends only runs whose run_start has origin="user" (counts skipped_by_origin)
   - excludes improvement_self / source="improvement_loop"
   - sends over pinned SSH alias (BatchMode, StrictHostKeyChecking=yes, no shell/forwarding/TTY)
         │  (stdin JSON batch, <= 1 MiB, <= 2000 events)
@@ -27,11 +28,11 @@ Mac mini (Linux)
   scripts/improvement_receiver.py --host bmbp --inbox-dir <inbox>
   - ignores stdin host, binds fixed --host
   - refuses any non-empty SSH_ORIGINAL_COMMAND
-  - strict v1 validation + atomic 0700/0600 persist + fsync BEFORE JSON ACK
+  - strict v1 validation + origin="user" check + atomic 0700/0600 persist + fsync BEFORE JSON ACK
   - idempotent duplicate replay (matching SHA-256 -> duplicate: true)
         │
         ▼
-  deskagent.improvement.cli cycle (systemd user timer every 15m)
+  deskagent.improvement.cli cycle (systemd .path on inbox/bmbp + user timer every 15m)
   - non-blocking exclusive advisory lock (cycle.lock) + persistent disable flag
   - transactional SQLite WAL store (synchronous=FULL, secure_delete=ON, 0700/0600)
   - run timing recompute (strict pairing, span union, human-wait split, unknown on missing verify)
@@ -66,8 +67,10 @@ Optional limits: `--max-bytes` (default `1048576`), `--max-events` (default `200
   --source-rev unknown
 ```
 
-Use the app's own revision when available. Clean macOS builds stamp the 12-character
-Git revision in `DeskAgentSourceRevision`. The sender reads it from `run_start`,
+Use the app's own revision when available. Clean macOS builds (`dev_build.sh` and
+`build_app.sh`, via `stamp_source_revision` in `dev_sign_lib.sh`) stamp the 12-character
+Git revision in `DeskAgentSourceRevision` before signing, and `dev_install.sh` keeps it
+when copying `Info.plist`. The sender reads it from `run_start`,
 remembers it across scans and batches different revisions separately. Keep the
 fallback `unknown` unless you know the installed app's revision. The sender and
 developer checkout can each run a different version.
@@ -140,6 +143,7 @@ All directories are created with mode `0700` and files with mode `0600` (symlink
 - Sensitive string patterns (URLs, absolute paths, emails, bearer/API tokens, control chars) fail validation on both sender and receiver.
 - Unknown tool names are rejected; unknown event types are dropped and counted under `unknown_events`.
 - Self-activity (`improvement_self` or `source="improvement_loop"`) is excluded at both sender and store ingest.
+- Run origin allowlist (`origin` enum: `user`, `command`, `test`): `RunLog.startRun` stamps `origin` on every `run_start` (`user` for normal panel/voice/typing/skill/instant runs, `command` for `--ask`, `test` for `DESKAGENT_DEV_HARNESS` builds, `DESKAGENT_RUN_ORIGIN=test`, or an active `test-session` support-dir expiry marker at most 4 hours ahead; split children inherit their parent's origin). The sender transmits only runs whose `run_start` declares `origin: user` (counting skips in `skipped_by_origin`, including across partial reads and backfill truncation). Both the receiver and store refuse any event whose `origin` is not `user` (counting refusals in `ingestion_health.rejected_non_user` and the digest).
 
 ## Budgets, Limits & Retention
 
@@ -157,8 +161,8 @@ All directories are created with mode `0700` and files with mode `0600` (symlink
 | Candidate diff limit | `<= 3` files, `<= 120` changed lines, allowlisted paths only |
 | Research cache rate limit | `1` lookup per topic per `7` days (offline seeded fallback) |
 | Digest cap | Top `5` issues, max `3` sanitized samples per issue |
-| Sender schedule (BMBP) | Every `300s` (`5m`) while awake (`ProcessType=Background`) |
-| Mini loop schedule | Every `15m` (`OnUnitActiveSec=15min`, `Persistent=true`) |
+| Sender schedule (BMBP) | `WatchPaths` (`ThrottleInterval=60s`) + every `300s` (`5m`) while awake (`ProcessType=Background`) |
+| Mini loop schedule | `deskagent-improvement.path` on `inbox/bmbp` (`TriggerLimitIntervalSec=0`) + every `15m` (`OnUnitActiveSec=15min`, `Persistent=true`, `StartLimitIntervalSec=0`) |
 
 ## Multi-Host Enrollment (No Shared Keys)
 
@@ -172,7 +176,7 @@ All directories are created with mode `0700` and files with mode `0600` (symlink
 ## Operations: Install, Status, Pause, Disable, Remove, Restore
 
 Templates live under `packaging/improvement/`:
-- `systemd/deskagent-improvement.service` & `.timer`
+- `systemd/deskagent-improvement.service`, `.timer` & `.path`
 - `launchd/com.deskagent.improvement.sender.plist`
 - `ssh/authorized_keys.example` & `config.bmbp.example`
 - `install.sh` (dry-run command reference only; installs nothing)

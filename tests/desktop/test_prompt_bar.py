@@ -2407,67 +2407,75 @@ class Agent:
                         os.kill(event["pid"], 9)
 
 
-@pytest.fixture(scope="session")
-def harness_binary() -> Path:
+HARNESS_SOURCES = [
+    "PromptAgent.swift",
+    "TaskCoordinator.swift",
+    "TaskSplit.swift",
+    "BrowserSplitChild.swift",
+    "TaskControls.swift",
+    "ActionLeases.swift",
+    "OwnerTakeover.swift",
+    "SceneReader.swift",
+    "SpeechEvents.swift",
+    "SpeechActivityGate.swift",
+    "LiveRequest.swift",
+    "SpeakingGate.swift",
+    "DocumentGuard.swift",
+    "LiveRequestDriver.swift",
+    "ClaudeSession.swift",
+    "CloudPlanner.swift",
+    "CloudSpendLedger.swift",
+    "CloudSpeech.swift",
+    "CloudSpeechAdapters.swift",
+    "CloudSpeechSource.swift",
+    "AnthropicDirectPlanner.swift",
+    "CommandEnvelope.swift",
+    "FastPathAuth.swift",
+    "FastPathVerify.swift",
+    "InstantCommand.swift",
+    "SkillCommand.swift",
+    "ControlGrounding.swift",
+    "VisualCrop.swift",
+    "StepGroup.swift",
+    "ChangeSignal.swift",
+    "ActionGate.swift",
+    "FrontWindow.swift",
+    "BackgroundWindowGate.swift",
+    "PanelPlacement.swift",
+    "SpeechInput.swift",
+    "PanelClickGate.swift",
+    "RunLog.swift",
+    "ModelRouter.swift",
+    "StuckDetector.swift",
+    "TaskEscalation.swift",
+    "AppNotes.swift",
+    "DrawGeometry.swift",
+    "DrawTool.swift",
+    "DrawEngine.swift",
+    "DrawWire.swift",
+    "DrawService.swift",
+    "DrawMCP.swift",
+]
+
+
+def _compile_harness(harness: Path, *flags: str) -> Path:
     swiftc = require_swiftc()
     return cached_swift_harness(
         swiftc,
         [
             "-parse-as-library",
             "-Onone",
-            "-D",
-            "DESKAGENT_DEV_HARNESS",
-            str(MAC / "PromptAgent.swift"),
-            str(MAC / "TaskCoordinator.swift"),
-            str(MAC / "TaskSplit.swift"),
-            str(MAC / "BrowserSplitChild.swift"),
-            str(MAC / "TaskControls.swift"),
-            str(MAC / "ActionLeases.swift"),
-            str(MAC / "OwnerTakeover.swift"),
-            str(MAC / "SceneReader.swift"),
-            str(MAC / "SpeechEvents.swift"),
-            str(MAC / "SpeechActivityGate.swift"),
-            str(MAC / "LiveRequest.swift"),
-            str(MAC / "SpeakingGate.swift"),
-            str(MAC / "DocumentGuard.swift"),
-            str(MAC / "LiveRequestDriver.swift"),
-            str(MAC / "ClaudeSession.swift"),
-            str(MAC / "CloudPlanner.swift"),
-            str(MAC / "CloudSpendLedger.swift"),
-            str(MAC / "CloudSpeech.swift"),
-            str(MAC / "CloudSpeechAdapters.swift"),
-            str(MAC / "CloudSpeechSource.swift"),
-            str(MAC / "AnthropicDirectPlanner.swift"),
-            str(MAC / "CommandEnvelope.swift"),
-            str(MAC / "FastPathAuth.swift"),
-            str(MAC / "FastPathVerify.swift"),
-            str(MAC / "InstantCommand.swift"),
-            str(MAC / "SkillCommand.swift"),
-            str(MAC / "ControlGrounding.swift"),
-            str(MAC / "VisualCrop.swift"),
-            str(MAC / "StepGroup.swift"),
-            str(MAC / "ChangeSignal.swift"),
-            str(MAC / "ActionGate.swift"),
-            str(MAC / "FrontWindow.swift"),
-            str(MAC / "BackgroundWindowGate.swift"),
-            str(MAC / "PanelPlacement.swift"),
-            str(MAC / "SpeechInput.swift"),
-            str(MAC / "PanelClickGate.swift"),
-            str(MAC / "RunLog.swift"),
-            str(MAC / "ModelRouter.swift"),
-            str(MAC / "StuckDetector.swift"),
-            str(MAC / "TaskEscalation.swift"),
-            str(MAC / "AppNotes.swift"),
-            str(MAC / "DrawGeometry.swift"),
-            str(MAC / "DrawTool.swift"),
-            str(MAC / "DrawEngine.swift"),
-            str(MAC / "DrawWire.swift"),
-            str(MAC / "DrawService.swift"),
-            str(MAC / "DrawMCP.swift"),
-            str(HARNESS),
+            *flags,
+            *(str(MAC / name) for name in HARNESS_SOURCES),
+            str(harness),
         ],
         timeout=120,
     )
+
+
+@pytest.fixture(scope="session")
+def harness_binary() -> Path:
+    return _compile_harness(HARNESS, "-D", "DESKAGENT_DEV_HARNESS")
 
 
 @pytest.fixture
@@ -23133,3 +23141,118 @@ def test_cu30_live_mixed_fixture_and_browser(tmp_path: Path) -> None:
         for p in (fix_proc, front_proc):
             with contextlib.suppress(subprocess.TimeoutExpired):
                 p.wait(timeout=5)
+
+
+# --- run origin (SI-1): a regular build, without DESKAGENT_DEV_HARNESS -----------
+
+ORIGIN_HARNESS = REPO_ROOT / "tests" / "fixtures" / "run_origin_harness.swift"
+
+
+@pytest.fixture(scope="session")
+def origin_binary() -> Path:
+    return _compile_harness(ORIGIN_HARNESS)
+
+
+@pytest.fixture
+def make_origin_agent(origin_binary: Path, tmp_path: Path) -> Iterator[Callable[..., Agent]]:
+    agents: list[Agent] = []
+
+    def make(**env: str) -> Agent:
+        agents.append(Agent(origin_binary, tmp_path / str(len(agents)), driver_app=None, **env))
+        return agents[-1]
+
+    yield make
+    for agent in agents:
+        agent.close()
+
+
+def _run_origins(agent: Agent) -> list[tuple[str, str]]:
+    """(input, origin) of every run_start written so far, ignoring a line still being written."""
+    return [
+        (event["input"], event["origin"])
+        for path in _run_files(agent)
+        for line in path.read_text(encoding="utf-8").split("\n")[:-1]
+        if (event := json.loads(line))["event"] == "run_start"
+    ]
+
+
+@pytest.mark.macos
+def test_run_origin_resolution(make_origin_agent: Callable[..., Agent], tmp_path: Path) -> None:
+    agent, now, window = make_origin_agent(), 1000.0, 4 * 3600
+
+    def resolve(base: str, marker: str | None = None, **fields: Any) -> str:
+        (tmp_path / "test-session").unlink(missing_ok=True)
+        if marker is not None:
+            (tmp_path / "test-session").write_text(marker, encoding="utf-8")
+        reply = agent.send("resolve", base=base, dir=str(tmp_path), now=now, **fields)
+        assert reply["devBuild"] is False
+        return str(reply["origin"])
+
+    env = {"DESKAGENT_RUN_ORIGIN": "test"}
+    assert [resolve(base) for base in ("user", "command", "test")] == ["user", "command", "test"]
+    assert {resolve(base, dev=True) for base in ("user", "command", "test")} == {"test"}
+    assert [resolve(base, env=env) for base in ("user", "command", "test")] == [
+        "test",
+        "command",
+        "test",
+    ]
+    assert resolve("user", env={"DESKAGENT_RUN_ORIGIN": "user"}) == "user"
+    for marker in (str(now + 1), f"{now + window}\n"):
+        assert [resolve(base, marker) for base in ("user", "command", "test")] == [
+            "test",
+            "command",
+            "test",
+        ], marker
+    for marker in (str(now), str(now - 1), str(now + window + 1), "soon", "inf", "nan", ""):
+        assert resolve("user", marker) == "user", marker
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("downgrade", [None, "env", "marker"])
+def test_voice_and_typed_open_runs_record_origin_in_a_regular_build(
+    make_origin_agent: Callable[..., Agent], downgrade: str | None
+) -> None:
+    agent = make_origin_agent(**({"DESKAGENT_RUN_ORIGIN": "test"} if downgrade == "env" else {}))
+    if downgrade == "marker":
+        (agent.support / "test-session").write_text(str(time.time() + 600), encoding="utf-8")
+    expected = "test" if downgrade else "user"
+
+    agent.send("addLive", text="[finished speaking] nothing to do")
+    agent.until(lambda s: s["phase"] != "running", "the voice run")
+    _wait(lambda: _run_origins(agent) == [("speech", expected)] or None, "the voice run_start")
+
+    agent.send("typedOpen", text="open Calculator")
+    agent.until(lambda s: s["phase"] == "done", "the typed open")
+    _wait(
+        lambda: sorted(_run_origins(agent)) == [("speech", expected), ("typed", expected)] or None,
+        "the typed run_start",
+    )
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("idle", [True, False], ids=["idle-worker", "new-worker"])
+@pytest.mark.parametrize("origin", ["command", "test"])
+def test_split_children_inherit_the_parent_origin(
+    make_origin_agent: Callable[..., Agent], origin: str, idle: bool
+) -> None:
+    agent = make_origin_agent()
+    agent.send("split", origin=origin, idle=idle, text="Check AppA and check AppB now")
+    _wait(
+        lambda: [o for _, o in _run_origins(agent)] == [origin, origin] or None,
+        "a run_start from each child",
+    )
+    state = agent.until(
+        lambda s: not (s["splitActive"] or s["parentRunning"] or s["secondRunning"]),
+        "the split to finish",
+    )
+    # The override ends with the child (and a new worker never inherits it permanently).
+    assert state["secondOrigin"] == "user"
+    if idle:
+        agent.send("runSecond", text="nothing more")
+        _wait(
+            lambda: (
+                sorted(o for _, o in _run_origins(agent)) == sorted([origin, origin, "user"])
+                or None
+            ),
+            "the later run_start",
+        )

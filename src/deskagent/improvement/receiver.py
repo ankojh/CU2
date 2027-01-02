@@ -99,6 +99,13 @@ def receive_batch_bytes(
     except SchemaValidationError as exc:
         raise ReceiverError("validation_failed", str(exc)) from exc
 
+    non_user_count = sum(1 for item in validated["events"] if item.get("origin") != "user")
+    if non_user_count:
+        raise ReceiverError(
+            "non_user_origin",
+            f"batch contains {non_user_count} event(s) without origin=user",
+        )
+
     batch_id = str(validated["batch_id"])
     canonical = _canonical_json_bytes(validated)
     digest = hashlib.sha256(canonical).hexdigest()

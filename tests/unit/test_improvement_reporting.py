@@ -50,6 +50,7 @@ def seed(
                     host_id=host,
                     id_salt=b"s" * 32,
                     source_rev=source_rev,
+                    origin="user",
                     seq=seq,
                     file_hash=run_name,
                     line_offset=seq,

@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch CU2 mini inbox for new bmbp telemetry batches
+
+[Path]
+PathChanged=%h/.local/share/cu2-improvement/inbox/bmbp
+Unit=deskagent-improvement.service
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=paths.target

@@ -306,13 +306,14 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
         lines.append("No host batches ingested yet.")
     else:
         lines.append(
-            "| Host | Last Sync | Batches | Events | Dups | Invalid | Gaps | Malformed | Overflow | Unknown |"
+            "| Host | Last Sync | Batches | Events | Dups | Invalid | Non-User | Gaps | Malformed | Overflow | Unknown |"
         )
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for h in health:
             lines.append(
                 f"| `{h['host']}` | `{h['last_sync_at'] or '-'}` | {h['total_batches']} | "
                 f"{h['total_events']} | {h['total_duplicates']} | {h['total_invalid_batches']} | "
+                f"{h.get('rejected_non_user', 0)} | "
                 f"{h['gaps']} | {h['malformed']} | {h['dropped_overflow']} | {h['unknown_events']} |"
             )
     lines.append("")

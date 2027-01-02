@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import configparser
 import io
 import json
 import os
+import plistlib
 import re
 import stat
 import subprocess
@@ -14,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from deskagent.improvement import receiver, schema, sender
+from deskagent.improvement import digest, receiver, schema, sender
 from deskagent.improvement.receiver import ReceiverError, receive_batch_bytes
 from deskagent.improvement.schema import SchemaValidationError
 from deskagent.improvement.sender import SenderConfig, SenderRunResult, run_sender_once
@@ -35,12 +37,19 @@ SECRETS = (
 
 
 def raw(event: str = "run_start", at: float = 1.0, run: str = "run-a", **extra: Any) -> str:
+    if event == "run_start":
+        extra = {"origin": "user", **extra}
     return json.dumps({"event": event, "at": at, "run": run, **extra}) + "\n"
 
 
 def sanitize(payload: dict[str, Any], seq: int = 1) -> dict[str, Any]:
     return schema.sanitize_raw_event(
-        payload, host_id="bmbp", id_salt=SALT, seq=seq, file_hash="f", line_offset=seq
+        {"origin": "user", **payload},
+        host_id="bmbp",
+        id_salt=SALT,
+        seq=seq,
+        file_hash="f",
+        line_offset=seq,
     )
 
 
@@ -306,7 +315,7 @@ def test_replacement_truncation_and_pruning(tmp_path: Path) -> None:
     result = run_sender_once(cfg)
     assert (result.new_events, result.replaced_files) == (1, 1)
 
-    path.write_text(raw("result", 6), encoding="utf-8")  # same inode, shorter
+    path.write_text(raw(run="c", at=6), encoding="utf-8")  # same inode, shorter
     result = run_sender_once(cfg)
     assert result.new_events == 1 and result.gaps == 1
 
@@ -361,11 +370,19 @@ def test_bounded_initial_file_backfill_first_cycle(tmp_path: Path) -> None:
 def test_files_skipped_by_backfill_stay_skipped_until_appended(tmp_path: Path) -> None:
     cfg = config(tmp_path, backfill_files=2)
     for index in range(5):
-        os.utime(write(cfg, f"{index}.jsonl", raw(run=f"r{index}")), (index, index))
+        origin = "test" if index == 1 else "user"
+        os.utime(write(cfg, f"{index}.jsonl", raw(run=f"r{index}", origin=origin)), (index, index))
     assert [run_sender_once(cfg).new_events for _ in range(3)] == [2, 0, 0]
-    write(cfg, "0.jsonl", raw("result", 2, "r0"))
+    write(cfg, "0.jsonl", raw("result", run="r0", at=2, outcome="done"))
+    write(cfg, "1.jsonl", raw("result", run="r1", at=2, outcome="done"))
     result = run_sender_once(cfg)
     assert (result.new_events, result.pruned_files) == (1, 0)
+    assert result.skipped_by_origin["test"] == 1
+    assert result.skipped_by_origin["missing"] == 0
+    events = inbox_events(tmp_path / "inbox")
+    assert [(e["event"], e["origin"], e["t_rel_ms"]) for e in events if e["event"] == "result"] == [
+        ("result", "user", 1000.0)
+    ]
 
 
 def test_missing_runs_dir_does_not_consume_the_initial_backfill(tmp_path: Path) -> None:
@@ -385,7 +402,7 @@ def test_initial_backfill_is_bounded_by_bytes(tmp_path: Path) -> None:
     assert sender.INITIAL_BACKFILL_MAX_BYTES == 256 * 1024
     line = raw("engine_ready", 2)
     cfg = config(tmp_path, backfill_max_bytes=len(line) * 2 + 5)
-    write(cfg, "a.jsonl", line * 10)
+    write(cfg, "a.jsonl", raw() + line * 10)
     result = run_sender_once(cfg)
     assert (result.new_events, result.malformed) == (2, 0)
     assert result.backfill_truncated >= 1
@@ -400,7 +417,7 @@ def test_incremental_reads_are_bounded_and_resume(
     assert sender.MAX_INCREMENTAL_READ_BYTES == 4 * 1024 * 1024
     line = raw("engine_ready", 2)
     cfg = config(tmp_path)
-    write(cfg, "a.jsonl", line)
+    write(cfg, "a.jsonl", raw())
     run_sender_once(cfg)
     monkeypatch.setattr(sender, "MAX_INCREMENTAL_READ_BYTES", len(line) * 2 + 5)
     write(cfg, "a.jsonl", line * 5)
@@ -423,9 +440,9 @@ def test_self_activity_is_excluded(tmp_path: Path) -> None:
     write(
         cfg,
         "a.jsonl",
-        raw(improvement_self=True) + raw(source="improvement_loop") + raw("result", 2),
+        raw() + raw(improvement_self=True) + raw(source="improvement_loop") + raw("result", 2),
     )
-    assert run_sender_once(cfg).new_events == 1
+    assert run_sender_once(cfg).new_events == 2
 
 
 def test_malformed_lines_and_secrets_never_reach_the_inbox(tmp_path: Path) -> None:
@@ -436,7 +453,7 @@ def test_malformed_lines_and_secrets_never_reach_the_inbox(tmp_path: Path) -> No
         "garbage\n"
         + '{"event":"run_start","event":"result","at":1}\n'
         + '{"event":"run_start","at":NaN}\n'
-        + '{"event":"run_start","at":1e999}\n'
+        + '{"event":"run_start","origin":"user","at":1e999}\n'
         + raw(prompt=SECRETS[3], url=SECRETS[0], app=SECRETS[1], tool="evil-tool", attempts=-1),
     )
     result = run_sender_once(cfg)
@@ -449,8 +466,8 @@ def test_malformed_lines_and_secrets_never_reach_the_inbox(tmp_path: Path) -> No
 @pytest.mark.parametrize(
     "line",
     [
-        '{"event":"run_start","at":1' + "0" * 400 + "}\n",
-        '{"event":"run_start","at":1,"attempts":1' + "0" * 400 + "}\n",
+        '{"event":"run_start","origin":"user","at":1' + "0" * 400 + "}\n",
+        '{"event":"run_start","origin":"user","at":1,"attempts":1' + "0" * 400 + "}\n",
         "[" * 30_000 + "]" * 30_000 + "\n",
     ],
     ids=["huge-at", "huge-metric", "deep-nesting"],
@@ -767,7 +784,7 @@ def test_replaced_file_drops_the_previous_revision(tmp_path: Path) -> None:
     path = write(cfg, "a.jsonl", raw(source_rev="aaaaaaa"))
     run_sender_once(cfg)
     replacement = tmp_path / "new"
-    replacement.write_text(raw("result", 2), encoding="utf-8")
+    replacement.write_text(raw(at=2), encoding="utf-8")
     os.replace(replacement, path)
     run_sender_once(cfg)
     assert [e["source_rev"] for e in inbox_events(tmp_path / "inbox")] == ["aaaaaaa", "ccccccc"]
@@ -776,7 +793,7 @@ def test_replaced_file_drops_the_previous_revision(tmp_path: Path) -> None:
 def test_byte_capped_batches_round_trip(tmp_path: Path) -> None:
     cap = 4_000
     cfg = config(tmp_path, mode="ssh", ssh_alias="mini", max_batch_bytes=cap, force_retry=True)
-    write(cfg, "a.jsonl", "".join(raw("engine_ready", n) for n in range(1, 101)))
+    write(cfg, "a.jsonl", raw() + "".join(raw("engine_ready", n) for n in range(1, 100)))
     run_sender_once(cfg, ssh_transport=failing_transport)
     queued = outbox_batches(cfg)
     assert len(queued) > 1 and all(len(data) <= cap for data in queued)
@@ -793,7 +810,7 @@ def test_batch_serialization_work_is_linear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = config(tmp_path, mode="ssh", ssh_alias="mini")
-    write(cfg, "a.jsonl", "".join(raw("engine_ready", n) for n in range(1, 401)))
+    write(cfg, "a.jsonl", raw() + "".join(raw("engine_ready", n) for n in range(1, 400)))
     real_dumps = json.dumps
     serialized: list[int] = []
 
@@ -831,3 +848,201 @@ def test_transport_errors_leak_no_details(tmp_path: Path, error: Exception, code
     visible = json.dumps([result.to_dict(), sender.sender_status(cfg.state_dir)])
     stored = "".join(p.read_text() for p in cfg.state_dir.rglob("*.json"))
     assert "alice" not in visible + stored
+
+
+# --- run origin (SI-1) ----------------------------------------------------------
+
+NO_SKIPS = {"command": 0, "test": 0, "missing": 0, "invalid": 0, "unreadable": 0}
+HEADERS = {
+    "command": raw(origin="command"),
+    "test": raw(origin="test"),
+    "missing": '{"event":"run_start","at":1,"run":"run-a"}\n',
+    "invalid": raw(origin="robot"),
+    "unreadable": "{not json\n",
+}
+
+
+def skipped(cfg: SenderConfig, result: SenderRunResult) -> dict[str, int]:
+    counts = result.to_dict()["skipped_by_origin"]
+    assert counts == sender.sender_status(cfg.state_dir)["skipped_by_origin"]
+    return dict(counts)
+
+
+def test_only_user_runs_are_sent_and_each_skip_is_counted_once(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    starts = {
+        "user": raw(),
+        **{name: HEADERS[name] for name in ("command", "test", "missing", "invalid")},
+        "number": raw(origin=123),
+        "null": raw(origin=None),
+        "no-start": raw("engine_ready"),
+    }
+    for name, start in starts.items():
+        write(cfg, f"{name}.jsonl", start)
+    first = run_sender_once(cfg)
+    # Later parts of each file keep what its run_start said.
+    for name in starts:
+        write(cfg, f"{name}.jsonl", raw("result", 2))
+    second = run_sender_once(cfg)
+
+    assert (first.new_events, second.new_events) == (1, 1)
+    events = inbox_events(tmp_path / "inbox")
+    assert [(e["event"], e["origin"]) for e in events] == [
+        ("run_start", "user"),
+        ("result", "user"),
+    ]
+    expected = {"command": 1, "test": 1, "missing": 3, "invalid": 2, "unreadable": 0}
+    assert skipped(cfg, first) == skipped(cfg, second) == expected
+
+
+@pytest.mark.parametrize("window", ["lines", "bytes"])
+@pytest.mark.parametrize("header", ["user", *HEADERS])
+def test_origin_rule_holds_when_run_start_precedes_backfill(
+    tmp_path: Path, window: str, header: str
+) -> None:
+    line = raw("engine_ready", 2)
+    limit = (
+        {"backfill_lines": 2} if window == "lines" else {"backfill_max_bytes": len(line) * 2 + 5}
+    )
+    cfg = config(tmp_path, **limit)
+    write(cfg, "a.jsonl", HEADERS.get(header, raw()) + line * 10)
+    first = run_sender_once(cfg)
+    write(cfg, "a.jsonl", raw("result", 3))
+    second = run_sender_once(cfg)
+
+    sent = (2, 1) if header == "user" else (0, 0)
+    assert (first.new_events, second.new_events) == sent
+    assert {e["origin"] for e in inbox_events(tmp_path / "inbox")} <= {"user"}
+    assert skipped(cfg, second) == NO_SKIPS | ({} if header == "user" else {header: 1})
+
+
+def test_replaced_or_truncated_file_forgets_its_origin(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    path = write(cfg, "a.jsonl", raw(origin="command") + raw("result", 2))
+    run_sender_once(cfg)
+
+    replacement = tmp_path / "new"
+    replacement.write_text(raw(origin="test") + raw("result", 2), encoding="utf-8")
+    os.replace(replacement, path)
+    result = run_sender_once(cfg)
+    assert skipped(cfg, result) == NO_SKIPS | {"command": 1, "test": 1}
+
+    path.write_text(raw(), encoding="utf-8")  # same inode, shorter
+    assert run_sender_once(cfg).new_events == 1
+
+
+def test_batch_queued_before_origins_existed_does_not_block_the_queue(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    outbox = cfg.state_dir / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / f"{1:012d}-{'a' * 32}.json").write_bytes(non_user_batch(None))
+    write(cfg, "a.jsonl", raw())
+    result = run_sender_once(cfg)
+    assert (result.ok, result.sent_batches, result.pending_outbox) == (True, 1, 0)
+    assert skipped(cfg, result) == NO_SKIPS | {"missing": 1}
+    assert [e["origin"] for e in inbox_events(tmp_path / "inbox")] == ["user"]
+
+
+def test_schema_origin_is_a_closed_enum() -> None:
+    assert frozenset({"user", "command", "test"}) == schema.ALLOWED_ORIGINS
+    event = sanitize({"event": "run_start", "at": 1})
+    for origin in sorted(schema.ALLOWED_ORIGINS):
+        schema.validate_v1_event(event | {"origin": origin}, expected_host="bmbp")
+    for bad in ("robot", "", 1, True, ["user"]):
+        with pytest.raises(SchemaValidationError):
+            schema.validate_v1_event(event | {"origin": bad}, expected_host="bmbp")
+
+
+def non_user_batch(origin: str | None) -> bytes:
+    """A hand-made batch with one good event and one that is not the owner's."""
+    good = sanitize({"event": "run_start", "at": 1})
+    bad = sanitize({"event": "result", "at": 2}, seq=2)
+    if origin is None:
+        del bad["origin"]
+    else:
+        bad["origin"] = origin
+    return batch_bytes(events=[good, bad])
+
+
+@pytest.mark.parametrize("origin", ["command", "test", None])
+def test_receiver_refuses_non_user_events(tmp_path: Path, origin: str | None) -> None:
+    with pytest.raises(ReceiverError) as refused:
+        receive_batch_bytes(non_user_batch(origin), host="bmbp", inbox_dir=tmp_path / "in")
+    assert refused.value.code == "non_user_origin"
+    assert not list((tmp_path / "in").rglob("*.json"))
+
+
+@pytest.mark.parametrize("origin", ["command", "test", None])
+def test_store_refuses_and_counts_non_user_events(tmp_path: Path, origin: str | None) -> None:
+    (tmp_path / "inbox" / "bmbp").mkdir(parents=True)
+    (tmp_path / "inbox" / "bmbp" / f"{'a' * 32}.json").write_bytes(non_user_batch(origin))
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        assert store.ingest_inbox(tmp_path / "inbox").batches_invalid == 1
+        assert store.get_summary_counts()["events"] == 0
+        (health,) = store.list_health()
+        assert (health["total_invalid_batches"], health["rejected_non_user"]) == (1, 1)
+        reasons = store.conn.execute("SELECT reason FROM invalid_batches").fetchall()
+        assert [row["reason"] for row in reasons] == ["non_user_origin"]
+        report = digest.render_digest_markdown(digest.build_evidence_payload(store))
+    rows = [
+        [cell.strip() for cell in line.split("|")]
+        for line in report.splitlines()
+        if "Non-User" in line or line.startswith("| `bmbp`")
+    ]
+    assert dict(zip(*rows, strict=True))["Non-User"] == "1"
+
+
+def test_store_adds_the_rejected_non_user_column(tmp_path: Path) -> None:
+    path = tmp_path / "db" / "s.sqlite3"
+    with ImprovementStore(path) as store:
+        store.conn.execute("ALTER TABLE ingestion_health DROP COLUMN rejected_non_user")
+        store.conn.execute("INSERT INTO ingestion_health(host) VALUES('bmbp')")
+        store.conn.commit()
+    with ImprovementStore(path) as store:
+        assert store.list_health()[0]["rejected_non_user"] == 0
+
+
+# --- build stamp and prompt delivery (SI-1) -------------------------------------
+
+
+def packaging(name: str) -> str:
+    return (REPO / "packaging" / name).read_text(encoding="utf-8")
+
+
+def test_build_scripts_stamp_the_source_revision_before_signing() -> None:
+    dev_build = packaging("macos/dev_build.sh")
+    for script in (dev_build, packaging("macos/build_app.sh")):
+        assert re.search(r'^source .*dev_sign_lib\.sh"?$', script, re.MULTILINE)
+        assert re.search(r"^stamp_source_revision ", script, re.MULTILINE)
+    # build_app.sh leaves signing to sign_app.sh; dev_build.sh signs in place.
+    assert not re.search(
+        r"^\s*(codesign --force|sign_with_identity)", packaging("macos/build_app.sh"), re.M
+    )
+    signing = [
+        m.start()
+        for m in re.finditer(r"^\s*(codesign --force|sign_with_identity)", dev_build, re.M)
+    ]
+    assert signing and dev_build.index("\nstamp_source_revision ") < min(signing)
+    install = packaging("macos/dev_install.sh")
+    copied = install.index('"$build_app/Contents/Info.plist"')
+    assert copied < install.index("sign_with_identity", copied)
+
+
+def test_delivery_units_trigger_on_new_files() -> None:
+    plist = plistlib.loads(
+        packaging("improvement/launchd/com.deskagent.improvement.sender.plist").encode()
+    )
+    assert any(p.endswith("/DeskAgent/runs") for p in plist["WatchPaths"])
+    assert (plist["ThrottleInterval"], plist["StartInterval"]) == (60, 300)
+
+    def unit(kind: str) -> configparser.ConfigParser:
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read_string(packaging(f"improvement/systemd/deskagent-improvement.{kind}"))
+        return parser
+
+    path = unit("path")["Path"]
+    assert path["PathChanged"].endswith("/inbox/bmbp")
+    assert path["Unit"] == "deskagent-improvement.service"
+    assert path["TriggerLimitIntervalSec"] == "0"
+    assert unit("service")["Unit"]["StartLimitIntervalSec"] == "0"
+    assert unit("timer")["Timer"]["OnUnitActiveSec"] == "15min"

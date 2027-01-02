@@ -19,13 +19,14 @@ import json
 import re
 import subprocess
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .receiver import receive_batch_bytes
 from .schema import (
+    ALLOWED_ORIGINS,
     BATCH_FORMAT_V1,
     INITIAL_BACKFILL_FILES,
     INITIAL_BACKFILL_LINES_PER_FILE,
@@ -68,6 +69,7 @@ DEFAULT_BACKOFF_MAX_S = 900.0
 INITIAL_BACKFILL_MAX_BYTES = 256 * 1024
 MAX_INCREMENTAL_READ_BYTES = 4 * MAX_BATCH_BYTES
 _FILENAME_DAY_RUN_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-([A-Za-z0-9-]+)\.jsonl$")
+_SKIPPED_ORIGIN_BUCKETS = ("command", "test", "missing", "invalid", "unreadable")
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,7 @@ class SenderRunResult:
     backfill_truncated: int
     deferred_backoff: bool
     last_error: str | None = None
+    skipped_by_origin: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,6 +136,7 @@ class SenderRunResult:
             "backfill_truncated": self.backfill_truncated,
             "deferred_backoff": self.deferred_backoff,
             "last_error": self.last_error,
+            "skipped_by_origin": dict(self.skipped_by_origin),
         }
 
 
@@ -151,6 +155,7 @@ def _default_state() -> dict[str, Any]:
             "replaced_files": 0,
             "backfill_truncated": 0,
         },
+        "skipped_by_origin": {k: 0 for k in _SKIPPED_ORIGIN_BUCKETS},
         "retry": {
             "consecutive_failures": 0,
             "next_attempt_at": 0.0,
@@ -192,6 +197,11 @@ def _load_state(state_dir: Path) -> dict[str, Any]:
             v = parsed["health"].get(k, 0)
             if type(v) is int and v >= 0:
                 base["health"][k] = v
+    if isinstance(parsed.get("skipped_by_origin"), dict):
+        for k in _SKIPPED_ORIGIN_BUCKETS:
+            v = parsed["skipped_by_origin"].get(k, 0)
+            if type(v) is int and v >= 0:
+                base["skipped_by_origin"][k] = v
     if isinstance(parsed.get("retry"), dict):
         r = parsed["retry"]
         if type(r.get("consecutive_failures")) is int and r["consecutive_failures"] >= 0:
@@ -321,6 +331,72 @@ def _run_revision(raw: dict[str, Any], config: SenderConfig) -> str:
     return revision if revision != "unknown" else validate_source_rev(config.source_rev)
 
 
+def _classify_run_origin(raw: Mapping[str, Any]) -> str:
+    if "origin" not in raw or raw["origin"] is None:
+        return "missing"
+    value = raw["origin"]
+    if not isinstance(value, str):
+        return "invalid"
+    normalized = value.strip().lower()
+    return normalized if normalized in ALLOWED_ORIGINS else "invalid"
+
+
+def _record_skipped_origin(meta: dict[str, Any], state: dict[str, Any], bucket: str) -> None:
+    if bucket not in _SKIPPED_ORIGIN_BUCKETS:
+        bucket = "invalid"
+    if meta.get("origin_counted") is not None:
+        return
+    meta["origin_counted"] = bucket
+    counts = state.setdefault("skipped_by_origin", {k: 0 for k in _SKIPPED_ORIGIN_BUCKETS})
+    counts[bucket] = int(counts.get(bucket, 0)) + 1
+
+
+def _read_header_run_start(path: Path) -> tuple[str, str | None, float | None]:
+    """Read the first line of a file truncated by backfill to extract origin, rev and t0."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(MAX_EVENT_LINE_BYTES + 1)
+    except OSError:
+        return "unreadable", None, None
+    nl = head.find(b"\n")
+    if nl < 0 or nl > MAX_EVENT_LINE_BYTES:
+        return "unreadable", None, None
+    body = head[:nl].rstrip(b"\r")
+    if not body:
+        return "missing", None, None
+    try:
+        parsed = parse_strict_json_bytes(body, max_bytes=MAX_EVENT_LINE_BYTES)
+    except (SchemaValidationError, OverflowError, RecursionError, ValueError):
+        return "unreadable", None, None
+    if not isinstance(parsed, dict) or parsed.get("event") != "run_start":
+        return "missing", None, None
+    origin = _classify_run_origin(parsed)
+    rev = validate_source_rev(parsed.get("source_rev"))
+    at_val = parsed.get("at")
+    t0: float | None = None
+    if isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and at_val >= 0:
+        with contextlib.suppress(OverflowError):
+            t0 = float(at_val)
+    return origin, rev, t0
+
+
+def _apply_header_metadata(
+    path: Path, meta: dict[str, Any], config: SenderConfig, state: dict[str, Any]
+) -> None:
+    header_origin, header_rev, header_t0 = _read_header_run_start(path)
+    meta["origin"] = header_origin
+    if header_origin == "user":
+        meta["source_rev"] = (
+            header_rev
+            if header_rev and header_rev != "unknown"
+            else validate_source_rev(config.source_rev)
+        )
+        if header_t0 is not None:
+            meta["run_t0_s"] = header_t0
+    else:
+        _record_skipped_origin(meta, state, header_origin)
+
+
 def _scan_single_file(
     path: Path,
     *,
@@ -351,6 +427,8 @@ def _scan_single_file(
 
     if prev_offset == 0:
         meta.pop("source_rev", None)
+        meta.pop("origin", None)
+        meta.pop("origin_counted", None)
         meta.pop("skip_partial", None)
     meta["dev"] = dev
     meta["ino"] = ino
@@ -366,6 +444,7 @@ def _scan_single_file(
             raw_tail = fh.read(max_bytes)
         base_offset = tail_start
         if tail_start > 0:
+            _apply_header_metadata(path, meta, config, state)
             first_nl = raw_tail.find(b"\n")
             if first_nl < 0:
                 # Entire trailing window is one incomplete line; advance to EOF on complete later.
@@ -388,19 +467,27 @@ def _scan_single_file(
             pos += len(line)
         if len(lines_with_offsets) > config.backfill_lines:
             state["health"]["backfill_truncated"] += len(lines_with_offsets) - config.backfill_lines
-            # Find run_start timestamp if it appeared before truncation window.
+            # Find run_start metadata if it appeared before truncation window.
+            early_unreadable = False
             for _, early_line in lines_with_offsets[
                 : len(lines_with_offsets) - config.backfill_lines
             ]:
-                with contextlib.suppress(Exception):
+                try:
                     parsed = parse_strict_json_bytes(
                         early_line.rstrip(b"\r\n"), max_bytes=MAX_EVENT_LINE_BYTES
                     )
-                    if isinstance(parsed, dict) and parsed.get("event") == "run_start":
-                        meta["source_rev"] = _run_revision(parsed, config)
-                        at_val = parsed.get("at")
-                        if isinstance(at_val, (int, float)) and not isinstance(at_val, bool):
-                            meta["run_t0_s"] = float(at_val)
+                except Exception:
+                    early_unreadable = True
+                    continue
+                if isinstance(parsed, dict) and parsed.get("event") == "run_start":
+                    if "origin" not in meta:
+                        meta["origin"] = _classify_run_origin(parsed)
+                    meta["source_rev"] = _run_revision(parsed, config)
+                    at_val = parsed.get("at")
+                    if isinstance(at_val, (int, float)) and not isinstance(at_val, bool):
+                        meta["run_t0_s"] = float(at_val)
+            if "origin" not in meta and early_unreadable:
+                meta["origin"] = "unreadable"
             lines_with_offsets = lines_with_offsets[-config.backfill_lines :]
         new_offset = base_offset + last_nl + 1
     else:
@@ -436,6 +523,8 @@ def _scan_single_file(
             lines_with_offsets.append((pos, line))
             pos += len(line)
         new_offset = start_offset + last_nl + 1
+        if prev_offset > 0 and "origin" not in meta:
+            _apply_header_metadata(path, meta, config, state)
 
     day_hint, run_hint = _extract_filename_hints(path.name)
     file_hash = _file_name_hash(path.name, salt)
@@ -462,6 +551,8 @@ def _scan_single_file(
         if _is_self_event(parsed):
             continue
         if parsed.get("event") == "run_start":
+            if "origin" not in meta:
+                meta["origin"] = _classify_run_origin(parsed)
             meta["source_rev"] = _run_revision(parsed, config)
             at_val = parsed.get("at")
             if isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and at_val >= 0:
@@ -474,6 +565,11 @@ def _scan_single_file(
         if parsed.get("event") == "result":
             meta["ended"] = True
 
+        run_origin = meta.get("origin")
+        if run_origin != "user":
+            _record_skipped_origin(meta, state, str(run_origin) if run_origin else "missing")
+            continue
+
         seq = int(state["seq"]) + 1
         try:
             event = sanitize_raw_event(
@@ -481,6 +577,7 @@ def _scan_single_file(
                 host_id=config.host,
                 id_salt=salt,
                 source_rev=meta.get("source_rev", config.source_rev),
+                origin="user",
                 seq=seq,
                 file_hash=file_hash,
                 line_offset=line_offset,
@@ -578,6 +675,36 @@ def _verify_ack(ack: dict[str, Any], *, expected_host: str, expected_batch_id: s
         and ack.get("host") == expected_host
         and ack.get("batch_id") == expected_batch_id
     )
+
+
+def _drop_non_user_batch(
+    path: Path, raw: bytes, config: SenderConfig, state: dict[str, Any]
+) -> bool:
+    """Drop a queued batch the receiver would refuse for its origin.
+
+    Batches queued before runs carried an origin can never be accepted, and one
+    refused batch at the head would block every later one.
+    """
+    try:
+        batch = validate_v1_batch(
+            parse_strict_json_bytes(raw, max_bytes=config.max_batch_bytes),
+            expected_host=config.host,
+            max_events=config.max_events_per_batch,
+        )
+    except SchemaValidationError:
+        return False
+    runs: dict[str, str] = {}
+    for event in batch["events"]:
+        origin = _classify_run_origin(event)
+        if origin != "user":
+            runs[str(event["run"])] = origin
+    if not runs:
+        return False
+    counts = state["skipped_by_origin"]
+    for bucket in runs.values():
+        counts[bucket] = int(counts.get(bucket, 0)) + 1
+    path.unlink()
+    return True
 
 
 def run_sender_once(
@@ -682,6 +809,8 @@ def run_sender_once(
     else:
         for batch_path in queued:
             raw = batch_path.read_bytes()
+            if _drop_non_user_batch(batch_path, raw, config, state):
+                continue
             try:
                 parsed = parse_strict_json_bytes(raw, max_bytes=config.max_batch_bytes)
                 validated = validate_v1_batch(
@@ -744,6 +873,7 @@ def run_sender_once(
         backfill_truncated=int(health["backfill_truncated"]),
         deferred_backoff=deferred,
         last_error=last_error,
+        skipped_by_origin=dict(state["skipped_by_origin"]),
     )
 
 
@@ -761,6 +891,7 @@ def sender_status(state_dir: Path) -> dict[str, Any]:
         "pending_outbox_batches": len(queued),
         "pending_outbox_bytes": total_bytes,
         "health": dict(state["health"]),
+        "skipped_by_origin": dict(state["skipped_by_origin"]),
         "retry": dict(state["retry"]),
     }
 

@@ -33,6 +33,7 @@ __all__ = [
     "ALLOWED_BOOL_FIELDS",
     "ALLOWED_ENUM_FIELDS",
     "ALLOWED_NUMERIC_FIELDS",
+    "ALLOWED_ORIGINS",
     "ALLOWED_TOP_LEVEL_EVENT_KEYS",
     "BATCH_FORMAT_V1",
     "DEFAULT_AGGREGATE_RETENTION_DAYS",
@@ -746,7 +747,10 @@ ALLOWED_ENUM_FIELDS: dict[str, frozenset[str]] = {
     "model_class": frozenset(
         {"haiku", "sonnet", "opus", "instant", "skill", "local", "unknown", "other"}
     ),
+    "origin": frozenset({"user", "command", "test"}),
 }
+
+ALLOWED_ORIGINS: frozenset[str] = ALLOWED_ENUM_FIELDS["origin"]
 
 ALLOWED_NUMERIC_FIELDS: frozenset[str] = frozenset(
     {
@@ -872,6 +876,7 @@ ALLOWED_TOP_LEVEL_EVENT_KEYS: frozenset[str] = frozenset(
         "refusal_limit",
         "clock",
         "model_class",
+        "origin",
         "metrics",
         "flags",
     }
@@ -1140,6 +1145,7 @@ def sanitize_raw_event(
     host_id: str,
     id_salt: bytes,
     source_rev: str = "unknown",
+    origin: str | None = None,
     seq: int,
     file_hash: str,
     line_offset: int,
@@ -1273,6 +1279,12 @@ def sanitize_raw_event(
 
     if "model" in raw and raw["model"] is not None:
         out["model_class"] = classify_model_class(raw["model"])
+
+    effective_origin = origin if origin is not None else raw.get("origin")
+    if effective_origin is not None:
+        if not isinstance(effective_origin, str) or effective_origin not in ALLOWED_ORIGINS:
+            raise SchemaValidationError("invalid origin")
+        out["origin"] = effective_origin
 
     # Permitted numeric fields (convert seconds -> ms where RunLog logs seconds).
     metrics: dict[str, int | float] = {}

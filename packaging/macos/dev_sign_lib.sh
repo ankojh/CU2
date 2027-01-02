@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared helpers for development builds signed with "DeskAgent Local Signing".
-# Sourced by dev_identity.sh, dev_build.sh and dev_install.sh.
+# Sourced by dev_identity.sh, dev_build.sh, dev_install.sh and build_app.sh.
 
 dev_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dev_repo_root="${repo_root:-$(cd "$dev_script_dir/../.." && pwd)}"
@@ -12,6 +12,26 @@ dev_support_dir="${DESKAGENT_SUPPORT_DIR:-$HOME/Library/Application Support/Desk
 dev_signing_dir="$dev_support_dir/signing"
 dev_keychain="$dev_signing_dir/deskagent-local-signing.keychain-db"
 dev_password_file="$dev_signing_dir/password"
+
+# Stamp clean hex Git source SHA into Info.plist for telemetry revision attribution.
+# Removes any stale DeskAgentSourceRevision first; skips adding when git is
+# unavailable, HEAD is unknown, or the worktree is dirty.
+stamp_source_revision() {
+  local app="$1"
+  local repo="${2:-$dev_repo_root}"
+  local plist="$app/Contents/Info.plist"
+  [ -f "$plist" ] || return 0
+  /usr/libexec/PlistBuddy -c "Delete :DeskAgentSourceRevision" "$plist" >/dev/null 2>&1 || true
+  if command -v git >/dev/null 2>&1 \
+    && git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    && [ -z "$(git -C "$repo" status --porcelain)" ]; then
+    local source_rev
+    source_rev="$(git -C "$repo" rev-parse --verify --short=12 HEAD 2>/dev/null || true)"
+    if [[ "$source_rev" =~ ^[0-9a-f]{7,40}$ ]]; then
+      /usr/libexec/PlistBuddy -c "Add :DeskAgentSourceRevision string $source_rev" "$plist"
+    fi
+  fi
+}
 
 # Run a command with a short timeout, killing only our own child. The
 # command's output is left visible so failures are not hidden.

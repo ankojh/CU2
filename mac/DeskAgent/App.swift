@@ -1946,7 +1946,7 @@ enum PromptCommand {
             print("Usage: DeskAgent --ask \"what you want done\"")
             Darwin.exit(2)
         }
-        let agent = PromptAgent()
+        let agent = PromptAgent(origin: .command)
         let started = Date()
         func line(_ text: String) {
             print(String(format: "%5.1fs  %@", Date().timeIntervalSince(started), text))
