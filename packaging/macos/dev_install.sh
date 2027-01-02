@@ -210,6 +210,39 @@ if is_worker_running "$service_pid"; then
   fail "a worker is running; not installing"
 fi
 
+path_dev() {
+  local p="$1"
+  while [ ! -e "$p" ]; do
+    local parent
+    parent="$(dirname "$p")"
+    if [ "$parent" = "$p" ]; then
+      return 1
+    fi
+    p="$parent"
+  done
+  # GNU stat first: it reads -f as "file system status" and would print that.
+  stat -Lc %d "$p" 2>/dev/null || stat -Lf %d "$p" 2>/dev/null
+}
+
+# Between volumes mv copies, and a copy can stop half way. Only matters when an
+# app in place has to be moved aside.
+check_same_volume() {
+  [ "$first_install" -eq 0 ] || return 0
+  local dest_parent dest_dev stage_dev backup_dev
+  dest_parent="$(dirname "$dest")"
+  dest_dev="$(path_dev "$dest_parent")" || fail "cross_volume: could not determine filesystem for $dest_parent"
+  stage_dev="$(path_dev "$stage_root")" || fail "cross_volume: could not determine filesystem for $stage_root"
+  if [ "$dest_dev" != "$stage_dev" ]; then
+    fail "cross_volume: app folder ($dest_parent) and stage folder ($stage_root) are on different filesystems"
+  fi
+  backup_dev="$(path_dev "$backup_root")" || fail "cross_volume: could not determine filesystem for $backup_root"
+  if [ "$dest_dev" != "$backup_dev" ]; then
+    fail "cross_volume: app folder ($dest_parent) and backup folder ($backup_root) are on different filesystems"
+  fi
+}
+
+check_same_volume
+
 # Stage the new bundle by cloning the installed app (its Resources, including
 # the bundled Python, stay as they are) and replacing the native executable.
 # A build that brings its own bundled Python is staged as it is.

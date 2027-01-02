@@ -2266,8 +2266,8 @@ def test_living_process_with_broken_bundle_without_backup_allows_newer_release(
     assert not pending.exists()
 
 
-def test_relaunch_backoff_does_not_skip_usable_backup_with_real_dev_install(mac: Harness) -> None:
-    # Build stub macOS commands so the real dev_install.sh can run on Linux.
+def _make_installer_stubs(mac: Harness) -> Path:
+    """Stub the macOS commands so the real dev_install.sh can run on Linux."""
     stub_bin = mac.root / "stub-bin"
     stub_bin.mkdir()
     pid_file = mac.root / "fake-app.pid"
@@ -2310,6 +2310,11 @@ exit 1
     signing_dir = mac.support / "signing"
     _write(signing_dir / "deskagent-local-signing.keychain-db", b"dummy")
     _write(signing_dir / "password", b"dummy")
+    return stub_bin
+
+
+def test_relaunch_backoff_does_not_skip_usable_backup_with_real_dev_install(mac: Harness) -> None:
+    stub_bin = _make_installer_stubs(mac)
 
     # Simulate active relaunch backoff while a newer swap moved the old app to backup.
     head1 = mac.publish()
@@ -2572,17 +2577,24 @@ def test_rollback_keeps_displaced_app_until_restored_survives_and_avoids_swap_lo
     assert updater.read_bundle_revision(displaced_path) == head1[:12]
     assert mac.builds() == [] and mac.installs() == []
 
-    # Cycle 2 (after backoff, no newer release): must NOT swap back to head1.
+    # Cycle 2 (after backoff, no newer release): head1 gets one second chance.
     mac.now += 900
     second = updater.run_update(mac.config(runner=fail_for_head1_and_base))
-    assert (second["state"], second["last_error"]) == ("failed", "install_interrupted")
-    assert second["next_retry_at"] is not None
-    assert mac.installed_revision() == mac.base[:12]
-    assert displaced_path.is_dir()
-    assert updater.read_bundle_revision(displaced_path) == head1[:12]
+    assert (second["state"], second["last_error"]) == ("failed", "install_failed")
+    assert mac.installed_revision() == head1[:12]
+
+    # After that both copies stay where they are: no endless swapping.
+    for _ in range(3):
+        mac.now += 7200
+        later = updater.run_update(mac.config(runner=fail_for_head1_and_base))
+        assert (later["state"], later["last_error"]) == ("failed", "install_interrupted")
+        assert later["next_retry_at"] is not None
+        assert mac.installed_revision() == head1[:12]
+        kept = Path(json.loads(pending.read_text(encoding="utf-8"))["backup_app"])
+        assert updater.read_bundle_revision(kept) == mac.base[:12]
     assert mac.builds() == [] and mac.installs() == []
 
-    # Cycle 3 (newer release head2 starts fine): builds and installs head2.
+    # A newer release that starts fine: builds and installs head2.
     head2 = mac.publish()
     third = updater.run_update(mac.config(runner=fail_for_head1_and_base))
     assert third["state"] == "up_to_date"
@@ -2610,7 +2622,7 @@ def test_rollback_interrupted_at_every_step_preserves_startable_copy(
     mac.open_returncode = 1
 
     real_write = updater._write_pending_install
-    real_move = shutil.move
+    real_move = os.rename
     write_count = 0
     move_count = 0
 
@@ -2639,7 +2651,7 @@ def test_rollback_interrupted_at_every_step_preserves_startable_copy(
         return res
 
     monkeypatch.setattr(updater, "_write_pending_install", crash_write)
-    monkeypatch.setattr(shutil, "move", crash_move)
+    monkeypatch.setattr(os, "rename", crash_move)
 
     with pytest.raises(_SimulatedCrash):
         updater._restore_backup_app(
@@ -2654,7 +2666,7 @@ def test_rollback_interrupted_at_every_step_preserves_startable_copy(
         )
 
     monkeypatch.setattr(updater, "_write_pending_install", real_write)
-    monkeypatch.setattr(shutil, "move", real_move)
+    monkeypatch.setattr(os, "rename", real_move)
 
     def assert_copy_invariant() -> None:
         assert _app_can_start(mac.app) or _pending_has_usable_backup(pending), interrupt_at
@@ -2829,3 +2841,229 @@ def test_lasting_recovery_error_does_not_block_a_newer_release(
 
     assert (status["state"], status["installed"]) == ("up_to_date", head2[:12])
     assert not pending.exists()
+
+
+def test_failed_newer_install_still_finds_the_copy_that_starts_again(mac: Harness) -> None:
+    """B fails once, A always fails, C replaces A and fails: B must come back."""
+    stub_bin = _make_installer_stubs(mac)
+    head_b = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head_b[:12], b"b " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head_b, backup_dir=backup_dir, backup_app=backup_app
+    )
+    head_c = mac.publish()
+    py_root = mac.root / "py_inputs"
+    browsers = mac.root / "browser_inputs"
+    _make_python_root(py_root)
+    _make_browsers(browsers)
+    (mac.state / "settings.json").write_text(
+        json.dumps({"python_root": str(py_root), "playwright_browsers": str(browsers)}),
+        encoding="utf-8",
+    )
+    mac.app_pid = None
+    b_launches = 0
+    installs: list[str] = []
+
+    def runner(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        nonlocal b_launches
+        if cmd[0] == "bash" and cmd[1].endswith("dev_install.sh"):
+            run_env = dict(env or {})
+            run_env["PATH"] = f"{stub_bin}:{run_env.get('PATH', '/usr/bin:/bin')}"
+            run_env["STUB_OPEN_RC"] = "1"
+            installs.append(run_env["DESKAGENT_TARGET_REV"])
+            done = subprocess.run(
+                ["bash", str(REPO_ROOT / "packaging" / "macos" / "dev_install.sh")],
+                cwd=REPO_ROOT,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            return updater.CommandResult(done.returncode, done.stdout, done.stderr)
+        if cmd[0] == "open":
+            if mac.installed_revision() != head_b[:12]:
+                return updater.CommandResult(1, "", "")
+            b_launches += 1
+            if b_launches == 1:
+                return updater.CommandResult(1, "", "")
+        return mac.run(cmd, cwd, env, timeout)
+
+    for _ in range(4):
+        updater.run_update(mac.config(runner=runner))
+        if mac.installed_revision() == head_b[:12] and not pending.exists():
+            break
+        mac.now += 7200
+
+    assert installs and set(installs) == {head_c}
+    assert mac.installed_revision() == head_b[:12]
+    assert _app_can_start(mac.app)
+    assert not pending.exists()
+
+
+@pytest.mark.parametrize("starts", [True, False])
+def test_missing_app_without_named_backup_uses_a_spare_copy(mac: Harness, starts: bool) -> None:
+    head = mac.publish()
+    shutil.rmtree(mac.app)
+    spare = mac.support / "install-backups" / "DeskAgent-spare" / "DeskAgent.app"
+    _make_app(spare, mac.base[:12], b"spare " + SPEECH)
+    pending = _write_pending(mac, phase="swapping", target_rev=head)
+    mac.app_pid = None
+    mac.open_returncode = 0 if starts else 1
+
+    status = mac.update()
+
+    assert status["state"] == "failed"
+    assert mac.installed_revision() == mac.base[:12]
+    assert pending.exists() is not starts
+
+
+def test_fallback_copy_never_replaces_an_app_with_a_running_task(mac: Harness) -> None:
+    head = mac.publish()
+    _make_app(mac.app, head[:12], b"new " + SPEECH)
+    (mac.app / "Contents" / "MacOS" / "DeskAgent").unlink()
+    spare = mac.support / "install-backups" / "DeskAgent-spare" / "DeskAgent.app"
+    _make_app(spare, mac.base[:12], b"spare " + SPEECH)
+    pending = _write_pending(mac, phase="launching", target_rev=head)
+    mac.app_pid = "5555"
+    real = updater._is_prompt_or_worker_running
+    checks = 0
+
+    def busy_after_first_check(*args: Any, **kwargs: Any) -> Any:
+        nonlocal checks
+        checks += 1
+        return real(*args, **kwargs) if checks == 1 else "prompt"
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(updater, "_is_prompt_or_worker_running", busy_after_first_check)
+        mac.update()
+    assert not any(args[0] == "kill" for args, _ in mac.calls)
+    assert spare.is_dir() and pending.exists()
+
+    mac.now += 7200
+    mac.update()
+    assert any(args[:2] == ["kill", "-TERM"] for args, _ in mac.calls)
+    assert mac.installed_revision() == mac.base[:12]
+    assert not pending.exists()
+
+
+def test_lasting_signature_timeouts_do_not_block_a_newer_release(mac: Harness) -> None:
+    head1 = mac.publish()
+    _make_app(mac.app, head1[:12], b"new " + SPEECH)
+    pending = _write_pending(mac, phase="launching", target_rev=head1)
+    mac.app_pid = "5555"
+    head2 = mac.publish()
+
+    def slow_codesign(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        if (
+            list(cmd) == ["codesign", "--verify", "--deep", "--strict", str(mac.app)]
+            and mac.installed_revision() == head1[:12]
+        ):
+            return updater.CommandResult(124, "", "timed out")
+        return mac.run(cmd, cwd, env, timeout)
+
+    for _ in range(2):
+        assert updater.run_update(mac.config(runner=slow_codesign))["state"] == "failed"
+        assert mac.installs() == []
+        mac.now += 7200
+    status = updater.run_update(mac.config(runner=slow_codesign))
+
+    assert (status["state"], status["installed"]) == ("up_to_date", head2[:12])
+    assert not pending.exists()
+
+
+def test_only_unexpected_errors_in_a_row_open_the_way_for_a_newer_release(
+    mac: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head1 = mac.publish()
+    _make_app(mac.app, head1[:12], b"new " + SPEECH)
+    _write_pending(mac, phase="launching", target_rev=head1)
+    mac.publish()
+    (mac.state / "state.json").write_text(
+        json.dumps({"recovery_attempts": 2, "recovery_unknown_attempts": 2}), encoding="utf-8"
+    )
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(updater, "_recover_pending_install", boom)
+    assert mac.update()["state"] == "failed"
+    assert mac.installs() == []
+
+
+def test_install_stops_when_app_and_backups_are_on_different_volumes(
+    mac: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mac.publish()
+    real = updater._nearest_existing_dev
+
+    def other_volume(path: Path) -> int | None:
+        dev = real(path)
+        return dev + 1 if dev is not None and path.name == "install-backups" else dev
+
+    monkeypatch.setattr(updater, "_nearest_existing_dev", other_volume)
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "cross_volume")
+    assert mac.installs() == []
+    assert mac.installed_revision() == mac.base[:12]
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_dev_install_checks_volumes_before_moving_anything(mac: Harness, same: bool) -> None:
+    stub_bin = _make_installer_stubs(mac)
+    if not same:
+        _write(
+            stub_bin / "stat",
+            b'#!/bin/sh\ncase "$*" in *support*|*Support*) echo 2;; *) echo 1;; esac\n',
+            0o755,
+        )
+    built = mac.root / "built" / "DeskAgent.app"
+    _make_app(built, "a" * 12, b"new " + SPEECH)
+    backups = mac.root / "support-backups"
+    backups.mkdir()
+    done = subprocess.run(
+        ["bash", str(REPO_ROOT / "packaging" / "macos" / "dev_install.sh")],
+        cwd=REPO_ROOT,
+        env={
+            "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(mac.root),
+            "DESKAGENT_APP_DEST": str(mac.app),
+            "DESKAGENT_BUILD_APP": str(built),
+            "DESKAGENT_SUPPORT_DIR": str(mac.support),
+            "DESKAGENT_STAGE_DIR": str(mac.root / "stage"),
+            "DESKAGENT_BACKUP_DIR": str(backups),
+            "DESKAGENT_PENDING_INSTALL_FILE": str(mac.root / "pending.json"),
+            "DESKAGENT_TARGET_REV": "a" * 40,
+            "DESKAGENT_DEV_SIGN": "adhoc",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if same:
+        assert "cross_volume" not in done.stderr
+    else:
+        assert done.returncode != 0 and "cross_volume" in done.stderr
+        assert mac.installed_revision() == mac.base[:12]
+        assert list(backups.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs the macOS folder layout")
+def test_standard_mac_folders_are_on_one_volume() -> None:
+    home = updater._nearest_existing_dev(Path.home() / "Library" / "Application Support")
+    assert home is not None
+    assert updater._nearest_existing_dev(Path.home() / "Applications") == home
+    assert updater._nearest_existing_dev(Path("/Applications")) == home
