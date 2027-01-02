@@ -587,6 +587,10 @@ def _make_intent(
     )
 
 
+# Shared CI machines can hold a test up. The blocked calls below sleep for 10 seconds,
+# so a broken limit still shows with this extra time.
+CI_DELAY_S = 0.4 if os.environ.get("CI") else 0.0
+
 ObserveHook = Callable[["_TestDriver"], Any]
 DispatchHook = Callable[["_TestDriver", Intent], Any]
 ReadHook = Callable[["_TestDriver", Check, int], Any]
@@ -1762,7 +1766,7 @@ async def test_verify_checks_event_bus_does_not_double_wait_poll_gaps() -> None:
     assert result.ok is False
     # When event_bus.wait_for already waited the poll gap, sleep must not wait it again.
     assert sleeps == []
-    assert elapsed_s < 0.25
+    assert elapsed_s < 0.25 + CI_DELAY_S
 
 
 @pytest.mark.asyncio
@@ -6928,7 +6932,6 @@ async def test_real_time_blocked_approval_is_bounded_and_cleans_up(
         None,
         controller=controller,
         trip=mode == "stop",
-        sleep_s=0.6,
     )
     lock_path = _lock_path(tmp_path, f"approval-{mode}.lock")
     journal = _journal(tmp_path, clock)
@@ -6954,7 +6957,7 @@ async def test_real_time_blocked_approval_is_bounded_and_cleans_up(
             controller,
         )
         elapsed = time.monotonic() - started
-        assert elapsed < 0.3, elapsed
+        assert elapsed < 0.3 + CI_DELAY_S, elapsed
         assert report.status == expected_status, (report.reason, report.receipts)
         assert report.reason == expected_reason
         assert driver.dispatch_count == 0
@@ -7027,7 +7030,7 @@ async def test_real_time_blocked_observe_and_planner_bounded_by_hard_wall(
         controller,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 0.4, elapsed
+    assert elapsed < 0.4 + CI_DELAY_S, elapsed
     assert report.status == TerminalStatus.CANCELLED
     assert report.reason == "wall_limit_exceeded"
     assert driver.dispatch_count == 0
@@ -7098,7 +7101,7 @@ async def test_real_time_blocked_prechecks_bounded_by_hard_wall(
         controller,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 0.4, elapsed
+    assert elapsed < 0.4 + CI_DELAY_S, elapsed
     assert report.status == TerminalStatus.CANCELLED
     assert report.reason == "wall_limit_exceeded"
     assert driver.observe_count == 0
@@ -7174,7 +7177,7 @@ async def test_real_time_blocked_predispatch_check_is_bounded_with_zero_dispatch
             controller,
         )
         elapsed = time.monotonic() - started
-        assert elapsed < 0.4, elapsed
+        assert elapsed < 0.4 + CI_DELAY_S, elapsed
         assert report.status == expected_status, (report.reason, report.receipts)
         assert report.reason == expected_reason
         assert driver.dispatch_count == 0
@@ -7236,7 +7239,7 @@ async def test_real_time_blocked_noop_verification_read_is_bounded_by_hard_wall(
         controller,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 0.4, elapsed
+    assert elapsed < 0.4 + CI_DELAY_S, elapsed
     assert report.status == TerminalStatus.CANCELLED
     assert report.reason == "wall_limit_exceeded"
     assert driver.dispatch_count == 0
@@ -7309,7 +7312,7 @@ async def test_real_time_blocked_post_dispatch_verification_read_keeps_ack_outst
             controller,
         )
         elapsed = time.monotonic() - started
-        assert elapsed < 0.4, elapsed
+        assert elapsed < 0.4 + CI_DELAY_S, elapsed
         assert report.status == TerminalStatus.CANCELLED
         assert report.reason == "wall_limit_exceeded"
         assert driver.dispatch_count == 1
@@ -7325,6 +7328,56 @@ async def test_real_time_blocked_post_dispatch_verification_read_keeps_ack_outst
     await asyncio.sleep(0)
     assert cancelled.is_set() is True
     _assert_lease_reacquirable(lock_path)
+
+
+@pytest.mark.asyncio
+async def test_real_time_wall_limit_seen_first_by_the_action_is_not_reported_as_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def late_watchdog(state: Any) -> None:
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr("deskagent.runtime.controller._run_deadline_watchdog", late_watchdog)
+    clock = _real_clock()
+    scope = _scope()
+    registry = _registry()
+    controller = StopController(clock=clock)
+    authority = PermitAuthority(controller, clock=clock)
+
+    async def dispatch(driver_obj: _TestDriver, intent: Intent) -> Result:
+        del driver_obj, intent
+        await asyncio.sleep(10)
+        raise AssertionError("the wall limit ends the wait")
+
+    driver = _TestDriver(
+        scope,
+        clock,
+        controller=controller,
+        authority=authority,
+        registry=registry,
+        dispatch_fn=dispatch,
+    )
+    journal = _journal(tmp_path, clock)
+    with journal:
+        report = await run(
+            _task(scope),
+            RuntimePorts(
+                scope=scope,
+                driver=driver,
+                registry=registry,
+                journal=journal,
+                direct_step=_fill_step(),
+                clock=clock,
+                controller=controller,
+                authority=authority,
+                lease_path=_lock_path(tmp_path, "wall-first.lock"),
+                sleep=_no_sleep,
+                hard_wall_ns=300_000_000,
+            ),
+            controller,
+        )
+    assert len(driver.permits) == 1
+    assert (report.status, report.reason) == (TerminalStatus.CANCELLED, "wall_limit_exceeded")
 
 
 @pytest.mark.asyncio
@@ -7409,7 +7462,7 @@ async def test_real_time_active_budget_timeout_blocks_and_releases_lease(
         controller,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 0.4, elapsed
+    assert elapsed < 0.4 + CI_DELAY_S, elapsed
     assert report.status == TerminalStatus.BLOCKED
     assert report.reason == "budget_exhausted"
     assert driver.dispatch_count == 0
@@ -7478,7 +7531,7 @@ async def test_real_time_approval_ignoring_cancel_is_bounded_and_detached_cleanl
         controller,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 0.8, elapsed
+    assert elapsed < 0.8 + CI_DELAY_S, elapsed
     assert report.status == TerminalStatus.BLOCKED
     assert report.reason == "approval_expired"
     assert driver.dispatch_count == 0
@@ -7609,7 +7662,7 @@ async def test_real_time_skill_approval_timers_are_bounded(
             approval_timeout_ns=40_000_000 if mode == "expiry" else 30_000_000_000,
             hard_wall_ns=90_000_000 if mode == "wall" else 600_000_000_000,
         )
-        assert elapsed < 0.3, elapsed
+        assert elapsed < 0.3 + CI_DELAY_S, elapsed
         assert report.status == expected_status, (report.reason, report.receipts)
         assert report.reason == expected_reason
         assert driver.dispatch_count == 0
@@ -7682,14 +7735,14 @@ async def test_real_time_skill_confirmation_timers_and_success(
             hard_wall_ns=90_000_000 if mode == "wall" else 600_000_000_000,
         )
         if mode == "success":
-            assert elapsed < 0.5, elapsed
+            assert elapsed < 0.5 + CI_DELAY_S, elapsed
             assert report.status == TerminalStatus.VERIFIED, (report.reason, report.receipts)
             assert report.reason == expected_reason
             assert driver.dispatch_count == 1
             assert holder["confirm_calls"] == 1
             assert any(receipt.state == "VERIFIED" for receipt in report.receipts)
         else:
-            assert elapsed < 0.3, elapsed
+            assert elapsed < 0.3 + CI_DELAY_S, elapsed
             assert report.status == expected_status, (report.reason, report.receipts)
             assert report.reason == expected_reason
             assert driver.dispatch_count == 0

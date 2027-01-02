@@ -22,8 +22,11 @@ model choices, **Speech Language** (on macOS 26 and later), the older
 - **Speak:** press **⌥⇧Space** (Option-Shift-Space) or click the mic button.
   ⌥⇧Space opens the panel and starts listening; pressing it again (or clicking
   the mic button) stops listening. The same shortcut is **Ask DeskAgent…** in
-  the DA menu. Speech uses Apple's on-device Speech framework and needs
-  macOS 26 or later; on older macOS the mic is hidden and typing works.
+  the DA menu. Speech is recognised on this Mac by the Parakeet Ultra model and
+  needs macOS 26 or later; on older macOS the mic is hidden and typing works.
+  The model (about 610 MB) is downloaded once, the first time DeskAgent starts
+  in On-Device mode. Until it has loaded, Apple's on-device recogniser is used;
+  **DA > Speech Mode** shows the download.
   Spoken words appear as they are recognised (settled words and still-changing
   guesses are styled differently). Listening stops by itself after 2 minutes
   without speech, and on screen lock, sleep and quit. A changed input device
@@ -303,12 +306,15 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   Claude Code; sign out or remove its credentials with Claude Code's own
   tools.
 - **Audio in On-Device mode (default) does not leave the Mac and is not saved.**
-  The microphone stream is converted and transcribed on this Mac by Apple's
+  The microphone stream is converted and transcribed on this Mac by the local
+  Parakeet model (`LocalSpeechInput.swift`) or, until that has loaded, by Apple's
   on-device Speech framework (`SpeechInput.swift`). Only in-memory buffers are
-  used (bounded, newest 32 buffers); no audio file is written. Only the
+  used (at most the current utterance, 60 seconds); no audio file is written.
+  The one network request is the model download from `huggingface.co`, which
+  carries no audio or text. Only the
   recognised words become prompt text and are sent like typed words. The local
   context hints (names of running and installed apps and the front window title)
-  are given only to the on-device recogniser to improve accuracy; they are not
+  are given only to Apple's on-device recogniser to improve accuracy; they are not
   written to the run log.
 - **Audio in Cloud mode (opt-in, off by default) leaves the Mac only while the
   mic is on and only after explicit consent for one named provider** (OpenAI
@@ -389,7 +395,8 @@ not instructions.
 Currently **DA > Fast Model** (Haiku, the default) and **DA > Smart Model
 (Slower)** (Sonnet) pick the model; a change made during a run takes effect
 when the turn ends. **Speech Language** chooses Mac Language and Region,
-English (India) or English (US) for on-device speech.
+English (India) or English (US) for Apple's recogniser, which is used until the
+local model has loaded. The local model needs no setting.
 
 **TODO(09):** ticket 09 is not in this build. Document here, once merged and
 verified: automatic model choice (`Auto`, starting on Haiku and stepping up to
@@ -454,10 +461,16 @@ behaviour above (words appear as you speak; Stop always works).
   input pipe closes and it releases the button. A draw call is limited to 400
   strokes and 60 seconds and refuses strokes outside the canvas before
   pressing.
-- Speech lives in `SpeechInput.swift`, `SpeechEvents.swift`,
-  `SpeechActivityGate.swift` and `PanelVoice.swift`, using `SpeechAnalyzer` /
-  `SpeechTranscriber` on macOS 26+; `DeskAgent --transcribe <file>` feeds an
-  audio file through the same path for tests. Ticket 07 adds
+- Speech lives in `LocalSpeechInput.swift`, `SpeechInput.swift`,
+  `SpeechEvents.swift`, `SpeechActivityGate.swift` and `PanelVoice.swift`.
+  `LocalSpeechInput` cuts the microphone stream into utterances and reads each
+  one again as it grows, so the final text comes from the whole sentence. The
+  model runs on the GPU through the `mac/LocalSpeech` package, which wraps
+  FluidAudio. `SpeechInput` holds the Apple fallback (`SpeechAnalyzer` /
+  `SpeechTranscriber`). `DeskAgent --transcribe <file>` feeds an audio file
+  through the local path, and `--engine apple` through Apple's. A build with the
+  Command Line Tools instead of Xcode has no packages and uses Apple's
+  recogniser only. Ticket 07 adds
   `LiveRequest.swift`, `LiveRequestDriver.swift` and `SpeakingGate.swift`.
   CU-19 adds opt-in cloud speech in `CloudSpeech.swift`,
   `CloudSpeechAdapters.swift` and `CloudSpeechSource.swift` (none import

@@ -2376,6 +2376,8 @@ enum Harness {
         var cu20Coordinator: TaskCoordinator?
         var cu20Workers: [String: PromptAgent] = [:]
         var cu20LogDirs: [String: URL] = [:]
+        /// Logs are written in the background: flush them before reading the files.
+        var cu20RunLogs: [String: RunLog] = [:]
         var cu20Permits = DrawPermitStore()
         var cu20CancelOwners: [String] = []
         var cu20ReleasedOwners: [String] = []
@@ -2795,6 +2797,7 @@ enum Harness {
         }
 
         func cu27LogEvents() -> [[String: Any]] {
+            cu20RunLogs["A"]?.flush()
             guard let dir = cu20LogDirs["A"],
                   let files = try? FileManager.default.contentsOfDirectory(
                       at: dir, includingPropertiesForKeys: nil
@@ -2819,6 +2822,7 @@ enum Harness {
         func cu28LogEvents() -> [[String: Any]] {
             var events: [[String: Any]] = []
             for key in ["A", "B"] {
+                cu20RunLogs[key]?.flush()
                 guard let dir = cu20LogDirs[key],
                       let files = try? FileManager.default.contentsOfDirectory(
                         at: dir, includingPropertiesForKeys: nil
@@ -4201,10 +4205,10 @@ enum Harness {
                     return ["ok": false, "code": "busy", "message": "a draw is already running"]
                 }
                 let recorder = runtime.recorderPath
-                if let cancelAfter = fixtureDouble(command["cancelAfterDownMs"]) {
+                if let cancelAfter = fixtureDouble(command["cancelAfterDragMs"]) {
                     DispatchQueue.global(qos: .userInitiated).async {
                         if let recorder {
-                            _ = fixtureWaitRecorderKind(recorder, kind: "down", timeout: 3.0)
+                            _ = fixtureWaitRecorderKind(recorder, kind: "drag", timeout: 3.0)
                         }
                         if cancelAfter > 0 {
                             usleep(useconds_t(min(cancelAfter, 5_000) * 1_000))
@@ -6500,6 +6504,7 @@ enum Harness {
                     hangSemaphore: sem,
                     emitAfterSubscribe: immediateEvents
                 )
+                var emitAfterFirstRead: (() -> Void)?
                 let reader = FakeSignalStateReader(
                     initialValue: initialValue,
                     expectedValue: expectedValue,
@@ -6507,8 +6512,22 @@ enum Harness {
                     clockNs: clockNs,
                     onRead: { seq in
                         src.recordEvent("read_\(seq)")
+                        if seq == 1 { emitAfterFirstRead?() }
                     }
                 )
+                if let emitAfterNs {
+                    // Counted from the first read, so the change never comes before it.
+                    emitAfterFirstRead = { [weak reader] in
+                        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                            deadline: .now() + .nanoseconds(Int(clamping: emitAfterNs))
+                        ) {
+                            if let setValueAfterEmit {
+                                reader?.setValue(setValueAfterEmit)
+                            }
+                            src.emit(pid: pid, windowID: windowID, kind: kAXValueChangedNotification)
+                        }
+                    }
+                }
                 cu14Source = src
                 cu14Reader = reader
                 cu14Relay = nil
@@ -6576,16 +6595,6 @@ enum Harness {
                     dispatch: { _ in
                         cu14DispatchNs = clockNs()
                         src.recordEvent("dispatch")
-                        if let emitAfterNs {
-                            DispatchQueue.global(qos: .userInitiated).asyncAfter(
-                                deadline: .now() + .nanoseconds(Int(clamping: emitAfterNs))
-                            ) {
-                                if let setValueAfterEmit {
-                                    reader.setValue(setValueAfterEmit)
-                                }
-                                src.emit(pid: pid, windowID: windowID, kind: kAXValueChangedNotification)
-                            }
-                        }
                         return fixtureDriverOutcome(mode: driverMode, code: driverCode)
                     }
                 )
@@ -8026,6 +8035,7 @@ enum Harness {
                         stateFileSuffix: key == "A" ? nil : "worker-\(key)",
                         workerID: key == "A" ? nil : "worker-\(key)"
                     )
+                    cu20RunLogs[key] = log
                     // With real gates the worker wires its own, as in the app.
                     let w = try! coord.createWorker(runLog: log, gates: useRealGates ? nil : [PassThroughGate()])
                     if useRealGates {
@@ -8776,6 +8786,7 @@ enum Harness {
                 let aLogDir = baseURL.appendingPathComponent("runs-A", isDirectory: true)
                 cu20LogDirs["A"] = aLogDir
                 let aLog = RunLog(directory: aLogDir, stateFileSuffix: nil, workerID: nil)
+                cu20RunLogs["A"] = aLog
                 let aWorker: PromptAgent
                 do {
                     aWorker = try coord.createWorker(runLog: aLog, gates: nil, actionMode: .background)
@@ -8843,6 +8854,7 @@ enum Harness {
                     let bLogDir = baseURL.appendingPathComponent("runs-B", isDirectory: true)
                     cu20LogDirs["B"] = bLogDir
                     let bLog = RunLog(directory: bLogDir, stateFileSuffix: "worker-B", workerID: "worker-B")
+                    cu20RunLogs["B"] = bLog
                     let bWorker = try! coord.createWorker(runLog: bLog, gates: nil, actionMode: .foreground)
                     cu20Workers["B"] = bWorker
                     cu20Phases["B"] = []
@@ -9429,6 +9441,7 @@ enum Harness {
                     let logDir = baseURL.appendingPathComponent("runs-\(key)", isDirectory: true)
                     cu20LogDirs[key] = logDir
                     let log = RunLog(directory: logDir, stateFileSuffix: suffix, workerID: suffix)
+                    cu20RunLogs[key] = log
                     guard let w = try? coord.createWorker(runLog: log, gates: nil, actionMode: mode) else {
                         return nil
                     }

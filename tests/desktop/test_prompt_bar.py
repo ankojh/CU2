@@ -321,8 +321,9 @@ def handle_control_request(obj):
     if subtype == "initialize":
         log("initialize", request=request, request_id=rid, at=time.time())
         if os.path.exists(os.path.join(HOME, "fail_init")):
-            respond(rid, subtype="error", error="refused")
+            # Logged first: the app may stop this process as soon as it reads the reply.
             log("initialize_failed", at=time.time())
+            respond(rid, subtype="error", error="refused")
             return
         if os.path.exists(os.path.join(HOME, "timeout_init")):
             log("initialize_ignored", at=time.time())
@@ -3069,8 +3070,9 @@ def _state_files(agent: Agent) -> list[Path]:
 CI_DELAY = 0.4 if os.environ.get("CI") else 0.0
 
 
-def _assert_took(actual: float, expected: float, tolerance: float) -> None:
-    low, high = expected - tolerance, expected + tolerance + CI_DELAY
+def _assert_took(actual: float, expected: float, tolerance: float, *, steps: int = 1) -> None:
+    """``steps`` is how many steps were added up: each one can be delayed."""
+    low, high = expected - tolerance, expected + tolerance + CI_DELAY * steps
     assert low <= actual <= high, f"took {actual:.3f}s, expected {low:.3f}s to {high:.3f}s"
 
 
@@ -3262,7 +3264,7 @@ def test_overlapping_actions_matched_by_id_counted_once(agent: Agent) -> None:
     assert [step["app"] for step in steps] == ["Notes", "Notes"]
     assert summary["actionTime"] == pytest.approx(union, abs=1e-6)
     _assert_took(summary["actionTime"], 0.60, 0.12)
-    _assert_took(sum(step["duration"] for step in steps), 0.70, 0.15)
+    _assert_took(sum(step["duration"] for step in steps), 0.70, 0.15, steps=2)
     assert sum(step["duration"] for step in steps) - summary["actionTime"] > 0.05
     assert summary["modelTime"] + summary["actionTime"] == pytest.approx(summary["total"], abs=1e-9)
     assert abs(summary["total"] - wall) <= 0.05 + CI_DELAY
@@ -6561,7 +6563,7 @@ def test_draw_release_table(make_agent: Callable[..., Agent], tmp_path: Path) ->
         canvas={"x": 0, "y": 0, "w": 800, "h": 800},
         speed="normal",
     )
-    _start_draw(agent, normal_line, _rect(0, 0, 800, 800), cancel_recorder, cancelAfterDownMs=20)
+    _start_draw(agent, normal_line, _rect(0, 0, 800, 800), cancel_recorder, cancelAfterDragMs=20)
     cancel_result = _draw_result(agent)
     assert cancel_result["status"] == "cancelled", cancel_result
     assert cancel_result["strokesCompleted"] == 0
@@ -8574,6 +8576,7 @@ def test_warm_spare_stop_denies_old_checks_and_keeps_spare_inert(
         "Stopped.",
     )
     assert [call["tool"] for call in agent.send("gateCalls")["calls"]] == ["click"]
+    _wait(lambda: agent.events("tool_denied"), "the denied tool result")
     assert agent.events("tool_run") == []
     assert [event["tool"] for event in agent.events("tool_denied")] == ["click"]
     state = agent.send("state")

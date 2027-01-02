@@ -1090,8 +1090,9 @@ def test_concurrent_subprocess_advance_has_single_winner(tmp_path: Path) -> None
         (tmp_path / "go").write_text("go", encoding="utf-8")
         deadline = time.monotonic() + 20.0
         while not all(path.exists() for path in result_paths):
-            for proc in procs:
-                if proc.poll() is not None:
+            for proc, path in zip(procs, result_paths, strict=True):
+                # A worker that is done may exit while another still writes its result.
+                if proc.poll() is not None and not path.exists():
                     out, err = proc.communicate(timeout=5)
                     pytest.fail(
                         f"worker exited without result: rc={proc.returncode} "
