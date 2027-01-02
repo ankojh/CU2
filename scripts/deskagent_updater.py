@@ -55,6 +55,8 @@ FETCH_TIMEOUT_SECONDS = 120.0
 BUILD_TIMEOUT_SECONDS = 1800.0
 INSTALL_TIMEOUT_SECONDS = 180.0
 CMD_TIMEOUT_SECONDS = 15.0
+# A deep check hashes the whole bundle, including Python and the browser.
+VERIFY_TIMEOUT_SECONDS = 120.0
 
 STATUS_FILENAME = "status.json"
 STATE_FILENAME = "state.json"
@@ -939,7 +941,7 @@ def _verify_designated_requirement(
         ["codesign", "--verify", "--deep", "--strict", f"-R={req_expr}", str(candidate_app)],
         None,
         env,
-        CMD_TIMEOUT_SECONDS,
+        VERIFY_TIMEOUT_SECONDS,
     )
     if check.returncode != 0:
         raise UpdaterBlocked(
@@ -1001,7 +1003,7 @@ def _verify_app_bundle(
             ["codesign", "--verify", "--deep", "--strict", str(app_path)],
             None,
             env,
-            CMD_TIMEOUT_SECONDS,
+            VERIFY_TIMEOUT_SECONDS,
         )
         if verify.returncode != 0:
             raise UpdaterRetryableError(
@@ -1307,8 +1309,8 @@ def _launch_and_confirm_app(config: UpdaterConfig, run: CommandRunner) -> bool:
     return _confirm_pid_survives(config, run, started_pid)
 
 
-def _is_bundle_runnable(config: UpdaterConfig, app_path: Path, run: CommandRunner) -> bool:
-    """Return True if ``app_path`` has a regular executable, readable Info.plist, and valid signature."""
+def _is_bundle_startable(app_path: Path) -> bool:
+    """Return True if ``app_path`` has a regular executable and a readable Info.plist."""
     if app_path.is_symlink() or not app_path.is_dir():
         return False
     executable = app_path / "Contents" / "MacOS" / "DeskAgent"
@@ -1330,14 +1332,19 @@ def _is_bundle_runnable(config: UpdaterConfig, app_path: Path, run: CommandRunne
         parsed_plist = plistlib.loads(raw_plist)
     except (plistlib.InvalidFileException, ValueError, TypeError):
         return False
-    if not isinstance(parsed_plist, dict):
+    return isinstance(parsed_plist, dict)
+
+
+def _is_bundle_runnable(config: UpdaterConfig, app_path: Path, run: CommandRunner) -> bool:
+    """Return True if ``app_path`` is startable and its signature is valid."""
+    if not _is_bundle_startable(app_path):
         return False
     if sys.platform == "darwin" or config.runner is not None:
         verify = run(
             ["codesign", "--verify", "--deep", "--strict", str(app_path)],
             None,
             _base_env(),
-            CMD_TIMEOUT_SECONDS,
+            VERIFY_TIMEOUT_SECONDS,
         )
         if verify.returncode != 0:
             return False
@@ -1532,7 +1539,9 @@ def _recover_pending_install(
         else None
     )
     has_app = config.app_path.exists() or config.app_path.is_symlink()
-    has_backup = backup_app is not None and _is_bundle_runnable(config, backup_app, run)
+    # The backup is the app that ran before this install. A failed or timed-out
+    # signature check must not discard the only copy that can still start.
+    has_backup = backup_app is not None and _is_bundle_startable(backup_app)
 
     def clear_pending_and_temp() -> None:
         with contextlib.suppress(OSError):

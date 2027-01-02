@@ -2151,6 +2151,23 @@ def test_living_process_with_invalid_signature_stops_and_restores_backup(mac: Ha
     assert any(args == ["kill", "-TERM", "5555"] for args, _ in mac.calls)
 
 
+def test_missing_app_restores_backup_when_its_signature_check_fails(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    pending = _write_pending(
+        mac, phase="swapping", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.codesign_verify_returncode = 124
+
+    mac.update()
+
+    assert mac.installed_revision() == mac.base[:12]
+    assert not pending.exists()
+
+
 def test_living_process_with_broken_bundle_never_stopped_while_task_running(mac: Harness) -> None:
     head = mac.publish()
     backup_dir = mac.support / "install-backups" / "DeskAgent-1"
