@@ -988,7 +988,6 @@ final class FastPathDispatcher {
 
     private let stopState: () -> Bool
     private let isPaused: () -> Bool
-    private let isSpeaking: () -> Bool
     private let currentGeneration: () -> Int64
     private let currentRevision: (CommandTarget) -> Int64
     private let nowUptime: () -> TimeInterval
@@ -1009,7 +1008,6 @@ final class FastPathDispatcher {
     init(
         stopState: @escaping () -> Bool,
         isPaused: @escaping () -> Bool = { false },
-        isSpeaking: @escaping () -> Bool = { false },
         currentGeneration: @escaping () -> Int64,
         currentRevision: @escaping (CommandTarget) -> Int64,
         nowUptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -1030,7 +1028,7 @@ final class FastPathDispatcher {
         dispatchDriverOutcome: @escaping OutcomeDriverDispatch,
         dispatchDriverOutcomeAsync: OutcomeAsyncDriverDispatch? = nil
     ) {
-        self.stopState = stopState; self.isPaused = isPaused; self.isSpeaking = isSpeaking
+        self.stopState = stopState; self.isPaused = isPaused
         self.currentGeneration = currentGeneration; self.currentRevision = currentRevision
         self.nowUptime = nowUptime; self.targetResolver = targetResolver
         self.evidenceResolver = evidenceResolver; self.frontWindowCheck = frontWindowCheck
@@ -1233,10 +1231,6 @@ final class FastPathDispatcher {
 
         // Re-check mutable state after evidence resolution (in case DocumentGuard.probe waited).
         if let postProbeDeny = checkLiveState(discardOnFailure: true).1 { return deny(postProbeDeny) }
-        if classification.effect != .read && isSpeaking() {
-            discardSupplied()
-            return .denied(code: "speaking", reason: "The owner is still speaking.")
-        }
 
         // Resolve target window(s) and check revision + front-window state.
         let resolvedOuter = targetResolver(envelope.target)

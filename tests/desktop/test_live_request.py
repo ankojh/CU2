@@ -23,8 +23,6 @@ HARNESS = REPO_ROOT / "tests" / "fixtures" / "live_request_harness.swift"
 
 pytestmark = pytest.mark.macos
 
-HOLD_REASON = "The owner is still speaking. Prepare this step but do not do it yet."
-
 
 @pytest.fixture(scope="session")
 def harness() -> Path:
@@ -896,7 +894,6 @@ def test_driver_cancel_utterance_is_wired_to_prompt_agent_stop() -> None:
     body = driver[start : start + 500]
     assert "request.cancelUtterance()" in body
     assert "speakingGate.isSpeaking = false" in body
-    assert "holdingRiskyStep = false" in body
     assert "onFinishedSpeech?(latestAudioEnd)" in driver
     bar = (MAC / "PromptBar.swift").read_text(encoding="utf-8")
     assert "onFinishedSpeech" in bar
@@ -1493,23 +1490,6 @@ def test_driver_timer_and_interruption_wiring() -> None:
 # SpeakingGate table checks
 
 
-@dataclass(frozen=True)
-class Wait:
-    def matches(self, decision: dict[str, Any]) -> bool:
-        return decision.get("kind") == "wait" and 0 < decision.get("seconds", 0) <= 1.0
-
-
-@dataclass(frozen=True)
-class DeniedWith:
-    reason: str
-
-    def matches(self, decision: dict[str, Any]) -> bool:
-        return (
-            decision.get("kind") in ("deny", "denyWithCode")
-            and decision.get("reason") == self.reason
-        )
-
-
 ALLOW = {"kind": "allow"}
 
 
@@ -1534,18 +1514,7 @@ def observe(tool: str, response: Any, input: dict[str, Any] | None = None) -> di
     return {"op": "observe", "tool": tool, "input": input or {}, "response": response}
 
 
-def assert_decision(actual: dict[str, Any], expected: Any, label: str) -> None:
-    if isinstance(expected, Wait):
-        assert expected.matches(actual), f"{label}: expected wait, got {actual!r}"
-    elif isinstance(expected, DeniedWith):
-        assert expected.matches(actual), (
-            f"{label}: expected deny {expected.reason!r}, got {actual!r}"
-        )
-    else:
-        assert actual == expected, f"{label}: {actual!r} != {expected!r}"
-
-
-SAFE_WHILE_SPEAKING: list[tuple[str, str, dict[str, Any]]] = [
+EVERYDAY_STEPS: list[tuple[str, str, dict[str, Any]]] = [
     ("read", "get_window_state", {"pid": 1, "window_id": 2}),
     ("read_prefixed", "mcp__cua__list_windows", {}),
     ("zoom", "zoom", {"pid": 1, "window_id": 2}),
@@ -1582,23 +1551,7 @@ SAFE_WHILE_SPEAKING: list[tuple[str, str, dict[str, Any]]] = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("label", "tool", "arguments"),
-    SAFE_WHILE_SPEAKING,
-    ids=[row[0] for row in SAFE_WHILE_SPEAKING],
-)
-def test_gate_allows_reads_and_preparation_while_speaking(
-    harness: Path, label: str, tool: str, arguments: dict[str, Any]
-) -> None:
-    result = call(
-        harness,
-        {"kind": "gate", "isSpeaking": True, "steps": [check(100.0, tool, arguments)]},
-    )
-    assert result["holdReason"] == HOLD_REASON
-    assert_decision(result["steps"][0]["decision"], ALLOW, label)
-
-
-RISKY_WHILE_SPEAKING: list[tuple[str, str, dict[str, Any]]] = [
+FINAL_STEPS: list[tuple[str, str, dict[str, Any]]] = [
     ("click_send", "click", {"name": "Send", "role": "AXButton"}),
     ("click_send_camel", "click", {"name": "SendNow", "role": "AXButton"}),
     ("click_post", "click", {"name": "Post", "role": "AXButton"}),
@@ -1656,12 +1609,11 @@ RISKY_WHILE_SPEAKING: list[tuple[str, str, dict[str, Any]]] = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("label", "tool", "arguments"),
-    RISKY_WHILE_SPEAKING,
-    ids=[row[0] for row in RISKY_WHILE_SPEAKING],
-)
-def test_gate_holds_risky_actions_and_unknowns_while_speaking(
+STEPS = EVERYDAY_STEPS + FINAL_STEPS + [("run_script", "mcp__cua__run_script", {"code": "go()"})]
+
+
+@pytest.mark.parametrize(("label", "tool", "arguments"), STEPS, ids=[row[0] for row in STEPS])
+def test_speech_never_holds_a_step(
     harness: Path, label: str, tool: str, arguments: dict[str, Any]
 ) -> None:
     result = call(
@@ -1669,162 +1621,51 @@ def test_gate_holds_risky_actions_and_unknowns_while_speaking(
         {
             "kind": "gate",
             "isSpeaking": True,
-            "steps": [check(100.0, tool, arguments, started_at=100.0)],
+            "steps": [
+                check(100.0, tool, arguments),
+                check(100.1, tool, arguments) | {"stopped": True},
+            ],
         },
     )
     assert result["steps"][0]["isSpeaking"] is True
-    assert_decision(result["steps"][0]["decision"], Wait(), label)
+    assert result["steps"][0]["decision"] == ALLOW, label
+    assert result["steps"][1]["decision"] == {"kind": "deny", "reason": "Stopped."}, label
 
 
-def test_gate_safe_keys_and_newlines_only_in_a_plain_document(harness: Path) -> None:
-    steps = [
-        check(100.0, "press_key", {"key": "return"}, started_at=100.0),
-        check(100.1, "press_key", {"key": "enter"}, started_at=100.1),
-        check(100.2, "type_text", {"text": "line one\nline two\tindented"}, started_at=100.2),
-        check(
-            100.3,
-            "run_steps",
-            {
-                "steps": [
-                    {"tool": "press_key", "args": {"key": "return"}},
-                    {"tool": "type_text", "args": {"text": "one\ntwo"}},
-                ]
-            },
-            started_at=100.3,
-        ),
-        check(100.4, "type_text", {"text": "bell\u0007"}, started_at=100.4),
-        check(100.5, "type_text", {"text": "hello", "submit": True}, started_at=100.5),
-        check(100.6, "hotkey", {"keys": ["cmd", "delete"]}, started_at=100.6),
-        check(100.7, "press_key", {"key": "a"}, started_at=100.7),
-    ]
-    allowed = call(
-        harness,
-        {"kind": "gate", "isSpeaking": True, "documentTarget": True, "steps": steps},
-    )
-    expected = [ALLOW, ALLOW, ALLOW, ALLOW, Wait(), Wait(), Wait(), Wait()]
-    for index, (step, want) in enumerate(zip(allowed["steps"], expected, strict=True)):
-        assert_decision(step["decision"], want, f"doc-target allow case {index}")
-
-    held = call(harness, {"kind": "gate", "isSpeaking": True, "steps": steps[:4]})
-    for index, step in enumerate(held["steps"]):
-        assert_decision(step["decision"], Wait(), f"non-document held case {index}")
-
-
-def test_gate_holds_up_to_five_seconds_then_denies_with_hold_reason(harness: Path) -> None:
-    tool, arguments = "click", {"name": "Send", "role": "AXButton"}
-    result = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "steps": [
-                check(100.0, tool, arguments, started_at=100.0),
-                check(104.9, tool, arguments, started_at=100.0),
-                check(105.0, tool, arguments, started_at=100.0),
-            ],
-        },
-    )
-    assert result["holdReason"] == HOLD_REASON
-    assert_decision(result["steps"][0]["decision"], Wait(), "start")
-    assert_decision(result["steps"][1]["decision"], Wait(), "4.9s")
-    assert_decision(result["steps"][2]["decision"], DeniedWith(HOLD_REASON), "5.0s")
-
-
-def test_gate_recent_word_changes_shorten_wait_limit_to_one_second(harness: Path) -> None:
-    tool, arguments = "click", {"name": "Send", "role": "AXButton"}
-    recent = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "steps": [
-                {"t": 100.0, "op": "wordsChanged"},
-                check(100.0, tool, arguments, started_at=100.0),
-                check(100.9, tool, arguments, started_at=100.0),
-                check(101.0, tool, arguments, started_at=100.0),
-            ],
-        },
-    )
-    assert_decision(recent["steps"][1]["decision"], Wait(), "recent start")
-    assert_decision(recent["steps"][2]["decision"], Wait(), "recent 0.9s")
-    assert_decision(recent["steps"][3]["decision"], DeniedWith(HOLD_REASON), "recent 1.0s")
-
-    stale = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "steps": [
-                {"t": 100.0, "op": "wordsChanged"},
-                check(101.3, tool, arguments, started_at=101.3),
-                check(105.9, tool, arguments, started_at=101.3),
-                check(106.3, tool, arguments, started_at=101.3),
-            ],
-        },
-    )
-    assert_decision(stale["steps"][1]["decision"], Wait(), "stale start")
-    assert_decision(stale["steps"][2]["decision"], Wait(), "stale 4.6s")
-    assert_decision(stale["steps"][3]["decision"], DeniedWith(HOLD_REASON), "stale 5.0s")
-
-
-def test_gate_denies_run_script_immediately_while_speaking(harness: Path) -> None:
-    result = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "steps": [
-                check(100.0, "mcp__cua__run_script", {"code": "click('Send')"}, started_at=100.0)
-            ],
-        },
-    )
-    assert_decision(result["steps"][0]["decision"], DeniedWith(HOLD_REASON), "run_script")
+def test_no_finish_speaking_message_is_left() -> None:
+    for path in sorted(MAC.glob("*.swift")):
+        source = path.read_text(encoding="utf-8").lower()
+        assert "finish speaking" not in source, path.name
+        assert "owner is still speaking" not in source, path.name
 
 
 def test_gate_element_tokens_come_from_latest_observe(harness: Path) -> None:
-    response = {
-        "snapshot_id": "snap1",
+    first = {
         "elements": [
             {"element_token": "snap1:e1", "role": "AXButton", "name": "Send"},
-            {"element_token": "snap1:e2", "role": "AXTextField", "name": "Message"},
-            {"element_token": "snap1:e3", "role": "AXTextField", "name": "Send notes"},
-        ],
+            {"element_token": "snap1:e2", "role": "AXSecureTextField", "name": "Message"},
+        ]
     }
+    second = json.dumps({"elements": [{"element_token": "snap2:e1", "name": "Preview"}]})
     steps = [
-        observe("get_window_state", response, {"pid": 1, "window_id": 2}),
-        check(100.0, "click", {"element_token": "snap1:e1", "role": "AXButton"}, started_at=100.0),
-        check(
-            100.1, "click", {"element_token": "snap1:e2", "role": "AXTextField"}, started_at=100.1
-        ),
-        check(
-            100.2, "click", {"element_token": "snap1:e3", "role": "AXTextField"}, started_at=100.2
-        ),
-        check(
-            100.3, "click", {"element_token": "snap1:nope", "role": "AXTextField"}, started_at=100.3
-        ),
-        check(100.4, "click", {"name": "Send", "role": "AXButton"}, started_at=100.4),
-        check(100.5, "click", {"name": "Message", "role": "AXTextField"}, started_at=100.5),
-        observe(
-            "get_window_state", {"elements": [{"element_token": "snap2:e1", "name": "Message"}]}
-        ),
-        check(
-            100.6, "click", {"element_token": "snap1:e2", "role": "AXTextField"}, started_at=100.6
-        ),
-        check(
-            100.7, "click", {"element_token": "snap2:e1", "role": "AXTextField"}, started_at=100.7
-        ),
-        observe(
-            "get_window_state",
-            json.dumps({"elements": [{"element_token": "snap3:e1", "name": "Publish"}]}),
-        ),
-        check(100.8, "click", {"element_token": "snap3:e1", "role": "AXButton"}, started_at=100.8),
+        observe("get_window_state", first),
+        {"op": "token", "token": "snap1:e1"},
+        {"op": "token", "token": "snap1:e2"},
+        {"op": "token", "token": "snap1:nope"},
+        observe("get_window_state", second),
+        {"op": "token", "token": "snap1:e1"},
+        {"op": "token", "token": "snap2:e1"},
     ]
-    result = call(harness, {"kind": "gate", "isSpeaking": True, "steps": steps})
-    decisions = [step["decision"] for step in result["steps"] if "decision" in step]
-    expected = [Wait(), ALLOW, Wait(), Wait(), Wait(), ALLOW, Wait(), ALLOW, Wait()]
-    assert len(decisions) == len(expected)
-    for index, (actual, want) in enumerate(zip(decisions, expected, strict=True)):
-        assert_decision(actual, want, f"token check {index}")
+    result = call(harness, {"kind": "gate", "steps": steps})
+    tokens = [step["token"] for step in result["steps"] if "token" in step]
+    unknown = {"known": False, "label": "", "secure": False, "safe": False}
+    assert tokens == [
+        {"known": True, "label": "Send", "secure": False, "safe": False},
+        {"known": True, "label": "Message", "secure": True, "safe": True},
+        unknown,
+        unknown,
+        {"known": True, "label": "Preview", "secure": False, "safe": True},
+    ]
 
 
 def test_gate_parses_real_tree_markdown_snapshot(harness: Path) -> None:
@@ -1837,275 +1678,31 @@ def test_gate_parses_real_tree_markdown_snapshot(harness: Path) -> None:
             "- [7] AXButton\n"
         ),
     }
-    result = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "steps": [
-                observe("get_window_state", response, {"pid": 1, "window_id": 2}),
-                check(
-                    100.0,
-                    "click",
-                    {"element_token": "s0000013b:5"},
-                    started_at=100.0,
-                ),
-                check(
-                    101.0,
-                    "click",
-                    {"element_token": "s0000013b:6"},
-                    started_at=101.0,
-                ),
-                check(
-                    102.0,
-                    "click",
-                    {"element_token": "s0000013b:7"},
-                    started_at=102.0,
-                ),
-                check(
-                    103.0,
-                    "click",
-                    {"element_token": "s0000013b:9"},
-                    started_at=103.0,
-                ),
-            ],
-        },
-    )
-    decisions = [step["decision"] for step in result["steps"] if "decision" in step]
-    expected = [ALLOW, Wait(), Wait(), Wait()]
-    assert len(decisions) == len(expected)
-    for index, (actual, want) in enumerate(zip(decisions, expected, strict=True)):
-        assert_decision(actual, want, f"tree token check {index}")
-
-
-def test_gate_strips_action_capability_metadata_before_risk_matching(harness: Path) -> None:
-    response = {
-        "snapshot_id": "mt1",
-        "pid": 1,
-        "tree_markdown": (
-            "# Window\n"
-            '- [8] AXButton "Show Sidebar" actions=[delete remove] [id=sidebar]\n'
-            '- [9] AXButton "Show Sidebar" custom_actions=[Delete] [id=sidebar2]\n'
-            '- [10] AXButton "Delete" actions=[copy] [id=delete]\n'
-            '- [11] AXButton "Open" custom_actions=[delete] [id=open]\n'
-        ),
-    }
-    steps = [
-        observe("get_window_state", response, {"pid": 1, "window_id": 2}),
-        check(100.0, "click", {"element_token": "mt1:8"}, started_at=100.0),
-        check(100.1, "click", {"element_token": "mt1:9"}, started_at=100.1),
-        check(100.2, "click", {"element_token": "mt1:10"}, started_at=100.2),
-        check(100.3, "click", {"element_token": "mt1:11"}, started_at=100.3),
-        check(
-            100.4,
-            "click",
-            {"name": "Show Sidebar actions=[delete]"},
-            started_at=100.4,
-        ),
-        check(
-            100.5,
-            "click",
-            {"name": "Delete custom_actions=[copy]"},
-            started_at=100.5,
-        ),
-        check(
-            100.6,
-            "click",
-            {"name": "Show Sidebar custom_actions=[Delete, Share]"},
-            started_at=100.6,
-        ),
-        check(
-            100.7,
-            "click",
-            {"x": 10, "y": 20, "name": "Show Sidebar"},
-            started_at=100.7,
-        ),
-    ]
-    result = call(harness, {"kind": "gate", "isSpeaking": True, "steps": steps})
-    decisions = [step["decision"] for step in result["steps"] if "decision" in step]
-    expected = [ALLOW, ALLOW, Wait(), ALLOW, ALLOW, Wait(), ALLOW, Wait()]
-    assert len(decisions) == len(expected)
-    for index, (actual, want) in enumerate(zip(decisions, expected, strict=True)):
-        assert_decision(actual, want, f"capability metadata check {index}")
-
-
-def test_gate_resolves_snapshot_token_to_observed_pid_for_document_targets(harness: Path) -> None:
-    response = {
-        "snapshot_id": "doc1",
-        "pid": 222,
-        "tree_markdown": ('# Window\n- [3] AXTextField "Body" [id=Body]\n- [4] AXTextArea\n'),
-    }
-    checks = [
-        check(
-            100.0,
-            "press_key",
-            {"key": "return", "element_token": "doc1:3"},
-            started_at=100.0,
-        ),
-        check(
-            100.1,
-            "type_text",
-            {"element_token": "doc1:3", "text": "line1\nline2"},
-            started_at=100.1,
-        ),
-        check(
-            100.2,
-            "press_key",
-            {"key": "return", "element_token": "doc1:3", "pid": 111},
-            started_at=100.2,
-        ),
-        check(
-            100.3,
-            "press_key",
-            {"key": "return", "element_token": "doc1:4"},
-            started_at=100.3,
-        ),
-        check(
-            100.4,
-            "type_text",
-            {"element_token": "doc1:4", "text": "a\nb"},
-            started_at=100.4,
-        ),
-        check(
-            100.5,
-            "press_key",
-            {"key": "return", "element_token": "doc1:9"},
-            started_at=100.5,
-        ),
-        check(
-            100.6,
-            "press_key",
-            {"key": "return", "name": "Body"},
-            started_at=100.6,
-        ),
-    ]
-    observed_pid_allowed = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "documentPids": [222],
-            "steps": [observe("get_window_state", response, {"pid": 111}), *checks],
-        },
-    )
-    allowed_decisions = [
-        step["decision"] for step in observed_pid_allowed["steps"] if "decision" in step
-    ]
-    expected_allowed = [ALLOW, ALLOW, ALLOW, ALLOW, ALLOW, Wait(), Wait()]
-    for index, (actual, want) in enumerate(zip(allowed_decisions, expected_allowed, strict=True)):
-        assert_decision(actual, want, f"observed pid allowed {index}")
-
-    wrong_pid = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "documentPids": [111],
-            "steps": [observe("get_window_state", response, {"pid": 222}), *checks[:5]],
-        },
-    )
-    wrong_decisions = [step["decision"] for step in wrong_pid["steps"] if "decision" in step]
-    assert len(wrong_decisions) == 5
-    for index, actual in enumerate(wrong_decisions):
-        assert_decision(actual, Wait(), f"observed pid overrides args {index}")
-
-    input_fallback = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "documentPids": [333],
-            "steps": [
-                observe(
-                    "get_window_state",
-                    {"snapshot_id": "doc2", "tree_markdown": "- [5] AXTextArea\n"},
-                    {"pid": 333},
-                ),
-                check(
-                    200.0,
-                    "press_key",
-                    {"key": "return", "element_token": "doc2:5"},
-                    started_at=200.0,
-                ),
-            ],
-        },
-    )
-    fallback_decisions = [
-        step["decision"] for step in input_fallback["steps"] if "decision" in step
-    ]
-    assert_decision(fallback_decisions[0], ALLOW, "input context pid fallback")
-
-
-RELEASE_CASES: list[tuple[str, list[dict[str, Any]], int]] = [
-    (
-        "single",
-        [check(200.0, "click", {"name": "Send", "role": "AXButton"}, started_at=200.0)],
-        0,
-    ),
-    (
-        "batch",
-        [
-            check(
-                200.0,
-                "run_steps",
-                {
-                    "steps": [
-                        {"tool": "type_text", "args": {"text": "hello"}},
-                        {"tool": "press_key", "args": {"key": "return"}},
-                    ]
-                },
-                started_at=200.0,
-            )
-        ],
-        0,
-    ),
-    (
-        "token",
-        [
-            observe("get_window_state", {"elements": [{"element_token": "s:e1", "name": "Send"}]}),
-            check(200.0, "click", {"element_token": "s:e1", "role": "AXButton"}, started_at=200.0),
-        ],
-        1,
-    ),
-    (
-        "return",
-        [check(200.0, "press_key", {"key": "return"}, started_at=200.0)],
-        0,
-    ),
-]
+    rows = ("5", "6", "7", "9")
+    steps = [observe("get_window_state", response)]
+    steps += [{"op": "token", "token": f"s0000013b:{row}"} for row in rows]
+    result = call(harness, {"kind": "gate", "steps": steps})
+    tokens = [step["token"] for step in result["steps"] if "token" in step]
+    assert [token["known"] for token in tokens] == [True, True, True, False]
+    assert [token["safe"] for token in tokens] == [True, False, False, False]
 
 
 @pytest.mark.parametrize(
-    ("label", "steps", "index"),
-    RELEASE_CASES,
-    ids=[row[0] for row in RELEASE_CASES],
+    ("label", "safe"),
+    [
+        ('"Show Sidebar" actions=[delete remove] [id=sidebar]', True),
+        ('"Show Sidebar" custom_actions=[Delete] [id=sidebar2]', True),
+        ('"Delete" actions=[copy] [id=delete]', False),
+        ("Delete custom_actions=[copy]", False),
+        ("SendNow", False),
+        ("", False),
+    ],
 )
-def test_gate_releases_single_batch_token_and_return_after_speaking(
-    harness: Path, label: str, steps: list[dict[str, Any]], index: int
+def test_action_capability_metadata_is_not_part_of_the_label(
+    harness: Path, label: str, safe: bool
 ) -> None:
-    held = call(harness, {"kind": "gate", "isSpeaking": True, "steps": steps})
-    assert_decision(held["steps"][index]["decision"], Wait(), f"{label} while speaking")
-
-    released = call(harness, {"kind": "gate", "isSpeaking": False, "steps": steps})
-    assert_decision(released["steps"][index]["decision"], ALLOW, f"{label} after speaking")
-
-
-def test_gate_is_speaking_toggle_releases_while_waiting(harness: Path) -> None:
-    tool, arguments = "click", {"name": "Send", "role": "AXButton"}
-    result = call(
-        harness,
-        {
-            "kind": "gate",
-            "isSpeaking": True,
-            "steps": [
-                check(300.0, tool, arguments, started_at=300.0),
-                {"op": "speaking", "value": False},
-                check(300.5, tool, arguments, started_at=300.0),
-            ],
-        },
-    )
-    assert_decision(result["steps"][0]["decision"], Wait(), "held while speaking")
-    assert_decision(result["steps"][2]["decision"], ALLOW, "released when speech finishes")
+    result = call(harness, {"kind": "gate", "steps": [{"op": "label", "label": label}]})
+    assert result["steps"][0]["safe"] is safe
 
 
 def test_first_send_waits_for_burst_to_settle_and_avoids_spurious_correction(harness: Path) -> None:
@@ -2348,11 +1945,11 @@ def test_follow_up_pending_preserved_across_started(harness: Path) -> None:
     assert any("to Sam" in cmd["text"] for cmd in sent), sent
 
 
-def test_instructions_cover_no_window_and_speaking_retry() -> None:
+def test_instructions_keep_working_while_the_owner_speaks() -> None:
     source = (REPO_ROOT / "mac/DeskAgent/LiveRequest.swift").read_text(encoding="utf-8")
     assert "no usable on-screen window yet" in source
-    assert "retry it after [finished speaking] arrives" in source
-    assert "Never send, post, publish, submit, buy, pay, delete" in source
+    assert "Never stop, hold back a step, or wait for [finished speaking]." in source
+    assert "until\n[finished speaking] has arrived" not in source
     assert "repeat those details" in source
     agent_source = (REPO_ROOT / "mac/DeskAgent/PromptAgent.swift").read_text(encoding="utf-8")
     assert "keep working until the request is carried out" in agent_source

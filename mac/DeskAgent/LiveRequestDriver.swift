@@ -1,16 +1,10 @@
 import AppKit
 import Foundation
 
-protocol LiveRequestPanel: AnyObject {
-    var holdingRiskyStep: Bool { get set }
-    var holdMessage: String? { get set }
-}
-
 /// Main-thread adapter. Trusted markers enter only through addLiveMessage;
 /// ordinary typed input is sanitized by PromptAgent.add.
 final class LiveRequestDriver {
     private weak var agent: PromptAgent?
-    weak var panelUI: LiveRequestPanel?
     var awaitingAnswer: Bool {
         get { request.awaitingAnswerActive }
         set { request.awaitingAnswer = newValue }
@@ -20,7 +14,6 @@ final class LiveRequestDriver {
         set { request.partialsPrepareOnly = newValue }
     }
     var onFinishedSpeech: ((TimeInterval) -> Void)?
-    private var lastRecognizedWords = ""
     private var latestAudioEnd: TimeInterval = 0
     private var pendingSpeechInterrupt = false
     /// Two workers only: whether this utterance goes to the focused worker live.
@@ -56,10 +49,6 @@ final class LiveRequestDriver {
                 }
             }
         }
-        agent.speakingGate.onHold = { [weak self] holding in
-            self?.panelUI?.holdingRiskyStep = holding
-            self?.panelUI?.holdMessage = holding ? "Ready for that step. Finish speaking first." : nil
-        }
     }
     deinit { timer?.invalidate() }
     func receive(_ event: SpeechEvent) {
@@ -69,13 +58,10 @@ final class LiveRequestDriver {
         case .started:
             agent?.ownerStartedSpeaking()
             latestAudioEnd = 0
-            lastRecognizedWords = ""
             agent?.captureScene()
-        case .partial(let text, _, let end), .final(let text, _, let end):
+        case .partial(_, _, let end), .final(_, _, let end):
             agent?.ownerStartedSpeaking()
             latestAudioEnd = max(latestAudioEnd, end)
-            let words = LiveRequest.normalized(text)
-            if words != lastRecognizedWords { agent?.speakingGate.wordsChanged(); lastRecognizedWords = words }
         default: break
         }
         apply(request.receive(event))
@@ -99,8 +85,6 @@ final class LiveRequestDriver {
         streamsUtterance = nil
         agent?.speechGeneration += 1
         agent?.speakingGate.isSpeaking = false
-        panelUI?.holdingRiskyStep = false
-        panelUI?.holdMessage = nil
         updateTimer()
     }
     /// Exact, unambiguous app-only requests share the speech launch path.

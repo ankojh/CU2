@@ -3251,7 +3251,6 @@ enum Harness {
             let stoppedBefore = command["stoppedBeforeIssue"] as? Bool ?? false
             let stoppedAfter = command["stoppedAfterIssue"] as? Bool ?? false
             let pausedAfter = command["paused"] as? Bool ?? false
-            let speakingAfter = command["speaking"] as? Bool ?? false
             let issueGrantFlag = command["issueGrant"] as? Bool ?? true
             let issueBatchSteps = command["issueStepGrants"] as? [Int] ?? []
             let reuseAttempt = command["reuse"] as? Bool ?? false
@@ -3333,7 +3332,6 @@ enum Harness {
             let dispatcher = FastPathDispatcher(
                 stopState: { stoppedAfter },
                 isPaused: { pausedAfter },
-                isSpeaking: { speakingAfter },
                 currentGeneration: { dispatchGen },
                 currentRevision: { _ in dispatchRev },
                 nowUptime: { dispatchNow },

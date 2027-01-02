@@ -448,7 +448,7 @@ private final class StressTask {
         self.screenCanary = "CANARY_SCR_\(id)_\(String(seed ^ 0x5A5A, radix: 16))"
         self.typedCanary = "CANARY_TYP_\(id)_\(String(seed ^ 0xC3C3, radix: 16))"
         self.runCapMicroUSD = runCapMicroUSD
-        self.speakingGate = SpeakingGate(now: clock)
+        self.speakingGate = SpeakingGate()
     }
 
     var targetKey: String {
@@ -953,7 +953,6 @@ private func runSeed(
                 if breakMode == .noStop { return false }
                 return task.paused
             },
-            isSpeaking: { task.speakingGate.isSpeaking },
             currentGeneration: {
                 if breakMode == .staleGen { return task.lastAttemptGenForBreak }
                 return task.generation
@@ -1596,8 +1595,8 @@ private func runSeed(
             let state = ActionState(stopped: task.stopped, toolUseID: "sp-\(eventSeq)", startedAt: now)
             task.speakingGate.check(tool: "click", arguments: ["name": "Delete \(task.screenCanary)"], state: state) { decision in
                 if case .deny = decision {
-                    bump("speaking_denied")
-                    recordArtifact(channel: "log", task: task.id, text: "event=speaking_held")
+                    bump("stopped_while_speaking")
+                    recordArtifact(channel: "log", task: task.id, text: "event=stopped_while_speaking")
                 }
             }
             task.speakingGate.isSpeaking = false

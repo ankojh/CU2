@@ -156,7 +156,6 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
 
         // Ticket 07: PanelVoice (ticket 06) owns recognition; the live driver owns submission.
         agent.coordinator.setFocusedWorker(agent)
-        agent.liveRequestDriver.panelUI = ui
         agent.liveRequestDriver.onFinishedSpeech = { [weak voice] end in voice?.beginNextTranscript(after: end) }
         liveSpeechListener = voice.addEventListener { [weak agent] event in
             agent?.liveRequestDriver.receive(event)
@@ -728,6 +727,10 @@ private final class SidePanelWindow: NSPanel {
     override var canBecomeMain: Bool { false }
     override func cancelOperation(_ sender: Any?) { onEscape?() }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        super.performKeyEquivalent(with: event) || EditCommands.perform(event, on: firstResponder)
+    }
+
     override func sendEvent(_ event: NSEvent) {
         // A click on the inactive panel makes it key (without activating DeskAgent),
         // so the owner can click the panel and type a follow-up straight away.
@@ -767,6 +770,3 @@ final class GlobalHotKeys {
         return true
     }
 }
-
-// Keeps the driver independent of SwiftUI, including in the fake CLI harness.
-extension PanelUI: LiveRequestPanel {}

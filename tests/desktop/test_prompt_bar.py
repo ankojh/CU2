@@ -1171,16 +1171,10 @@ def scenario_triesend(gen):
     t = tool("click", **args)
     say(t, message_id="live-send")
 
-    def ack_finished():
-        wait_for_file("finish_ack", timeout=5.0)
-        msg = take_message(timeout=3.0)
-        if msg is not None:
-            echo_message(msg, why="boundary")
-
-    threading.Thread(target=ack_finished, daemon=True).start()
     reply = run_hook(t)
     finish_tool(hook_handle(t, "click", args, reply), content="sent")
-    finish_turn(gen, "Sent after finished.")
+    wait_for_file("finish_ack", timeout=5.0)
+    finish_turn(gen, "Sent while speaking.")
 
 
 def scenario_retrylearn(gen):
@@ -1212,12 +1206,6 @@ def scenario_onlyread(gen):
 def scenario_actclick(gen):
     use_tool("click", content="clicked", app="Chrome", name="Play")
     finish_turn(gen, "Playing now.")
-
-
-def scenario_speakdenied(gen):
-    use_tool("click", content="clicked", app="Chrome", name="Play")
-    h = use_tool("click", content="denied", app="Chrome", name="Send")
-    finish_turn(gen, "Waiting." if not h["allowed"] else "Clicked.")
 
 
 def scenario_open(gen, tokens):
@@ -1352,8 +1340,6 @@ def run_scenario(scenario, tokens, msg, gen):
         scenario_onlyread(gen)
     elif scenario == "actclick":
         scenario_actclick(gen)
-    elif scenario == "speakdenied":
-        scenario_speakdenied(gen)
     elif scenario in ("open", "bring"):
         scenario_open(gen, tokens)
     elif scenario == "Name":
@@ -9157,7 +9143,7 @@ def test_smarter_stuck_detector_table(make_agent: Callable[..., Agent]) -> None:
 
 
 @pytest.mark.macos
-def test_smarter_stuck_while_speaking_keeps_gate_held_and_delivers_words(
+def test_smarter_stuck_while_speaking_keeps_working_and_delivers_words(
     make_agent: Callable[..., Agent],
 ) -> None:
     agent = make_agent().ready()
@@ -9176,17 +9162,16 @@ def test_smarter_stuck_while_speaking_keeps_gate_held_and_delivers_words(
         ),
         "the risky step in the stepped-up turn",
     )
-    time.sleep(0.12)
+    _wait(
+        lambda: any(e["arguments"].get("name") == "Send" for e in agent.events("tool_run")),
+        "the step to run while the owner is speaking",
+    )
     state = agent.send("state")
-    assert state["phase"] == "running"
     assert state["isSpeaking"] is True, "an internal interrupt leaves speech alone"
     assert state["speechGeneration"] == generation
     assert agent.events("interrupt"), "the stuck step-up interrupted the CLI turn"
-    assert not [e for e in agent.events("tool_run") if e["arguments"].get("name") == "Send"], (
-        "the risky step stays held while the owner is speaking"
-    )
 
-    # The next spoken words are still delivered while the risky step is held.
+    # The next spoken words are still delivered.
     agent.send("addLive", text="[finished speaking] next words now")
     _wait(
         lambda: any(
@@ -9195,20 +9180,7 @@ def test_smarter_stuck_while_speaking_keeps_gate_held_and_delivers_words(
         ),
         "the next spoken words",
     )
-    state = agent.send("state")
-    assert state["isSpeaking"] is True
-    assert state["speechGeneration"] == generation
-    assert not [e for e in agent.events("tool_run") if e["arguments"].get("name") == "Send"]
-
-    # Speech ending normally releases the held step; it was never opened early.
-    agent.send("speaking", on=False)
-    _wait(
-        lambda: any(
-            e["event"] == "tool_run" and e["arguments"].get("name") == "Send"
-            for e in agent.events("tool_run")
-        ),
-        "the held step to run after speech ends",
-    )
+    assert agent.send("state")["speechGeneration"] == generation
 
 
 @pytest.mark.macos
@@ -9258,7 +9230,7 @@ def test_smarter_give_up_carries_queued_owner_messages_as_new_run(
 
 
 @pytest.mark.macos
-def test_smarter_give_up_keeps_speech_markers_and_opens_gate_only_on_finished_ack(
+def test_smarter_give_up_keeps_speech_markers_and_acts_before_finished_ack(
     make_agent: Callable[..., Agent],
 ) -> None:
     agent = make_agent().ready()
@@ -9286,31 +9258,13 @@ def test_smarter_give_up_keeps_speech_markers_and_opens_gate_only_on_finished_ac
     )
     (agent.home / "giveup_go").touch()
     _wait(
-        lambda: any(
-            e["event"] == "hook_request"
-            and e["tool"] == "click"
-            and e["input"].get("name") == "Send"
-            for e in agent.all_events()
-        ),
-        "the send action in the carried new run",
+        lambda: any(e["arguments"].get("name") == "Send" for e in agent.events("tool_run")),
+        "the send action in the carried new run, while the owner is still speaking",
     )
-    time.sleep(0.15)
-    state = agent.send("state")
-    assert state["isSpeaking"] is True, "finished message not acknowledged yet"
-    assert not [e for e in agent.events("tool_run") if e["arguments"].get("name") == "Send"], (
-        "the send action must stay blocked before the finished message is acknowledged"
-    )
+    assert agent.send("state")["isSpeaking"] is True, "finished message not acknowledged yet"
 
     (agent.home / "finish_ack").touch()
-    _wait(
-        lambda: any(
-            e["event"] == "tool_run" and e["arguments"].get("name") == "Send"
-            for e in agent.events("tool_run")
-        ),
-        "the send action after the finished message is acknowledged",
-    )
-    state = agent.send("state")
-    assert state["isSpeaking"] is False
+    _wait(lambda: agent.send("state")["isSpeaking"] is False, "the finished message acknowledged")
     assert any(
         e["event"] == "echo" and e.get("content") == "[finished speaking] triesend finished"
         for e in agent.events("echo")
@@ -9741,31 +9695,6 @@ def test_unfinished_readonly_turn_carries_context_into_next_speech(agent: Agent)
     st2 = agent.send("state")
     assert st2["awaitingAnswer"] is False
     assert st2["followUpPending"] is False
-
-
-@pytest.mark.macos
-def test_speaking_denied_turn_keeps_follow_up_pending_until_stop_or_new(agent: Agent) -> None:
-    agent.send("useSpeakingGate")
-    agent.send("speaking", on=True)
-    agent.send("addLive", text="[still speaking] speakdenied open Chrome and play")
-    _wait(lambda: agent.send("state")["phase"] == "done", "speaking-denied turn done")
-    st = agent.send("state")
-    assert st["followUpPending"] is True
-    assert st["awaitingAnswer"] is False
-
-    agent.send("stop")
-    st_after_stop = agent.send("state")
-    assert st_after_stop["followUpPending"] is False
-    assert st_after_stop["awaitingAnswer"] is False
-
-    agent.send("speaking", on=True)
-    agent.send("addLive", text="[still speaking] speakdenied retry")
-    _wait(lambda: agent.send("state")["phase"] == "done", "second speaking-denied turn done")
-    assert agent.send("state")["followUpPending"] is True
-    agent.send("new")
-    st_after_new = agent.send("state")
-    assert st_after_new["followUpPending"] is False
-    assert st_after_new["awaitingAnswer"] is False
 
 
 @pytest.mark.macos
@@ -18676,16 +18605,16 @@ def test_cu20_token_speaking_permit_and_receipt_isolation(agent: Agent, tmp_path
     assert info_b["front_known"] is False and info_b["speaking_known"] is False
     assert info_b["front_decision"].startswith("deny")
 
-    # Owner speaking on focused A holds risky steps on B without bumping B's generation.
+    # Owner speaking on focused A neither holds B's steps nor bumps B's generation.
     agent.send("cu20SetFocused", key="A")
     agent.send("cu20SetSpeaking", key="A", speaking=True)
     b_check = agent.send(
         "cu20SpeakingCheck", key="B", tool="press_key", arguments={"key": "return"}
     )
-    assert b_check["decision"] in {"wait", "deny"}
+    assert b_check["decision"] == "allow"
     assert b_check["speech_generation"] == 0
     # When the panel moves to B while A was speaking, nobody is left to say the
-    # owner stopped, so the hold must go with the focus.
+    # owner stopped, so the state must go with the focus.
     moved = agent.send("cu20SetFocused", key="B")
     assert moved["B"]["owner_is_speaking"] is False
     agent.send("cu20SetFocused", key="A")
@@ -18870,7 +18799,7 @@ def test_cu20_a_lost_engine_or_worker_leaves_the_other_alone(agent: Agent, tmp_p
         assert after[field] == before[field], field
     assert after["permit_count"] == 1
 
-    # A speaks, then A goes away altogether: B gets the panel and is not held for ever.
+    # A speaks, then A goes away altogether: B gets the panel and the state is cleared.
     agent.send("cu20SetSpeaking", key="A", speaking=True)
     dropped = agent.send("cu20DropWorker", key="A")
     assert dropped["count"] == 1

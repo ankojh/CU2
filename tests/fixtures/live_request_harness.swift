@@ -157,20 +157,8 @@ private func encodeDecision(_ decision: GateDecision) -> [String: Any] {
 
 private func runGate(_ request: [String: Any]) throws -> [String: Any] {
     let clock = Clock()
-    let gate = SpeakingGate(now: { clock.now })
+    let gate = SpeakingGate()
     if let speaking = request["isSpeaking"] as? Bool { gate.isSpeaking = speaking }
-    let rawDocumentPids = (request["documentPids"] as? [Any])
-        ?? (request["documentPid"] as? [Any])
-        ?? (request["documentPid"].map { [$0] } ?? [])
-    if !rawDocumentPids.isEmpty {
-        let documentPids = Set(rawDocumentPids.compactMap { ($0 as? NSNumber)?.intValue })
-        gate.isDocumentTarget = { args in
-            guard let pid = (args["pid"] as? NSNumber)?.intValue else { return false }
-            return documentPids.contains(pid)
-        }
-    } else if request["documentTarget"] as? Bool == true {
-        gate.isDocumentTarget = { _ in true }
-    }
     var outputs: [[String: Any]] = []
     for rawStep in request["steps"] as? [[String: Any]] ?? [] {
         if let t = rawStep["t"] { clock.now = number(t) }
@@ -181,12 +169,18 @@ private func runGate(_ request: [String: Any]) throws -> [String: Any] {
             break
         case "speaking":
             gate.isSpeaking = rawStep["value"] as? Bool ?? false
-        case "wordsChanged":
-            gate.wordsChanged()
         case "observe":
             let tool = rawStep["tool"] as? String ?? ""
             let input = rawStep["input"] as? [String: Any] ?? [:]
             gate.observe(tool: tool, input: input, response: rawStep["response"])
+        case "token":
+            let info = gate.tokenInfo(rawStep["token"] as? String ?? "")
+            output["token"] = [
+                "known": info.known, "label": info.label ?? "", "secure": info.isSecure,
+                "safe": info.label.map(SpeakingGate.hasSafeActionLabel) ?? false,
+            ] as [String: Any]
+        case "label":
+            output["safe"] = SpeakingGate.hasSafeActionLabel(rawStep["label"] as? String ?? "")
         case "check":
             let tool = rawStep["tool"] as? String ?? ""
             let arguments = rawStep["arguments"] as? [String: Any] ?? [:]
@@ -205,10 +199,7 @@ private func runGate(_ request: [String: Any]) throws -> [String: Any] {
         output["isSpeaking"] = gate.isSpeaking
         outputs.append(output)
     }
-    return [
-        "steps": outputs,
-        "holdReason": SpeakingGate.holdReason,
-    ]
+    return ["steps": outputs]
 }
 
 private func emit(_ object: [String: Any]) {

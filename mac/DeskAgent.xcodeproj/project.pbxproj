@@ -41,6 +41,7 @@
 		A10000000000000000000015 /* PanelSnapshots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* PanelSnapshots.swift */; };
 		A10000000000000000000031 /* LiveRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000031 /* LiveRequest.swift */; };
 		A10000000000000000000032 /* SpeakingGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000032 /* SpeakingGate.swift */; };
+		A10000000000000000000050 /* EditCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000050 /* EditCommands.swift */; };
 		A10000000000000000000033 /* LiveRequestDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000033 /* LiveRequestDriver.swift */; };
 		A10000000000000000000016 /* DrawGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000016 /* DrawGeometry.swift */; };
 		A10000000000000000000017 /* DrawTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* DrawTool.swift */; };
@@ -113,6 +114,7 @@
 		B10000000000000000000015 /* PanelSnapshots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSnapshots.swift; sourceTree = "<group>"; };
 		B10000000000000000000031 /* LiveRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRequest.swift; sourceTree = "<group>"; };
 		B10000000000000000000032 /* SpeakingGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakingGate.swift; sourceTree = "<group>"; };
+		B10000000000000000000050 /* EditCommands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditCommands.swift; sourceTree = "<group>"; };
 		B10000000000000000000033 /* LiveRequestDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRequestDriver.swift; sourceTree = "<group>"; };
 		B10000000000000000000016 /* DrawGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawGeometry.swift; sourceTree = "<group>"; };
 		B10000000000000000000017 /* DrawTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawTool.swift; sourceTree = "<group>"; };
@@ -203,6 +205,7 @@
 				B10000000000000000000013 /* PanelVoice.swift */,
 				B10000000000000000000033 /* LiveRequestDriver.swift */,
 				B10000000000000000000032 /* SpeakingGate.swift */,
+				B10000000000000000000050 /* EditCommands.swift */,
 				B10000000000000000000031 /* LiveRequest.swift */,
 				B10000000000000000000036 /* DocumentGuard.swift */,
 				B10000000000000000000037 /* CommandEnvelope.swift */,
@@ -386,6 +389,7 @@
 				A10000000000000000000013 /* PanelVoice.swift in Sources */,
 				A10000000000000000000033 /* LiveRequestDriver.swift in Sources */,
 				A10000000000000000000032 /* SpeakingGate.swift in Sources */,
+				A10000000000000000000050 /* EditCommands.swift in Sources */,
 				A10000000000000000000031 /* LiveRequest.swift in Sources */,
 				A10000000000000000000036 /* DocumentGuard.swift in Sources */,
 				A10000000000000000000037 /* CommandEnvelope.swift in Sources */,

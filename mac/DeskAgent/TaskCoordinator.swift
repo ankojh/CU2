@@ -160,7 +160,6 @@ final class TaskCoordinator {
     /// still holds risky steps on every other worker without bumping their
     /// speech generation.
     private(set) var ownerIsSpeaking = false
-    private(set) var ownerLastWordsChangedAt: TimeInterval?
 
     /// Driver daemon lifecycle (shared across all workers in this process).
     private(set) var driverReady = true
@@ -1241,21 +1240,15 @@ final class TaskCoordinator {
     }
 
     /// Only the focused worker can report that the owner stopped speaking, so the
-    /// shared state must follow the focus or it would hold every worker for ever.
+    /// shared state must follow the focus or it would stay on for ever.
     private func focus(_ worker: PromptAgent?) {
         focusedWorker = worker
         ownerIsSpeaking = worker?.speakingGate.isSpeaking ?? false
-        ownerLastWordsChangedAt = worker?.speakingGate.lastWordsChangedAt
     }
 
     func setOwnerSpeaking(_ speaking: Bool, from worker: PromptAgent) {
         guard focusedWorker === worker else { return }
         ownerIsSpeaking = speaking
-    }
-
-    func noteOwnerWordsChanged(at time: TimeInterval, from worker: PromptAgent) {
-        guard focusedWorker === worker else { return }
-        ownerLastWordsChangedAt = time
     }
 
     // MARK: - Shared observers
@@ -2341,7 +2334,6 @@ final class TaskCoordinator {
         workers.removeAll()
         focusedWorker = nil
         ownerIsSpeaking = false
-        ownerLastWordsChangedAt = nil
         guard anyActing, !driverStoppedForShutdown else { return }
         driverStoppedForShutdown = true
         Self.runStopDriverSynchronously(timeout: driverQuitStopTimeout)

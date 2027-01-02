@@ -300,16 +300,9 @@ final class PromptAgent: ObservableObject {
         } else {
             self.gates = gates ?? [speakingGate, documents, gate, clickGate]
         }
-        speakingGate.budget = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
-        speakingGate.ownerSpeaking = { [weak self] in self?.coordinator.ownerIsSpeaking ?? false }
-        speakingGate.ownerWordsChangedAt = { [weak self] in self?.coordinator.ownerLastWordsChangedAt }
         speakingGate.onSpeakingChanged = { [weak self] speaking in
             guard let self else { return }
             self.coordinator.setOwnerSpeaking(speaking, from: self)
-        }
-        speakingGate.onWordsChanged = { [weak self] at in
-            guard let self else { return }
-            self.coordinator.noteOwnerWordsChanged(at: at, from: self)
         }
         speakingGate.isDocumentTarget = { args in
             let bundles: Set<String> = ["com.apple.TextEdit", "com.apple.Notes", "com.apple.iWork.Pages", "com.apple.Stickies"]
@@ -1154,8 +1147,6 @@ final class PromptAgent: ObservableObject {
     private var openedAppInRun = false
     /// Set when a native instant open succeeds before enqueue starts the run.
     private var pendingInstantOpenSucceeded = false
-    /// Whether SpeakingGate denied a step in this run without a later action retry.
-    private var speakingDeniedInRun = false
     /// Briefly keeps context from an unfinished turn or question so a paused
     /// continuation or short answer carries into the next run.
     private var unfinishedContext: (prompt: String, reply: String, expiresAt: TimeInterval)?
@@ -1840,7 +1831,6 @@ final class PromptAgent: ObservableObject {
         actedInRun = false
         openedAppInRun = speechMessage && pendingInstantOpenSucceeded
         pendingInstantOpenSucceeded = false
-        speakingDeniedInRun = false
         let chosenRoute = ModelRouter.route(prompt, preference: model)
         // A task that got stuck on the signed-in route stays there; it never moves to paid requests.
         let eligibleForDirect = !steppingUp && !taskEscalation.escalated && shouldUseDirectAPI(
@@ -1928,7 +1918,6 @@ final class PromptAgent: ObservableObject {
         actedInRun = false
         openedAppInRun = false
         pendingInstantOpenSucceeded = false
-        speakingDeniedInRun = false
         outbox = carried.map { item in
             let safeNotes = CloudPrivacy.validateNotesSection(item.attachedNotes).map { $0 } ?? ""
             return Outgoing(uuid: item.uuid, text: item.text, attachedNotes: safeNotes,
@@ -3303,8 +3292,8 @@ final class PromptAgent: ObservableObject {
             guard self.pendingAcks.isEmpty, self.sceneOutbox.isEmpty, self.outbox.isEmpty, !self.awaitingResult else { return }
             let asking = text != "[no action]" && LiveRequest.isQuestion(text)
             self.liveRequestDriver.awaitingAnswer = asking
-            let openOnlyDone = !asking && !self.speakingDeniedInRun && self.openedAppInRun && LiveRequest.isOpenAppOnly(self.prompt)
-            let unfinished = text != "[no action]" && (asking || (!self.actedInRun && !openOnlyDone) || self.speakingDeniedInRun)
+            let openOnlyDone = !asking && self.openedAppInRun && LiveRequest.isOpenAppOnly(self.prompt)
+            let unfinished = text != "[no action]" && (asking || (!self.actedInRun && !openOnlyDone))
             if unfinished {
                 let prevPrompt = String(LiveRequest.ownerText(self.prompt).prefix(200))
                 let prevReply = String(LiveRequest.sanitize(text).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
@@ -3613,7 +3602,6 @@ final class PromptAgent: ObservableObject {
                 return !self.turnLive || self.phase != .running
             },
             isPaused: { [weak self] in self?.paused ?? true },
-            isSpeaking: { [weak self] in self?.speakingGate.isSpeaking ?? false },
             currentGeneration: { [weak self] in Int64(self?.speechGeneration ?? 0) },
             currentRevision: { [weak self] target in
                 if let revisionForTarget { return revisionForTarget(target) }
@@ -5184,7 +5172,6 @@ final class PromptAgent: ObservableObject {
                             self.openedAppInRun = true
                         } else {
                             self.actedInRun = true
-                            self.speakingDeniedInRun = false
                         }
                     }
                     var arguments = result.arguments
@@ -5223,9 +5210,6 @@ final class PromptAgent: ObservableObject {
                     current.replyHook(requestId: hook.requestId, decision: "deny", reason: reason)
                     if isCurrentTurn {
                         self.panelActionEnded(toolUseID: toolUseID)
-                        if !result.allowed, reason == SpeakingGate.holdReason {
-                            self.speakingDeniedInRun = true
-                        }
                         if self.actionMode == .background,
                            let bgGate = self.backgroundWindowGate,
                            bgGate.consumePendingPauseAfterDeny(),
@@ -6008,7 +5992,6 @@ final class PromptAgent: ObservableObject {
         actedInRun = false
         openedAppInRun = false
         pendingInstantOpenSucceeded = false
-        speakingDeniedInRun = false
         let carried = carriedOwnerMessages
         carriedOwnerMessages = []
         var initialOutbox: [Outgoing] = [

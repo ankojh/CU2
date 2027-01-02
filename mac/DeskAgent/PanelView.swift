@@ -18,7 +18,6 @@ enum PanelState: Equatable {
     case working
     case workingWhileListening
     case needsAnswer
-    case holdingRiskyStep
     case done
     case problem
     case paused
@@ -31,7 +30,7 @@ enum PanelState: Equatable {
 
     var canonicalMicOn: Bool {
         switch self {
-        case .listening, .workingWhileListening, .needsAnswer, .holdingRiskyStep:
+        case .listening, .workingWhileListening, .needsAnswer:
             return true
         case .collapsed(let on):
             return on
@@ -47,7 +46,6 @@ struct PanelStateInput: Equatable {
     var message: String
     var hasAccess: Bool?
     var listening: Bool
-    var holdingRiskyStep: Bool
     var shrinkDone: Bool
     var isCollapsed: Bool
     var drawAccessMissing: Bool = false
@@ -66,7 +64,6 @@ extension PanelState {
         switch input.phase {
         case .running:
             if input.paused { return .paused }
-            if input.holdingRiskyStep { return .holdingRiskyStep }
             return input.listening ? .workingWhileListening : .working
         case .done:
             if isQuestion(input.message) { return .needsAnswer }
@@ -93,8 +90,6 @@ final class PanelUI: ObservableObject {
     @Published var isCollapsed = false
     @Published var showSteps = false
     @Published var shrinkDone = false
-    @Published var holdingRiskyStep = false
-    @Published var holdMessage: String?
     @Published var focusTick = 0
     @Published var blurTick = 0
     @Published var inputOpen = false
@@ -168,8 +163,6 @@ extension PanelPresentation {
             p.micOn = on || cloudActive
         case .listening, .workingWhileListening, .paused:
             p.micOn = voice.isListening || cloudActive
-        case .holdingRiskyStep:
-            p.micOn = true
         default:
             p.micOn = cloudActive
         }
@@ -204,10 +197,6 @@ extension PanelPresentation {
         case .needsAnswer:
             p.message = agent.message
             p.placeholder = "Type your answer…"
-        case .holdingRiskyStep:
-            p.message = ui.holdMessage ?? "Ready to send. Finish speaking first."
-            p.showStop = true
-            p.placeholder = "Add to this task…"
         case .done:
             p.message = agent.message.isEmpty ? "Done." : agent.message
             p.placeholder = "Ask for something else…"
@@ -375,7 +364,6 @@ struct PanelRootView: View {
             message: agent.message,
             hasAccess: agent.hasAccess,
             listening: voice.isListening,
-            holdingRiskyStep: ui.holdingRiskyStep,
             shrinkDone: ui.shrinkDone,
             isCollapsed: ui.isCollapsed,
             drawAccessMissing: agent.drawAccessMissing))
@@ -681,7 +669,7 @@ struct PanelCardView: View {
                         .accessibilityLabel(notice)
                 }
             }
-        case .needsAnswer, .holdingRiskyStep, .done, .problem, .paused:
+        case .needsAnswer, .done, .problem, .paused:
             messageArea
         case .collapsed:
             EmptyView()
@@ -1550,10 +1538,6 @@ enum PanelSamples {
             state: .needsAnswer,
             message: "What is your landlord’s email address?",
             micOn: true)),
-        PanelSample(id: "holding-a-risky-step", presentation: PanelPresentation(
-            state: .holdingRiskyStep,
-            message: "Ready to send. Finish speaking first.",
-            micOn: true, showStop: true)),
         PanelSample(id: "done", presentation: PanelPresentation(
             state: .done,
             message: "Wrote five ideas in TextEdit.",

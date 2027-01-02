@@ -405,8 +405,8 @@ notes folder.
 qualified separately. Replace this paragraph with its verified owner-facing
 description once accepted: starting useful reversible actions while you are
 still speaking, later words and corrections steering the running task, spoken
-stop words, the speaking safety hold for risky steps, and any limits found in
-its live report. Until then, follow the base speech behaviour above (words
+stop words, and any limits found in its live report. Speaking never holds a
+step back: work goes on while you talk. Until then, follow the base speech behaviour above (words
 appear as you speak; Stop always works).
 
 ## How the app is put together

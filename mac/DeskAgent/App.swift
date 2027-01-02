@@ -217,6 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.updateMenuPresentation()
             }
         }
+        NSApp.mainMenu = EditCommands.mainMenu()
         buildMenu()
         proposalPort = ProposalPort.listen()
         wireCallbacks()
