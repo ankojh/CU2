@@ -8569,6 +8569,7 @@ def test_warm_spare_stop_denies_old_checks_and_keeps_spare_inert(
         "Stopped.",
     )
     assert [call["tool"] for call in agent.send("gateCalls")["calls"]] == ["click"]
+    _wait(lambda: agent.events("tool_denied"), "the denied tool result")
     assert agent.events("tool_run") == []
     assert [event["tool"] for event in agent.events("tool_denied")] == ["click"]
     state = agent.send("state")
