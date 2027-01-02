@@ -258,6 +258,18 @@ CREATE TABLE IF NOT EXISTS candidates (
     released_at TEXT,
     cooldown_until TEXT,
     notes TEXT,
+    feature_flag TEXT,
+    kind TEXT NOT NULL DEFAULT 'change',
+    revert_of_id INTEGER,
+    merged_sha TEXT,
+    pushed_at TEXT,
+    merged_at TEXT,
+    ci_status TEXT,
+    hold_reason TEXT,
+    rebase_count INTEGER NOT NULL DEFAULT 0,
+    allowed_prefixes_json TEXT,
+    max_files INTEGER,
+    max_diff_lines INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -353,6 +365,18 @@ class ImprovementStore:
             ("baseline_flow", "TEXT"),
             ("baseline_warm_class", "TEXT"),
             ("baseline_live_p50_ms", "REAL"),
+            ("feature_flag", "TEXT"),
+            ("kind", "TEXT NOT NULL DEFAULT 'change'"),
+            ("revert_of_id", "INTEGER"),
+            ("merged_sha", "TEXT"),
+            ("pushed_at", "TEXT"),
+            ("merged_at", "TEXT"),
+            ("ci_status", "TEXT"),
+            ("hold_reason", "TEXT"),
+            ("rebase_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("allowed_prefixes_json", "TEXT"),
+            ("max_files", "INTEGER"),
+            ("max_diff_lines", "INTEGER"),
         )
         for col_name, col_type in additions:
             if col_name not in cols:

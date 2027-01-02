@@ -15,6 +15,7 @@ from typing import Any
 from .analyzer import detect_recurring_patterns, rank_issues, recompute_affected_runs
 from .digest import build_evidence_payload, render_digest_markdown, write_digest_artifacts
 from .loop import (
+    DEFAULT_MAX_CANDIDATES_PER_DAY,
     CycleConfig,
     default_proposal_provider,
     mark_candidate_released,
@@ -22,6 +23,12 @@ from .loop import (
     run_cycle,
     run_trusted_functional_gate,
     run_trusted_offline_benchmark,
+)
+from .publish import (
+    DEFAULT_EVAL_MIN_SAMPLES,
+    DEFAULT_GH_BIN,
+    DEFAULT_RELEASE_BRANCH,
+    pipeline_summary,
 )
 from .research import fetch_arxiv_research, lookup_research, seed_baseline_research
 from .store import ImprovementStore
@@ -102,13 +109,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cycle.add_argument("--repo-clone", type=Path, default=None)
     p_cycle.add_argument("--worktrees-dir", type=Path, default=None)
     p_cycle.add_argument("--min-samples", type=int, default=2)
-    p_cycle.add_argument("--max-candidates-per-day", type=int, default=1)
+    p_cycle.add_argument(
+        "--max-candidates-per-day", type=int, default=DEFAULT_MAX_CANDIDATES_PER_DAY
+    )
     p_cycle.add_argument("--cooldown-hours", type=int, default=24)
     p_cycle.add_argument("--baseline-rev", default=None)
     p_cycle.add_argument("--no-prune-inbox", action="store_true")
     p_cycle.add_argument("--no-edits", action="store_true")
     p_cycle.add_argument("--no-fetch", action="store_true")
     p_cycle.add_argument("--no-research", action="store_true")
+    p_cycle.add_argument("--publish", action="store_true")
+    p_cycle.add_argument("--gh-bin", default=DEFAULT_GH_BIN)
+    p_cycle.add_argument("--github-repo", default=None)
+    p_cycle.add_argument("--ci-timeout-hours", type=float, default=3.0)
+    p_cycle.add_argument("--release-branch", default=DEFAULT_RELEASE_BRANCH)
+    p_cycle.add_argument("--eval-min-samples", type=int, default=DEFAULT_EVAL_MIN_SAMPLES)
 
     p_ingest = sub.add_parser("ingest", help="Drain inbox batches transactionally without editing.")
     p_ingest.add_argument("--inbox-dir", type=Path, default=None)
@@ -172,6 +187,12 @@ def main(argv: list[str] | None = None) -> int:
             enable_edits=not args.no_edits,
             fetch_remote=not args.no_fetch,
             enable_public_research=not args.no_research,
+            enable_publish=bool(args.publish),
+            gh_bin=str(args.gh_bin),
+            github_repo=args.github_repo,
+            ci_timeout_s=max(60.0, float(args.ci_timeout_hours) * 3600.0),
+            release_branch=str(args.release_branch),
+            eval_min_samples=max(1, int(args.eval_min_samples)),
         )
         result = run_cycle(
             config,
@@ -223,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
                     "last_cycle_at": store.get_flag("last_cycle_at"),
                     "counts": store.get_summary_counts(),
                     "health": store.list_health(),
+                    "pipeline": pipeline_summary(store, state_dir=state_dir),
                 },
                 compact=args.json,
             )

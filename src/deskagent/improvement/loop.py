@@ -46,6 +46,19 @@ from .analyzer import (
 )
 from .digest import write_digest_artifacts
 from .handoff import request_improvement
+from .publish import (
+    DEFAULT_CI_TIMEOUT_S,
+    DEFAULT_EVAL_MIN_SAMPLES,
+    DEFAULT_GH_BIN,
+    DEFAULT_RELEASE_BRANCH,
+    CiReader,
+    _is_ancestor,
+    advance_release_branch,
+    detect_installed_releases,
+    has_in_flight_candidate,
+    make_gh_ci_reader,
+    step_publish_pipeline,
+)
 from .research import fetch_arxiv_research, lookup_research, seed_baseline_research
 from .schema import (
     DEFAULT_AGGREGATE_RETENTION_DAYS,
@@ -84,7 +97,7 @@ __all__ = [
     "validate_proposal",
 ]
 
-DEFAULT_MAX_CANDIDATES_PER_DAY = 1
+DEFAULT_MAX_CANDIDATES_PER_DAY = 4
 DEFAULT_COOLDOWN_HOURS = 24
 DEFAULT_MAX_FILES = 3
 DEFAULT_MAX_DIFF_LINES = 120
@@ -208,6 +221,12 @@ class CycleConfig:
     remote_branch: str = "main"
     regression_pct: float = DEFAULT_REGRESSION_PCT
     enable_public_research: bool = True
+    enable_publish: bool = False
+    gh_bin: str = DEFAULT_GH_BIN
+    github_repo: str | None = None
+    ci_timeout_s: float = DEFAULT_CI_TIMEOUT_S
+    release_branch: str = DEFAULT_RELEASE_BRANCH
+    eval_min_samples: int = DEFAULT_EVAL_MIN_SAMPLES
 
 
 @dataclass(frozen=True)
@@ -229,6 +248,9 @@ class CycleResult:
     candidate_branch: str | None
     candidate_sha: str | None
     notes: tuple[str, ...] = ()
+    publish_status: str = "disabled"
+    release_status: str = "disabled"
+    release_sha: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -249,6 +271,9 @@ class CycleResult:
             "candidate_branch": self.candidate_branch,
             "candidate_sha": self.candidate_sha,
             "notes": list(self.notes),
+            "publish_status": self.publish_status,
+            "release_status": self.release_status,
+            "release_sha": self.release_sha,
         }
 
 
@@ -837,6 +862,7 @@ def _record_candidate(
     baseline_live_p50_ms: float | None = None,
     cooldown_until: str | None = None,
     notes: str | None = None,
+    feature_flag: str | None = None,
 ) -> None:
     now_iso = utc_now_iso()
     with store.transaction() as conn:
@@ -847,9 +873,9 @@ def _record_candidate(
                 metric_name, baseline_value, candidate_value, delta_pct, sample_count,
                 changed_files_json, revert_cmd, evidence_kind,
                 baseline_host, baseline_stage, baseline_flow, baseline_warm_class,
-                baseline_live_p50_ms, cooldown_until, notes,
+                baseline_live_p50_ms, cooldown_until, notes, feature_flag,
                 created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 dedupe_key,
@@ -873,6 +899,7 @@ def _record_candidate(
                 baseline_live_p50_ms,
                 cooldown_until,
                 notes,
+                feature_flag,
                 now_iso,
                 now_iso,
             ),
@@ -947,11 +974,14 @@ def _run_candidate_attempt(
             dup_flag = store.conn.execute(
                 """
                 SELECT 1 FROM candidates
-                WHERE base_sha = ? AND notes = ?
-                  AND state IN ('tested', 'released', 'regressed', 'rolled_back')
+                WHERE base_sha = ? AND (feature_flag = ? OR notes = ?)
+                  AND state IN (
+                      'tested', 'pushed', 'merged', 'released', 'kept',
+                      'regressed', 'reverting', 'reverted', 'held', 'ci_failed', 'rolled_back'
+                  )
                 LIMIT 1
                 """,
-                (base_sha, proposal.feature_flag),
+                (base_sha, proposal.feature_flag, proposal.feature_flag),
             ).fetchone()
             if dup_flag is not None:
                 return "deduped_or_cooling", None, None
@@ -1193,6 +1223,7 @@ def _run_candidate_attempt(
             baseline_warm_class=issue.warm_class,
             baseline_live_p50_ms=issue.p50_ms,
             notes=proposal.feature_flag,
+            feature_flag=proposal.feature_flag,
         )
         keep_branch = True
         return "tested", branch_name, cand_sha
@@ -1224,7 +1255,7 @@ def mark_candidate_released(
         row = conn.execute(
             """
             SELECT metric_name, baseline_value, candidate_value, delta_pct, sample_count
-            FROM candidates WHERE id = ? AND state = 'tested'
+            FROM candidates WHERE id = ? AND state IN ('tested', 'merged')
             """,
             (candidate_id,),
         ).fetchone()
@@ -1241,7 +1272,7 @@ def mark_candidate_released(
                 metric_name = baseline_stage || '.p50_ms', baseline_value = baseline_live_p50_ms,
                 candidate_value = NULL, delta_pct = NULL, sample_count = 0,
                 release_rev = ?, released_at = ?, updated_at = ?
-            WHERE id = ? AND state = 'tested'
+            WHERE id = ? AND state IN ('tested', 'merged')
             """,
             (rev, now_iso, now_iso, candidate_id),
         )
@@ -1295,14 +1326,19 @@ def evaluate_released_candidates(
     *,
     min_samples: int = DEFAULT_MIN_SAMPLE_COUNT,
     regression_pct: float = DEFAULT_REGRESSION_PCT,
+    repo_clone: Path | None = None,
+    mark_kept: bool = False,
 ) -> int:
-    """Compare strictly matched deployed live observations AFTER release_rev is identified."""
+    """Compare strictly matched deployed live observations from release_rev or its descendants."""
     released = store.conn.execute(
-        "SELECT * FROM candidates WHERE state = 'released' AND release_rev IS NOT NULL"
+        "SELECT * FROM candidates WHERE state = 'released' AND release_rev IS NOT NULL AND kind = 'change'"
     ).fetchall()
     regressed_count = 0
+    ancestor_cache: dict[tuple[str, str], bool] = {}
+    has_repo = repo_clone is not None and (repo_clone / ".git").exists()
     for cand in released:
-        release_rev = str(cand["release_rev"] or "").strip()
+        release_rev = str(cand["release_rev"] or "").strip().lower()
+        target_rev = str(cand["merged_sha"] or cand["candidate_sha"] or release_rev).strip().lower()
         baseline_host = str(cand["baseline_host"] or "").strip()
         baseline_stage = str(cand["baseline_stage"] or "").strip()
         baseline_flow = str(cand["baseline_flow"] or "").strip()
@@ -1310,8 +1346,8 @@ def evaluate_released_candidates(
         baseline_live = cand["baseline_live_p50_ms"]
         if (
             not release_rev
-            or release_rev.lower() == "unknown"
-            or _HEX_REV_RE.fullmatch(release_rev.lower()) is None
+            or release_rev == "unknown"
+            or _HEX_REV_RE.fullmatch(release_rev) is None
             or not baseline_host
             or not baseline_stage
             or not baseline_flow
@@ -1322,16 +1358,30 @@ def evaluate_released_candidates(
             continue
         rows = store.conn.execute(
             """
-            SELECT samples_json FROM time_buckets
-            WHERE source_rev = ? AND host = ? AND stage = ? AND flow = ? AND warm_class = ?
+            SELECT source_rev, samples_json FROM time_buckets
+            WHERE host = ? AND stage = ? AND flow = ? AND warm_class = ?
             """,
-            (release_rev, baseline_host, baseline_stage, baseline_flow, baseline_warm),
+            (baseline_host, baseline_stage, baseline_flow, baseline_warm),
         ).fetchall()
         if not rows:
             continue
         samples: list[float] = []
         for r in rows:
-            samples.extend(float(x) for x in json.loads(str(r["samples_json"])))
+            row_rev = str(r["source_rev"] or "").strip().lower()
+            if row_rev == release_rev:
+                samples.extend(float(x) for x in json.loads(str(r["samples_json"])))
+            elif (
+                has_repo
+                and repo_clone is not None
+                and row_rev != "unknown"
+                and _HEX_REV_RE.fullmatch(row_rev) is not None
+                and _HEX_REV_RE.fullmatch(target_rev) is not None
+            ):
+                key = (target_rev, row_rev)
+                if key not in ancestor_cache:
+                    ancestor_cache[key] = _is_ancestor(repo_clone, target_rev, row_rev)
+                if ancestor_cache[key]:
+                    samples.extend(float(x) for x in json.loads(str(r["samples_json"])))
         if len(samples) < min_samples:
             continue
         observed_p50 = compute_percentile(samples, 50.0)
@@ -1339,7 +1389,7 @@ def evaluate_released_candidates(
         threshold = base_live_f * (1.0 + regression_pct / 100.0)
         delta_pct = round(((observed_p50 - base_live_f) / base_live_f) * 100.0, 2)
         if observed_p50 > threshold:
-            feature = str(cand["notes"] or "")
+            feature = str(cand["feature_flag"] or cand["notes"] or "")
             disabled_features: list[str] = list(store.get_flag("disabled_features", []))
             if (
                 feature
@@ -1365,20 +1415,29 @@ def evaluate_released_candidates(
                         delta_pct,
                         len(samples),
                         utc_now_iso(),
-                        f"git revert {release_rev}",
+                        f"git revert {target_rev}",
                         int(cand["id"]),
                     ),
                 )
             regressed_count += 1
         else:
+            new_state = "kept" if mark_kept else "released"
             with store.transaction() as conn:
                 conn.execute(
                     """
                     UPDATE candidates
-                    SET candidate_value = ?, delta_pct = ?, sample_count = ?, updated_at = ?
+                    SET state = ?, candidate_value = ?, delta_pct = ?,
+                        sample_count = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (observed_p50, delta_pct, len(samples), utc_now_iso(), int(cand["id"])),
+                    (
+                        new_state,
+                        observed_p50,
+                        delta_pct,
+                        len(samples),
+                        utc_now_iso(),
+                        int(cand["id"]),
+                    ),
                 )
     return regressed_count
 
@@ -1390,6 +1449,7 @@ def run_cycle(
     benchmark_runner: BenchmarkRunner | None = None,
     functional_gate: FunctionalGate | None = None,
     research_fetcher: Callable[[str], list[dict[str, str]]] | None = None,
+    ci_reader: CiReader | None = None,
     now_utc: datetime | None = None,
 ) -> CycleResult:
     """Execute one locked improvement cycle on the mini."""
@@ -1419,6 +1479,8 @@ def run_cycle(
                 candidate_branch=None,
                 candidate_sha=None,
                 notes=("Another improvement cycle holds cycle.lock.",),
+                publish_status="skipped_locked",
+                release_status="skipped_locked",
             )
 
         with ImprovementStore(db_path) as store:
@@ -1441,6 +1503,8 @@ def run_cycle(
                     candidate_branch=None,
                     candidate_sha=None,
                     notes=("Improvement loop is persistently disabled.",),
+                    publish_status="disabled",
+                    release_status="disabled",
                 )
 
             seed_baseline_research(store)
@@ -1458,11 +1522,8 @@ def run_cycle(
                 now_utc=ref_utc,
             )
             patterns = detect_recurring_patterns(store)
-            regressed = evaluate_released_candidates(
-                store,
-                min_samples=config.min_samples,
-                regression_pct=config.regression_pct,
-            )
+            paused = (config.state_dir / "PAUSE_EDITS").exists()
+            regressed = 0
             issues = rank_issues(
                 store,
                 limit=5,
@@ -1493,9 +1554,12 @@ def run_cycle(
             candidate_status = "idle"
             candidate_branch: str | None = None
             candidate_sha: str | None = None
+            publish_status = "disabled"
+            release_status = "disabled"
+            release_sha: str | None = None
             notes: list[str] = []
 
-            if config.enable_edits and config.repo_clone is not None:
+            if (config.enable_edits or config.enable_publish) and config.repo_clone is not None:
                 if config.fetch_remote:
                     ok_fetch, sha, f_status = _fetch_dedicated_clone(
                         config.repo_clone,
@@ -1506,6 +1570,9 @@ def run_cycle(
                     base_sha = sha
                     if not ok_fetch:
                         candidate_status = "deferred_fetch_failed"
+                        if config.enable_publish:
+                            publish_status = "deferred_fetch_failed"
+                            release_status = "deferred_fetch_failed"
                         notes.append(
                             "Git fetch failed; ingestion and digest completed, edits deferred."
                         )
@@ -1518,6 +1585,123 @@ def run_cycle(
                         fetch_status = "rev_parse_failed"
                         candidate_status = "deferred_no_base"
 
+            if config.enable_publish and config.repo_clone is not None:
+                detect_installed_releases(store, repo_clone=config.repo_clone)
+            regressed = evaluate_released_candidates(
+                store,
+                min_samples=config.eval_min_samples if config.enable_publish else config.min_samples,
+                regression_pct=config.regression_pct,
+                repo_clone=config.repo_clone,
+                mark_kept=config.enable_publish,
+            )
+
+            wt_root = config.worktrees_dir or (config.state_dir / "worktrees")
+            if config.enable_publish and config.repo_clone is not None and base_sha is not None:
+                if paused:
+                    publish_status = "paused"
+                    release_status = "paused"
+                    candidate_status = "paused"
+                    notes.append("PAUSE_EDITS present; pushes, merges, reverts and releases skipped.")
+                else:
+                    active_ci = ci_reader or make_gh_ci_reader(
+                        gh_bin=config.gh_bin,
+                        github_repo=config.github_repo,
+                        repo_clone=config.repo_clone,
+                    )
+                    had_in_flight = has_in_flight_candidate(store)
+                    if had_in_flight:
+                        pub_res = step_publish_pipeline(
+                            store,
+                            repo_clone=config.repo_clone,
+                            worktrees_dir=wt_root,
+                            state_dir=config.state_dir,
+                            ci_reader=active_ci,
+                            remote_name=config.remote_name,
+                            remote_branch=config.remote_branch,
+                            release_branch=config.release_branch,
+                            ci_timeout_s=config.ci_timeout_s,
+                            cooldown_hours=config.cooldown_hours,
+                            advance_release=False,
+                            now_utc=ref_utc,
+                        )
+                        publish_status = pub_res.status
+                        candidate_status = pub_res.candidate_state or pub_res.status
+                        candidate_branch = pub_res.branch_name
+                        candidate_sha = pub_res.candidate_sha
+                    elif config.enable_edits and issues:
+                        provider = proposal_provider or default_proposal_provider
+                        saw_deduped = False
+                        for issue in issues:
+                            attempt_status, attempt_branch, attempt_sha = _run_candidate_attempt(
+                                store,
+                                issue,
+                                config=config,
+                                base_sha=base_sha,
+                                ref_utc=ref_utc,
+                                proposal_provider=provider,
+                                benchmark_runner=benchmark_runner,
+                                functional_gate=functional_gate,
+                            )
+                            if attempt_status == "deduped_or_cooling":
+                                saw_deduped = True
+                                continue
+                            if attempt_status == "no_proposal":
+                                continue
+                            candidate_status = attempt_status
+                            candidate_branch = attempt_branch
+                            candidate_sha = attempt_sha
+                            break
+                        else:
+                            candidate_status = (
+                                "deduped_or_cooling" if saw_deduped else "no_proposal"
+                            )
+                        if candidate_status == "tested":
+                            pub_res = step_publish_pipeline(
+                                store,
+                                repo_clone=config.repo_clone,
+                                worktrees_dir=wt_root,
+                                state_dir=config.state_dir,
+                                ci_reader=active_ci,
+                                remote_name=config.remote_name,
+                                remote_branch=config.remote_branch,
+                                release_branch=config.release_branch,
+                                ci_timeout_s=config.ci_timeout_s,
+                                cooldown_hours=config.cooldown_hours,
+                                advance_release=False,
+                                now_utc=ref_utc,
+                            )
+                            publish_status = pub_res.status
+                            candidate_status = pub_res.candidate_state or candidate_status
+                            candidate_branch = pub_res.branch_name or candidate_branch
+                            candidate_sha = pub_res.candidate_sha or candidate_sha
+                    elif not issues:
+                        candidate_status = "idle_no_issues"
+                        publish_status = "idle"
+                    else:
+                        publish_status = "idle"
+
+                    release_status, release_sha = advance_release_branch(
+                        store,
+                        repo_clone=config.repo_clone,
+                        ci_reader=active_ci,
+                        remote_name=config.remote_name,
+                        remote_branch=config.remote_branch,
+                        release_branch=config.release_branch,
+                        state_dir=config.state_dir,
+                    )
+                    issues = rank_issues(
+                        store,
+                        limit=5,
+                        min_samples=config.min_samples,
+                        baseline_rev=config.baseline_rev,
+                    )
+                    md_path, json_path = write_digest_artifacts(
+                        store,
+                        config.digest_dir,
+                        issues=issues,
+                        baseline_rev=config.baseline_rev,
+                    )
+            elif config.enable_edits and config.repo_clone is not None:
                 if base_sha is not None and issues:
                     provider = proposal_provider or default_proposal_provider
                     saw_deduped = False
@@ -1602,4 +1786,7 @@ def run_cycle(
                 candidate_branch=candidate_branch,
                 candidate_sha=candidate_sha,
                 notes=tuple(notes),
+                publish_status=publish_status,
+                release_status=release_status,
+                release_sha=release_sha,
             )

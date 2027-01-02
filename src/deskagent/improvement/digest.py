@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .analyzer import RankedIssue, rank_issues
+from .publish import pipeline_summary
 from .research import sanitize_generic_terms
 from .schema import atomic_write_private, is_sensitive_string, utc_now_iso
 from .store import ImprovementStore
@@ -158,9 +159,14 @@ def build_evidence_payload(
                 "delta_pct": c["delta_pct"],
                 "release_rev": c["release_rev"],
                 "revert_cmd": c["revert_cmd"],
+                "kind": c.get("kind") or "change",
+                "merged_sha": c.get("merged_sha"),
+                "ci_status": c.get("ci_status"),
+                "hold_reason": c.get("hold_reason"),
             }
             for c in candidates
         ],
+        "pipeline": pipeline_summary(store, state_dir=store.db_path.parent),
         "disabled_features": store.get_flag("disabled_features", []),
         "unverified_live": [
             "Each Swift candidate needs its own macOS build and test before release.",
@@ -311,6 +317,25 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
             )
     lines.append("")
 
+    pipeline = evidence.get("pipeline")
+    if isinstance(pipeline, dict):
+        lines.append("## Publish Pipeline")
+        lines.append("")
+        rel_sha = (pipeline.get("release_branch_sha") or "-")[:12]
+        lines.append(
+            f"- **Release branch**: `{rel_sha}` (`{pipeline.get('last_release_status') or '-'}`)"
+            f" | **Last publish**: `{pipeline.get('last_publish_status') or '-'}`"
+            f" | **Paused**: `{'yes' if pipeline.get('paused') else 'no'}`"
+        )
+        in_flight = pipeline.get("in_flight")
+        if isinstance(in_flight, dict):
+            lines.append(
+                f"- **In flight**: #{in_flight['id']} `{in_flight['kind']}` **{in_flight['state']}**"
+                f" branch=`{in_flight.get('branch_name') or '-'}`"
+                f" ci=`{in_flight.get('ci_status') or '-'}`"
+            )
+        lines.append("")
+
     candidates = evidence["candidates"]
     if candidates:
         lines.append("## Candidate Attempts")
@@ -325,6 +350,8 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
                 f"- `{c['finding_id']}` **{c['state']}** (`{c['evidence_kind']}`): "
                 f"base=`{c['base_sha'][:8]}`, cand=`{(c['candidate_sha'] or '-')[:8]}`, "
                 f"branch=`{c['branch_name'] or '-'}`, {result}"
+                + (f", ci=`{c['ci_status']}`" if c.get("ci_status") else "")
+                + (f", reason=`{c['hold_reason']}`" if c.get("hold_reason") else "")
             )
         lines.append("")
 
