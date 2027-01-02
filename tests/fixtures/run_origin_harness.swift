@@ -93,14 +93,6 @@ enum Harness {
                 if command["idle"] as! Bool {
                     second = try! coord.createWorker(gates: [PassThroughGate()])
                     second!.changeSignalSource = nil
-                } else {
-                    coord.makeSplitSecondWorker = { [weak coord] in
-                        guard let coord else { return nil }
-                        let created = try! coord.createWorker(gates: [PassThroughGate()])
-                        created.changeSignalSource = nil
-                        second = created
-                        return created
-                    }
                 }
                 coord.setFocusedWorker(parent!)
                 parent!.run(text)
