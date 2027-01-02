@@ -28,6 +28,7 @@ from deskagent.improvement.publish import (
     evaluate_check_runs,
     evaluate_workflow_jobs,
     make_gh_ci_reader,
+    make_gh_ci_rerunner,
     select_latest_ci_workflow_run,
     step_publish_pipeline,
 )
@@ -1722,3 +1723,480 @@ def test_unexpected_exception_in_ci_reader_holds_candidate_and_unblocks_next(wor
     assert step(world, ci, advance_release=False).status == "pushed"
     assert step(world, ci, advance_release=False).status == "merged"
     assert main_sha(world) == good_sha
+
+
+# --- failed CI re-run once per SHA ------------------------------------------------
+
+
+def test_select_latest_ci_workflow_run_exposes_run_identity_on_failure() -> None:
+    for conclusion in ("failure", "cancelled", "skipped"):
+        payload = {
+            "workflow_runs": [
+                workflow_run(run_id=77, run_attempt=2, status="completed", conclusion=conclusion)
+            ]
+        }
+        run_id, run_attempt, err = select_latest_ci_workflow_run(
+            payload, SHA, expected_repo="owner/repo"
+        )
+        assert (run_id, run_attempt) == (None, None)
+        assert err is not None
+        assert err.state == "failed"
+        assert (err.run_id, err.run_attempt, err.conclusion) == (77, 2, conclusion)
+
+
+def test_gh_ci_rerunner_uses_argument_list_without_a_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[Any, dict[str, Any]]] = []
+
+    def fake_run(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rerunner = make_gh_ci_rerunner(gh_bin="/opt/gh", github_repo="owner/repo")
+    assert rerunner(SHA, 42) is True
+    assert seen == [
+        (
+            [
+                "/opt/gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/owner/repo/actions/runs/42/rerun-failed-jobs",
+            ],
+            {"capture_output": True, "text": True, "timeout": 30.0, "check": False},
+        )
+    ]
+    assert not seen[0][1].get("shell")
+    assert rerunner("$(id)", 42) is False
+    assert rerunner(SHA, 0) is False
+    assert rerunner(SHA, -1) is False
+    assert make_gh_ci_rerunner(gh_bin="/opt/gh", github_repo="../bad")(SHA, 42) is False
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [1, OSError("no gh"), subprocess.TimeoutExpired("gh", 1)],
+    ids=["exit", "oserror", "timeout"],
+)
+def test_gh_ci_rerunner_failures_return_false(
+    monkeypatch: pytest.MonkeyPatch, outcome: int | Exception
+) -> None:
+    def fake_run(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if isinstance(outcome, Exception):
+            raise outcome
+        return subprocess.CompletedProcess(cmd, outcome, "", "boom")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert make_gh_ci_rerunner(gh_bin="/opt/gh", github_repo="owner/repo")(SHA, 42) is False
+
+
+def test_candidate_failed_ci_reruns_once_then_merges_with_fake_gh(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cand_sha = enqueue(world, branch="improvement/flaky", finding="fnd_flaky")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    phase = {"step": "fail1"}
+    calls: list[list[str]] = []
+    seen_flag_before_post: list[bool] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if not (isinstance(cmd, list) and cmd and cmd[0] == "/opt/gh"):
+            return real_run(cmd, *args, **kwargs)
+        calls.append(list(cmd))
+        if "--method" in cmd and "POST" in cmd:
+            with world.store() as store:
+                seen_flag_before_post.append(
+                    store.get_flag(f"ci_rerun_{cand_sha}", None) is not None
+                )
+            phase["step"] = "pending2"
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        endpoint = cmd[-1]
+        if "/actions/runs?" in endpoint:
+            if phase["step"] == "fail1":
+                run = workflow_run(
+                    sha=cand_sha,
+                    run_id=101,
+                    run_attempt=1,
+                    status="completed",
+                    conclusion="failure",
+                )
+            elif phase["step"] == "pending2":
+                run = workflow_run(
+                    sha=cand_sha, run_id=101, run_attempt=2, status="in_progress", conclusion=None
+                )
+            else:
+                run = workflow_run(
+                    sha=cand_sha,
+                    run_id=101,
+                    run_attempt=2,
+                    status="completed",
+                    conclusion="success",
+                )
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([{"workflow_runs": [run]}]), "")
+        assert "repos/owner/repo/actions/runs/101/attempts/2/jobs" in endpoint
+        jobs = [
+            workflow_job(name, sha=cand_sha, run_id=101, run_attempt=2)
+            for name in REQUIRED_CI_CHECKS
+        ]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([{"jobs": jobs}]), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    reader = make_gh_ci_reader(gh_bin="/opt/gh", github_repo="owner/repo")
+    rerunner = make_gh_ci_rerunner(gh_bin="/opt/gh", github_repo="owner/repo")
+
+    def run_step() -> PublishResult:
+        with world.store() as store:
+            return step_publish_pipeline(
+                store,
+                repo_clone=world.clone,
+                worktrees_dir=world.config.state_dir / "worktrees",
+                state_dir=world.config.state_dir,
+                ci_reader=reader,
+                ci_rerunner=rerunner,
+                advance_release=False,
+                now_utc=world.clock[0],
+            )
+
+    res1 = run_step()
+    assert (res1.status, res1.candidate_state, res1.detail) == (
+        "ci_waiting",
+        "pushed",
+        "ci_rerun_requested",
+    )
+    assert seen_flag_before_post == [True]
+    assert row(world, 1)["state"] == "pushed"
+    assert row(world, 1)["ci_status"] == "pending"
+
+    res2 = run_step()
+    assert (res2.status, res2.candidate_state) == ("ci_waiting", "pushed")
+
+    phase["step"] = "pass2"
+    res3 = run_step()
+    assert res3.status == "merged"
+    assert main_sha(world) == cand_sha
+    posts = [c for c in calls if "--method" in c and "POST" in c]
+    assert posts == [
+        [
+            "/opt/gh",
+            "api",
+            "--method",
+            "POST",
+            "repos/owner/repo/actions/runs/101/rerun-failed-jobs",
+        ]
+    ]
+
+
+def test_candidate_second_ci_failure_is_final(world: World) -> None:
+    _, cand_sha = enqueue(world, branch="improvement/fail2", finding="fnd_fail2")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    reruns: list[tuple[str, int]] = []
+
+    def record_rerun(sha: str, rid: int) -> bool:
+        reruns.append((sha, rid))
+        return True
+
+    fail_ci = CiCheckResult(
+        "failed",
+        "workflow_failed:failure",
+        run_id=55,
+        run_attempt=1,
+        conclusion="failure",
+    )
+    with world.store() as store:
+        res1 = step_publish_pipeline(
+            store,
+            repo_clone=world.clone,
+            worktrees_dir=world.config.state_dir / "worktrees",
+            state_dir=world.config.state_dir,
+            ci_reader=lambda _sha: fail_ci,
+            ci_rerunner=record_rerun,
+            advance_release=False,
+            now_utc=world.clock[0],
+        )
+    assert (res1.status, res1.candidate_state, res1.detail) == (
+        "ci_waiting",
+        "pushed",
+        "ci_rerun_requested",
+    )
+    assert reruns == [(cand_sha, 55)]
+
+    fail_attempt_2 = CiCheckResult(
+        "failed",
+        "workflow_failed:failure",
+        run_id=55,
+        run_attempt=2,
+        conclusion="failure",
+    )
+    with world.store() as store:
+        res2 = step_publish_pipeline(
+            store,
+            repo_clone=world.clone,
+            worktrees_dir=world.config.state_dir / "worktrees",
+            state_dir=world.config.state_dir,
+            ci_reader=lambda _sha: fail_attempt_2,
+            ci_rerunner=record_rerun,
+            advance_release=False,
+            now_utc=world.clock[0],
+        )
+    assert res2.status == "ci_failed"
+    assert row(world, 1)["state"] == "ci_failed"
+    assert reruns == [(cand_sha, 55)]
+
+
+def test_rerun_request_returning_false_falls_through_to_ci_failed(world: World) -> None:
+    _, cand_sha = enqueue(world, branch="improvement/false-rerun", finding="fnd_false_rerun")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    reruns: list[tuple[str, int]] = []
+
+    def failing_rerunner(sha: str, rid: int) -> bool:
+        reruns.append((sha, rid))
+        return False
+
+    fail_ci = CiCheckResult(
+        "failed",
+        "workflow_failed:failure",
+        run_id=87,
+        run_attempt=1,
+        conclusion="failure",
+    )
+    with world.store() as store:
+        res = step_publish_pipeline(
+            store,
+            repo_clone=world.clone,
+            worktrees_dir=world.config.state_dir / "worktrees",
+            state_dir=world.config.state_dir,
+            ci_reader=lambda _sha: fail_ci,
+            ci_rerunner=failing_rerunner,
+            advance_release=False,
+            now_utc=world.clock[0],
+        )
+    assert res.status == "ci_failed"
+    assert row(world, 1)["state"] == "ci_failed"
+    assert reruns == [(cand_sha, 87)]
+
+
+def test_rerun_crash_never_retries_and_falls_through(world: World) -> None:
+    enqueue(world, branch="improvement/crash-rerun", finding="fnd_crash_rerun")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    fail_ci = CiCheckResult(
+        "failed",
+        "workflow_failed:failure",
+        run_id=88,
+        run_attempt=1,
+        conclusion="failure",
+    )
+    attempts = 0
+
+    def exploding_rerunner(sha: str, rid: int) -> bool:
+        nonlocal attempts
+        attempts += 1
+        with world.store() as store:
+            assert store.get_flag(f"ci_rerun_{sha}", None) is not None
+        raise RuntimeError("simulated crash")
+
+    with world.store() as store:
+        res1 = step_publish_pipeline(
+            store,
+            repo_clone=world.clone,
+            worktrees_dir=world.config.state_dir / "worktrees",
+            state_dir=world.config.state_dir,
+            ci_reader=lambda _sha: fail_ci,
+            ci_rerunner=exploding_rerunner,
+            advance_release=False,
+            now_utc=world.clock[0],
+        )
+    assert res1.status == "ci_failed"
+    assert attempts == 1
+
+    # Even if candidate is back in pushed after a crash, flag blocks a second request.
+    with world.store() as store:
+        with store.transaction() as conn:
+            conn.execute("UPDATE candidates SET state = 'pushed' WHERE id = 1")
+        res2 = step_publish_pipeline(
+            store,
+            repo_clone=world.clone,
+            worktrees_dir=world.config.state_dir / "worktrees",
+            state_dir=world.config.state_dir,
+            ci_reader=lambda _sha: fail_ci,
+            ci_rerunner=exploding_rerunner,
+            advance_release=False,
+            now_utc=world.clock[0],
+        )
+    assert res2.status == "ci_failed"
+    assert attempts == 1
+
+
+@pytest.mark.parametrize("case", ["cancelled", "skipped", "timed_out", "paused", "disabled"])
+def test_rerun_skipped_for_non_failure_conclusions_and_halts(world: World, case: str) -> None:
+    _, cand_sha = enqueue(world, branch=f"improvement/skip-{case}", finding=f"fnd_skip_{case}")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    reruns: list[tuple[str, int]] = []
+
+    def record_rerun(sha: str, rid: int) -> bool:
+        reruns.append((sha, rid))
+        return True
+
+    conclusion = "failure" if case in ("paused", "disabled") else case
+
+    def ci_reader(_sha: str) -> CiCheckResult:
+        if case == "paused":
+            (world.config.state_dir / "PAUSE_EDITS").write_text("pause\n")
+        elif case == "disabled":
+            with world.store() as store:
+                store.set_disabled(True)
+        return CiCheckResult(
+            "failed",
+            f"workflow_failed:{conclusion}",
+            run_id=91,
+            run_attempt=1,
+            conclusion=conclusion,
+        )
+
+    with world.store() as store:
+        res = step_publish_pipeline(
+            store,
+            repo_clone=world.clone,
+            worktrees_dir=world.config.state_dir / "worktrees",
+            state_dir=world.config.state_dir,
+            ci_reader=ci_reader,
+            ci_rerunner=record_rerun,
+            advance_release=False,
+            now_utc=world.clock[0],
+        )
+    assert res.status == "ci_failed"
+    assert reruns == []
+    with world.store() as store:
+        assert store.get_flag(f"ci_rerun_{cand_sha}", None) is None
+
+
+def test_release_scan_reruns_failed_commit_once_and_treats_it_as_pending(world: World) -> None:
+    first_sha = push_main(world, LEARNED, "FIRST = 1\n")
+    reruns: list[tuple[str, int]] = []
+    state = {"mode": "fail1"}
+
+    def ci_reader(sha: str) -> CiCheckResult:
+        if sha != first_sha:
+            return CiCheckResult("failed", "workflow_failed:failure")
+        if state["mode"] == "fail1":
+            return CiCheckResult(
+                "failed",
+                "workflow_failed:failure",
+                run_id=202,
+                run_attempt=1,
+                conclusion="failure",
+            )
+        if state["mode"] == "pending2":
+            return CiCheckResult("pending", "workflow_pending")
+        if state["mode"] == "fail2":
+            return CiCheckResult(
+                "failed",
+                "workflow_failed:failure",
+                run_id=202,
+                run_attempt=2,
+                conclusion="failure",
+            )
+        return CiCheckResult("success", "ok")
+
+    def rerunner(sha: str, rid: int) -> bool:
+        reruns.append((sha, rid))
+        return True
+
+    with world.store() as store:
+        assert advance_release_branch(
+            store,
+            repo_clone=world.clone,
+            ci_reader=ci_reader,
+            ci_rerunner=rerunner,
+            state_dir=world.config.state_dir,
+        ) == ("no_green_commit", None)
+    assert reruns == [(first_sha, 202)]
+
+    state["mode"] = "pending2"
+    with world.store() as store:
+        assert advance_release_branch(
+            store,
+            repo_clone=world.clone,
+            ci_reader=ci_reader,
+            ci_rerunner=rerunner,
+            state_dir=world.config.state_dir,
+        ) == ("no_green_commit", None)
+
+    state["mode"] = "fail2"
+    with world.store() as store:
+        assert advance_release_branch(
+            store,
+            repo_clone=world.clone,
+            ci_reader=ci_reader,
+            ci_rerunner=rerunner,
+            state_dir=world.config.state_dir,
+        ) == ("no_green_commit", None)
+    assert reruns == [(first_sha, 202)]
+
+    state["mode"] = "pass2"
+    with world.store() as store:
+        assert advance_release_branch(
+            store,
+            repo_clone=world.clone,
+            ci_reader=ci_reader,
+            ci_rerunner=rerunner,
+            state_dir=world.config.state_dir,
+        ) == ("created", first_sha)
+
+
+def test_run_cycle_wires_gh_rerunner_when_using_default_reader(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cand_sha = enqueue(world, branch="improvement/wired-rerun", finding="fnd_wired_rerun")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    posts: list[list[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if not (isinstance(cmd, list) and cmd and cmd[0] == "/opt/gh"):
+            return real_run(cmd, *args, **kwargs)
+        if "--method" in cmd and "POST" in cmd:
+            posts.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        endpoint = cmd[-1]
+        if "/actions/runs?" in endpoint:
+            run = workflow_run(
+                sha=cand_sha,
+                run_id=303,
+                run_attempt=1,
+                status="completed",
+                conclusion="failure",
+            )
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([{"workflow_runs": [run]}]), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([{"workflow_runs": []}]), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = run_cycle(
+        replace(
+            world.config,
+            enable_publish=True,
+            gh_bin="/opt/gh",
+            github_repo="owner/repo",
+        ),
+        now_utc=world.clock[0],
+    )
+    assert result.publish_status == "ci_waiting"
+    assert row(world, 1)["state"] == "pushed"
+    assert posts == [
+        [
+            "/opt/gh",
+            "api",
+            "--method",
+            "POST",
+            "repos/owner/repo/actions/runs/303/rerun-failed-jobs",
+        ]
+    ]

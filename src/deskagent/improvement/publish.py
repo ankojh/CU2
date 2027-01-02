@@ -55,6 +55,7 @@ __all__ = [
     "REQUIRED_CI_WORKFLOW_PATH",
     "CiCheckResult",
     "CiReader",
+    "CiRerunner",
     "PublishResult",
     "advance_release_branch",
     "check_merge_gate",
@@ -64,6 +65,7 @@ __all__ = [
     "evaluate_workflow_jobs",
     "has_in_flight_candidate",
     "make_gh_ci_reader",
+    "make_gh_ci_rerunner",
     "pipeline_summary",
     "select_latest_ci_workflow_run",
     "step_publish_pipeline",
@@ -811,9 +813,13 @@ class CiCheckResult:
     state: str  # "success" | "failed" | "pending" | "missing" | "unreadable"
     detail: str
     checks: dict[str, str] = field(default_factory=dict)
+    run_id: int | None = None
+    run_attempt: int | None = None
+    conclusion: str | None = None
 
 
 CiReader = Callable[[str], CiCheckResult]
+CiRerunner = Callable[[str, int], bool]
 
 
 @dataclass(frozen=True)
@@ -833,6 +839,13 @@ class PublishResult:
 def _sanitize_reason(reason: str, *, limit: int = 200) -> str:
     cleaned = _SAFE_REASON_RE.sub("_", reason.replace("://", "_"))
     return cleaned.strip()[:limit] or "unknown"
+
+
+def _is_safe_repo_slug(slug: str | None) -> TypeGuard[str]:
+    if not slug or _SAFE_REPO_SLUG_RE.fullmatch(slug) is None:
+        return False
+    owner, repo = slug.split("/", 1)
+    return owner not in (".", "..") and repo not in (".", "..")
 
 
 def _is_safe_branch_name(name: str) -> bool:
@@ -1028,7 +1041,7 @@ def _infer_github_repo(repo_clone: Path | None) -> str | None:
     if match is None:
         return None
     slug = match.group(1)
-    return slug if _SAFE_REPO_SLUG_RE.fullmatch(slug) else None
+    return slug if _is_safe_repo_slug(slug) else None
 
 
 def _extract_pages(payload: Any) -> list[dict[str, Any]] | None:
@@ -1066,7 +1079,7 @@ def select_latest_ci_workflow_run(
     target_sha = sha.lower()
     if not _HEX_SHA_RE.fullmatch(target_sha):
         return None, None, CiCheckResult("unreadable", "invalid_sha")
-    if not expected_repo or _SAFE_REPO_SLUG_RE.fullmatch(expected_repo) is None:
+    if not _is_safe_repo_slug(expected_repo):
         return None, None, CiCheckResult("unreadable", "missing_github_repo")
     pages = _extract_pages(payload)
     if pages is None:
@@ -1136,7 +1149,13 @@ def select_latest_ci_workflow_run(
         return (
             None,
             None,
-            CiCheckResult("failed", _sanitize_reason(f"workflow_failed:{conclusion or 'failed'}")),
+            CiCheckResult(
+                "failed",
+                _sanitize_reason(f"workflow_failed:{conclusion or 'failed'}"),
+                run_id=int(run_id),
+                run_attempt=int(run_attempt),
+                conclusion=str(conclusion or ""),
+            ),
         )
     return None, None, CiCheckResult("unreadable", "workflow_unreadable")
 
@@ -1379,7 +1398,7 @@ def make_gh_ci_reader(
             return None, CiCheckResult("unreadable", "gh_invalid_json")
 
     def _read(sha: str) -> CiCheckResult:
-        if not slug or _SAFE_REPO_SLUG_RE.fullmatch(slug) is None:
+        if not _is_safe_repo_slug(slug):
             return CiCheckResult("unreadable", "missing_github_repo")
         target_sha = sha.lower()
         if not _HEX_SHA_RE.fullmatch(target_sha):
@@ -1411,6 +1430,97 @@ def make_gh_ci_reader(
         )
 
     return _read
+
+
+def _ci_rerun_flag_key(sha: str) -> str:
+    return f"ci_rerun_{sha.lower()}"
+
+
+def make_gh_ci_rerunner(
+    *,
+    gh_bin: str = DEFAULT_GH_BIN,
+    github_repo: str | None = None,
+    repo_clone: Path | None = None,
+    timeout_s: float = 30.0,
+) -> CiRerunner:
+    """Build a ``CiRerunner`` calling ``gh api`` as an argument list (no shell).
+
+    Requests one re-run of the failed jobs for *run_id* via GitHub Actions REST
+    API ``POST repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs``.
+    GitHub creates ``run_attempt + 1`` and copies the successful jobs into the
+    new attempt's ``attempts/{n}/jobs`` listing alongside the re-run jobs.
+    """
+    slug = github_repo or _infer_github_repo(repo_clone)
+
+    def _rerun(sha: str, run_id: int) -> bool:
+        if not _is_safe_repo_slug(slug):
+            return False
+        if not _HEX_SHA_RE.fullmatch(sha.lower()) or not _is_pos_int(run_id):
+            return False
+        cmd = [
+            gh_bin,
+            "api",
+            "--method",
+            "POST",
+            f"repos/{slug}/actions/runs/{run_id}/rerun-failed-jobs",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return proc.returncode == 0
+
+    return _rerun
+
+
+def _maybe_rerun_failed_ci(
+    store: ImprovementStore,
+    *,
+    sha: str,
+    ci: CiCheckResult,
+    state_dir: Path | None,
+    ci_rerunner: CiRerunner | None,
+) -> bool:
+    """Request at most one failed-jobs re-run per SHA on a completed test failure.
+
+    Records the per-SHA flag in ``control_flags`` before invoking
+    ``ci_rerunner`` so crashes or repeated cycles cannot request twice.
+    """
+    if ci_rerunner is None or ci.state != "failed" or ci.conclusion != "failure":
+        return False
+    target_sha = sha.lower()
+    if not _HEX_SHA_RE.fullmatch(target_sha) or not _is_pos_int(ci.run_id):
+        return False
+    if _halt_status(store, state_dir) is not None:
+        return False
+    key = _ci_rerun_flag_key(target_sha)
+    now_iso = utc_now_iso()
+    payload = json.dumps(
+        {
+            "sha": target_sha,
+            "run_id": ci.run_id,
+            "run_attempt": ci.run_attempt,
+            "requested_at": now_iso,
+        },
+        separators=(",", ":"),
+    )
+    with store.transaction() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO control_flags(key, value_json, updated_at) VALUES (?, ?, ?)",
+            (key, payload, now_iso),
+        )
+        if cur.rowcount != 1:
+            return False
+    try:
+        return bool(ci_rerunner(target_sha, ci.run_id))
+    except Exception:
+        return False
 
 
 def _effective_limits(
@@ -2274,6 +2384,7 @@ def _advance_one(
     remote_branch: str,
     main_sha: str,
     ci_reader: CiReader,
+    ci_rerunner: CiRerunner | None = None,
     ci_timeout_s: float,
     max_rebases: int,
     cooldown_hours: int,
@@ -2482,6 +2593,22 @@ def _advance_one(
     except Exception as exc:
         return _hold_on_error(exc)
     if ci.state == "failed":
+        if _maybe_rerun_failed_ci(
+            store,
+            sha=cand_sha,
+            ci=ci,
+            state_dir=state_dir,
+            ci_rerunner=ci_rerunner,
+        ):
+            _update_candidate(store, cand_id, ci_status="pending")
+            return PublishResult(
+                "ci_waiting",
+                cand_id,
+                "pushed",
+                branch_name,
+                cand_sha,
+                detail="ci_rerun_requested",
+            )
         _hold_candidate(
             store,
             row,
@@ -2567,6 +2694,7 @@ def advance_release_branch(
     *,
     repo_clone: Path,
     ci_reader: CiReader,
+    ci_rerunner: CiRerunner | None = None,
     remote_name: str = DEFAULT_REMOTE_NAME,
     remote_branch: str = DEFAULT_REMOTE_BRANCH,
     release_branch: str = DEFAULT_RELEASE_BRANCH,
@@ -2648,6 +2776,14 @@ def advance_release_branch(
             store.set_flag("last_release_status", halt)
             return halt, current_release_sha
         ci = ci_reader(sha)
+        if ci.state == "failed" and _maybe_rerun_failed_ci(
+            store,
+            sha=sha,
+            ci=ci,
+            state_dir=state_dir,
+            ci_rerunner=ci_rerunner,
+        ):
+            continue
         if ci.state == "success":
             halt = _halt_status(store, state_dir)
             if halt is not None:
@@ -2689,6 +2825,7 @@ def step_publish_pipeline(
     worktrees_dir: Path,
     state_dir: Path,
     ci_reader: CiReader,
+    ci_rerunner: CiRerunner | None = None,
     remote_name: str = DEFAULT_REMOTE_NAME,
     remote_branch: str = DEFAULT_REMOTE_BRANCH,
     release_branch: str = DEFAULT_RELEASE_BRANCH,
@@ -2737,6 +2874,7 @@ def step_publish_pipeline(
                 remote_branch=remote_branch,
                 main_sha=main_sha,
                 ci_reader=ci_reader,
+                ci_rerunner=ci_rerunner,
                 ci_timeout_s=ci_timeout_s,
                 max_rebases=max_rebases,
                 cooldown_hours=cooldown_hours,
@@ -2753,6 +2891,7 @@ def step_publish_pipeline(
             remote_branch=remote_branch,
             main_sha=main_sha,
             ci_reader=ci_reader,
+            ci_rerunner=ci_rerunner,
             ci_timeout_s=ci_timeout_s,
             max_rebases=max_rebases,
             cooldown_hours=cooldown_hours,
@@ -2766,6 +2905,7 @@ def step_publish_pipeline(
             store,
             repo_clone=repo_clone,
             ci_reader=ci_reader,
+            ci_rerunner=ci_rerunner,
             remote_name=remote_name,
             remote_branch=remote_branch,
             release_branch=release_branch,
