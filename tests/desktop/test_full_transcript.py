@@ -48,6 +48,7 @@ def _run(*arguments: str) -> dict[str, Any]:
             "-parse-as-library",
             "-Onone",
             str(MAC / "SpeechEvents.swift"),
+            str(MAC / "SpeechActivityGate.swift"),
             str(MAC / "PanelVoice.swift"),
             str(MAC / "PanelPlacement.swift"),
             str(MAC / "TaskControls.swift"),

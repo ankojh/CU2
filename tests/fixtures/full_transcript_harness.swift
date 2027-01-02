@@ -1,6 +1,7 @@
 // Test host for the multi-line live transcript and the speech-triggered unfold,
 // driven by tests/desktop/test_full_transcript.py. It compiles the real
-// SpeechEvents, PanelVoice, PanelPlacement, TaskControls and PanelView sources.
+// SpeechEvents, SpeechActivityGate, PanelVoice, PanelPlacement, TaskControls and
+// PanelView sources.
 // Usage: harness <layout|hold|followUp|unfoldedState|clickGuard|resizedFrame|visibility|placement> [json].
 // It prints one JSON object of observations; the Python test makes the assertions.
 // No microphone, no speech recognition, no window on screen.
