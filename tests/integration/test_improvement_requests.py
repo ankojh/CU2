@@ -29,7 +29,7 @@ from deskagent.improvement.loop import (
     ProposalValidationError,
     check_candidate_paths,
 )
-from deskagent.improvement.publish import check_merge_gate
+from deskagent.improvement.publish import check_merge_gate, enqueue_candidate
 from deskagent.improvement.sender import SenderConfig, run_sender_once
 
 from .test_improvement_loop import World, clock, git, isolated_git, world
@@ -332,20 +332,14 @@ def test_request_becomes_a_merged_change(
         "allowed_prefixes": list(REQUESTED_EDIT_PREFIXES),
         "max_files": 10,
         "max_diff_lines": 400,
-        "new_test_files_only": True,
+        "allow_tests": False,
         "single_commit_only": True,
         "local_submission_only": True,
     }
     assert snapshot["success_metric"]["name"] == "profile_lookup.p50_ms"
     assert snapshot["success_metric"]["baseline_p50_ms"] == 500
 
-    sha = agent_push(
-        world,
-        rid,
-        write_many(
-            {FIX: "FAST = True\n", "tests/unit/test_new.py": "def test_new():\n    assert 1 == 1\n"}
-        ),
-    )
+    sha = agent_push(world, rid, write(FIX, "FAST = True\n"))
     code, result = submit(world, capsys, rid, sha, summary="zebra-marker summary")
     assert code == 0, result
     assert (result["ok"], result["already_submitted"], result["rebase_needed"]) == (
@@ -860,12 +854,13 @@ def test_harmless_change_far_from_safety_code_passes(
 # --- test additions ---------------------------------------------------------------
 
 
-def test_added_tests_pass(world: World) -> None:
+def test_added_tests_are_refused(world: World) -> None:
     seed(world, {TEST_FILE: TEST_TEXT})
-    assert gate(
+    ok, reason = gate(
         world,
         write_many({"tests/unit/test_new.py": "def test_new():\n    assert True\n"}),
-    ) == (True, "ok")
+    )
+    assert not ok and reason.startswith("disallowed_path:"), (ok, reason)
 
 
 def _append(text: str) -> Callable[[Path], None]:
@@ -900,17 +895,17 @@ def _binary(tree: Path) -> None:
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        (write(TEST_FILE, TEST_TEXT.replace("2 == 2", "True")), "test_file_not_new"),
-        (write(TEST_FILE, TEST_TEXT.split("\n\n\n")[0] + "\n"), "test_file_not_new"),
-        (write(TEST_FILE, TEST_TEXT.rstrip("\n")), "test_file_not_new"),
-        (_delete, "test_file_not_new"),
+        (write(TEST_FILE, TEST_TEXT.replace("2 == 2", "True")), "disallowed_path"),
+        (write(TEST_FILE, TEST_TEXT.split("\n\n\n")[0] + "\n"), "disallowed_path"),
+        (write(TEST_FILE, TEST_TEXT.rstrip("\n")), "disallowed_path"),
+        (_delete, "disallowed_path"),
         (write("tests/unit/conftest.py", "x = 1\n"), "disallowed_path"),
-        (_append("\n@pytest.mark.skip\ndef test_3():\n    pass\n"), "test_file_not_new"),
-        (_append("\n@pytest.mark.xfail\ndef test_3():\n    pass\n"), "test_file_not_new"),
-        (_append("\npytestmark = []\n"), "test_file_not_new"),
-        (write("tests/unit/test_new.py", "pytestmark = []\n"), "test_config_hook"),
-        (_append("\ndef pytest_runtest_call():\n    pass\n"), "test_file_not_new"),
-        (write("tests/unit/test_new.py", "def pytest_configure():\n    pass\n"), "test_config"),
+        (_append("\n@pytest.mark.skip\ndef test_3():\n    pass\n"), "disallowed_path"),
+        (_append("\n@pytest.mark.xfail\ndef test_3():\n    pass\n"), "disallowed_path"),
+        (_append("\npytestmark = []\n"), "disallowed_path"),
+        (write("tests/unit/test_new.py", "pytestmark = []\n"), "disallowed_path"),
+        (_append("\ndef pytest_runtest_call():\n    pass\n"), "disallowed_path"),
+        (write("tests/unit/test_new.py", "def pytest_configure():\n    pass\n"), "disallowed_path"),
         (_rename, "rename_or_copy"),
         (_mode, "mode_change"),
         (_symlink, "symlink"),
@@ -953,7 +948,7 @@ def test_edited_existing_test_submission_is_held(
     sha = agent_push(world, rid, write(TEST_FILE, TEST_TEXT.replace("2 == 2", "True")))
     code, out = submit(world, capsys, rid, sha)
     assert (code, out["error"]) == (2, "gate_failed")
-    assert "test_file_not_new" in out["reason"], out
+    assert "disallowed_path" in out["reason"], out
     assert rows(world) == []
     assert remote_ref(world, f"improvement/req-{rid}") is None
     assert main_sha(world) == base
@@ -962,18 +957,42 @@ def test_edited_existing_test_submission_is_held(
 def test_revert_of_a_requested_change_removes_its_added_test(
     world: World, webhook: Webhook, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rid = open_request(world)
-    sha = agent_push(
-        world,
-        rid,
-        write_many(
-            {FIX: "FAST = True\n", "tests/unit/test_new.py": "def test_new():\n    assert 1 == 1\n"}
-        ),
+    del webhook, capsys
+    base = main_sha(world)
+    git(world.seed, "fetch", "-q", "origin")
+    git(world.seed, "checkout", "-q", "-B", "old-req", base)
+    write_many(
+        {FIX: "FAST = True\n", "tests/unit/test_new.py": "def test_new():\n    assert 1 == 1\n"}
+    )(world.seed)
+    git(world.seed, "add", "-A")
+    git(
+        world.seed,
+        "-c",
+        "user.name=A",
+        "-c",
+        "user.email=a@local.invalid",
+        "commit",
+        "-qm",
+        "Legacy requested change",
     )
-    assert submit(world, capsys, rid, sha)[0] == 0
-    assert merge(world) == sha
+    sha = git(world.seed, "rev-parse", "HEAD")
+    git(world.seed, "push", "-q", "origin", f"{sha}:refs/heads/main")
+    git(world.clone, "fetch", "-q", "origin")
     with world.store() as store:
-        store.conn.execute("UPDATE candidates SET state = 'regressed' WHERE id = 1")
+        cid = enqueue_candidate(
+            store,
+            finding_id="fnd_legacy",
+            base_sha=base,
+            candidate_sha=sha,
+            branch_name="improvement/req-legacy",
+            allowed_prefixes=REQUESTED_EDIT_PREFIXES,
+            requested_code=True,
+        )
+        store.conn.execute(
+            "UPDATE candidates SET state = 'regressed', merged_sha = ?, release_rev = ?"
+            " WHERE id = ?",
+            (sha, sha, cid),
+        )
 
     ci = FakeCi()
     assert step(world, ci).status == "pushed", row(world)["hold_reason"]

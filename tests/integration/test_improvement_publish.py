@@ -1654,7 +1654,7 @@ def test_candidate_landed_on_main_outside_loop_is_held_not_credited(world: World
 def test_non_utf8_output_is_held_and_does_not_block_next_candidate(world: World) -> None:
     # Commit a requested candidate containing invalid UTF-8 bytes (no NUL so git treats it as text).
     def bad_utf8(tree: Path) -> None:
-        target = tree / "src/deskagent/learning/bad_utf8.py"
+        target = tree / "src/deskagent/learning/normalize.py"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"VAL = '\xff\xfe'\n")
 
