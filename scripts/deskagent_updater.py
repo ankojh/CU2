@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.parsers.expat
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -476,17 +477,23 @@ def _file_contains_marker(path: Path, marker: bytes) -> bool:
         os.close(fd)
 
 
+def _parse_plist_dict(raw: bytes) -> dict[str, Any] | None:
+    """Parse XML or binary plist bytes into a dict, catching ExpatError too."""
+    try:
+        parsed = plistlib.loads(raw)
+    except (plistlib.InvalidFileException, xml.parsers.expat.ExpatError, ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def read_bundle_revision(app_path: Path) -> str | None:
     """Return validated lowercase hex ``DeskAgentSourceRevision`` or ``None``."""
     plist_path = app_path / "Contents" / "Info.plist"
     raw = _read_regular_bytes(plist_path, max_bytes=256 * 1024)
     if raw is None:
         return None
-    try:
-        info = plistlib.loads(raw)
-    except (plistlib.InvalidFileException, ValueError, TypeError):
-        return None
-    if not isinstance(info, dict):
+    info = _parse_plist_dict(raw)
+    if info is None:
         return None
     rev = info.get("DeskAgentSourceRevision")
     if not isinstance(rev, str):
@@ -1108,11 +1115,8 @@ def _is_screen_unlocked(run: CommandRunner) -> bool:
     res = run(["ioreg", "-n", "Root", "-d1", "-a"], None, _base_env(), CMD_TIMEOUT_SECONDS)
     if res.returncode != 0:
         return False
-    try:
-        parsed = plistlib.loads(res.stdout.encode("utf-8"))
-    except (plistlib.InvalidFileException, ValueError, TypeError):
-        return False
-    if not isinstance(parsed, dict):
+    parsed = _parse_plist_dict(res.stdout.encode("utf-8"))
+    if parsed is None:
         return False
     users = parsed.get("IOConsoleUsers")
     if not isinstance(users, list) or not users:
@@ -1270,19 +1274,28 @@ def _write_pending_install(
     stage_app: str,
     old_rev: str,
     target_rev: str,
+    displaced_dir: str = "",
+    displaced_app: str = "",
+    tried_both: bool = False,
+    failed_target_rev: str = "",
 ) -> None:
-    _atomic_write_json(
-        pending_file,
-        {
-            "backup_app": backup_app,
-            "backup_dir": backup_dir,
-            "dest": str(dest),
-            "old_rev": old_rev,
-            "phase": phase,
-            "stage_app": stage_app,
-            "target_rev": target_rev,
-        },
-    )
+    payload: dict[str, Any] = {
+        "backup_app": backup_app,
+        "backup_dir": backup_dir,
+        "dest": str(dest),
+        "old_rev": old_rev,
+        "phase": phase,
+        "stage_app": stage_app,
+        "target_rev": target_rev,
+    }
+    if displaced_dir or displaced_app:
+        payload["displaced_dir"] = displaced_dir
+        payload["displaced_app"] = displaced_app
+    if tried_both:
+        payload["tried_both"] = True
+    if failed_target_rev:
+        payload["failed_target_rev"] = failed_target_rev
+    _atomic_write_json(pending_file, payload)
 
 
 def _launch_and_confirm_app(config: UpdaterConfig, run: CommandRunner) -> bool:
@@ -1309,6 +1322,10 @@ def _launch_and_confirm_app(config: UpdaterConfig, run: CommandRunner) -> bool:
     return _confirm_pid_survives(config, run, started_pid)
 
 
+BundleHealth = Literal["good", "broken", "unknown"]
+RecoveryHoldKind = Literal["relaunch", "term_failed", "verify_unknown"]
+
+
 def _is_bundle_startable(app_path: Path) -> bool:
     """Return True if ``app_path`` has a regular executable and a readable Info.plist."""
     if app_path.is_symlink() or not app_path.is_dir():
@@ -1328,17 +1345,13 @@ def _is_bundle_startable(app_path: Path) -> bool:
     raw_plist = _read_regular_bytes(plist_path, max_bytes=256 * 1024)
     if raw_plist is None:
         return False
-    try:
-        parsed_plist = plistlib.loads(raw_plist)
-    except (plistlib.InvalidFileException, ValueError, TypeError):
-        return False
-    return isinstance(parsed_plist, dict)
+    return _parse_plist_dict(raw_plist) is not None
 
 
-def _is_bundle_runnable(config: UpdaterConfig, app_path: Path, run: CommandRunner) -> bool:
-    """Return True if ``app_path`` is startable and its signature is valid."""
+def _check_bundle_health(config: UpdaterConfig, app_path: Path, run: CommandRunner) -> BundleHealth:
+    """Return ``good``, ``broken``, or ``unknown`` for ``app_path``."""
     if not _is_bundle_startable(app_path):
-        return False
+        return "broken"
     if sys.platform == "darwin" or config.runner is not None:
         verify = run(
             ["codesign", "--verify", "--deep", "--strict", str(app_path)],
@@ -1346,9 +1359,38 @@ def _is_bundle_runnable(config: UpdaterConfig, app_path: Path, run: CommandRunne
             _base_env(),
             VERIFY_TIMEOUT_SECONDS,
         )
-        if verify.returncode != 0:
-            return False
-    return True
+        if verify.returncode == 0:
+            return "good"
+        if verify.returncode in (124, 127):
+            return "unknown"
+        return "broken"
+    return "good"
+
+
+def _is_displaced_dir(path: Path | None, backup_root: Path) -> bool:
+    return (
+        path is not None
+        and path.name.startswith("DeskAgent-displaced-")
+        and _is_within_dir(path, backup_root)
+    )
+
+
+def _allocate_displaced_paths(backup_root: Path) -> tuple[Path, Path]:
+    backup_root.mkdir(parents=True, exist_ok=True)
+    base = f"DeskAgent-displaced-{time.time_ns()}-{os.getpid()}"
+    candidate_dir = backup_root / base
+    suffix = 1
+    while candidate_dir.exists() or candidate_dir.is_symlink():
+        candidate_dir = backup_root / f"{base}-{suffix}"
+        suffix += 1
+    candidate_dir.mkdir(parents=True)
+    return candidate_dir, candidate_dir / "DeskAgent.app"
+
+
+def _cleanup_displaced_dir(backup_dir: Path | None, backup_root: Path) -> None:
+    if _is_displaced_dir(backup_dir, backup_root):
+        assert backup_dir is not None
+        _remove_tree(backup_dir)
 
 
 def _stop_app_process(config: UpdaterConfig, pid: int, run: CommandRunner) -> bool:
@@ -1384,25 +1426,142 @@ def _restore_backup_app(
     backup_dir: Path | None,
     old_rev: str,
     run: CommandRunner,
-) -> bool:
+    *,
+    backup_root: Path,
+    existing_displaced_app: Path | None = None,
+    existing_displaced_dir: Path | None = None,
+    failed_target_rev: str = "",
+) -> tuple[bool, bool]:
+    """Swap ``backup_app`` into ``config.app_path`` without deleting the displaced copy first.
+
+    Returns ``(restored_ok, kept_startable_displaced)``. Every rename is preceded
+    by a pending-record write naming every copy on disk.
+    """
+    displaced_dir = existing_displaced_dir
+    displaced_app = existing_displaced_app
+
     if config.app_path.exists() or config.app_path.is_symlink():
-        _remove_tree(config.app_path)
+        # Reuse or remove any empty displaced directory left by an earlier crash
+        # before rename_1 so no orphan empty folders accumulate.
+        if (
+            displaced_dir is not None
+            and _is_displaced_dir(displaced_dir, backup_root)
+            and displaced_dir.is_dir()
+        ):
+            with contextlib.suppress(OSError):
+                displaced_dir.rmdir()
+        # Allocate a fresh slot under install-backups and record both copies
+        # before moving the app in place aside.
+        displaced_dir, displaced_app = _allocate_displaced_paths(backup_root)
+        _write_pending_install(
+            pending_file,
+            phase="rolling_back",
+            dest=config.app_path,
+            backup_dir=str(backup_dir) if backup_dir is not None else "",
+            backup_app=str(backup_app),
+            stage_app="",
+            old_rev=old_rev,
+            target_rev=old_rev,
+            displaced_dir=str(displaced_dir),
+            displaced_app=str(displaced_app),
+            failed_target_rev=failed_target_rev,
+        )
+        shutil.move(str(config.app_path), str(displaced_app))
+
     config.app_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(backup_app), str(config.app_path))
-    if backup_dir is not None:
-        with contextlib.suppress(OSError):
-            backup_dir.rmdir()
+    # Record both copies again right before moving backup_app into place so a
+    # crash during or after this rename always finds every copy on disk.
     _write_pending_install(
         pending_file,
         phase="rolling_back",
         dest=config.app_path,
-        backup_dir="",
-        backup_app="",
+        backup_dir=str(backup_dir) if backup_dir is not None else "",
+        backup_app=str(backup_app),
         stage_app="",
         old_rev=old_rev,
         target_rev=old_rev,
+        displaced_dir=str(displaced_dir) if displaced_dir is not None else "",
+        displaced_app=str(displaced_app) if displaced_app is not None else "",
+        failed_target_rev=failed_target_rev,
     )
-    return _launch_and_confirm_app(config, run)
+    shutil.move(str(backup_app), str(config.app_path))
+    if backup_dir is not None:
+        with contextlib.suppress(OSError):
+            backup_dir.rmdir()
+
+    displaced_exists = displaced_app is not None and (
+        displaced_app.exists() or displaced_app.is_symlink()
+    )
+    displaced_startable = displaced_app is not None and _is_bundle_startable(displaced_app)
+    if displaced_startable and displaced_app is not None:
+        # Both copies have now been selected once; keep displaced_app named as
+        # backup_app until the restored app survives launch.
+        _write_pending_install(
+            pending_file,
+            phase="rolling_back",
+            dest=config.app_path,
+            backup_dir=str(displaced_dir) if displaced_dir is not None else "",
+            backup_app=str(displaced_app),
+            stage_app="",
+            old_rev=old_rev,
+            target_rev=old_rev,
+            tried_both=True,
+            failed_target_rev=failed_target_rev,
+        )
+    elif displaced_exists and displaced_app is not None:
+        # Keep the unstartable displaced copy named until the restored app survives.
+        _write_pending_install(
+            pending_file,
+            phase="rolling_back",
+            dest=config.app_path,
+            backup_dir="",
+            backup_app="",
+            stage_app="",
+            old_rev=old_rev,
+            target_rev=old_rev,
+            displaced_dir=str(displaced_dir) if displaced_dir is not None else "",
+            displaced_app=str(displaced_app),
+            tried_both=True,
+            failed_target_rev=failed_target_rev,
+        )
+    else:
+        _write_pending_install(
+            pending_file,
+            phase="rolling_back",
+            dest=config.app_path,
+            backup_dir="",
+            backup_app="",
+            stage_app="",
+            old_rev=old_rev,
+            target_rev=old_rev,
+            failed_target_rev=failed_target_rev,
+        )
+
+    survived = _launch_and_confirm_app(config, run)
+    if survived:
+        if displaced_dir is not None:
+            _cleanup_displaced_dir(displaced_dir, backup_root)
+        return True, False
+
+    if displaced_startable:
+        # Leave the startable displaced copy on disk and named in pending_file.
+        return False, True
+
+    if displaced_dir is not None and displaced_exists:
+        _cleanup_displaced_dir(displaced_dir, backup_root)
+        _write_pending_install(
+            pending_file,
+            phase="rolling_back",
+            dest=config.app_path,
+            backup_dir="",
+            backup_app="",
+            stage_app="",
+            old_rev=old_rev,
+            target_rev=old_rev,
+            tried_both=True,
+            failed_target_rev=failed_target_rev,
+        )
+    return False, False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1410,6 +1569,7 @@ class _RecoveryResult:
     status: dict[str, Any]
     allow_newer_release: bool = False
     interrupted_target: str | None = None
+    failed_target_rev: str | None = None
 
 
 def _revs_match(a: str | None, b: str | None) -> bool:
@@ -1521,6 +1681,26 @@ def _recover_pending_install(
             )
         backup_dir = candidate_dir
 
+    displaced_app: Path | None = None
+    displaced_app_raw = pending.get("displaced_app")
+    if isinstance(displaced_app_raw, str) and displaced_app_raw:
+        candidate_disp = Path(displaced_app_raw)
+        if not _is_within_dir(candidate_disp, backup_root):
+            return invalid_pending(
+                "Pending install displaced app path is outside install-backups; leaving files untouched so nothing is overwritten without a backup."
+            )
+        displaced_app = candidate_disp
+
+    displaced_dir: Path | None = None
+    displaced_dir_raw = pending.get("displaced_dir")
+    if isinstance(displaced_dir_raw, str) and displaced_dir_raw:
+        candidate_disp_dir = Path(displaced_dir_raw)
+        if not _is_within_dir(candidate_disp_dir, backup_root):
+            return invalid_pending(
+                "Pending install displaced directory is outside install-backups; leaving files untouched so nothing is overwritten without a backup."
+            )
+        displaced_dir = candidate_disp_dir
+
     stage_app_raw = pending.get("stage_app")
     if (
         isinstance(stage_app_raw, str)
@@ -1533,23 +1713,50 @@ def _recover_pending_install(
 
     phase = str(pending.get("phase") or "")
     old_rev = str(pending.get("old_rev") or "")
+    tried_both = bool(pending.get("tried_both"))
+    raw_failed_target = pending.get("failed_target_rev")
+    failed_target_rev = (
+        raw_failed_target.strip().lower()
+        if isinstance(raw_failed_target, str)
+        and HEX_REV_RE.match(raw_failed_target.strip().lower())
+        else ""
+    )
     interrupted_target = (
         raw_target.strip().lower()
         if isinstance(raw_target, str) and HEX_REV_RE.match(raw_target.strip().lower())
         else None
     )
+    rollback_failed_target = failed_target_rev or (
+        interrupted_target if interrupted_target and interrupted_target != old_rev else ""
+    )
     has_app = config.app_path.exists() or config.app_path.is_symlink()
     # The backup is the app that ran before this install. A failed or timed-out
     # signature check must not discard the only copy that can still start.
     has_backup = backup_app is not None and _is_bundle_startable(backup_app)
+    has_displaced = displaced_app is not None and _is_bundle_startable(displaced_app)
+    if not has_backup and has_displaced:
+        # Crashed after moving backup_app into dest and before updating the record:
+        # displaced_app is the remaining startable copy.
+        backup_app = displaced_app
+        backup_dir = displaced_dir
+        displaced_app = None
+        displaced_dir = None
+        has_backup = True
+        has_displaced = False
+        tried_both = True
 
     def clear_pending_and_temp() -> None:
+        if displaced_dir is not None:
+            _cleanup_displaced_dir(displaced_dir, backup_root)
+        if phase == "rolling_back":
+            _cleanup_displaced_dir(backup_dir, backup_root)
         with contextlib.suppress(OSError):
             pending_file.unlink()
         _remove_tree(config.state_dir / "build")
         _remove_tree(config.state_dir / "stage")
         internal["recovery_attempts"] = 0
         internal["recovery_next_retry_at"] = None
+        internal["recovery_hold_kind"] = None
 
     # Nothing to recover: no app and no backup (e.g. interrupted first install
     # before moving the staged app into place). Clear and proceed normally.
@@ -1559,17 +1766,21 @@ def _recover_pending_install(
         return None
 
     def recovery_backoff_fail(
-        code: str, reason: str, *, allow_newer_release: bool
+        code: str,
+        reason: str,
+        *,
+        allow_newer_release: bool,
+        hold_kind: RecoveryHoldKind = "relaunch",
     ) -> _RecoveryResult:
         # Dedicated recovery backoff: never uses up update attempts, is not
         # stopped by a blocked update, and never ends in a permanent block.
-        # Only allow fetching a newer release when no usable backup remains.
         attempts = int(internal.get("recovery_attempts") or 0) + 1
         idx = min(attempts - 1, len(config.retry_backoff_seconds) - 1)
         backoff = config.retry_backoff_seconds[idx] if config.retry_backoff_seconds else 900.0
         next_retry = now + backoff
         internal["recovery_attempts"] = attempts
         internal["recovery_next_retry_at"] = next_retry
+        internal["recovery_hold_kind"] = hold_kind
         _save_state(config, internal)
         return _RecoveryResult(
             status=_write_status(
@@ -1588,6 +1799,7 @@ def _recover_pending_install(
             ),
             allow_newer_release=allow_newer_release,
             interrupted_target=interrupted_target,
+            failed_target_rev=rollback_failed_target or None,
         )
 
     def clear_and_report_restored(code: str, reason: str) -> _RecoveryResult:
@@ -1610,40 +1822,81 @@ def _recover_pending_install(
             )
         )
 
-    # Relaunch backoff applies only when there is no usable backup. If a usable
-    # backup exists, recover it first before waiting or allowing a newer release.
+    # Relaunch backoff applies only when there is no usable backup (or both
+    # copies were already tried once). When a usable backup exists and hasn't
+    # been tried, recover it first before waiting or allowing a newer release.
+    # For verify_unknown and term_failed backoffs (while dest still exists),
+    # wait without stopping/replacing the app or allowing a newer release.
     recovery_next_retry = internal.get("recovery_next_retry_at")
-    if (
-        not has_backup
-        and isinstance(recovery_next_retry, (int, float))
-        and now < float(recovery_next_retry)
-    ):
-        return _RecoveryResult(
-            status=_write_status(
-                config,
-                state="failed",
-                installed=read_bundle_revision(config.app_path),
-                available=target_rev,
-                build_kind=internal.get("ready_build_kind"),
-                last_error=internal.get("last_error") or "install_interrupted",
-                reason=internal.get("reason") or "Waiting to retry interrupted install recovery.",
-                attempts=int(internal.get("recovery_attempts") or 0),
-                next_retry_at=float(recovery_next_retry),
-                last_checked_at=checked_at,
-                last_installed_at=internal.get("last_installed_at"),
-                now=now,
-            ),
-            allow_newer_release=True,
-            interrupted_target=interrupted_target,
-        )
+    hold_kind = internal.get("recovery_hold_kind")
+    backoff_active = isinstance(recovery_next_retry, (int, float)) and now < float(
+        recovery_next_retry
+    )
+    if backoff_active and has_app:
+        assert isinstance(recovery_next_retry, (int, float))
+        if hold_kind == "verify_unknown" or (hold_kind == "term_failed" and has_backup):
+            return _RecoveryResult(
+                status=_write_status(
+                    config,
+                    state="failed",
+                    installed=read_bundle_revision(config.app_path),
+                    available=target_rev,
+                    build_kind=internal.get("ready_build_kind"),
+                    last_error=internal.get("last_error") or "install_interrupted",
+                    reason=internal.get("reason")
+                    or "Waiting to retry interrupted install recovery.",
+                    attempts=int(internal.get("recovery_attempts") or 0),
+                    next_retry_at=float(recovery_next_retry),
+                    last_checked_at=checked_at,
+                    last_installed_at=internal.get("last_installed_at"),
+                    now=now,
+                ),
+                allow_newer_release=False,
+                interrupted_target=interrupted_target,
+                failed_target_rev=rollback_failed_target or None,
+            )
+        if not has_backup or tried_both:
+            return _RecoveryResult(
+                status=_write_status(
+                    config,
+                    state="failed",
+                    installed=read_bundle_revision(config.app_path),
+                    available=target_rev,
+                    build_kind=internal.get("ready_build_kind"),
+                    last_error=internal.get("last_error") or "install_interrupted",
+                    reason=internal.get("reason")
+                    or "Waiting to retry interrupted install recovery.",
+                    attempts=int(internal.get("recovery_attempts") or 0),
+                    next_retry_at=float(recovery_next_retry),
+                    last_checked_at=checked_at,
+                    last_installed_at=internal.get("last_installed_at"),
+                    now=now,
+                ),
+                allow_newer_release=True,
+                interrupted_target=interrupted_target,
+                failed_target_rev=rollback_failed_target or None,
+            )
 
     if not has_app:
         assert backup_app is not None
-        restored_ok = _restore_backup_app(
-            config, pending_file, backup_app, backup_dir, old_rev, run
+        restored_ok, kept_displaced = _restore_backup_app(
+            config,
+            pending_file,
+            backup_app,
+            backup_dir,
+            old_rev,
+            run,
+            backup_root=backup_root,
+            existing_displaced_app=displaced_app,
+            existing_displaced_dir=displaced_dir,
+            failed_target_rev=rollback_failed_target,
         )
         if not restored_ok:
-            msg = "Previous install was interrupted; restored previous app but it did not stay running; will retry launching."
+            msg = (
+                "Previous install was interrupted; restored previous app but it did not stay running; keeping other copy and will retry launching."
+                if kept_displaced
+                else "Previous install was interrupted; restored previous app but it did not stay running; will retry launching."
+            )
             internal.update(last_error="install_failed", reason=msg)
             return recovery_backoff_fail("install_failed", msg, allow_newer_release=True)
         return clear_and_report_restored(
@@ -1651,18 +1904,10 @@ def _recover_pending_install(
             "Previous install was interrupted; restored previous app.",
         )
 
-    # Destination exists: require both a live surviving PID AND a complete,
-    # runnable bundle on disk before trusting the installed app or clearing the
-    # pending record.
-    existing_pid = _find_app_pid(config, run)
-    if existing_pid is not None:
-        pid_alive = _confirm_pid_survives(config, run, existing_pid)
-        bundle_ok = _is_bundle_runnable(config, config.app_path, run)
-        running = pid_alive and bundle_ok
-    else:
-        bundle_ok = _is_bundle_runnable(config, config.app_path, run)
-        running = _launch_and_confirm_app(config, run) if bundle_ok else False
-
+    # Destination exists: verify the bundle on disk FIRST (three-valued so a
+    # timeout or missing codesign never destroys a healthy app), then check or
+    # launch the process so PID survival is the very last check before clearing
+    # the pending record.
     installed_now = read_bundle_revision(config.app_path)
     target_matched = (
         isinstance(target_rev, str)
@@ -1671,8 +1916,28 @@ def _recover_pending_install(
     )
     is_new_app = phase != "rolling_back" and target_matched
 
+    bundle_health = _check_bundle_health(config, config.app_path, run)
+    if bundle_health == "unknown":
+        msg = "Could not verify the installed app bundle signature (timed out or codesign unavailable); leaving app and pending record intact to retry."
+        internal.update(last_error="install_interrupted", reason=msg)
+        return recovery_backoff_fail(
+            "install_interrupted",
+            msg,
+            allow_newer_release=False,
+            hold_kind="verify_unknown",
+        )
+
+    if bundle_health == "broken":
+        running = False
+    else:
+        existing_pid = _find_app_pid(config, run)
+        if existing_pid is not None:
+            running = _confirm_pid_survives(config, run, existing_pid)
+        else:
+            running = _launch_and_confirm_app(config, run)
+
     if not running:
-        if has_backup:
+        if has_backup and not tried_both:
             assert backup_app is not None
             live_pid = _find_app_pid(config, run)
             if live_pid is not None:
@@ -1681,12 +1946,30 @@ def _recover_pending_install(
                 if not _stop_app_process(config, live_pid, run):
                     msg = "Interrupted install bundle is invalid and its running process did not exit; keeping backup to retry."
                     internal.update(last_error="install_failed", reason=msg)
-                    return recovery_backoff_fail("install_failed", msg, allow_newer_release=False)
-            restored_ok = _restore_backup_app(
-                config, pending_file, backup_app, backup_dir, old_rev, run
+                    return recovery_backoff_fail(
+                        "install_failed",
+                        msg,
+                        allow_newer_release=False,
+                        hold_kind="term_failed",
+                    )
+            restored_ok, kept_displaced = _restore_backup_app(
+                config,
+                pending_file,
+                backup_app,
+                backup_dir,
+                old_rev,
+                run,
+                backup_root=backup_root,
+                existing_displaced_app=displaced_app,
+                existing_displaced_dir=displaced_dir,
+                failed_target_rev=rollback_failed_target,
             )
             if not restored_ok:
-                msg = "Interrupted install failed to start; restored previous app but it did not stay running; will retry launching."
+                msg = (
+                    "Interrupted install failed to start; restored previous app but it did not stay running; keeping other copy and will retry launching."
+                    if kept_displaced
+                    else "Interrupted install failed to start; restored previous app but it did not stay running; will retry launching."
+                )
                 internal.update(last_error="install_failed", reason=msg)
                 return recovery_backoff_fail("install_failed", msg, allow_newer_release=True)
             retry_target = (
@@ -1715,9 +1998,13 @@ def _recover_pending_install(
             )
         # Keep pending record and retry with recovery backoff (never blocks forever).
         msg = (
-            "Interrupted install did not start and no backup was found; will retry launching."
-            if is_new_app
-            else "Previous app did not stay running after interrupted install; will retry launching."
+            "Both installed and backup apps failed to start; keeping backup and will retry launching."
+            if (has_backup and tried_both)
+            else (
+                "Interrupted install did not start and no backup was found; will retry launching."
+                if is_new_app
+                else "Previous app did not stay running after interrupted install; will retry launching."
+            )
         )
         internal.update(last_error="install_interrupted", reason=msg)
         return recovery_backoff_fail("install_interrupted", msg, allow_newer_release=True)
@@ -1976,9 +2263,42 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             checked_at=checked_at,
             clicked_rev=clicked_rev,
         )
-    except Exception:
-        os.close(lock_fd)
-        raise
+    except Exception as exc:
+        attempts = int(internal.get("recovery_attempts") or 0) + 1
+        idx = min(attempts - 1, len(config.retry_backoff_seconds) - 1)
+        backoff = config.retry_backoff_seconds[idx] if config.retry_backoff_seconds else 900.0
+        next_retry = now + backoff
+        msg = f"Unexpected error during install recovery: {exc}"[:200]
+        internal.update(
+            recovery_attempts=attempts,
+            recovery_next_retry_at=next_retry,
+            recovery_hold_kind="verify_unknown",
+            last_error="install_interrupted",
+            reason=msg,
+        )
+        with contextlib.suppress(OSError):
+            _save_state(config, internal)
+        try:
+            installed_safe = read_bundle_revision(config.app_path)
+        except Exception:
+            installed_safe = None
+        try:
+            return _write_status(
+                config,
+                state="failed",
+                installed=installed_safe,
+                available=internal.get("target_sha"),
+                build_kind=internal.get("ready_build_kind"),
+                last_error="install_interrupted",
+                reason=msg,
+                attempts=attempts,
+                next_retry_at=next_retry,
+                last_checked_at=checked_at,
+                last_installed_at=internal.get("last_installed_at"),
+                now=now,
+            )
+        finally:
+            os.close(lock_fd)
     open_recovery: _RecoveryResult | None = None
     if recovered is not None:
         if not recovered.allow_newer_release:
@@ -2105,7 +2425,9 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         internal["last_checked_at"] = checked_at
 
         if open_recovery is not None:
-            same_as_interrupted = _revs_match(target_sha, open_recovery.interrupted_target)
+            same_as_interrupted = _revs_match(
+                target_sha, open_recovery.interrupted_target
+            ) or _revs_match(target_sha, open_recovery.failed_target_rev)
             same_as_installed = _revs_match(target_sha, installed)
             if same_as_interrupted or same_as_installed:
                 _atomic_write_json(config.state_dir / STATUS_FILENAME, open_recovery.status)
@@ -2363,6 +2685,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                     install_requested_sha=None,
                     recovery_attempts=0,
                     recovery_next_retry_at=None,
+                    recovery_hold_kind=None,
                     attempts=0,
                     next_retry_at=None,
                     last_error=None,

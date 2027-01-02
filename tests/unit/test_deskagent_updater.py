@@ -2227,6 +2227,20 @@ def test_living_process_with_broken_bundle_kill_refuses_keeps_backup_and_blocks_
     assert _pending_has_usable_backup(pending)
     assert mac.builds() == [] and mac.installs() == []
 
+    # Inside the recovery backoff window, do not send TERM again.
+    mac.calls.clear()
+    mac.now += 60
+    second = mac.update()
+    assert (second["state"], second["last_error"]) == ("failed", "install_failed")
+    assert second["next_retry_at"] == status["next_retry_at"]
+    assert not any(args[0] == "kill" for args, _ in mac.calls)
+    assert mac.builds() == [] and mac.installs() == []
+
+    # Once backoff expires, TERM is retried.
+    mac.now += 900
+    mac.update()
+    assert any(args == ["kill", "-TERM", "5555"] for args, _ in mac.calls)
+
 
 def test_living_process_with_broken_bundle_without_backup_allows_newer_release(
     mac: Harness,
@@ -2461,3 +2475,331 @@ def test_consume_install_request_recovers_stale_claimed_file(tmp_path: Path) -> 
     assert updater._consume_install_request(state_dir) is None
     assert not sym.exists() and not sym.is_symlink()
     assert victim.read_text(encoding="utf-8") == "keep"
+
+
+# -- sixth review regression tests ----------------------------------------
+
+
+@pytest.mark.parametrize("verify_rc", [124, 127])
+@pytest.mark.parametrize("with_backup", [True, False])
+def test_signature_timeout_or_missing_codesign_leaves_app_and_pending_untouched(
+    mac: Harness, verify_rc: int, with_backup: bool
+) -> None:
+    head1 = mac.publish()
+    backup_dir: Path | None = None
+    backup_app: Path | None = None
+    if with_backup:
+        backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+        backup_app = backup_dir / "DeskAgent.app"
+        backup_dir.mkdir(parents=True)
+        shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head1[:12], b"healthy " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head1, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = "5555"
+    mac.publish()  # head2 exists, must not be installed while verify is unknown
+    codesign_calls = 0
+
+    def flaky_codesign(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        nonlocal codesign_calls
+        if list(cmd) == ["codesign", "--verify", "--deep", "--strict", str(mac.app)]:
+            codesign_calls += 1
+            return updater.CommandResult(verify_rc, "", "timed out or missing")
+        return mac.run(cmd, cwd, env, timeout)
+
+    first = updater.run_update(mac.config(runner=flaky_codesign))
+    assert (first["state"], first["last_error"]) == ("failed", "install_interrupted")
+    assert first["next_retry_at"] is not None
+    assert pending.exists()
+    assert mac.installed_revision() == head1[:12]
+    assert _app_can_start(mac.app)
+    assert not any(args[0] == "kill" for args, _ in mac.calls)
+    if backup_app is not None:
+        assert backup_app.is_dir()
+    assert mac.builds() == [] and mac.installs() == []
+    assert codesign_calls == 1
+
+    # Inside backoff window: do not re-run codesign, kill, or install head2.
+    mac.now += 60
+    second = updater.run_update(mac.config(runner=flaky_codesign))
+    assert second["next_retry_at"] == first["next_retry_at"]
+    assert codesign_calls == 1
+    assert mac.builds() == [] and mac.installs() == []
+
+
+def test_rollback_keeps_displaced_app_until_restored_survives_and_avoids_swap_loop(
+    mac: Harness,
+) -> None:
+    head1 = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head1[:12], b"bad-new " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head1, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = None
+
+    def fail_for_head1_and_base(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        if cmd[0] == "open" and mac.installed_revision() in (head1[:12], mac.base[:12]):
+            return updater.CommandResult(1, "", "")
+        return mac.run(cmd, cwd, env, timeout)
+
+    # Cycle 1: head1 fails -> moved aside to DeskAgent-displaced-*, base moved in
+    # and fails -> head1 is kept and named as backup_app with tried_both=True.
+    first = updater.run_update(mac.config(runner=fail_for_head1_and_base))
+    assert (first["state"], first["last_error"]) == ("failed", "install_failed")
+    assert first["next_retry_at"] is not None
+    assert mac.installed_revision() == mac.base[:12]
+    assert not backup_dir.exists()
+    assert pending.exists()
+    record = json.loads(pending.read_text(encoding="utf-8"))
+    assert record["tried_both"] is True
+    displaced_path = Path(record["backup_app"])
+    assert displaced_path.is_dir()
+    assert updater.read_bundle_revision(displaced_path) == head1[:12]
+    assert mac.builds() == [] and mac.installs() == []
+
+    # Cycle 2 (after backoff, no newer release): must NOT swap back to head1.
+    mac.now += 900
+    second = updater.run_update(mac.config(runner=fail_for_head1_and_base))
+    assert (second["state"], second["last_error"]) == ("failed", "install_interrupted")
+    assert second["next_retry_at"] is not None
+    assert mac.installed_revision() == mac.base[:12]
+    assert displaced_path.is_dir()
+    assert updater.read_bundle_revision(displaced_path) == head1[:12]
+    assert mac.builds() == [] and mac.installs() == []
+
+    # Cycle 3 (newer release head2 starts fine): builds and installs head2.
+    head2 = mac.publish()
+    third = updater.run_update(mac.config(runner=fail_for_head1_and_base))
+    assert third["state"] == "up_to_date"
+    assert third["installed"] == head2[:12]
+    assert mac.installed_revision() == head2[:12]
+    assert not pending.exists()
+
+
+@pytest.mark.parametrize("interrupt_at", ["write_1", "rename_1", "write_2", "rename_2", "write_3"])
+def test_rollback_interrupted_at_every_step_preserves_startable_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_at: str
+) -> None:
+    mac = Harness(tmp_path)
+    head = mac.publish()
+    backup_root = mac.support / "install-backups"
+    backup_dir = backup_root / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head[:12], b"new " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = None
+    mac.open_returncode = 1
+
+    real_write = updater._write_pending_install
+    real_move = shutil.move
+    write_count = 0
+    move_count = 0
+
+    class _SimulatedCrash(BaseException):
+        pass
+
+    def crash_write(*args: Any, **kwargs: Any) -> None:
+        nonlocal write_count
+        real_write(*args, **kwargs)
+        write_count += 1
+        if (
+            (interrupt_at == "write_1" and write_count == 1)
+            or (interrupt_at == "write_2" and write_count == 2)
+            or (interrupt_at == "write_3" and write_count == 3)
+        ):
+            raise _SimulatedCrash(interrupt_at)
+
+    def crash_move(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal move_count
+        res = real_move(src, dst, *args, **kwargs)
+        move_count += 1
+        if (interrupt_at == "rename_1" and move_count == 1) or (
+            interrupt_at == "rename_2" and move_count == 2
+        ):
+            raise _SimulatedCrash(interrupt_at)
+        return res
+
+    monkeypatch.setattr(updater, "_write_pending_install", crash_write)
+    monkeypatch.setattr(shutil, "move", crash_move)
+
+    with pytest.raises(_SimulatedCrash):
+        updater._restore_backup_app(
+            mac.config(),
+            pending,
+            backup_app,
+            backup_dir,
+            mac.base,
+            mac.run,
+            backup_root=backup_root,
+            failed_target_rev=head,
+        )
+
+    monkeypatch.setattr(updater, "_write_pending_install", real_write)
+    monkeypatch.setattr(shutil, "move", real_move)
+
+    def assert_copy_invariant() -> None:
+        assert _app_can_start(mac.app) or _pending_has_usable_backup(pending), interrupt_at
+
+    # Immediately after crash: startable copy exists and every directory under
+    # install-backups is named in pending-install.json.
+    assert_copy_invariant()
+    record = json.loads(pending.read_text(encoding="utf-8"))
+    named_dirs = {
+        Path(record[k]).resolve() for k in ("backup_dir", "displaced_dir") if record.get(k)
+    }
+    actual_dirs = {p.resolve() for p in backup_root.iterdir() if p.is_dir()}
+    assert actual_dirs.issubset(named_dirs), (interrupt_at, actual_dirs, named_dirs)
+
+    # Next cycle while launch still fails: invariant holds.
+    mac.update()
+    assert_copy_invariant()
+
+    # Once launch works: app in place can start, pending cleared, displaced cleaned up.
+    mac.open_returncode = 0
+    mac.now += 900
+    final = mac.update()
+    assert final["state"] != "blocked"
+    assert _app_can_start(mac.app)
+    assert not pending.exists()
+    leftover_displaced = [
+        p for p in backup_root.iterdir() if p.name.startswith("DeskAgent-displaced-")
+    ]
+    assert leftover_displaced == []
+
+
+def test_truncated_xml_plist_in_backup_and_app_does_not_crash_updater(mac: Harness) -> None:
+    truncated = b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>DeskAgent'
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    _make_app(backup_app, mac.base[:12], b"backup " + SPEECH)
+    (backup_app / "Contents" / "Info.plist").write_bytes(truncated)
+
+    assert updater.read_bundle_revision(backup_app) is None
+    assert updater._is_bundle_startable(backup_app) is False
+
+    # _is_screen_unlocked must also handle truncated XML without raising ExpatError.
+    def truncated_ioreg(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        return updater.CommandResult(0, truncated.decode("utf-8"), "")
+
+    assert updater._is_screen_unlocked(truncated_ioreg) is False
+
+    # Pending record pointing to the damaged backup must not crash; backup stays on disk.
+    head1 = mac.publish()
+    _make_app(mac.app, head1[:12], b"broken " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head1, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = None
+    mac.open_returncode = 1
+    first = mac.update()
+    assert (first["state"], first["last_error"]) == ("failed", "install_interrupted")
+    assert first["next_retry_at"] is not None
+    assert backup_app.is_dir()
+    assert (backup_app / "Contents" / "Info.plist").read_bytes() == truncated
+    assert pending.exists()
+
+    # Because backup is unusable, a newer release can repair the unlaunchable app.
+    mac.open_returncode = 0
+    head2 = mac.publish()
+    second = mac.update()
+    assert second["state"] == "up_to_date"
+    assert second["installed"] == head2[:12]
+    assert backup_app.is_dir()
+
+
+def test_bundle_check_runs_before_pid_survival_and_exit_during_check_restores_backup(
+    mac: Harness,
+) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head[:12], b"new " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = "5555"
+    order: list[str] = []
+    busy_check_done = False
+
+    def exit_during_codesign(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        nonlocal busy_check_done
+        if list(cmd[:3]) == ["pmset", "-g", "assertions"]:
+            res = mac.run(cmd, cwd, env, timeout)
+            busy_check_done = True
+            return res
+        if busy_check_done and list(cmd[:2]) == ["ps", "-axo"]:
+            return mac.run(cmd, cwd, env, timeout)
+        if list(cmd) == ["codesign", "--verify", "--deep", "--strict", str(mac.app)]:
+            order.append("codesign")
+            # Process dies while the signature check is running.
+            mac.app_pid = None
+            return updater.CommandResult(0, "", "")
+        if busy_check_done and cmd[0] == "pgrep":
+            order.append("pgrep")
+        if cmd[0] == "open":
+            order.append("open")
+        return mac.run(cmd, cwd, env, timeout)
+
+    # Make relaunch of head fail so only the restored backup can start.
+    mac.open_fail_count = 1
+    status = updater.run_update(mac.config(runner=exit_during_codesign))
+    # order[0] is the pgrep from _is_prompt_or_worker_running right after pmset;
+    # recovery must then run codesign strictly before the survival/launch pgrep.
+    recovery_order = order[1:]
+    assert recovery_order.index("codesign") < recovery_order.index("pgrep"), order
+    assert status["state"] != "up_to_date"
+    assert (status["state"], status["last_error"]) == ("failed", "install_failed")
+    assert mac.installed_revision() == mac.base[:12]
+    assert not pending.exists()
+
+
+def test_unexpected_exception_in_recovery_reports_failed_with_next_retry(
+    mac: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head = mac.publish()
+    pending = _write_pending(mac, phase="launching", target_rev=head)
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(updater, "_recover_pending_install", boom)
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("failed", "install_interrupted")
+    assert status["next_retry_at"] is not None
+    assert "boom" in status["reason"]
+    assert pending.exists()
+    # Lock was released cleanly so the next call is not locked out.
+    monkeypatch.undo()
+    status2 = mac.update()
+    assert status2.get("locked_out") is not True
