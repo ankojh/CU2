@@ -133,6 +133,10 @@ _KNOWN_HOLD_CODES: frozenset[str] = frozenset(
         "safety_scope",
         "safety_hunk",
         "safety_diff",
+        "landed_outside_loop",
+        "non_utf8_output",
+        "unexpected_gate_error",
+        "unexpected_pipeline_error",
     }
 )
 

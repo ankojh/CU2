@@ -541,14 +541,16 @@ def _git(
     timeout: float = 30.0,
     identity: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    proc = subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
-        text=True,
         timeout=timeout,
         env=_git_env(identity=identity),
         check=False,
     )
+    stdout = proc.stdout.decode("utf-8")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 def _git_bytes(
@@ -1097,6 +1099,34 @@ def check_merge_gate(
     requested_code: bool = False,
     allow_test_deletions: bool = False,
 ) -> tuple[bool, str]:
+    try:
+        return _check_merge_gate_impl(
+            repo,
+            base_sha,
+            candidate_sha,
+            allowed_prefixes=allowed_prefixes,
+            max_files=max_files,
+            max_diff_lines=max_diff_lines,
+            requested_code=requested_code,
+            allow_test_deletions=allow_test_deletions,
+        )
+    except UnicodeDecodeError:
+        return False, "non_utf8_output"
+    except Exception:
+        return False, "unexpected_gate_error"
+
+
+def _check_merge_gate_impl(
+    repo: Path,
+    base_sha: str,
+    candidate_sha: str,
+    *,
+    allowed_prefixes: Sequence[str] | None = None,
+    max_files: int | None = None,
+    max_diff_lines: int | None = None,
+    requested_code: bool = False,
+    allow_test_deletions: bool = False,
+) -> tuple[bool, str]:
     """Validate the real ``base_sha..candidate_sha`` diff before merging.
 
     Checks:
@@ -1169,13 +1199,13 @@ def check_merge_gate(
             continue
         if not entry.startswith(b":"):
             return False, "malformed_diff_tree"
-        header = entry[1:].decode("utf-8", errors="replace").split(" ")
+        header = entry[1:].decode("utf-8").split(" ")
         if len(header) != 5:
             return False, "malformed_diff_header"
         old_mode, new_mode, _old_oid, _new_oid, status = header
         if idx >= len(parts):
             return False, "truncated_diff_tree"
-        rel_path = parts[idx].decode("utf-8", errors="replace")
+        rel_path = parts[idx].decode("utf-8")
         idx += 1
         if status.startswith(("R", "C")):
             if idx < len(parts):
@@ -1227,7 +1257,7 @@ def check_merge_gate(
     for raw_tree_path in tree_proc.stdout.split(b"\x00"):
         if not raw_tree_path:
             continue
-        tree_path = raw_tree_path.decode("utf-8", errors="replace")
+        tree_path = raw_tree_path.decode("utf-8")
         key = tree_path.casefold()
         prior = seen_casefolded.get(key)
         if prior is not None and prior != tree_path:
@@ -1259,7 +1289,7 @@ def check_merge_gate(
         if len(cols) != 3:
             return False, "malformed_numstat"
         added_b, deleted_b, path_b = cols
-        rel_path = path_b.decode("utf-8", errors="replace")
+        rel_path = path_b.decode("utf-8")
         if added_b == b"-" or deleted_b == b"-":
             return False, _sanitize_reason(f"binary_file:{rel_path}")
         try:
@@ -1382,6 +1412,8 @@ def _rebase_onto_main(
         if mk_br.returncode != 0:
             return False, None, None, "rebase_branch_failed"
         return True, new_sha, new_branch, "ok"
+    except UnicodeDecodeError:
+        return False, None, None, "non_utf8_output"
     except (subprocess.TimeoutExpired, OSError):
         return False, None, None, "rebase_error"
     finally:
@@ -1428,6 +1460,8 @@ def _create_revert_commit(
         if mk_br.returncode != 0:
             return False, None, None, "revert_branch_failed"
         return True, revert_sha, new_branch, "ok"
+    except UnicodeDecodeError:
+        return False, None, None, "non_utf8_output"
     except (subprocess.TimeoutExpired, OSError):
         return False, None, None, "revert_error"
     finally:
@@ -1465,6 +1499,42 @@ def _apply_candidate_update(conn: Any, candidate_id: int, fields: dict[str, Any]
     conn.execute(f"UPDATE candidates SET {assignments} WHERE id = ?", values)
 
 
+def _merge_intent_key(candidate_id: int) -> str:
+    return f"merge_intent_{candidate_id}"
+
+
+def _set_merge_intent(
+    store: ImprovementStore,
+    candidate_id: int,
+    candidate_sha: str,
+    main_sha: str,
+    now_iso: str,
+) -> None:
+    store.set_flag(
+        _merge_intent_key(candidate_id),
+        {
+            "candidate_id": candidate_id,
+            "candidate_sha": candidate_sha,
+            "main_sha": main_sha,
+            "created_at": now_iso,
+        },
+    )
+
+
+def _has_merge_intent(store: ImprovementStore, candidate_id: int, candidate_sha: str) -> bool:
+    raw = store.get_flag(_merge_intent_key(candidate_id), None)
+    return (
+        isinstance(raw, dict)
+        and raw.get("candidate_id") == candidate_id
+        and raw.get("candidate_sha") == candidate_sha
+    )
+
+
+def _clear_merge_intent(store: ImprovementStore, candidate_id: int) -> None:
+    with store.transaction() as conn:
+        conn.execute("DELETE FROM control_flags WHERE key = ?", (_merge_intent_key(candidate_id),))
+
+
 def _hold_candidate(
     store: ImprovementStore,
     row: Any,
@@ -1484,6 +1554,9 @@ def _hold_candidate(
     is_revert = str(row["kind"] or "change") == "revert" and row["revert_of_id"] is not None
     with store.transaction() as conn:
         _apply_candidate_update(conn, int(row["id"]), updates)
+        conn.execute(
+            "DELETE FROM control_flags WHERE key = ?", (_merge_intent_key(int(row["id"])),)
+        )
         if is_revert:
             _apply_candidate_update(
                 conn,
@@ -1512,6 +1585,9 @@ def _mark_merged(store: ImprovementStore, row: Any, merged_sha: str, now_iso: st
                 "revert_cmd": f"git revert {merged_sha}",
                 "updated_at": stamp,
             },
+        )
+        conn.execute(
+            "DELETE FROM control_flags WHERE key = ?", (_merge_intent_key(int(row["id"])),)
         )
         if is_revert:
             _apply_candidate_update(
@@ -1876,17 +1952,40 @@ def _advance_one(
             detail="invalid_candidate_ref",
         )
 
-    if not _ensure_commit_present(repo_clone, remote_name, branch_name, cand_sha):
+    def _hold_on_error(exc: BaseException) -> PublishResult:
+        code = (
+            "non_utf8_output"
+            if isinstance(exc, UnicodeDecodeError)
+            else "unexpected_pipeline_error"
+        )
+        _hold_candidate(store, row, code)
+        return PublishResult("held", cand_id, "held", branch_name, cand_sha, detail=code)
+
+    try:
+        present = _ensure_commit_present(repo_clone, remote_name, branch_name, cand_sha)
+    except Exception as exc:
+        return _hold_on_error(exc)
+    if not present:
         _hold_candidate(store, row, "branch_or_commit_missing")
         return PublishResult(
             "held", cand_id, "held", branch_name, cand_sha, detail="branch_or_commit_missing"
         )
 
-    # Crash recovery: commit already reached origin/main.
-    if _is_ancestor(repo_clone, cand_sha, main_sha):
-        _mark_merged(store, row, cand_sha, now_iso)
+    # Crash recovery: credit as merged only when this loop recorded a merge intent
+    # right before pushing this exact SHA from state 'pushed'.
+    try:
+        in_main = _is_ancestor(repo_clone, cand_sha, main_sha)
+    except Exception as exc:
+        return _hold_on_error(exc)
+    if in_main:
+        if state == "pushed" and _has_merge_intent(store, cand_id, cand_sha):
+            _mark_merged(store, row, cand_sha, now_iso)
+            return PublishResult(
+                "merged", cand_id, "merged", branch_name, cand_sha, detail="already_in_main"
+            )
+        _hold_candidate(store, row, "landed_outside_loop")
         return PublishResult(
-            "merged", cand_id, "merged", branch_name, cand_sha, detail="already_in_main"
+            "held", cand_id, "held", branch_name, cand_sha, detail="landed_outside_loop"
         )
 
     def _rebase_and_push(current_main: str) -> PublishResult:
@@ -1897,14 +1996,17 @@ def _advance_one(
                 "held", cand_id, "held", branch_name, cand_sha, detail="too_many_rebases"
             )
         next_num = rebase_count + 1
-        ok_rb, new_sha, new_branch, rb_reason = _rebase_onto_main(
-            repo_clone,
-            worktrees_dir,
-            candidate_sha=cand_sha,
-            main_sha=current_main,
-            branch_name=branch_name,
-            next_rebase_num=next_num,
-        )
+        try:
+            ok_rb, new_sha, new_branch, rb_reason = _rebase_onto_main(
+                repo_clone,
+                worktrees_dir,
+                candidate_sha=cand_sha,
+                main_sha=current_main,
+                branch_name=branch_name,
+                next_rebase_num=next_num,
+            )
+        except Exception as exc:
+            return _hold_on_error(exc)
         if not ok_rb or new_sha is None or new_branch is None:
             if rb_reason in _TRANSIENT_WORKTREE_ERRORS:
                 return PublishResult(
@@ -1942,6 +2044,7 @@ def _advance_one(
             ci_status=None,
             hold_reason=None,
         )
+        _clear_merge_intent(store, cand_id)
         cand_sha, branch_name, rebase_count = new_sha, new_branch, next_num
         halt = _halt_status(store, state_dir)
         if halt is not None:
@@ -2008,7 +2111,10 @@ def _advance_one(
         return PublishResult("pushed", cand_id, "pushed", branch_name, cand_sha)
 
     # state == "pushed": check CI without waiting.
-    ci = ci_reader(cand_sha)
+    try:
+        ci = ci_reader(cand_sha)
+    except Exception as exc:
+        return _hold_on_error(exc)
     if ci.state == "failed":
         _hold_candidate(
             store,
@@ -2062,6 +2168,7 @@ def _advance_one(
     if halt is not None:
         return PublishResult(halt, cand_id, "pushed", branch_name, cand_sha, detail=halt)
 
+    _set_merge_intent(store, cand_id, cand_sha, main_sha, now_iso)
     ok_merge, merge_reason = _push_fast_forward(repo_clone, remote_name, cand_sha, remote_branch)
     if ok_merge:
         _mark_merged(store, row, cand_sha, now_iso)
@@ -2078,6 +2185,7 @@ def _advance_one(
             return PublishResult(
                 "merged", cand_id, "merged", branch_name, cand_sha, detail="already_in_main"
             )
+        _clear_merge_intent(store, cand_id)
         halt = _halt_status(store, state_dir)
         if halt is not None:
             return PublishResult(halt, cand_id, "pushed", branch_name, cand_sha, detail=halt)
