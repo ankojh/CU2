@@ -2200,3 +2200,152 @@ def test_run_cycle_wires_gh_rerunner_when_using_default_reader(
             "repos/owner/repo/actions/runs/303/rerun-failed-jobs",
         ]
     ]
+
+
+# --- second review: merge attribution and empty leftover worktree -----------------
+
+
+@pytest.mark.parametrize("race", ["up_to_date", "rejected"])
+def test_person_merging_same_commit_during_push_is_held_not_credited(
+    world: World, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    _, cand_sha = enqueue(
+        world,
+        write(f"src/deskagent/learning/race_{race}.py", "RACE = 1\n"),
+        branch=f"improvement/race-{race}",
+        finding=f"fnd_race_{race}",
+    )
+    ci = FakeCi()
+    assert step(world, ci, advance_release=False).status == "pushed"
+
+    landed = False
+    real_run = subprocess.run
+
+    def race_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal landed
+        if (
+            not landed
+            and isinstance(cmd, list)
+            and "push" in cmd
+            and cmd[-1] == f"{cand_sha}:refs/heads/main"
+        ):
+            landed = True
+            # Person pushes the exact same commit to main (and optionally one commit on top).
+            git(world.clone, "push", "-q", "origin", f"{cand_sha}:refs/heads/main")
+            if race == "rejected":
+                other = world.root / "person-top"
+                git(world.root, "clone", "-q", str(world.remote), str(other))
+                (other / "src/deskagent/learning/top.py").write_text("TOP = 1\n")
+                git(other, "add", ".")
+                git(other, "config", "user.name", "Person")
+                git(other, "config", "user.email", "person@example.invalid")
+                git(other, "commit", "-q", "-m", "person commit on top")
+                git(other, "push", "-q", "origin", "main")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", race_run)
+    res = step(world, ci, advance_release=False)
+    assert landed is True
+    assert res.status == "held"
+    assert res.detail == "landed_outside_loop"
+    cand = row(world, 1)
+    assert (cand["state"], cand["hold_reason"]) == ("held", "landed_outside_loop")
+    assert cand["merged_sha"] is None
+
+
+def test_pending_merge_intent_without_push_confirmation_holds_as_outside(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cand_sha = enqueue(
+        world,
+        write("src/deskagent/learning/unconfirmed.py", "U = 1\n"),
+        branch="improvement/unconfirmed",
+        finding="fnd_unconfirmed",
+    )
+    ci = FakeCi()
+    assert step(world, ci, advance_release=False).status == "pushed"
+
+    # Crash after saving pre-push intent (before durable pushed_updated confirmation).
+    with monkeypatch.context() as patch:
+        patch.setattr(publish, "_mark_merge_intent_pushed", crash)
+        with pytest.raises(Crash):
+            step(world, ci, advance_release=False)
+    assert main_sha(world) == cand_sha
+    assert row(world, 1)["state"] == "pushed"
+
+    # Without durable confirmation that the loop's push updated main, mark landed outside.
+    res = step(world, ci, advance_release=False)
+    assert res.status == "held"
+    assert res.detail == "landed_outside_loop"
+    cand = row(world, 1)
+    assert (cand["state"], cand["hold_reason"]) == ("held", "landed_outside_loop")
+    assert cand["merged_sha"] is None
+
+
+def test_merge_push_with_unknown_porcelain_output_holds_as_outside(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cand_sha = enqueue(
+        world,
+        write("src/deskagent/learning/unknown_porcelain.py", "P = 1\n"),
+        branch="improvement/unknown-porcelain",
+        finding="fnd_unknown_porcelain",
+    )
+    ci = FakeCi()
+    assert step(world, ci, advance_release=False).status == "pushed"
+
+    real_run = subprocess.run
+
+    def silent_push(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "push" in cmd and cmd[-1] == f"{cand_sha}:refs/heads/main":
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", silent_push)
+    res = step(world, ci, advance_release=False)
+    assert res.status == "held"
+    assert res.detail == "landed_outside_loop"
+    assert row(world, 1)["merged_sha"] is None
+
+
+def test_cleanup_removes_only_empty_unowned_loop_worktree_dirs(world: World) -> None:
+    from deskagent.improvement.loop import _cleanup_orphan_candidate_artifacts
+
+    wt_root = world.config.state_dir / "worktrees"
+    wt_root.mkdir(parents=True, exist_ok=True)
+    enqueue(world, branch="improvement/20270102-cccccccc", finding="fnd_owned")
+
+    empty_unowned = wt_root / "wt-aaaaaaaa"
+    empty_unowned.mkdir()
+    nonempty_unowned = wt_root / "wt-bbbbbbbb"
+    nonempty_unowned.mkdir()
+    (nonempty_unowned / "keep.txt").write_text("data\n")
+    empty_owned = wt_root / "wt-cccccccc"
+    empty_owned.mkdir()
+    bad_name = wt_root / "wt-nothex"
+    bad_name.mkdir()
+    other_dir = wt_root / "other-dir"
+    other_dir.mkdir()
+    outside = world.root / "outside-empty"
+    outside.mkdir()
+    symlink_wt = wt_root / "wt-dddddddd"
+    symlink_wt.symlink_to(outside)
+    nested = wt_root / "sub" / "wt-eeeeeeee"
+    nested.mkdir(parents=True)
+
+    with world.store() as store:
+        _cleanup_orphan_candidate_artifacts(
+            store,
+            repo_clone=world.clone,
+            worktrees_dir=wt_root,
+            state_dir=world.config.state_dir,
+        )
+
+    assert not empty_unowned.exists()
+    assert nonempty_unowned.is_dir()
+    assert empty_owned.is_dir()
+    assert bad_name.is_dir()
+    assert other_dir.is_dir()
+    assert symlink_wt.is_symlink()
+    assert outside.is_dir()
+    assert nested.is_dir()
