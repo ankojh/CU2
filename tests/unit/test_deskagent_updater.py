@@ -98,7 +98,13 @@ class Harness:
         self.install_returncode = 0
         self.install_stderr = ""
         self.codesign_verify_returncode = 0
-        self.requirement = 'designated => identifier "local.deskagent.host"'
+        self.codesign_req_verify_returncode = 0
+        self.requirement = '# designated => identifier "local.deskagent.host"'
+        self.installed_requirement: str | None = None
+        self.open_returncode = 0
+        self.open_starts_app = True
+        self.diff_returncode: int | None = None
+        self.diff_stderr = "fatal: diff failed"
         self.assertions = ""
         self.app_pid: str | None = None
         self.process_table = ""
@@ -125,18 +131,20 @@ class Harness:
 
     # -- release history -------------------------------------------------
 
-    def commit(self, files: Mapping[str, str]) -> str:
+    def commit(self, files: Mapping[str, str], *, push_main: bool = True) -> str:
         for name, text in files.items():
             _write(self.work / name, text.encode("utf-8"))
         _git(self.work, "add", "-A")
         _git(self.work, "commit", "-m", "change")
         _git(self.work, "push", "--force", "origin", "HEAD:release")
+        if push_main:
+            _git(self.work, "push", "--force", "origin", "HEAD:main")
         return _git(self.work, "rev-parse", "HEAD")
 
-    def publish(self, path: str = NATIVE_FILE) -> str:
+    def publish(self, path: str = NATIVE_FILE, *, push_main: bool = True) -> str:
         previous = self.work / path
         text = previous.read_text(encoding="utf-8") if previous.is_file() else ""
-        return self.commit({path: text + "change\n"})
+        return self.commit({path: text + "change\n"}, push_main=push_main)
 
     # -- runner ----------------------------------------------------------
 
@@ -167,6 +175,8 @@ class Harness:
         environment = dict(env or {})
         self.calls.append((args, environment))
         if args[0] == "git":
+            if self.diff_returncode is not None and "diff" in args:
+                return updater.CommandResult(self.diff_returncode, "", self.diff_stderr)
             done = subprocess.run(
                 args, cwd=cwd, env=environment, capture_output=True, text=True, timeout=timeout
             )
@@ -175,9 +185,21 @@ class Harness:
             return self._build(Path(args[-1]), cwd, environment)
         if args[0] == "bash":
             return self._install(environment)
+        if args[0] == "open":
+            if self.open_returncode == 0 and self.open_starts_app:
+                self.app_pid = "9999"
+            return updater.CommandResult(self.open_returncode, "", "")
         if args[:2] == ["codesign", "--verify"]:
+            if any(a.startswith("-R=") for a in args):
+                return updater.CommandResult(self.codesign_req_verify_returncode, "", "")
             return updater.CommandResult(self.codesign_verify_returncode, "", "")
         if args[:2] == ["codesign", "-d"]:
+            if args[-1] == str(self.app) and self.installed_requirement is not None:
+                return updater.CommandResult(0, self.installed_requirement, "")
+            if args[-1] == str(self.app):
+                return updater.CommandResult(
+                    0, 'designated => identifier "local.deskagent.host"', ""
+                )
             return updater.CommandResult(0, self.requirement, "")
         if args[:2] == ["ps", "-p"]:
             return updater.CommandResult(0, f"{self.app}/Contents/MacOS/DeskAgent\n", "")
@@ -499,6 +521,7 @@ def test_a_run_in_progress_defers_the_install(mac: Harness, busy: Any, manual: b
     head = mac.publish()
     busy(mac)
     if manual:
+        assert mac.update()["state"] == "ready"
         mac.request_install_now()
     status = mac.update()
     assert (status["state"], status["available"]) == ("ready", head[:12])
@@ -548,6 +571,7 @@ def test_install_now_bypasses_cooldown_lock_and_input(mac: Harness) -> None:
     mac.record_run(age_seconds=1)
     mac.screen_locked = True
     mac.hid_idle_ns = 1_000_000_000
+    assert mac.update()["state"] == "ready"
     mac.request_install_now()
     status = mac.update()
     assert status["installed"] == head[:12]
@@ -587,6 +611,7 @@ def test_unreadable_hid_idle_defers_auto_install_and_manual_skips_it(
 def test_install_now_during_task_is_remembered_until_task_ends(mac: Harness) -> None:
     head = mac.publish()
     mac.start_prompt()
+    assert mac.update()["state"] == "ready"
     mac.request_install_now()
     first = mac.update()
     assert (first["state"], first["last_error"]) == ("ready", "prompt_running")
@@ -608,6 +633,7 @@ def test_install_now_during_task_is_remembered_until_task_ends(mac: Harness) -> 
 def test_install_now_request_is_cleared_when_target_commit_changes(mac: Harness) -> None:
     first_head = mac.publish()
     mac.start_prompt()
+    assert mac.update()["state"] == "ready"
     mac.request_install_now()
     mac.update()
     saved = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
@@ -638,6 +664,8 @@ def test_offline_fetch_failure_is_recorded_in_status_json(mac: Harness, tmp_path
 
 def test_install_now_request_contents_are_ignored(mac: Harness, tmp_path: Path) -> None:
     head = mac.publish()
+    mac.screen_locked = True
+    assert mac.update()["state"] == "ready"
     marker = tmp_path / "pwned"
     payload = f"touch {marker}\n{tmp_path}/evil.app\n{mac.base}\n"
     mac.request_install_now(payload)
@@ -1023,3 +1051,406 @@ def test_remove_updater_leaves_the_app_and_owner_data(tmp_path: Path, keep_cache
         assert sorted(p.name for p in state.iterdir()) == ["repo"]
     else:
         assert not state.exists()
+
+
+# -- review regression tests ----------------------------------------------
+
+
+def _write_pending(
+    mac: Harness,
+    *,
+    phase: str,
+    target_rev: str,
+    backup_dir: Path | None = None,
+    backup_app: Path | None = None,
+    stage_app: Path | None = None,
+) -> Path:
+    path = mac.state / "pending-install.json"
+    _write(
+        path,
+        json.dumps(
+            {
+                "phase": phase,
+                "dest": str(mac.app),
+                "backup_dir": str(backup_dir) if backup_dir else "",
+                "backup_app": str(backup_app) if backup_app else "",
+                "stage_app": str(stage_app) if stage_app else "",
+                "old_rev": mac.base[:12],
+                "target_rev": target_rev,
+            }
+        ).encode("utf-8"),
+    )
+    return path
+
+
+def test_interrupted_install_between_backup_and_swap_restores_old_app(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    stage_app = mac.state / "stage" / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(stage_app, head[:12], b"new " + SPEECH)
+    pending = _write_pending(
+        mac,
+        phase="swapping",
+        target_rev=head,
+        backup_dir=backup_dir,
+        backup_app=backup_app,
+        stage_app=stage_app,
+    )
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("failed", "install_interrupted")
+    assert mac.app.is_dir()
+    assert mac.installed_revision() == mac.base[:12]
+    assert not pending.exists()
+    assert not backup_dir.exists()
+    assert not (mac.state / "stage").exists()
+    assert any(args[:2] == ["open", str(mac.app)] for args, _ in mac.calls)
+    assert mac.builds() == [] and mac.installs() == []
+
+
+def test_interrupted_install_after_swap_before_launch_starts_new_app(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head[:12], b"new " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = None
+    status = mac.update()
+    assert status["state"] == "up_to_date"
+    assert status["installed"] == head[:12]
+    assert status["last_installed_at"] is not None
+    assert not pending.exists()
+    assert any(args[:2] == ["open", str(mac.app)] for args, _ in mac.calls)
+    assert mac.builds() == [] and mac.installs() == []
+
+
+def test_interrupted_install_after_swap_restores_if_new_app_fails_to_start(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head[:12], b"broken " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = None
+    mac.open_starts_app = False
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("failed", "install_failed")
+    assert mac.installed_revision() == mac.base[:12]
+    assert not pending.exists()
+    assert not backup_dir.exists()
+
+
+def test_interrupted_install_recovery_waits_while_task_running(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    stage_app = mac.state / "stage" / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(stage_app, head[:12], b"new " + SPEECH)
+    pending = _write_pending(
+        mac,
+        phase="swapping",
+        target_rev=head,
+        backup_dir=backup_dir,
+        backup_app=backup_app,
+        stage_app=stage_app,
+    )
+    mac.start_prompt()
+    status = mac.update()
+    assert status["state"] == "ready"
+    assert pending.exists()
+    assert stage_app.is_dir()
+    assert backup_app.is_dir()
+    assert not mac.app.exists()
+    assert not any(args[0] == "open" for args, _ in mac.calls)
+
+
+def test_dev_install_records_and_clears_pending_install_and_checks_requirement() -> None:
+    script = (REPO_ROOT / "packaging/macos/dev_install.sh").read_text(encoding="utf-8")
+    assert 'write_pending_install "swapping"' in script
+    assert 'write_pending_install "launching"' in script
+    assert script.index('write_pending_install "swapping"') < script.index(
+        'mv "$dest" "$backup_app"'
+    )
+    assert script.index('mv "$stage_app" "$dest"') < script.index(
+        'write_pending_install "launching"'
+    )
+    assert script.index("verify_designated_requirement") < script.index('kill -TERM "$service_pid"')
+    assert script.index('is_prompt_running "$service_pid"') < script.index(
+        'kill -TERM "$service_pid"'
+    )
+    # Run the real helper functions with a fake codesign.
+    done = subprocess.run(
+        [
+            "bash",
+            "-c",
+            r"""
+set -euo pipefail
+source_script="$1"
+eval "$(awk '/^extract_designated_requirement\(\) \{/,/^\}/' "$source_script")"
+eval "$(awk '/^verify_designated_requirement\(\) \{/,/^\}/' "$source_script")"
+stage_root="$(mktemp -d)"
+trap 'rm -rf "$stage_root"' EXIT
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+codesign() {
+  if [ "$1" = "-d" ]; then
+    printf 'Executable=/old/DeskAgent\n# designated => identifier "local.deskagent.host" and leaf = H"aaa"\n'
+    return 0
+  fi
+  if [ "$1" = "--verify" ] && [ "$4" = '-R=identifier "local.deskagent.host" and leaf = H"aaa"' ]; then
+    return "${FAKE_REQ_RC:-0}"
+  fi
+  return 99
+}
+verify_designated_requirement /old.app /new.app
+FAKE_REQ_RC=1
+if (verify_designated_requirement /old.app /new.app) 2>"$stage_root.err"; then
+  exit 2
+fi
+grep -q "requirement_mismatch" "$stage_root.err"
+test ! -e "$stage_root"
+rm -f "$stage_root.err"
+""",
+            "_",
+            str(REPO_ROOT / "packaging/macos/dev_install.sh"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_designated_requirement_mismatch_blocks_native_build(mac: Harness) -> None:
+    mac.publish()
+    mac.codesign_req_verify_returncode = 1
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "requirement_mismatch")
+    assert mac.installs() == []
+    assert mac.installed_revision() == mac.base[:12]
+    assert any(
+        any(a == '-R=identifier "local.deskagent.host"' for a in args) for args, _ in mac.calls
+    )
+    mac.update()
+    assert len(mac.builds()) == 1
+
+
+def test_designated_requirement_mismatch_from_dev_install_blocks_commit(mac: Harness) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    mac.publish("src/deskagent/cli.py")
+    mac.install_returncode = 1
+    mac.install_stderr = (
+        "dev_install.sh: requirement_mismatch: staged app does not satisfy designated requirement"
+    )
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "requirement_mismatch")
+    assert not (mac.state / "ready").exists()
+    assert mac.installed_revision() == mac.base[:12]
+    mac.update()
+    assert len(mac.builds()) == 1
+
+
+def test_cached_ready_build_is_not_reused_for_different_kind_or_base(mac: Harness) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    head = mac.publish(NATIVE_FILE)
+    mac.screen_locked = True
+    assert mac.update()["state"] == "ready"
+    assert [name for name, _ in mac.builds()] == ["dev_build.sh"]
+    saved = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved["ready_sha"] == head
+    assert saved["ready_base_sha"] == mac.base
+    assert saved["ready_build_kind"] == "native"
+
+    # Simulate a changed ready build kind / installed base for the same target SHA.
+    saved["ready_base_sha"] = "0" * 40
+    (mac.state / "state.json").write_text(json.dumps(saved), encoding="utf-8")
+    mac.screen_locked = False
+    assert mac.update()["installed"] == head[:12]
+    assert [name for name, _ in mac.builds()] == ["dev_build.sh", "dev_build.sh"]
+
+    # Now test actual escalation: older base -> head touches Python, so cached native must not be reused.
+    older_base = mac.base
+    _make_app(mac.app, older_base[:12], b"installed " + SPEECH)
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    mac.commit({NATIVE_FILE: "// native\n"})
+    py_head = mac.publish("src/deskagent/cli.py")
+    # Seed a stale native ready cache for py_head.
+    _make_app(mac.state / "ready" / "DeskAgent.app", py_head[:12], b"stale native " + SPEECH)
+    stale_state = {
+        "target_sha": py_head,
+        "ready_sha": py_head,
+        "ready_base_sha": older_base,
+        "ready_build_kind": "native",
+    }
+    (mac.state / "state.json").write_text(json.dumps(stale_state), encoding="utf-8")
+    mac.calls.clear()
+    status = mac.update()
+    assert status["installed"] == py_head[:12]
+    assert [name for name, _ in mac.builds()] == ["build_app.sh"]
+
+
+def test_pre_install_recheck_catches_tampered_ready_app_and_dirty_checkout(mac: Harness) -> None:
+    mac.publish()
+    mac.screen_locked = True
+    assert mac.update()["state"] == "ready"
+    # Tamper with ready app stamp before unlocking.
+    _make_app(mac.state / "ready" / "DeskAgent.app", "0123456789ab", b"tampered " + SPEECH)
+    mac.screen_locked = False
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "source_revision_mismatch")
+    assert mac.installs() == []
+    assert not (mac.state / "ready").exists()
+
+    # Fresh target: dirty checkout right before install refuses install and clears ready.
+    mac.publish()
+    mac.screen_locked = True
+    assert mac.update()["state"] == "ready"
+    (mac.state / "checkout" / "stray.txt").write_text("dirty", encoding="utf-8")
+    mac.screen_locked = False
+    status2 = mac.update()
+    assert (status2["state"], status2["last_error"]) == ("failed", "checkout_failed")
+    assert mac.installs() == []
+    assert not (mac.state / "ready").exists()
+
+
+def test_worker_marker_file_defers_updater_and_dev_install_preserves_live_markers(
+    mac: Harness, tmp_path: Path
+) -> None:
+    head = mac.publish()
+    worker_marker = mac.support / "run" / f"prompt-state-{os.getpid()}-worker1.json"
+    _write(worker_marker, b"{}")
+    status = mac.update()
+    assert (status["state"], status["available"]) == ("ready", head[:12])
+    assert status["reason"] == "Waiting for the current task to finish."
+    assert worker_marker.exists()
+    assert mac.installs() == []
+
+    # Real dev_install.sh is_prompt_running behavior on worker, non-app live, and dead markers.
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait(timeout=30)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    live_worker = run_dir / f"prompt-state-{os.getpid()}-worker1.json"
+    dead_worker = run_dir / f"prompt-state-{dead.pid}-worker1.json"
+    _write(live_worker, b"{}")
+    _write(dead_worker, b"{}")
+    done = subprocess.run(
+        [
+            "bash",
+            "-c",
+            r"""
+set -euo pipefail
+source_script="$1"
+state_dir="$2"
+app_exec="$3"
+eval "$(awk '/^is_prompt_running\(\) \{/,/^\}/' "$source_script")"
+ps() { printf '%s\n' "$FAKE_COMM"; }
+pmset() { return 0; }
+# Live worker marker naming DeskAgent must report running and stay on disk.
+FAKE_COMM="$app_exec" is_prompt_running
+# Live worker marker naming a different process must NOT be deleted.
+if FAKE_COMM="/bin/other" is_prompt_running; then exit 2; fi
+""",
+            "_",
+            str(REPO_ROOT / "packaging/macos/dev_install.sh"),
+            str(run_dir),
+            str(mac.app / "Contents/MacOS/DeskAgent"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stderr
+    assert live_worker.exists()
+    assert not dead_worker.exists()
+
+
+def test_install_now_clicked_for_a_is_dropped_if_b_arrives_same_check(mac: Harness) -> None:
+    first = mac.publish()
+    mac.hid_idle_ns = 1_000_000_000
+    status_a = mac.update()
+    assert (status_a["state"], status_a["available"]) == ("ready", first[:12])
+    # Owner clicks Install Now while A is ready, then B lands before updater runs.
+    mac.request_install_now()
+    second = mac.publish()
+    status_b = mac.update()
+    assert (status_b["state"], status_b["available"]) == ("ready", second[:12])
+    assert status_b["reason"] == "Waiting for 3 minutes without keyboard or mouse input."
+    assert mac.installs() == []
+    saved = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved["install_requested_sha"] is None
+
+
+def test_rename_from_app_dir_to_docs_still_triggers_complete_build(mac: Harness) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    mac.commit({"src/deskagent/renamed_mod.py": "VALUE = 1\n" * 20})
+    _make_app(mac.app, _git(mac.work, "rev-parse", "HEAD")[:12], b"installed " + SPEECH)
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    _git(mac.work, "mv", "src/deskagent/renamed_mod.py", "docs/renamed_mod.md")
+    _git(mac.work, "commit", "-m", "move app module to docs")
+    _git(mac.work, "push", "--force", "origin", "HEAD:release")
+    _git(mac.work, "push", "--force", "origin", "HEAD:main")
+    moved_head = _git(mac.work, "rev-parse", "HEAD")
+    status = mac.update()
+    assert status["installed"] == moved_head[:12]
+    assert [name for name, _ in mac.builds()] == ["build_app.sh"]
+
+
+def test_diff_failure_respects_retry_backoff_and_limit(mac: Harness) -> None:
+    mac.publish()
+    mac.diff_returncode = 128
+    start = mac.now
+    first = mac.update()
+    assert (first["state"], first["last_error"], first["attempts"]) == ("failed", "diff_failed", 1)
+    assert sum(1 for args, _ in mac.calls if "diff" in args) == 1
+
+    mac.calls.clear()
+    mac.now = start + 899
+    assert mac.update()["attempts"] == 1
+    assert not any("diff" in args for args, _ in mac.calls)
+    assert not any(
+        args[-3:] == ["rev-parse", "--verify", f"{mac.base[:12]}^{{commit}}"]
+        for args, _ in mac.calls
+    )
+
+    mac.now = start + 900
+    assert mac.update()["attempts"] == 2
+    mac.now = start + 900 + 3600
+    third = mac.update()
+    assert (third["state"], third["last_error"]) == ("blocked", "retry_limit_reached")
+    mac.calls.clear()
+    mac.now += 7 * 86400
+    assert mac.update()["state"] == "blocked"
+    assert not any("diff" in args for args, _ in mac.calls)
+
+
+def test_release_commit_not_on_origin_main_is_refused(mac: Harness) -> None:
+    head = mac.publish(push_main=False)
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "release_not_on_main")
+    assert mac.builds() == [] and mac.installs() == []
+    assert mac.installed_revision() == mac.base[:12]
+
+    # Once origin/main includes the commit, updating proceeds normally.
+    _git(mac.work, "push", "--force", "origin", "HEAD:main")
+    status2 = mac.update()
+    assert status2["state"] == "up_to_date"
+    assert status2["installed"] == head[:12]

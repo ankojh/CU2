@@ -3,14 +3,17 @@
 #   - refuse while a prompt or worker is running (stale state after a crash is ignored)
 #   - keep a timestamped backup of the replaced app (newest 3)
 #   - sign the staged app with the local identity and verify it deeply
+#   - check the staged app satisfies the installed app's designated requirement
+#   - record pending swap state before moving the installed app
 #   - swap it in, start it, and restore the backup automatically if it fails to start
 # With no app installed yet, the built app itself is installed (without the
 # bundled Python that the older Advanced session needs; see build_app.sh).
 # A complete bundle from build_app.sh (DESKAGENT_BUILD_APP=build/macos/DeskAgent.app)
 # replaces the whole app, bundled Python included.
 # For testing against a throwaway app, override DESKAGENT_APP_DEST,
-# DESKAGENT_BUILD_APP, DESKAGENT_SUPPORT_DIR, DESKAGENT_STAGE_DIR and
-# DESKAGENT_BACKUP_DIR. Never run tests against ~/Applications/DeskAgent.app.
+# DESKAGENT_BUILD_APP, DESKAGENT_SUPPORT_DIR, DESKAGENT_STAGE_DIR,
+# DESKAGENT_BACKUP_DIR and DESKAGENT_PENDING_INSTALL_FILE.
+# Never run tests against ~/Applications/DeskAgent.app.
 set -euo pipefail
 
 fail() {
@@ -27,6 +30,7 @@ build_app="$dev_build_app"
 support_dir="${DESKAGENT_SUPPORT_DIR:-$HOME/Library/Application Support/DeskAgent}"
 stage_root="${DESKAGENT_STAGE_DIR:-$repo_root/build/install}"
 backup_root="${DESKAGENT_BACKUP_DIR:-$support_dir/install-backups}"
+pending_file="${DESKAGENT_PENDING_INSTALL_FILE:-$support_dir/install-pending.json}"
 state_dir="$support_dir/run"
 app_exec="$dest/Contents/MacOS/DeskAgent"
 
@@ -43,35 +47,121 @@ if [ ! -d "$dest" ]; then
   first_install=1
 fi
 
+json_escape() {
+  local s="${1-}"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+read_bundle_rev() {
+  local app="$1"
+  local plist="$app/Contents/Info.plist"
+  [ -f "$plist" ] || return 0
+  if [ -x /usr/libexec/PlistBuddy ]; then
+    /usr/libexec/PlistBuddy -c "Print :DeskAgentSourceRevision" "$plist" 2>/dev/null || true
+  fi
+}
+
+write_pending_install() {
+  local phase="$1" backup_dir_val="$2" backup_app_val="$3" stage_app_val="$4" old_rev="$5" target_rev="$6"
+  local pending_parent tmp_file
+  pending_parent="$(dirname "$pending_file")"
+  mkdir -p "$pending_parent"
+  tmp_file="$pending_file.tmp.$$"
+  (
+    umask 077
+    printf '{\n  "backup_app": "%s",\n  "backup_dir": "%s",\n  "dest": "%s",\n  "old_rev": "%s",\n  "phase": "%s",\n  "stage_app": "%s",\n  "target_rev": "%s"\n}\n' \
+      "$(json_escape "$backup_app_val")" \
+      "$(json_escape "$backup_dir_val")" \
+      "$(json_escape "$dest")" \
+      "$(json_escape "$old_rev")" \
+      "$(json_escape "$phase")" \
+      "$(json_escape "$stage_app_val")" \
+      "$(json_escape "$target_rev")" >"$tmp_file"
+  )
+  chmod 0600 "$tmp_file"
+  mv -f "$tmp_file" "$pending_file"
+}
+
+extract_designated_requirement() {
+  local app="$1" raw line
+  if ! raw="$(codesign -d -r- "$app" 2>&1)"; then
+    return 1
+  fi
+  # codesign prints "# designated =>" when the requirement is implicit, which is
+  # the usual case for a local signing certificate.
+  line="$(printf '%s\n' "$raw" | grep -m1 -E '^(# )?designated =>' || true)"
+  [ -n "$line" ] || return 1
+  printf '%s' "${line#*designated =>}" | sed 's/^[[:space:]]*//'
+}
+
+verify_designated_requirement() {
+  local installed_app="$1" candidate_app="$2" req
+  if ! req="$(extract_designated_requirement "$installed_app")" || [ -z "$req" ]; then
+    rm -rf "$stage_root"
+    fail "requirement_mismatch: could not read designated requirement of installed app"
+  fi
+  if ! codesign --verify --deep --strict "-R=$req" "$candidate_app"; then
+    rm -rf "$stage_root"
+    fail "requirement_mismatch: staged app does not satisfy the installed app's designated requirement"
+  fi
+}
+
 app_pid_of() {
   pgrep -f "^$app_exec$" 2>/dev/null | head -1 || true
 }
 
 is_prompt_running() {
-  # Primary signal: one state file per DeskAgent process
-  # (prompt-state-<pid>.json), written when a run starts and removed when it
-  # ends. Refuse if ANY file names a live DeskAgent process; ignore and remove
-  # files whose pid is dead (e.g. after a crash) or no longer is this app.
+  # Primary signal: one state file per DeskAgent process or worker
+  # (prompt-state-<pid>.json or prompt-state-<pid>-<worker>.json), written when
+  # a run starts and removed when it ends. Refuse if ANY file names a live
+  # DeskAgent process; only remove files whose pid is confirmed dead (ESRCH).
   if [ -d "$state_dir" ]; then
-    local f base pid cmd
+    local f base stem pid worker kill_err cmd
     for f in "$state_dir"/prompt-state-*.json; do
       [ -e "$f" ] || continue
       base="$(basename "$f")"
-      pid="${base#prompt-state-}"
-      pid="${pid%.json}"
+      stem="${base#prompt-state-}"
+      stem="${stem%.json}"
+      pid="${stem%%-*}"
+      if [ "$stem" != "$pid" ]; then
+        worker="${stem#*-}"
+        if [ -z "$worker" ]; then
+          continue
+        fi
+      fi
       case "$pid" in
-        ''|*[!0-9]*)
-          rm -f "$f"
+        ''|0|0*|*[!0-9]*)
           continue
           ;;
       esac
-      if kill -0 "$pid" 2>/dev/null; then
-        cmd="$(ps -p "$pid" -o comm= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
-        if [ "$cmd" = "$app_exec" ] || [ "${cmd##*/}" = "DeskAgent" ]; then
+      if kill_err="$(kill -0 "$pid" 2>&1)"; then
+        # Process is live: never delete its marker.
+        if ! cmd="$(ps -p "$pid" -o comm= 2>/dev/null)"; then
           return 0
         fi
+        cmd="$(printf '%s' "$cmd" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        if [ -z "$cmd" ] || [ "$cmd" = "$app_exec" ] || [ "${cmd##*/}" = "DeskAgent" ]; then
+          return 0
+        fi
+        continue
       fi
-      rm -f "$f"
+      case "$kill_err" in
+        *"Operation not permitted"*|*"not permitted"*|*"EPERM"*)
+          return 0
+          ;;
+        *"No such process"*|*"ESRCH"*)
+          rm -f "$f"
+          ;;
+        *)
+          # Unknown kill failure: fail closed and keep the marker.
+          return 0
+          ;;
+      esac
     done
   fi
   # Fallback for the older installed app (it has no state file): while a
@@ -123,8 +213,12 @@ else
 fi
 codesign --verify --deep --strict "$stage_app" || fail "staged app failed codesign verification"
 
-# A prompt could have started while we were staging; check once more, then
-# stop the old app.
+if [ "$first_install" -eq 0 ] && [ "${DESKAGENT_DEV_SIGN:-identity}" != "adhoc" ]; then
+  verify_designated_requirement "$dest" "$stage_app"
+fi
+
+# A prompt could have started while we were staging and verifying; check once
+# more immediately before stopping the old app.
 service_pid="$(app_pid_of)"
 if is_prompt_running "$service_pid"; then
   rm -rf "$stage_root"
@@ -148,7 +242,13 @@ if [ -n "$service_pid" ]; then
 fi
 
 mkdir -p "$(dirname "$dest")"
+old_rev=""
+if [ "$first_install" -eq 0 ]; then
+  old_rev="$(read_bundle_rev "$dest")"
+fi
+target_rev="${DESKAGENT_TARGET_REV:-$(read_bundle_rev "$stage_app")}"
 backup_dir=""
+backup_app=""
 if [ "$first_install" -eq 0 ]; then
   # Timestamped backup (newest 3 kept after a successful install).
   mkdir -p "$backup_root"
@@ -160,29 +260,41 @@ if [ "$first_install" -eq 0 ]; then
     backup_name="$backup_name-$suffix"
   fi
   backup_dir="$backup_root/$backup_name"
+  backup_app="$backup_dir/DeskAgent.app"
   mkdir -p "$backup_dir"
-  mv "$dest" "$backup_dir/DeskAgent.app" || fail "could not move the old app into the backup"
+  write_pending_install "swapping" "$backup_dir" "$backup_app" "$stage_app" "$old_rev" "$target_rev"
+  if ! mv "$dest" "$backup_app"; then
+    rm -f "$pending_file"
+    rmdir "$backup_dir" 2>/dev/null || true
+    fail "could not move the old app into the backup"
+  fi
+else
+  write_pending_install "swapping" "" "" "$stage_app" "" "$target_rev"
 fi
 if ! mv "$stage_app" "$dest"; then
   if [ -n "$backup_dir" ]; then
-    mv "$backup_dir/DeskAgent.app" "$dest"
+    mv "$backup_app" "$dest"
     rmdir "$backup_dir" 2>/dev/null || true
   fi
+  rm -f "$pending_file"
   fail "could not move the new app into place"
 fi
+write_pending_install "launching" "$backup_dir" "$backup_app" "$stage_app" "$old_rev" "$target_rev"
 rm -rf "$stage_root"
 
 restore_backup() {
   local reason="$1"
   if [ -z "$backup_dir" ]; then
     rm -rf "$dest"
+    rm -f "$pending_file"
     fail "the app did not start ($reason); removed it again"
   fi
   printf 'dev_install.sh: new app did not start (%s); restoring backup\n' "$reason" >&2
   rm -rf "$dest"
-  mv "$backup_dir/DeskAgent.app" "$dest"
+  mv "$backup_app" "$dest"
   rmdir "$backup_dir" 2>/dev/null || true
   open "$dest" 2>/dev/null || true
+  rm -f "$pending_file"
   exit 1
 }
 
@@ -200,6 +312,8 @@ sleep 1.5
 if ! kill -0 "$started_pid" 2>/dev/null; then
   restore_backup "process exited"
 fi
+
+rm -f "$pending_file"
 
 # Keep the newest 3 backups.
 count=0

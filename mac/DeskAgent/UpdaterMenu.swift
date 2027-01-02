@@ -72,17 +72,20 @@ enum UpdaterMenu {
         case "missing_browser_input": return "browser files missing"
         case "unrelated_history": return "release has unrelated history"
         case "installed_revision_missing_in_repo": return "installed build not on release"
+        case "release_not_on_main": return "release not on main"
         case "local_speech_lost": return "Xcode needed for local speech"
         case "missing_source_revision": return "build revision missing"
         case "source_revision_mismatch": return "build revision mismatch"
         case "dev_harness_build": return "dev-harness build refused"
         case "signature_invalid": return "signature check failed"
         case "signature_cdhash": return "signing identity required"
+        case "requirement_mismatch": return "signing requirement changed"
         case "incomplete_bundle": return "incomplete app bundle"
         case "retry_limit_reached": return "stopped after 3 tries"
         case "build_failed": return "build failed"
         case "build_blocked": return "build prerequisites missing"
         case "install_failed": return "install failed; previous app kept"
+        case "install_interrupted": return "install interrupted; check app"
         case "fetch_failed": return "could not fetch release"
         case "unexpected_remote_url", "invalid_repo_url": return "unexpected repository URL"
         case "prompt_running": return "waiting for current task"
@@ -94,7 +97,8 @@ enum UpdaterMenu {
         }
     }
 
-    /// Read ``status.json`` from ``directory`` without following symlinks.
+    /// Read ``status.json`` from ``directory`` without following symlinks or
+    /// blocking on non-regular files.
     /// Returns ``nil`` when the updater is not installed or the file is invalid.
     static func loadStatus(from directory: URL) -> UpdaterStatus? {
         var dirInfo = stat()
@@ -104,7 +108,15 @@ enum UpdaterMenu {
         else { return nil }
 
         let statusURL = directory.appendingPathComponent(statusFilename)
-        let fd = Darwin.open(statusURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        var preInfo = stat()
+        guard lstat(statusURL.path, &preInfo) == 0,
+              (preInfo.st_mode & S_IFMT) == S_IFREG,
+              preInfo.st_uid == getuid(),
+              preInfo.st_size >= 0,
+              preInfo.st_size <= maxStatusBytes
+        else { return nil }
+
+        let fd = Darwin.open(statusURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
 
