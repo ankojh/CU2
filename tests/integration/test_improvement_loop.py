@@ -104,7 +104,7 @@ class World:
         for n in range(3):
             name = f"{source_rev}-{self.batches}-{n}"
             events: list[dict[str, Any]] = [
-                {"event": "run_start", "at": 1.0},
+                {"event": "run_start", "at": 1.0, "origin": "user"},
                 {
                     "event": "cache_event",
                     "at": 1.1,
@@ -658,7 +658,7 @@ def launch_events(*, slow_wait: bool = False) -> list[list[dict[str, Any]]]:
     runs = []
     for n, launch_s in enumerate((3.9, 3.998)):
         events: list[dict[str, Any]] = [
-            {"event": "run_start", "at": 1.0},
+            {"event": "run_start", "at": 1.0, "origin": "user"},
             {"event": "action_start", "at": 2.0, "id": "l", "tool": "launch_app"},
             {
                 "event": "action_end",
@@ -1003,7 +1003,7 @@ def test_old_candidates_table_is_migrated_in_place(tmp_path: Path) -> None:
 
 def test_scene_cache_events_are_aggregated(world: World) -> None:
     seen = (("miss", "absent", 0), ("hit", "read_only_hit", 1), ("hit", "coalesced", 1))
-    events: list[dict[str, Any]] = [{"event": "run_start", "at": 1.0}]
+    events: list[dict[str, Any]] = [{"event": "run_start", "at": 1.0, "origin": "user"}]
     events += [
         {
             "event": "cache_event",
