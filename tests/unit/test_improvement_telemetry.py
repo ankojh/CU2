@@ -621,3 +621,136 @@ def test_file_mode_end_to_end_into_store(tmp_path: Path) -> None:
         assert store.get_summary_counts()["processed_batches"] == 1
     for path in cfg.state_dir.rglob("*"):
         assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
+
+
+# --- batching, per-run revision and transport error redaction -----------------
+
+
+def outbox_batches(cfg: SenderConfig) -> list[bytes]:
+    return [p.read_bytes() for p in sorted((cfg.state_dir / "outbox").glob("*.json"))]
+
+
+def queued_revisions(cfg: SenderConfig) -> list[str]:
+    """Return each queued batch's revision after checking its events all match it."""
+    revisions = []
+    for data in outbox_batches(cfg):
+        batch = json.loads(data)
+        assert {e["source_rev"] for e in batch["events"]} == {batch["source_rev"]}
+        revisions.append(str(batch["source_rev"]))
+    return revisions
+
+
+def test_batches_split_by_run_revision(tmp_path: Path) -> None:
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini", source_rev="ccccccc")
+    starts: list[dict[str, Any]] = [
+        {"source_rev": "aaaaaaa"},
+        {"source_rev": "unknown"},
+        {"source_rev": "not a rev"},
+        {},
+        {"source_rev": "bbbbbbb"},
+    ]
+    for index, extra in enumerate(starts):
+        name = f"r{index}"
+        path = write(cfg, f"{name}.jsonl", raw(run=name, **extra) + raw("result", 2, name))
+        os.utime(path, (index, index))
+    run_sender_once(cfg, ssh_transport=failing_transport)
+    # "unknown", invalid and missing all fall back to the configured revision.
+    assert queued_revisions(cfg) == ["aaaaaaa", "ccccccc", "bbbbbbb"]
+
+
+def test_unknown_revision_without_a_configured_one(tmp_path: Path) -> None:
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini")
+    write(cfg, "a.jsonl", raw(source_rev="unknown"))
+    write(cfg, "b.jsonl", raw(run="b", source_rev=123))
+    run_sender_once(cfg, ssh_transport=failing_transport)
+    assert queued_revisions(cfg) == ["unknown"]
+
+
+def test_appended_lines_inherit_the_run_revision(tmp_path: Path) -> None:
+    cfg = config(tmp_path, source_rev="ccccccc")
+    write(cfg, "a.jsonl", raw(source_rev="aaaaaaa"))
+    run_sender_once(cfg)
+    write(cfg, "a.jsonl", raw("engine_ready", 2))
+    run_sender_once(cfg)
+    write(cfg, "a.jsonl", raw("result", 3))
+    run_sender_once(cfg)
+    events = inbox_events(tmp_path / "inbox")
+    assert [e["source_rev"] for e in events] == ["aaaaaaa"] * 3
+
+
+def test_revision_survives_backfill_truncation(tmp_path: Path) -> None:
+    cfg = config(tmp_path, source_rev="ccccccc", backfill_lines=1)
+    write(cfg, "a.jsonl", raw(source_rev="aaaaaaa") + raw("result", 2))
+    run_sender_once(cfg)
+    assert [e["source_rev"] for e in inbox_events(tmp_path / "inbox")] == ["aaaaaaa"]
+
+
+def test_replaced_file_drops_the_previous_revision(tmp_path: Path) -> None:
+    cfg = config(tmp_path, source_rev="ccccccc")
+    path = write(cfg, "a.jsonl", raw(source_rev="aaaaaaa"))
+    run_sender_once(cfg)
+    replacement = tmp_path / "new"
+    replacement.write_text(raw("result", 2), encoding="utf-8")
+    os.replace(replacement, path)
+    run_sender_once(cfg)
+    assert [e["source_rev"] for e in inbox_events(tmp_path / "inbox")] == ["aaaaaaa", "ccccccc"]
+
+
+def test_byte_capped_batches_round_trip(tmp_path: Path) -> None:
+    cap = 4_000
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini", max_batch_bytes=cap, force_retry=True)
+    write(cfg, "a.jsonl", "".join(raw("engine_ready", n) for n in range(1, 101)))
+    run_sender_once(cfg, ssh_transport=failing_transport)
+    queued = outbox_batches(cfg)
+    assert len(queued) > 1 and all(len(data) <= cap for data in queued)
+    # Batches are filled, not cut early: no batch had room for another whole event.
+    widest = max(len(json.dumps(e)) for data in queued for e in json.loads(data)["events"])
+    assert all(len(data) > cap - widest for data in queued[:-1])
+
+    result = run_sender_once(cfg, ssh_transport=good_transport(tmp_path / "inbox"))
+    assert (result.sent_batches, result.pending_outbox, result.malformed) == (len(queued), 0, 0)
+    assert [e["seq"] for e in inbox_events(tmp_path / "inbox")] == list(range(1, 101))
+
+
+def test_batch_serialization_work_is_linear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini")
+    write(cfg, "a.jsonl", "".join(raw("engine_ready", n) for n in range(1, 401)))
+    real_dumps = json.dumps
+    serialized: list[int] = []
+
+    def counting_dumps(*args: Any, **kwargs: Any) -> str:
+        text = real_dumps(*args, **kwargs)
+        serialized.append(len(text))
+        return text
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dumps", counting_dumps)
+        run_sender_once(cfg, ssh_transport=failing_transport)
+    (batch,) = outbox_batches(cfg)
+    assert sum(serialized) < 5 * len(batch)
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (RuntimeError("alice@example.com /Users/alice/key"), "send_failed"),
+        (RuntimeError("ssh_exit_255 alice@example.com"), "send_failed"),
+        (OSError(2, "missing", "/Users/alice/key"), "send_failed"),
+        (subprocess.TimeoutExpired(["ssh", "-i", "/Users/alice/key"], 30), "send_timeout"),
+    ],
+    ids=["runtime", "code-prefix", "os", "timeout"],
+)
+def test_transport_errors_leak_no_details(tmp_path: Path, error: Exception, code: str) -> None:
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini")
+    write(cfg, "a.jsonl", raw())
+
+    def explode(data: bytes, _: SenderConfig) -> dict[str, Any]:
+        raise error
+
+    result = run_sender_once(cfg, ssh_transport=explode)
+    assert (result.ok, result.last_error) == (False, code)
+    visible = json.dumps([result.to_dict(), sender.sender_status(cfg.state_dir)])
+    stored = "".join(p.read_text() for p in cfg.state_dir.rglob("*.json"))
+    assert "alice" not in visible + stored
