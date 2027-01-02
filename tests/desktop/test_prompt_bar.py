@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -2488,7 +2488,7 @@ def make_agent(harness_binary: Path, tmp_path: Path) -> Iterator[Callable[..., A
     agents: list[Agent] = []
 
     def make(**env: str) -> Agent:
-        agents.append(Agent(harness_binary, tmp_path / str(len(agents)), **env))
+        agents.append(Agent(harness_binary, tmp_path / str(len(agents)), driver_app=None, **env))
         return agents[-1]
 
     yield make
@@ -5813,7 +5813,7 @@ def _has_learning_prompt(agent: Agent) -> bool:
     )
 
 
-def _dist(a: tuple[float, float] | list[float], b: tuple[float, float] | list[float]) -> float:
+def _dist(a: Sequence[float], b: Sequence[float]) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
@@ -10238,7 +10238,7 @@ def test_hook_envelope_real_cli_path(agent: Agent) -> None:
 
 @pytest.mark.macos
 def test_hook_translator_preserves_meaning_and_limits(agent: Agent) -> None:
-    def tr(tool: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def tr(tool: str, payload: Any) -> dict[str, Any]:
         return agent.send("hookTranslate", tool=tool, input=payload)
 
     # Item 1: meaning-bearing fields preserved; delivery-only keys dropped.
@@ -14111,7 +14111,7 @@ def _cu12_image_reply(
     elements: list[dict[str, Any]],
     image_b64: str | None,
     *,
-    window_bounds: dict[str, int | float] | None = None,
+    window_bounds: Mapping[str, int | float] | None = None,
     observations: list[dict[str, Any]] | None = None,
     truncated: bool = False,
     truncation_reason: str | None = None,
@@ -14224,7 +14224,7 @@ def test_cu12_round_trip_scales_negative_origin_and_downscale(
     ]
 
     # 1x on primary display.
-    b1 = {"x": 100, "y": 50, "width": 400, "height": 300}
+    b1: dict[str, Any] = {"x": 100, "y": 50, "width": 400, "height": 300}
     _cu12_install_world(agent, **b1, screen_scales=screen_scales)
     img_1x = _cu12_solid_png_b64(400, 300)
     agent.send(
@@ -14260,7 +14260,7 @@ def test_cu12_round_trip_scales_negative_origin_and_downscale(
 
     # 2x on negative display origin with downscaled crop (still within 1.0 logical point).
     agent2 = make_agent()
-    b2 = {"x": -800, "y": -150, "width": 400, "height": 300}
+    b2: dict[str, Any] = {"x": -800, "y": -150, "width": 400, "height": 300}
     _cu12_install_world(agent2, **b2, screen_scales=screen_scales)
     img_2x = _cu12_solid_png_b64(800, 600)
     down = agent2.send(
@@ -14322,7 +14322,7 @@ def test_cu12_geometry_drift_refused_with_grant_and_no_driver_call(
         ("pid_reuse", "process_reused"),
         ("driver_restart", "epoch_mismatch"),
     ]
-    b = {"x": 10, "y": 20, "width": 400, "height": 300}
+    b: dict[str, Any] = {"x": 10, "y": 20, "width": 400, "height": 300}
     for kind, expected_code in cases:
         agent = make_agent()
         _cu12_install_world(agent, **b, scale=1.0)
@@ -14397,7 +14397,7 @@ def test_cu12_secure_field_masked_and_canary_absent(
 ) -> None:
     agent = make_agent()
     # Non-zero window origin (120, 80) at 2x (400x300 px) with real driver 0.55.0 shape.
-    bounds = {"x": 120, "y": 80, "width": 200, "height": 150}
+    bounds: dict[str, Any] = {"x": 120, "y": 80, "width": 200, "height": 150}
     _cu12_install_world(agent, **bounds, scale=2.0)
     canary = "CANARY_SECRET_TOKEN_987654"
     obs_canary = "OBS_STATIC_SECRET_123456"
@@ -14501,7 +14501,7 @@ def test_cu12_fail_closed_refusals_and_no_driver_call(
     make_agent: Callable[..., Agent],
 ) -> None:
     agent = make_agent()
-    bounds = {"x": 0, "y": 0, "width": 200, "height": 150}
+    bounds: dict[str, Any] = {"x": 0, "y": 0, "width": 200, "height": 150}
     _cu12_install_world(agent, **bounds, scale=1.0)
     img = _cu12_solid_png_b64(200, 150)
 
@@ -14684,7 +14684,7 @@ def test_cu12_occlusion_and_moved_overlay_and_own_panel(
     make_agent: Callable[..., Agent],
 ) -> None:
     agent = make_agent()
-    bounds = {"x": 0, "y": 0, "width": 400, "height": 300}
+    bounds: dict[str, Any] = {"x": 0, "y": 0, "width": 400, "height": 300}
     self_pid = _cu12_install_world(agent, **bounds, scale=1.0, driver_pids=[500])
     img = _cu12_solid_png_b64(400, 300)
     agent.send(
@@ -14778,7 +14778,7 @@ def test_cu12_upload_once_scopes_retry_and_byte_limit(
         "count_after_clear": 0,
     }
 
-    bounds = {"x": 0, "y": 0, "width": 200, "height": 150}
+    bounds: dict[str, Any] = {"x": 0, "y": 0, "width": 200, "height": 150}
     _cu12_install_world(agent, **bounds, scale=1.0)
     img = _cu12_solid_png_b64(200, 150)
     replies = [
@@ -15159,10 +15159,11 @@ def test_cu13_three_fields_one_turn_vs_single_steps(
 def test_cu13_final_step_window_change_still_ok(
     make_agent: Callable[..., Agent], tmp_path: Path
 ) -> None:
-    for mode, opt in (
-        ("move", {"moveWindowAfterWriteIndex": 1}),
-        ("close", {"closeWindowAfterWriteIndex": 1}),
-    ):
+    opts: dict[str, dict[str, Any]] = {
+        "move": {"moveWindowAfterWriteIndex": 1},
+        "close": {"closeWindowAfterWriteIndex": 1},
+    }
+    for mode, opt in opts.items():
         agent = make_agent()
         try:
             _cu13_install_world(agent, **opt)
@@ -19132,7 +19133,7 @@ def test_cu21_one_worker_behaves_exactly_as_before(agent: Agent, tmp_path: Path)
     agent.send("cu20Prepare", keys=["A"])
     _wait(lambda: agent.events("initialized") or None, "initialized")
 
-    def phase() -> str:
+    def phase() -> Any:
         return agent.send("cu20State")["A"]["phase"]
 
     # Stop in the middle of an action, then act on the same app with no look first.
@@ -20097,7 +20098,7 @@ def test_cu23_refuses_all_unsafe_conditions_with_zero_driver_calls(
         log_dir, _ = _cu23_setup(agent, tmp_path, f"cu23_ref_{name}", with_foreground_b=False)
         agent.send("cu23SetWorld", **world)
         agent.send("cu20Prepare", keys=["A"])
-        _wait(lambda i=idx: len(agent.events("initialized")) >= i + 1 or None, f"init {name}")
+        _wait(lambda i=idx: len(agent.events("initialized")) >= i + 1 or None, f"init {name}")  # type: ignore[misc]
         label = f"ref_{name}"
         _cu23_write_cfg(agent, label, cfg)
         agent.send("cu20Run", key="A", text=f"cu23 read_click {label}")
@@ -20410,7 +20411,7 @@ def test_cu23_one_use_foreground_grant_lifecycle(agent: Agent, tmp_path: Path) -
     def cli_pids() -> set[int]:
         return {e["pid"] for e in agent.events("hook_request")}
 
-    def turn_ended_paused(what: str) -> dict[str, Any]:
+    def turn_ended_paused(what: str) -> Any:
         def ended() -> dict[str, Any] | None:
             state = agent.send("cu23State")
             return state if state["turn_idle_paused"] and state["A"]["paused"] else None
@@ -21161,7 +21162,7 @@ def test_cu26_pause_all_cases_visible_on_both_workers(agent: Agent, tmp_path: Pa
         agent.send("cu20Run", key="A", text=f"cu26 readhold 100 101 a_{name}")
         agent.send("cu20Run", key="B", text=f"cu26 readhold 200 201 b_{name}")
         _wait(
-            lambda n=name: (
+            lambda n=name: (  # type: ignore[misc]
                 (
                     any(e.get("label") == f"a_{n}" for e in agent.events("cu26_step"))
                     and any(e.get("label") == f"b_{n}" for e in agent.events("cu26_step"))
@@ -21170,7 +21171,7 @@ def test_cu26_pause_all_cases_visible_on_both_workers(agent: Agent, tmp_path: Pa
             ),
             f"{name} both read",
         )
-        snap = trigger(agent)
+        snap = trigger(agent)  # type: ignore[no-untyped-call]
         assert snap["A"]["paused"] is True and snap["B"]["paused"] is True, name
         assert snap["A"]["pause_reason"] and "Paused:" in snap["A"]["pause_reason"], name
         assert snap["B"]["pause_reason"] and "Paused:" in snap["B"]["pause_reason"], name
@@ -22078,7 +22079,7 @@ def test_cu28_accessibility_view_tree() -> None:
     assert data["passed"] > 0
 
 
-def _cu28_pid_for_prompt(agent: Agent, needle: str) -> int:
+def _cu28_pid_for_prompt(agent: Agent, needle: str) -> Any:
     return _wait(
         lambda: next(
             (int(e["pid"]) for e in agent.events("prompt") if needle in e.get("content", "")),
@@ -22232,7 +22233,7 @@ def test_cu28_stop_all_and_stop_b_typed_and_spoken(agent: Agent, tmp_path: Path)
         agent.send("cu20Run", key="A", text=f"cu27 hold 100 101 AppA sA{suffix}")
         agent.send("cu20Run", key="B", text=f"cu27 hold 200 201 AppB sB{suffix}")
         _wait(
-            lambda s=suffix: (
+            lambda s=suffix: (  # type: ignore[misc]
                 (
                     (agent.home / f"cu27_started_sA{s}").exists()
                     and (agent.home / f"cu27_started_sB{s}").exists()
@@ -22369,7 +22370,7 @@ def test_cu28_spoken_words_reach_only_their_task(agent: Agent, tmp_path: Path) -
     agent.send("cu20Run", key="A", text="cu27 hold 100 101 AppA vA")
     agent.send("cu20Run", key="B", text="cu27 hold 200 201 AppB vB")
     for name in ("vA", "vB"):
-        _wait(lambda n=name: (agent.home / f"cu27_started_{n}").exists() or None, f"{name} runs")
+        _wait(lambda n=name: (agent.home / f"cu27_started_{n}").exists() or None, f"{name} runs")  # type: ignore[misc]
     pid_a = _cu28_pid_for_prompt(agent, "AppA vA")
     pid_b = _cu28_pid_for_prompt(agent, "AppB vB")
     gen_a = agent.send("cu28State")["A"]["speech_generation"]
@@ -22696,7 +22697,7 @@ def test_cu30_dependent_draft_waits_for_verified_fact_and_blocks_on_failure(
             key="A",
             text="Check http://127.0.0.1:41234 for widget-pro, then draft the total in Fixture",
         )
-        _wait(lambda f=browser_flag: f.exists() or None, f"{case} browser started")
+        _wait(lambda f=browser_flag: f.exists() or None, f"{case} browser started")  # type: ignore[misc]
         # Native MUST NOT start while browser lookup is open.
         assert len(agent.events("prompt")) == before_prompts
         if case == "verified":
@@ -22715,7 +22716,7 @@ def test_cu30_dependent_draft_waits_for_verified_fact_and_blocks_on_failure(
                 ],
             )
             _wait(
-                lambda b=before_prompts: len(agent.events("prompt")) > b or None,
+                lambda b=before_prompts: len(agent.events("prompt")) > b or None,  # type: ignore[misc]
                 "dependent draft started after verified fact",
             )
             prompts = [e["content"] for e in agent.events("prompt")[before_prompts:]]

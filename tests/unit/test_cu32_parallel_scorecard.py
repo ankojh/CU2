@@ -198,7 +198,8 @@ def _passing_set(
 
 
 def _gate(report: dict[str, Any], cohort: str, arm: str, ref: str = "baseline") -> dict[str, Any]:
-    for row in report["gates"]:
+    gates: list[dict[str, Any]] = report["gates"]
+    for row in gates:
         if row["cohort"] == cohort and row["arm"] == arm and row["ref_arm"] == ref:
             return row
     raise AssertionError(f"gate not found: {cohort}/{arm}/{ref}")

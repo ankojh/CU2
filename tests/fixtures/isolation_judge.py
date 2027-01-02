@@ -422,8 +422,8 @@ def _check_approvals_and_cancels(
                 )
             )
             continue
-        rec = approvals.get(grant_id)
-        if rec is None:
+        used = approvals.get(grant_id)
+        if used is None:
             violations.append(
                 JudgeViolation(
                     rule="approval_escape",
@@ -434,6 +434,7 @@ def _check_approvals_and_cancels(
                 )
             )
             continue
+        rec = used
         reason: str | None = None
         if rec.task != task:
             reason = f"approval {grant_id!r} belongs to task {rec.task!r}, not {task!r}"

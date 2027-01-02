@@ -360,7 +360,7 @@ class CatalogReader:
         # An unreadable shipping rule would change the total, so it refuses the offer.
         free_from = item.get("free_from_minor")
         delivery_days = item.get("delivery_days")
-        raw_blocked = item.get("blocked_regions")
+        raw_blocked: Any = item.get("blocked_regions")
         rule_valid = (
             all(
                 value is None or ((number := _strict_int(value)) is not None and number >= 0)

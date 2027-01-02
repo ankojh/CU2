@@ -416,7 +416,7 @@ def test_cu31_prompt_agent_25_seeded_multi_worker_interleavings(
             agent.send("cu21ConfigureWorld")
             agent.send("cu26Configure")
             agent.send("cu20Prepare")
-            _wait(lambda a=agent: len(a.events("initialized")) >= 2 or None, "both initialized")
+            _wait(lambda a=agent: len(a.events("initialized")) >= 2 or None, "both initialized")  # type: ignore[misc]
 
             # Seeded sequence of 6..10 events.
             seq_len = seed_rng.randint(6, 10)
@@ -517,7 +517,7 @@ def test_cu31_prompt_agent_25_seeded_multi_worker_interleavings(
                             ),
                         )
                         _wait(
-                            lambda a=agent: a.send("cu20State")["A"]["phase"] != "running" or None,
+                            lambda a=agent: a.send("cu20State")["A"]["phase"] != "running" or None,  # type: ignore[misc]
                             "cross_target_text done",
                         )
                 elif op == "crash_a":
@@ -525,7 +525,7 @@ def test_cu31_prompt_agent_25_seeded_multi_worker_interleavings(
                     if st["phase"] != "running":
                         agent.send("cu20Run", key="A", text=f"cu20 die wa_{seed}_die")
                         _wait(
-                            lambda a=agent: (
+                            lambda a=agent: (  # type: ignore[misc]
                                 a.send("cu20State")["A"]["phase"] in {"failed", "stopped"} or None
                             ),
                             "A crashed",
@@ -571,7 +571,7 @@ def test_cu31_prompt_agent_25_seeded_multi_worker_interleavings(
                         agent.send("cu20InstallDirect", key="B")
                         agent.send("cu20Run", key="B", text=f"Check window B {canary_b}")
                         _wait(
-                            lambda a=agent: a.send("cu20State")["B"]["phase"] != "running" or None,
+                            lambda a=agent: a.send("cu20State")["B"]["phase"] != "running" or None,  # type: ignore[misc]
                             "B direct done",
                         )
                         direct_bodies = dict(

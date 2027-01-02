@@ -458,7 +458,7 @@ class CatalogShop:
                 payload = json.loads(body_text)
             except ValueError:
                 return _json_resp({"error": "invalid_json"}, status=400)
-            query = payload.get("query") if isinstance(payload, dict) else None
+            query = payload.get("query", "") if isinstance(payload, dict) else ""
             if not isinstance(query, str) or not query.strip():
                 return _json_resp({"error": "missing_query"}, status=400)
 

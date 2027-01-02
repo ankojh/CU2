@@ -46,7 +46,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 from urllib.parse import urlsplit
 
 from ..contracts.errors import DeskAgentError
@@ -818,6 +818,9 @@ def run_stdio(
     # Never let Python logging pollute the JSON-lines stdout channel.
     logging.disable(logging.CRITICAL)
     raw_out = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
+    # Unbuffered: the reader thread still waits for input when the process exits, and
+    # Python aborts at exit when a thread holds the lock of a buffered stdin.
+    raw_in = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
     # Redirect stray writes to sys.stdout into devnull.
     devnull_fd = os.open(os.devnull, os.O_WRONLY)
     try:
@@ -827,7 +830,7 @@ def run_stdio(
     try:
         return asyncio.run(
             run_browser_child(
-                stdin=sys.stdin.buffer,
+                stdin=cast(BinaryIO, raw_in),
                 stdout=raw_out,
                 registry=registry,
                 worker_factory=worker_factory,

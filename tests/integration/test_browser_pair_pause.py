@@ -17,7 +17,8 @@ from typing import Any, cast
 
 import pytest
 
-from deskagent.contracts.actions import ErrorCode, ResultEffect, ResultStatus
+from deskagent.contracts.actions import ResultEffect, ResultStatus
+from deskagent.contracts.errors import ErrorCode
 from deskagent.contracts.types import Check, CheckOp, Scope, new_uuid4
 from deskagent.operator.browser_pair import (
     BrowserPair,
@@ -240,12 +241,12 @@ def test_pause_before_first_step_blocks_until_resume_and_counts_against_deadline
             assert site.hits == (), "no request or dispatch may start while paused"
             assert worker.resume() is True
             assert worker.paused is False
-            result = await task
+            result = await task  # type: ignore[unreachable]
             assert result.status == "VERIFIED", result
             assert result.profile_clean is True
 
         # Deadline counts while paused before the first step.
-        with _make_site(102) as site2:
+        with _make_site(102) as site2:  # type: ignore[unreachable]
             pair2 = BrowserPair()
             worker2 = pair2.add_worker(
                 _spec("pause-timeout", site2.origin, "alpha-to", deadline_ms=300)

@@ -69,9 +69,10 @@ def _read_events(proc: subprocess.Popen[bytes], timeout: float = 20.0) -> list[d
             events.append(ev)
             if ev.get("type") == "finished":
                 break
+    # The helper has to exit by itself, also while its stdin is still open.
+    proc.wait(timeout=max(1.0, deadline - time.monotonic()))
     if proc.stdin is not None and not proc.stdin.closed:
         proc.stdin.close()
-    proc.wait(timeout=max(1.0, deadline - time.monotonic()))
     return events
 
 

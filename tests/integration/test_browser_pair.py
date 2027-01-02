@@ -362,7 +362,7 @@ def _make_site(
     button_label: str = "Search",
     layout_tag: str = "div",
     extra_js: str = "",
-    on_search: Callable[[str, str], None] | None = None,
+    on_search: Callable[[str, str], object] | None = None,
     page_gate: threading.Event | None = None,
     redirect_to: str | None = None,
     return_wrong_query: str | None = None,
@@ -996,7 +996,7 @@ async def test_forbidden_navigation_during_result_read_is_blocked() -> None:
                 await worker.driver.session.page.goto(other.origin + "/", timeout=2000)
             return verdict
 
-        worker.driver.read = read_then_leave  # type: ignore[method-assign]
+        worker.driver.read = read_then_leave  # type: ignore[method-assign, assignment]
         results = await pair.run()
         assert results["browser-a"].status == "BLOCKED"
         assert not other.hits

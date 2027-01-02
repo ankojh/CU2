@@ -424,7 +424,7 @@ def run_two_tasks(
 
 # What the owner does, in whose window, what they are asked, and whether the other task acts too.
 # A key goes to the window in front, so the other task only reads during that step.
-OWN_INPUT = (
+OWN_INPUT: tuple[tuple[str, str, str, bool], ...] = (
     ("click", "A", "Please CLICK ONCE on this text", True),
     ("scroll", "B", "Please SCROLL over this text", True),
     ("key", "A", "Don't click. Just press the letter A once", False),
@@ -538,8 +538,8 @@ def run_own_input(
         _wait(lambda: agent.send("cu20State")[used]["phase"] != "running", "the paused task to end")
         return True
 
-    for kind, *rest_of_step in OWN_INPUT:
-        tries = (part(f"{kind}{n}", kind, *rest_of_step) for n in (1, 2, 3))
+    for kind, used, text, both_act in OWN_INPUT:
+        tries = (part(f"{kind}{n}", kind, used, text, both_act) for n in (1, 2, 3))
         assert any(tries), f"another input came before the {kind} three times"
     for window in windows.values():
         window.say("Done. Thank you!")

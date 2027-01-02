@@ -230,7 +230,7 @@ class _DriverBase:
         self.read_calls = 0
         self.sent: list[Intent] = []
         self.reads: list[Check] = []
-        self.hook: Callable[[_DriverBase, Intent, int], None] | None = None
+        self.hook: Callable[[_DriverBase, Intent, int], object] | None = None
         self.closed = False
 
     async def resolve(self, step: Step, obs: Observation, task: Task) -> Intent:
@@ -541,7 +541,7 @@ def _orders_runtime(
     screen: str | None = None,
     trusted_facts: Mapping[str, Any] | None = None,
     grant_provider: Callable[..., Grant | None] | None = None,
-    now_utc: Callable[[], datetime.datetime] | None = None,
+    now_utc: datetime.datetime | Callable[[], datetime.datetime] | None = None,
 ) -> SkillRuntimeContext:
     clock = now if now is not None else [NOW]
     return SkillRuntimeContext(
@@ -570,7 +570,7 @@ def _workspace_runtime(
     bundle_id: str | None = "deskagent.workspace.fixture",
     trusted_facts: Mapping[str, Any] | None = None,
     grant_provider: Callable[..., Grant | None] | None = None,
-    now_utc: Callable[[], datetime.datetime] | None = None,
+    now_utc: datetime.datetime | Callable[[], datetime.datetime] | None = None,
 ) -> SkillRuntimeContext:
     clock = now if now is not None else [NOW]
     return SkillRuntimeContext(

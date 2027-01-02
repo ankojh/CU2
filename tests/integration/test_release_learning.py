@@ -112,7 +112,8 @@ from deskagent.operator.learning_replay import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
-NOW = datetime.datetime(2026, 12, 22, 12, 0, 0, tzinfo=datetime.UTC)
+# The command line under test uses the real clock, and captures expire after seven days.
+NOW = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
 RUN_ID = "44444444-4444-4444-8444-444444444444"
 ENTRY_SIGNATURE = hashlib.sha256(b"deskagent.release.learning.entry").hexdigest()
 

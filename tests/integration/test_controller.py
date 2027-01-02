@@ -8417,7 +8417,8 @@ class _CU15OrdersDriver:
     def __init__(self, scope: Scope, clock: FakeClock, *, controller: StopController) -> None:
         from deskagent.contracts.ports import RegisteredSpec
         from deskagent.safety import WatchdogHealth
-        from deskagent.safety.policy import Surface, TargetSpec, load_profile
+        from deskagent.safety.policy import load_profile
+        from deskagent.safety.scope import Surface, TargetSpec
 
         self._scope = scope
         self._clock = clock
@@ -8486,7 +8487,7 @@ class _CU15OrdersDriver:
         return obs
 
     def policy_surface(self, obs: Observation, scope: Scope, intent: Intent, task: Task) -> Any:
-        from deskagent.safety.policy import OperationSpec
+        from deskagent.safety.scope import OperationSpec
 
         del scope, task
         targets = {

@@ -742,7 +742,7 @@ def test_same_script_yields_same_internal_events_across_providers(
 
 @pytest.mark.macos
 def test_swift_and_python_cloud_speech_pricing_agree(cloud_harness_binary: Path) -> None:
-    vectors = [
+    vectors: list[dict[str, Any]] = [
         {"provider": "openai", "audio_input_seconds": 12.5, "duration_seconds": 60},
         {"provider": "openai", "audio_input_seconds": 60.0, "duration_seconds": 120},
         {

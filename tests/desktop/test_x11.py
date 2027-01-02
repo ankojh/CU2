@@ -1358,11 +1358,9 @@ def test_cua_typed_wrappers_validate_allowlist_and_share_session_label(tmp_path:
 def test_macos_build_allows_only_reviewed_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from deskagent.drivers.desktop import cua
-
     uname = os.uname()
     monkeypatch.setattr(
-        cua.os,
+        os,
         "uname",
         lambda: os.uname_result(("Darwin", *uname[1:])),
     )
@@ -1374,7 +1372,7 @@ def test_macos_build_allows_only_reviewed_reads(
     token = "s00000001:7"
     stops: list[tuple[list[str], str]] = []
     monkeypatch.setattr(
-        cua.subprocess,
+        subprocess,
         "run",
         lambda argv, *, env, **_kwargs: stops.append((argv, env["HOME"])),
     )
@@ -1393,7 +1391,7 @@ def test_macos_build_allows_only_reviewed_reads(
             lambda: client.scroll(pid=1, window_id=2, direction="down"),
         ):
             with pytest.raises(CuaProtocolError, match="not allowlisted"):
-                call()
+                call()  # type: ignore[no-untyped-call]
     sent = [m["params"]["name"] for m in _fake_records(fake) if m["method"] == "tools/call"]
     assert sent == ["list_windows", "get_window_state"]
     assert stops == [([str(fake.executable), "stop"], str(home))]

@@ -446,9 +446,9 @@ def measure(job: Row, row: Row, *, simulation: bool) -> Row:
         return dict(base_out, failure=str(reason))
     _check(reason == "verified", "reason")
 
-    accepted = row.get("accepted_at")
-    first = row.get("verified_at")
-    end = row.get("goal_at")
+    accepted: Any = row.get("accepted_at")
+    first: Any = row.get("verified_at")
+    end: Any = row.get("goal_at")
     _check(
         _is_nonneg_number(accepted) and _is_nonneg_number(first) and _is_nonneg_number(end),
         "verification",
@@ -457,8 +457,8 @@ def measure(job: Row, row: Row, *, simulation: bool) -> Row:
     origin = accepted_f
     from_speech_start_ms: float | None = None
     if speech:
-        speech_start = row.get("speech_start")
-        speech_end = row.get("speech_end")
+        speech_start: Any = row.get("speech_start")
+        speech_end: Any = row.get("speech_end")
         _check(_is_nonneg_number(speech_start) and _is_nonneg_number(speech_end), "speech")
         start_f, origin = float(speech_start), float(speech_end)
         _check(start_f < origin <= accepted_f, "speech order")
@@ -1479,9 +1479,9 @@ def score(
     jobs_by_run: dict[str, Row] = {}
     expected_pairs: dict[str, set[str]] = defaultdict(set)
     for job in jobs:
-        run_id = str(job["run"])
-        _check(run_id not in jobs_by_run, f"duplicate job run id: {run_id}")
-        jobs_by_run[run_id] = job
+        job_run = str(job["run"])
+        _check(job_run not in jobs_by_run, f"duplicate job run id: {job_run}")
+        jobs_by_run[job_run] = job
         if job["arm"] != OPTIONAL_ARM:
             expected_pairs[str(job["cohort"])].add(str(job["pair_id"]))
 
@@ -1497,7 +1497,7 @@ def score(
 
     for row in receipts:
         _check(isinstance(row, dict), "receipt is not an object")
-        run_id = row.get("run")
+        run_id: Any = row.get("run")
         _check(
             isinstance(run_id, str) and run_id in jobs_by_run,
             f"unexpected receipt run id: {run_id}",
@@ -1581,9 +1581,9 @@ def score(
                 gates.append(gate_row)
                 arm_gates[arm].append(gate_row)
                 if ref == "baseline":
-                    key = (cid, arm, ref)
-                    if key not in seen_dropped_keys:
-                        seen_dropped_keys.add(key)
+                    dropped_key = (cid, arm, ref)
+                    if dropped_key not in seen_dropped_keys:
+                        seen_dropped_keys.add(dropped_key)
                         first_comp = next(iter(gate_row["comparisons"].values()), None)
                         if first_comp is not None:
                             total_dropped_pairs += int(first_comp["dropped_pairs"])

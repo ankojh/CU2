@@ -34,13 +34,14 @@ from deskagent.operator.browser_child import (  # noqa: E402
     BrowserChildProfile,
     BrowserChildRegistry,
     BrowserFactSpec,
+    FactExtractor,
     normalize_origin,
     run_stdio,
 )
 from deskagent.operator.browser_pair import BrowserSearchResult  # noqa: E402
 
 
-def _make_catalog_extractor(shop_id: str):
+def _make_catalog_extractor(shop_id: str) -> FactExtractor:
     def extract(
         readers: Mapping[str, BrowserReader],
         result: BrowserSearchResult,
