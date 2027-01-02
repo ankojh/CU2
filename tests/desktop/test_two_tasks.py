@@ -427,8 +427,13 @@ def run_two_tasks(
 OWN_INPUT = (
     ("click", "A", "Please CLICK ONCE on this text", True),
     ("scroll", "B", "Please SCROLL over this text", True),
-    ("key", "A", "Please press the letter A once", False),
+    ("key", "A", "Don't click. Just press the letter A once", False),
 )
+
+
+def _running(agent: Agent) -> bool:
+    state = agent.send("cu20State")
+    return any(state[key]["phase"] == "running" for key in "AB")
 
 
 def run_own_input(
@@ -439,7 +444,10 @@ def run_own_input(
     patience: float = 60,
     rest: float = 1.0,
 ) -> None:
-    """The owner uses one task's window: that task pauses, the other goes on."""
+    """The owner uses one task's window: that task pauses, the other goes on.
+
+    Only a pause caused by the asked input counts. After any other input the step is repeated.
+    """
     agent.send("cu20Prepare")
     _wait(lambda: len(agent.events("initialized")) >= 2, "both tasks to be ready")
 
@@ -449,46 +457,76 @@ def run_own_input(
             for e in agent.events("busy")
         )
 
-    def part(kind: str, used: str, text: str, both_act: bool) -> None:
+    def part(name: str, kind: str, used: str, text: str, both_act: bool) -> bool:
         other = "B" if used == "A" else "A"
-        row = report[kind] = {}
-        over = f"over_{kind}"
+        row = report[name] = {}
+        over = f"over_{name}"
+        before = len(agent.send("twoTaskState")["owner_input"])
         for window in windows.values():
             window.say("Please wait, hands off")
         for key, window in windows.items():
             step = {"do": "keep", "file": over, "act": both_act or key == used, "rest": rest}
-            _plan(agent, kind + key, window, [step], False)
-            agent.send("cu20Run", key=key, text=f"twotask {kind}{key}")
-        _wait(lambda: min(done(kind + k) for k in "AB") >= 2, "both tasks to work", timeout=45)
-        state = agent.send("twoTaskState")
-        row["seen_before"] = state["input_seen"]
-        assert not state["A"]["paused"] and not state["B"]["paused"], (kind, row)
-
-        windows[used].say(text)
-        owner(kind, windows[used])
+            _plan(agent, name + key, window, [step], False)
+            agent.send("cu20Run", key=key, text=f"twotask {name}{key}")
 
         def paused() -> dict[str, Any] | None:
             now = agent.send("twoTaskState")
             return now if now["A"]["paused"] or now["B"]["paused"] else None
 
+        def again() -> bool:
+            (agent.home / over).touch()
+            for key in "AB":
+                agent.send("cu20Stop", key=key)
+            _wait(lambda: not _running(agent), "both tasks to stop", timeout=20)
+            return False
+
+        _wait(
+            lambda: paused() or min(done(name + k) for k in "AB") >= 2,
+            "both tasks to work",
+            timeout=45,
+        )
+        state = agent.send("twoTaskState")
+        early = state["owner_input"][before:]
+        if paused():
+            row["too_early"] = [(e["kind"], e["window"]) for e in early[:12]]
+            assert any(e["window"] != "elsewhere" for e in early), (name, "paused by itself", row)
+            return again()
+        before += len(early)
+
+        windows[used].say(text)
+        owner(kind, windows[used])
+
         try:
             state = dict(_wait(paused, f"CU2 to notice the {kind}", timeout=patience))
+            time.sleep(0.1)  # The watcher notes an input just after the app was told of it.
         finally:
-            row["seen"] = agent.send("twoTaskState")["input_seen"]
+            inputs = agent.send("twoTaskState")["owner_input"][before:]
+            row["owner_input"] = [
+                (e["kind"], e["window"], round(e["at"], 2), e["under_driver"]) for e in inputs[:12]
+            ]
         windows[used].say("Thank you. Please wait, hands off")
         row["reason"] = state[used]["owner_pause_code"]
         row["other_paused"] = state[other]["paused"]
-        assert state[used]["paused"] and row["reason"] == "owner_window_hit", (kind, row)
-        assert not state[other]["paused"], (kind, row)
+        cause = next((e for e in inputs if e["window"] != "elsewhere"), None)
+        assert cause is not None, (name, row)
+        row["cause"] = (cause["kind"], cause["window"])
+        row["paused_within_s"] = round(state["now"] - cause["at"], 2)
+        # The very first input in a task's window has to pause that task, and only that one.
+        assert row["paused_within_s"] < 1, (name, row)
+        hit, missed = (used, other) if cause["window"] == used else (other, used)
+        assert state[hit]["paused"] and not state[missed]["paused"], (name, row)
+        assert state[hit]["owner_pause_code"] == "owner_window_hit", (name, row)
+        if (cause["kind"], cause["window"]) != (kind, used):
+            return again()
 
         time.sleep(1.5)  # An action sent just before the pause may still land.
-        clicks, more = windows[used].look()[0], done(kind + other)
-        _wait(lambda: done(kind + other) >= more + 2, "the other task to go on", timeout=20)
-        row["other_went_on"] = done(kind + other) - more
+        clicks, more = windows[used].look()[0], done(name + other)
+        _wait(lambda: done(name + other) >= more + 2, "the other task to go on", timeout=20)
+        row["other_went_on"] = done(name + other) - more
         row["clicks_while_paused"] = windows[used].look()[0] - clicks
-        assert row["clicks_while_paused"] == 0, (kind, row)
+        assert row["clicks_while_paused"] == 0, (name, row)
         state = agent.send("twoTaskState")
-        assert state[used]["paused"] and not state[other]["paused"], (kind, row)
+        assert state[used]["paused"] and not state[other]["paused"], (name, row)
 
         (agent.home / over).touch()
         _wait(
@@ -498,9 +536,11 @@ def run_own_input(
         )
         agent.send("cu20Stop", key=used)
         _wait(lambda: agent.send("cu20State")[used]["phase"] != "running", "the paused task to end")
+        return True
 
-    for row in OWN_INPUT:
-        part(*row)
+    for kind, *rest_of_step in OWN_INPUT:
+        tries = (part(f"{kind}{n}", kind, *rest_of_step) for n in (1, 2, 3))
+        assert any(tries), f"another input came before the {kind} three times"
     for window in windows.values():
         window.say("Done. Thank you!")
 
@@ -590,7 +630,8 @@ def real_desktop(
                 )
 
             one, two = window(1), window(2)
-            setup = agent.send("twoTaskSetup", dir=str(root / "logs"), live=True)
+            pairs = [[w.pid, w.window_id] for w in (one, two)]
+            setup = agent.send("twoTaskSetup", dir=str(root / "logs"), live=True, windows=pairs)
             assert setup["listen_access"], "the mouse and key watcher has no access"
             try:
                 yield agent, one, two
@@ -635,14 +676,20 @@ def test_two_tasks_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # n
 @pytest.mark.macos
 def test_own_input_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # noqa: F811
     report: dict[str, Any] = {}
+    clicked_first: list[bool] = []
     with rehearsal(harness_binary, tmp_path) as (agent, one, two):
 
         def owner(kind: str, window: Window) -> None:
-            # A point that only this window covers; the two overlap in the simulated list.
-            agent.send("cu26InjectEvent", kind=kind, x=115 if window is one else 805, y=10)
+            # Points that only one window covers; the two overlap in the simulated list.
+            name, x = ("A", 115) if window is one else ("B", 805)
+            if kind == "key" and not clicked_first:
+                clicked_first.append(True)  # As in the first live run: the step is repeated.
+                kind = "click"
+            agent.send("twoTaskOwnerInput", kind=kind, window=name, x=x)
 
         try:
             run_own_input(agent, {"A": one, "B": two}, report, owner, patience=5, rest=0.1)
+            assert set(report) == {"click1", "scroll1", "key1", "key2"}
         finally:
             print(json.dumps(report, indent=2))
 

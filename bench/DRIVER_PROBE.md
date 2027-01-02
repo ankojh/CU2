@@ -99,7 +99,7 @@ DESKAGENT_MAC_LIVE=1 DESKAGENT_TWO_TASKS_LIVE=1 .venv/bin/python -m pytest -q -s
 
 ## The owner's own input
 
-Prepared, not yet run with real input. `test_own_input_live` needs the owner at the Mac and their separate approval. Both tasks work in their own fixture window, side by side, and the windows show in large letters what to do. Each step waits up to 60 s.
+`test_own_input_live` needs the owner at the Mac and their separate approval. Both tasks work in their own fixture window, side by side, and the windows show in large letters what to do. Each step waits up to 60 s.
 
 | Step | The owner | What must hold |
 | --- | --- | --- |
@@ -107,7 +107,16 @@ Prepared, not yet run with real input. `test_own_input_live` needs the owner at 
 | `scroll` | Scrolls over B's window | Only B pauses. A goes on |
 | `key` | Presses one letter while A's window is in front | Only A pauses. B only reads here, because a key goes to whichever window is in front |
 
-Before each step both tasks work for a moment without any owner input, and neither may pause. The report counts the watcher's events by kind and origin, never which key or where. `test_own_input_rehearsal` runs the same steps on any Mac with a simulated driver and simulated input, without windows.
+Before each step both tasks work for a moment without any owner input, and neither may pause by itself. The first input in a task's window has to pause that task, and only that one, within 1 s. A step counts only when that input was the one asked for. Otherwise it is repeated, three tries at most. The report lists up to twelve inputs per step with their kind, time, window (`A`, `B` or `elsewhere`) and whether they lay under one of the driver's own windows. It never says which key, the exact position or which other app. `test_own_input_rehearsal` runs the same steps on any Mac with a simulated driver and simulated input, without windows.
+
+Runs on BMBP with real input (2027-01-01):
+
+| Run | Result |
+| --- | --- |
+| 1 | `scroll` held. `click` paused only A, but after three clicks. `key` proved nothing: a click had caused the pause. The check did not look at the cause then |
+| 2 | All three steps held, each on the first try. The pause came 0.02 s after the click, 0.03 s after the scroll and 0.01 s after the key. Six scroll events 1.5 s before the one that paused B, and one after it, counted as `elsewhere` |
+
+What the seven `elsewhere` events of run 2 hit is not known. The driver shows its cursor in a window of its own above the target, and the app took any window at the normal level for the one that receives the input. The app now looks through windows of the verified driver. The rehearsal has such a window over everything and fails without that change. With real input this is still unproven.
 
 ```sh
 DESKAGENT_MAC_LIVE=1 DESKAGENT_OWN_INPUT_LIVE=1 .venv/bin/python -m pytest -q -s \

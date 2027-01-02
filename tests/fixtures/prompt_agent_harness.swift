@@ -2516,12 +2516,16 @@ enum Harness {
         }
 
         /// The app's own mouse and key watcher, with a count of what it saw and where from.
-        /// It keeps no keys, characters or positions.
+        /// It keeps no keys, characters or positions. For the owner's own input it also keeps
+        /// whether it went to task A's window, task B's window or elsewhere.
         final class CountingTakeoverSource: OwnerTakeoverEventSource {
             private let live = LiveOwnerTakeoverEventSource()
             private let lock = NSLock()
             private var seen: [String: Int] = [:]
             private var stopped = false
+            private var trail: [[String: Any]] = []
+            var owners: [pid_t: String] = [:]
+            var ownerTrail: [[String: Any]] { lock.withLock { trail } }
             var onEvent: ((OwnerTakeoverEvent) -> Void)?
             var onFault: ((OwnerTakeoverSourceFault) -> Void)?
             var isRunning: Bool { live.isRunning }
@@ -2532,7 +2536,9 @@ enum Harness {
                     let origin = event.sourcePID == 0 ? "hardware"
                         : OwnerTakeoverSystem.isPinnedDriverPID(event.sourcePID) ? "driver" : "other"
                     self?.count("\(event.kind.rawValue)_\(origin)")
+                    let at = ProcessInfo.processInfo.systemUptime
                     self?.onEvent?(event)
+                    if event.sourcePID == 0 { self?.note(event, at: at) }
                 }
                 live.onFault = { [weak self] fault in
                     // Switching the tap off also arrives as a fault, which the app ignores.
@@ -2542,6 +2548,22 @@ enum Harness {
             }
 
             private func count(_ key: String) { lock.withLock { seen[key, default: 0] += 1 } }
+            private func note(_ event: OwnerTakeoverEvent, at: TimeInterval) {
+                var pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                var underDriver = false
+                if event.kind != .key {
+                    let hit = OwnerTakeoverRouter.stack(
+                        at: event.location, in: OwnerTakeoverSystem.copyOnScreenWindows() ?? [])
+                        .filter { $0.layer == 0 }.map(\.pid)
+                    pid = hit.first { !OwnerTakeoverSystem.isPinnedDriverPID($0) }
+                    underDriver = hit.first != pid
+                }
+                let used = pid.flatMap { owners[$0] } ?? "elsewhere"
+                lock.withLock {
+                    if trail.count < 500 { trail.append(["kind": event.kind.rawValue, "window": used, "at": at,
+                                                         "under_driver": underDriver]) }
+                }
+            }
             func start() -> Bool { live.start() }
             func stop() {
                 lock.withLock { stopped = true }
@@ -2552,6 +2574,8 @@ enum Harness {
             func isSecureEventInputEnabled() -> Bool { live.isSecureEventInputEnabled() }
         }
         var twoTaskSources: [CountingTakeoverSource] = []
+        var twoTaskOwners: [pid_t: String] = [:]
+        var twoTaskTrail: [[String: Any]] = []
         var twoTaskFrontTimer: Timer?
 
         var cu26Source: CU26FakeEventSource?
@@ -8066,6 +8090,7 @@ enum Harness {
                 if live {
                     coord.makeOwnerTakeoverSource = {
                         let source = CountingTakeoverSource()
+                        source.owners = twoTaskOwners
                         twoTaskSources.append(source)
                         return source
                     }
@@ -8081,6 +8106,7 @@ enum Harness {
                     (try? String(contentsOfFile: frontFile, encoding: .utf8)).flatMap { pid_t($0) }
                 }
                 let windows = (command["windows"] as? [[Int]]) ?? []
+                twoTaskOwners = Dictionary(zip(windows.map { pid_t($0[0]) }, ["A", "B"])) { first, _ in first }
                 let list: () -> [FrontWindowInfo] = {
                     let front = frontPid()
                     return windows.sorted { a, _ in pid_t(a[0]) == front }.enumerated().map { index, w in
@@ -8092,8 +8118,11 @@ enum Harness {
                 if !live {
                     coord.ownerTakeoverFrontmostPID = frontPid
                     coord.readOwnerTakeoverWindows = {
-                        list().map { OwnerTakeoverWindow(windowID: $0.windowID, pid: $0.pid, bounds: $0.bounds) }
+                        // The driver's cursor layer covers everything.
+                        [OwnerTakeoverWindow(windowID: 1, pid: 777, bounds: CGRect(x: 0, y: 0, width: 2000, height: 2000))]
+                            + list().map { OwnerTakeoverWindow(windowID: $0.windowID, pid: $0.pid, bounds: $0.bounds) }
                     }
+                    coord.isVerifiedDriverPID = { $0 == 777 }
                 }
                 for key in ["A", "B"] {
                     let logs = baseURL.appendingPathComponent("runs-\(key)", isDirectory: true)
@@ -8140,6 +8169,8 @@ enum Harness {
                 var seen: [String: Int] = [:]
                 for source in twoTaskSources { seen.merge(source.counts) { $0 + $1 } }
                 return ["ok": true, "A": cu26WorkerState("A"), "B": cu26WorkerState("B"), "input_seen": seen,
+                        "owner_input": twoTaskTrail + twoTaskSources.flatMap(\.ownerTrail),
+                        "now": ProcessInfo.processInfo.systemUptime,
                         "watching": twoTaskSources.last?.isRunning ?? false]
             case "cu20Prepare":
                 let keys = (command["keys"] as? [String]) ?? ["A", "B"]
@@ -9057,6 +9088,14 @@ enum Harness {
                     cu26FrontPid = pid_t(pid)
                 }
                 return cu26StateSnapshot()
+            case "twoTaskOwnerInput":
+                // The rehearsal's owner: noted as the live watcher would, then sent.
+                twoTaskTrail.append(["kind": command["kind"] as! String, "window": command["window"] as! String,
+                                     "at": ProcessInfo.processInfo.systemUptime, "under_driver": true])
+                cu26Source?.onEvent?(OwnerTakeoverEvent(
+                    kind: OwnerTakeoverEventKind(rawValue: command["kind"] as! String)!,
+                    location: CGPoint(x: (command["x"] as! NSNumber).doubleValue, y: 10)))
+                return ["ok": true]
             case "cu26InjectEvent":
                 cu26OwnKeyFocus = (command["own_key_focus"] as? Bool) ?? false
                 let kindRaw = (command["kind"] as? String) ?? "click"

@@ -251,16 +251,20 @@ enum OwnerTakeoverRouter {
     /// The window that takes a click at `point`. The window list does not say
     /// whether a floating or invisible window of another app lets clicks through,
     /// so the search goes on below it: pausing a task too often is the safe side.
+    /// The driver's own windows only show its cursor and always let clicks through,
+    /// also where they lie at the normal window level.
     private static func clickedWindow(
         at point: CGPoint,
         in windows: [OwnerTakeoverWindow],
         passThroughWindowIDs: Set<Int>,
         selfPID: pid_t,
+        isDriverProcess: (pid_t) -> Bool,
         isTargetProcess: (pid_t) -> Bool
     ) -> OwnerTakeoverWindow? {
         var floating: OwnerTakeoverWindow?
         for window in stack(at: point, in: windows) where !passThroughWindowIDs.contains(window.windowID) {
             if window.pid == selfPID || isTargetProcess(window.pid) { return window }
+            if isDriverProcess(window.pid) { continue }
             if window.layer < 0 { return floating ?? window }
             if window.layer == 0 && window.alpha > 0 { return window }
             floating = floating ?? window
@@ -289,12 +293,13 @@ enum OwnerTakeoverRouter {
         if event.userData == drawPointerTag {
             return .ignore(reason: .ignoredDrawTag)
         }
+        let isDriver = { (pid: pid_t) in
+            verifiedDriverPIDs.contains(pid) || isVerifiedDriverPID?(pid) == true
+        }
         // 3. Hardware events (pid 0) belong to the owner. Verified pinned driver
         //    events belong to us. Anything else has uncertain origin -> pause all.
         if event.sourcePID != 0 {
-            if event.sourcePID > 0,
-               verifiedDriverPIDs.contains(event.sourcePID)
-                   || isVerifiedDriverPID?(event.sourcePID) == true {
+            if event.sourcePID > 0, isDriver(event.sourcePID) {
                 return .ignore(reason: .ignoredDriver)
             }
             return .pauseAll(reason: .uncertainOrigin)
@@ -316,6 +321,7 @@ enum OwnerTakeoverRouter {
                 in: windows,
                 passThroughWindowIDs: passThroughWindowIDs,
                 selfPID: selfPID,
+                isDriverProcess: isDriver,
                 isTargetProcess: { pid in
                     let liveStartNs = processStartNs(pid)
                     return targets.contains { targetMatchesProcess($0, pid: pid, liveStartNs: liveStartNs) }
