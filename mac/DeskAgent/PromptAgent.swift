@@ -1375,6 +1375,11 @@ final class PromptAgent: ObservableObject {
     /// request is dropped and nothing is allowed.
     func resume() {
         guard paused else { return }
+        defer {
+            if !coordinator.isSingleWorker {
+                coordinator.releaseTemporaryWorkerIfIdle(self)
+            }
+        }
         let ownerPause = ownerPauseContext
         paused = false
         pauseReason = nil
@@ -5740,6 +5745,9 @@ final class PromptAgent: ObservableObject {
             coordinator.notifyTaskControlsChanged()
         }
         onPhaseChanged?(next)
+        if !coordinator.isSingleWorker {
+            coordinator.releaseTemporaryWorkerIfIdle(self)
+        }
     }
 
     static func explain(_ text: String, subtype: String) -> String {

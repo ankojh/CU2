@@ -273,6 +273,9 @@ final class TaskCoordinator {
     private weak var queuedNativeWorker: PromptAgent?
     private var activeSplitParentRunID: String?
     private weak var activeSplitFocusedWorker: PromptAgent?
+    /// Keeps dynamically created split workers alive if they receive a follow-up
+    /// task before the split ends; dropped as soon as they become idle.
+    private var retainedSplitWorkers: [String: PromptAgent] = [:]
 
     /// Multi-worker owner takeover dependencies (never instantiated with one worker).
     var makeOwnerTakeoverSource: () -> OwnerTakeoverEventSource = { LiveOwnerTakeoverEventSource() }
@@ -1628,6 +1631,12 @@ final class TaskCoordinator {
             self.childID = agent.workerID
         }
 
+        deinit {
+            if let retained = retainedAgent {
+                retained.coordinator.retainSplitWorkerIfActive(retained)
+            }
+        }
+
         var isPaused: Bool {
             agent?.paused ?? false
         }
@@ -1683,6 +1692,16 @@ final class TaskCoordinator {
     func notifySplitChildOwnerMessage(goalID: String) {
         guard !isSingleWorker else { return }
         activeSplitRunner?.notifyOwnerMessageToChild(goalID: goalID)
+    }
+
+    func retainSplitWorkerIfActive(_ worker: PromptAgent) {
+        guard !shuttingDown, worker.phase == .running || worker.paused else { return }
+        retainedSplitWorkers[worker.workerID] = worker
+    }
+
+    func releaseTemporaryWorkerIfIdle(_ worker: PromptAgent) {
+        guard worker.phase != .running && !worker.paused else { return }
+        retainedSplitWorkers.removeValue(forKey: worker.workerID)
     }
 
     /// True while a plan is being made and neither part has started.
@@ -2350,6 +2369,7 @@ final class TaskCoordinator {
         removeEnvironmentObservers()
         discardSpare()
         let targets = activeWorkers()
+        retainedSplitWorkers.removeAll()
         var anyActing = false
         for worker in targets {
             if worker.shutdownForCoordinator() {

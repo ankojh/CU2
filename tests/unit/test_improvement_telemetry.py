@@ -1097,11 +1097,15 @@ def test_full_outbox_sends_first_and_holds_cursor_across_files(tmp_path: Path) -
         during_backoff.pending_outbox,
     ) == (True, 0, 0, 0, 1)
 
-    # Once backoff clears, sender flushes r1 FIRST, then scans r2 and delivers its events.
+    # Once backoff clears, sender alternates flush and scan in turns until both finish.
     deliver = good_transport(tmp_path / "inbox")
     recovered = run_sender_once(cfg, now_s=lambda: 200.0, ssh_transport=deliver)
-    assert (recovered.ok, recovered.sent_batches, recovered.pending_outbox) == (True, 2, 0)
-    run_sender_once(cfg, now_s=lambda: 201.0, ssh_transport=deliver)
+    assert (
+        recovered.ok,
+        recovered.sent_batches,
+        recovered.pending_outbox,
+        recovered.dropped_overflow,
+    ) == (True, 3, 0, 0)
     assert [e["event"] for e in inbox_events(tmp_path / "inbox")] == [
         "run_start",
         "run_start",
@@ -1272,3 +1276,138 @@ def test_runlog_test_session_reads_small_regular_file_safely() -> None:
     assert "Data(contentsOf:" not in body
     for token in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "S_IFREG", "maxTestSessionBytes"):
         assert token in body
+
+
+def test_scans_before_sending_and_saves_run_deleted_during_upload(tmp_path: Path) -> None:
+    cfg = config(
+        tmp_path,
+        mode="ssh",
+        ssh_alias="mini",
+        max_outbox_batches=2,
+        max_events_per_batch=2,
+    )
+    first_file = write(cfg, "a.jsonl", raw(run="r1") + raw("result", 2, run="r1"))
+    os.utime(first_file, (1, 1))
+    initial = run_sender_once(cfg, now_s=lambda: 100.0, ssh_transport=failing_transport)
+    assert (initial.ok, initial.pending_outbox) == (False, 1)
+
+    second_file = write(cfg, "b.jsonl", raw(run="r2") + raw("result", 2, run="r2"))
+    os.utime(second_file, (2, 2))
+    deliver = good_transport(tmp_path / "inbox")
+    deleted = False
+
+    def deleting_transport(data: bytes, c: SenderConfig) -> dict[str, Any]:
+        nonlocal deleted
+        if not deleted:
+            deleted = True
+            second_file.unlink()
+        ack: dict[str, Any] = deliver(data, c)
+        return ack
+
+    recovered = run_sender_once(cfg, now_s=lambda: 200.0, ssh_transport=deleting_transport)
+    assert (
+        recovered.ok,
+        recovered.sent_batches,
+        recovered.pending_outbox,
+        recovered.gaps,
+    ) == (True, 2, 0, 0)
+    events = inbox_events(tmp_path / "inbox")
+    assert len(events) == 4
+    assert len({e["run"] for e in events}) == 2
+    assert sorted(e["event"] for e in events) == ["result", "result", "run_start", "run_start"]
+
+
+def test_alternates_scan_and_send_and_counts_mid_upload_disappearance_as_gap(
+    tmp_path: Path,
+) -> None:
+    cfg = config(
+        tmp_path,
+        mode="ssh",
+        ssh_alias="mini",
+        max_outbox_batches=1,
+        max_events_per_batch=1,
+    )
+    first_file = write(cfg, "a.jsonl", raw(run="r1") + raw("result", 2, run="r1"))
+    os.utime(first_file, (1, 1))
+    second_file = write(cfg, "b.jsonl", raw(run="r2") + raw("result", 2, run="r2"))
+    os.utime(second_file, (2, 2))
+    deliver = good_transport(tmp_path / "inbox")
+    deleted = False
+
+    def pruning_transport(data: bytes, c: SenderConfig) -> dict[str, Any]:
+        nonlocal deleted
+        if not deleted:
+            deleted = True
+            second_file.unlink()
+        ack: dict[str, Any] = deliver(data, c)
+        return ack
+
+    result = run_sender_once(cfg, now_s=lambda: 100.0, ssh_transport=pruning_transport)
+    assert (
+        result.ok,
+        result.sent_batches,
+        result.pending_outbox,
+        result.pruned_files,
+        result.gaps,
+    ) == (True, 2, 0, 1, 1)
+    assert [e["event"] for e in inbox_events(tmp_path / "inbox")] == ["run_start", "result"]
+
+
+def test_disappeared_unread_tail_after_result_counts_as_gap(tmp_path: Path) -> None:
+    cfg = config(
+        tmp_path,
+        mode="ssh",
+        ssh_alias="mini",
+        max_outbox_batches=1,
+        max_events_per_batch=1,
+    )
+    run_file = write(
+        cfg,
+        "a.jsonl",
+        raw(run="r1") + raw("result", 2, run="r1") + raw("interrupt", 3, run="r1"),
+    )
+    deliver = good_transport(tmp_path / "inbox")
+    calls = 0
+
+    def delete_after_result(data: bytes, c: SenderConfig) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            run_file.unlink()
+        ack: dict[str, Any] = deliver(data, c)
+        return ack
+
+    result = run_sender_once(cfg, now_s=lambda: 100.0, ssh_transport=delete_after_result)
+    assert (
+        result.ok,
+        result.sent_batches,
+        result.pending_outbox,
+        result.pruned_files,
+        result.gaps,
+    ) == (True, 2, 0, 1, 1)
+    assert [e["event"] for e in inbox_events(tmp_path / "inbox")] == ["run_start", "result"]
+
+
+def test_quarantined_full_outbox_does_not_block_turn_loop(tmp_path: Path) -> None:
+    cfg = config(
+        tmp_path,
+        mode="ssh",
+        ssh_alias="mini",
+        max_outbox_batches=1,
+        max_events_per_batch=2,
+    )
+    outbox = cfg.state_dir / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "000000000001-corrupt.json").write_bytes(b"{not json\n")
+    write(cfg, "a.jsonl", raw(run="r1") + raw("result", 2, run="r1"))
+
+    deliver = good_transport(tmp_path / "inbox")
+    result = run_sender_once(cfg, now_s=lambda: 100.0, ssh_transport=deliver)
+    assert (
+        result.ok,
+        result.quarantined_batches,
+        result.sent_batches,
+        result.pending_outbox,
+        result.gaps,
+    ) == (True, 1, 1, 0, 0)
+    assert [e["event"] for e in inbox_events(tmp_path / "inbox")] == ["run_start", "result"]
