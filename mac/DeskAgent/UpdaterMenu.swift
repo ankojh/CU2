@@ -18,19 +18,22 @@ struct UpdaterMenuPresentation: Equatable {
     let actionTitle: String?
     let actionEnabled: Bool
     let buildTitle: String?
+    let readyRevision: String?
 
     static let hidden = UpdaterMenuPresentation(
         isVisible: false,
         actionTitle: nil,
         actionEnabled: false,
-        buildTitle: nil
+        buildTitle: nil,
+        readyRevision: nil
     )
 }
 
 /// Menu-bar helper for the standalone DeskAgent updater.
 ///
-/// Reads ``status.json`` only when the menu opens and writes an empty request
-/// file (``install-now``) when the owner clicks ``Update ready: Install Now``.
+/// Reads ``status.json`` only when the menu opens and writes the displayed
+/// revision into ``install-now`` when the owner clicks
+/// ``Update ready: Install Now``.
 /// Never runs Git, build scripts, or installer commands itself.
 enum UpdaterMenu {
     static let statusFilename = "status.json"
@@ -175,32 +178,45 @@ enum UpdaterMenu {
 
         switch status.state {
         case "ready":
+            guard let readyRev = validatedRevision(status.available) else {
+                return UpdaterMenuPresentation(
+                    isVisible: true,
+                    actionTitle: "Update ready",
+                    actionEnabled: false,
+                    buildTitle: buildTitle,
+                    readyRevision: nil
+                )
+            }
             return UpdaterMenuPresentation(
                 isVisible: true,
                 actionTitle: "Update ready: Install Now",
                 actionEnabled: true,
-                buildTitle: buildTitle
+                buildTitle: buildTitle,
+                readyRevision: readyRev
             )
         case "installing":
             return UpdaterMenuPresentation(
                 isVisible: true,
                 actionTitle: "Installing update…",
                 actionEnabled: false,
-                buildTitle: buildTitle
+                buildTitle: buildTitle,
+                readyRevision: nil
             )
         case "building":
             return UpdaterMenuPresentation(
                 isVisible: true,
                 actionTitle: "Building update…",
                 actionEnabled: false,
-                buildTitle: buildTitle
+                buildTitle: buildTitle,
+                readyRevision: nil
             )
         case "blocked":
             return UpdaterMenuPresentation(
                 isVisible: true,
                 actionTitle: "Update blocked: \(shortErrorText(for: status.lastError))",
                 actionEnabled: false,
-                buildTitle: buildTitle
+                buildTitle: buildTitle,
+                readyRevision: nil
             )
         case "failed":
             if status.lastError == "fetch_failed" {
@@ -208,29 +224,35 @@ enum UpdaterMenu {
                     isVisible: true,
                     actionTitle: nil,
                     actionEnabled: false,
-                    buildTitle: buildTitle
+                    buildTitle: buildTitle,
+                    readyRevision: nil
                 )
             }
             return UpdaterMenuPresentation(
                 isVisible: true,
                 actionTitle: "Update failed: \(shortErrorText(for: status.lastError))",
                 actionEnabled: false,
-                buildTitle: buildTitle
+                buildTitle: buildTitle,
+                readyRevision: nil
             )
         default:
             return UpdaterMenuPresentation(
                 isVisible: true,
                 actionTitle: nil,
                 actionEnabled: false,
-                buildTitle: buildTitle
+                buildTitle: buildTitle,
+                readyRevision: nil
             )
         }
     }
 
-    /// Write the empty trigger file watched by the updater LaunchAgent.
-    /// Refuses symlinks and does not create the updater folder if absent.
+    /// Write the revision shown in the menu into the trigger file watched by
+    /// the updater LaunchAgent. Refuses invalid revisions, symlinks, and does
+    /// not create the updater folder if absent.
     @discardableResult
-    static func requestInstallNow(in directory: URL) -> Bool {
+    static func requestInstallNow(in directory: URL, revision: String) -> Bool {
+        guard let validated = validatedRevision(revision) else { return false }
+
         var dirInfo = stat()
         guard lstat(directory.path, &dirInfo) == 0,
               (dirInfo.st_mode & S_IFMT) == S_IFDIR,
@@ -260,7 +282,7 @@ enum UpdaterMenu {
               fchmod(fd, 0o600) == 0
         else { return false }
 
-        let bytes: [UInt8] = [0x31, 0x0a]
+        let bytes = Array("\(validated)\n".utf8)
         return bytes.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return false }
             var offset = 0

@@ -4,8 +4,9 @@
 #   - keep a timestamped backup of the replaced app (newest 3)
 #   - sign the staged app with the local identity and verify it deeply
 #   - check the staged app satisfies the installed app's designated requirement
-#   - record pending swap state before moving the installed app
+#   - record pending swap state before stopping or moving the installed app
 #   - swap it in, start it, and restore the backup automatically if it fails to start
+#   - keep the pending record until the chosen app (new or rolled-back) survives launch
 # With no app installed yet, the built app itself is installed (without the
 # bundled Python that the older Advanced session needs; see build_app.sh).
 # A complete bundle from build_app.sh (DESKAGENT_BUILD_APP=build/macos/DeskAgent.app)
@@ -182,6 +183,21 @@ is_worker_running() {
   ps -axo ppid=,command= | awk -v p="$pid" '$1 == p && /worker\.py/ { found=1 } END { exit !found }'
 }
 
+launch_and_confirm() {
+  local app="$1"
+  started_pid=""
+  open "$app" 2>/dev/null || return 1
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    started_pid="$(pgrep -f "^$app/Contents/MacOS/DeskAgent$" 2>/dev/null | head -1 || true)"
+    if [ -n "$started_pid" ]; then break; fi
+    sleep 0.25
+  done
+  [ -n "$started_pid" ] || return 1
+  sleep 1.5
+  kill -0 "$started_pid" 2>/dev/null || return 1
+  return 0
+}
+
 service_pid="$(app_pid_of)"
 if is_prompt_running "$service_pid"; then
   fail "a prompt is running; not installing"
@@ -228,7 +244,16 @@ if is_worker_running "$service_pid"; then
   rm -rf "$stage_root"
   fail "a worker started while staging; not installing"
 fi
+
+old_rev=""
+if [ "$first_install" -eq 0 ]; then
+  old_rev="$(read_bundle_rev "$dest")"
+fi
+target_rev="${DESKAGENT_TARGET_REV:-$(read_bundle_rev "$stage_app")}"
+
 if [ -n "$service_pid" ]; then
+  # Record intent before sending TERM so recovery restarts the old app if killed.
+  write_pending_install "stopping" "" "" "$stage_app" "$old_rev" "$target_rev"
   kill -TERM "$service_pid" 2>/dev/null || true
   stopped=0
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -236,17 +261,13 @@ if [ -n "$service_pid" ]; then
     sleep 0.25
   done
   if [ "$stopped" -ne 1 ]; then
+    rm -f "$pending_file"
     rm -rf "$stage_root"
     fail "the running app (pid $service_pid) did not exit; not installing"
   fi
 fi
 
 mkdir -p "$(dirname "$dest")"
-old_rev=""
-if [ "$first_install" -eq 0 ]; then
-  old_rev="$(read_bundle_rev "$dest")"
-fi
-target_rev="${DESKAGENT_TARGET_REV:-$(read_bundle_rev "$stage_app")}"
 backup_dir=""
 backup_app=""
 if [ "$first_install" -eq 0 ]; then
@@ -264,24 +285,20 @@ if [ "$first_install" -eq 0 ]; then
   mkdir -p "$backup_dir"
   write_pending_install "swapping" "$backup_dir" "$backup_app" "$stage_app" "$old_rev" "$target_rev"
   if ! mv "$dest" "$backup_app"; then
-    rm -f "$pending_file"
     rmdir "$backup_dir" 2>/dev/null || true
+    # Old app may already be stopped: keep pending_file if we stopped it so recovery restarts it.
+    if [ -n "$service_pid" ]; then
+      write_pending_install "stopping" "" "" "$stage_app" "$old_rev" "$target_rev"
+    else
+      rm -f "$pending_file"
+    fi
     fail "could not move the old app into the backup"
   fi
 else
   write_pending_install "swapping" "" "" "$stage_app" "" "$target_rev"
 fi
-if ! mv "$stage_app" "$dest"; then
-  if [ -n "$backup_dir" ]; then
-    mv "$backup_app" "$dest"
-    rmdir "$backup_dir" 2>/dev/null || true
-  fi
-  rm -f "$pending_file"
-  fail "could not move the new app into place"
-fi
-write_pending_install "launching" "$backup_dir" "$backup_app" "$stage_app" "$old_rev" "$target_rev"
-rm -rf "$stage_root"
 
+started_pid=""
 restore_backup() {
   local reason="$1"
   if [ -z "$backup_dir" ]; then
@@ -293,24 +310,33 @@ restore_backup() {
   rm -rf "$dest"
   mv "$backup_app" "$dest"
   rmdir "$backup_dir" 2>/dev/null || true
-  open "$dest" 2>/dev/null || true
-  rm -f "$pending_file"
+  write_pending_install "rolling_back" "" "" "" "$old_rev" "$old_rev"
+  if launch_and_confirm "$dest"; then
+    rm -f "$pending_file"
+  else
+    printf 'dev_install.sh: restored app did not stay running; keeping pending record\n' >&2
+  fi
   exit 1
 }
 
-open "$dest" 2>/dev/null || restore_backup "open failed"
-started_pid=""
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  started_pid="$(pgrep -f "^$dest/Contents/MacOS/DeskAgent$" 2>/dev/null | head -1 || true)"
-  if [ -n "$started_pid" ]; then break; fi
-  sleep 0.25
-done
-if [ -z "$started_pid" ]; then
-  restore_backup "no running process"
+if ! mv "$stage_app" "$dest"; then
+  if [ -n "$backup_dir" ]; then
+    mv "$backup_app" "$dest"
+    rmdir "$backup_dir" 2>/dev/null || true
+    write_pending_install "rolling_back" "" "" "" "$old_rev" "$old_rev"
+    if launch_and_confirm "$dest"; then
+      rm -f "$pending_file"
+    fi
+  elif [ -z "$service_pid" ]; then
+    rm -f "$pending_file"
+  fi
+  fail "could not move the new app into place"
 fi
-sleep 1.5
-if ! kill -0 "$started_pid" 2>/dev/null; then
-  restore_backup "process exited"
+write_pending_install "launching" "$backup_dir" "$backup_app" "$stage_app" "$old_rev" "$target_rev"
+rm -rf "$stage_root"
+
+if ! launch_and_confirm "$dest"; then
+  restore_backup "did not stay running"
 fi
 
 rm -f "$pending_file"

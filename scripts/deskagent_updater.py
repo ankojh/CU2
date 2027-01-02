@@ -18,6 +18,7 @@ import contextlib
 import dataclasses
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import plistlib
@@ -43,6 +44,8 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (900.0, 3600.0)
 
 MAX_JSON_BYTES = 65536
+MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+MAX_INSTALL_NOW_BYTES = 64
 LOCAL_SPEECH_MARKER = b"ParakeetTranscriber"
 DEV_HARNESS_MARKER = b"DESKAGENT_DEV_HARNESS_BUILD"
 
@@ -57,6 +60,7 @@ SETTINGS_FILENAME = "settings.json"
 LOCK_FILENAME = "updater.lock"
 INSTALL_NOW_FILENAME = "install-now"
 PENDING_INSTALL_FILENAME = "pending-install.json"
+READY_MANIFEST_FILENAME = "ready-manifest.json"
 
 HEX_REV_RE = re.compile(r"^[0-9a-f]{7,40}$")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -330,6 +334,116 @@ def _remove_tree(path: Path) -> None:
         path.unlink(missing_ok=True)
         return
     shutil.rmtree(path, ignore_errors=True)
+
+
+def _clear_ready_cache(state_dir: Path) -> None:
+    _remove_tree(state_dir / "ready")
+    with contextlib.suppress(OSError):
+        (state_dir / READY_MANIFEST_FILENAME).unlink()
+
+
+def _hash_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UpdaterRetryableError("build_invalid", f"Non-regular file in bundle: {path.name}")
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _build_bundle_manifest(app_path: Path) -> list[dict[str, Any]]:
+    if app_path.is_symlink() or not app_path.is_dir():
+        raise UpdaterRetryableError(
+            "build_invalid", "Cached app bundle is missing or not a directory."
+        )
+    entries: list[dict[str, Any]] = []
+
+    def walk_dir(current: Path, rel_prefix: str) -> None:
+        with os.scandir(current) as it:
+            children = sorted(it, key=lambda e: e.name)
+        for entry in children:
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            st = entry.stat(follow_symlinks=False)
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                entries.append({"kind": "symlink", "path": rel, "target": os.readlink(entry.path)})
+            elif stat.S_ISDIR(mode):
+                entries.append({"kind": "dir", "path": rel})
+                walk_dir(Path(entry.path), rel)
+            elif stat.S_ISREG(mode):
+                entries.append(
+                    {
+                        "kind": "file",
+                        "path": rel,
+                        "sha256": _hash_file_sha256(Path(entry.path)),
+                        "size": st.st_size,
+                    }
+                )
+            else:
+                raise UpdaterRetryableError(
+                    "build_invalid", f"Unexpected special file in bundle: {rel}"
+                )
+
+    walk_dir(app_path, "")
+    return entries
+
+
+def _write_bundle_manifest(
+    manifest_path: Path,
+    app_path: Path,
+    *,
+    target_sha: str,
+    build_kind: BuildKind,
+) -> None:
+    entries = _build_bundle_manifest(app_path)
+    _atomic_write_json(
+        manifest_path,
+        {
+            "v": 1,
+            "target_sha": target_sha,
+            "build_kind": build_kind,
+            "entries": entries,
+        },
+    )
+
+
+def _verify_bundle_manifest(
+    manifest_path: Path,
+    app_path: Path,
+    *,
+    target_sha: str,
+    build_kind: BuildKind,
+) -> bool:
+    try:
+        st = os.lstat(manifest_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    saved = _read_json_dict(manifest_path, max_bytes=MAX_MANIFEST_BYTES)
+    if saved is None:
+        return False
+    if (
+        saved.get("v") != 1
+        or saved.get("target_sha") != target_sha
+        or saved.get("build_kind") != build_kind
+        or not isinstance(saved.get("entries"), list)
+    ):
+        return False
+    try:
+        actual = _build_bundle_manifest(app_path)
+    except (OSError, UpdaterRetryableError):
+        return False
+    return bool(actual == saved["entries"])
 
 
 def _file_contains_marker(path: Path, marker: bytes) -> bool:
@@ -771,9 +885,20 @@ def _build_and_verify(
         _remove_tree(build_dir)
         raise
 
-    _remove_tree(ready_dir)
+    _clear_ready_cache(config.state_dir)
     _ensure_owner_dir(ready_dir)
     shutil.move(str(built_app), str(ready_app))
+    try:
+        _write_bundle_manifest(
+            config.state_dir / READY_MANIFEST_FILENAME,
+            ready_app,
+            target_sha=target_sha,
+            build_kind=build_kind,
+        )
+    except Exception:
+        _clear_ready_cache(config.state_dir)
+        _remove_tree(build_dir)
+        raise
     _remove_tree(build_dir)
     return ready_app
 
@@ -1006,21 +1131,47 @@ def _hid_idle_seconds(run: CommandRunner) -> float | None:
     return int(match.group(1)) / 1e9
 
 
-def _consume_install_request(state_dir: Path) -> bool:
+def _consume_install_request(state_dir: Path) -> str | None:
     req_path = state_dir / INSTALL_NOW_FILENAME
     try:
         st = os.lstat(req_path)
     except FileNotFoundError:
-        return False
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        with contextlib.suppress(OSError):
-            req_path.unlink()
-        return False
-    try:
+        return None
+    raw: bytes | None = None
+    if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MAX_INSTALL_NOW_BYTES:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(req_path, flags)
+        except OSError:
+            fd = -1
+        if fd >= 0:
+            try:
+                fst = os.fstat(fd)
+                if stat.S_ISREG(fst.st_mode) and 0 < fst.st_size <= MAX_INSTALL_NOW_BYTES:
+                    chunk = os.read(fd, MAX_INSTALL_NOW_BYTES + 1)
+                    if 0 < len(chunk) <= MAX_INSTALL_NOW_BYTES:
+                        raw = chunk
+            except OSError:
+                raw = None
+            finally:
+                os.close(fd)
+    with contextlib.suppress(OSError):
         req_path.unlink()
-    except FileNotFoundError:
+    if raw is None:
+        return None
+    try:
+        text = raw.decode("utf-8").strip().lower()
+    except UnicodeDecodeError:
+        return None
+    if not text or not HEX_REV_RE.match(text):
+        return None
+    return text
+
+
+def _matches_ready_rev(clicked: str | None, ready_sha: Any) -> bool:
+    if clicked is None or not isinstance(ready_sha, str) or not FULL_SHA_RE.match(ready_sha):
         return False
-    return True
+    return clicked == ready_sha or clicked == _short_rev(ready_sha)
 
 
 def _is_within_dir(child: Path, parent: Path) -> bool:
@@ -1045,6 +1196,31 @@ def _app_is_running(config: UpdaterConfig, run: CommandRunner) -> bool:
     if pgrep.returncode != 0:
         return False
     return any(ln.strip().isdigit() for ln in pgrep.stdout.splitlines())
+
+
+def _write_pending_install(
+    pending_file: Path,
+    *,
+    phase: str,
+    dest: Path,
+    backup_dir: str,
+    backup_app: str,
+    stage_app: str,
+    old_rev: str,
+    target_rev: str,
+) -> None:
+    _atomic_write_json(
+        pending_file,
+        {
+            "backup_app": backup_app,
+            "backup_dir": backup_dir,
+            "dest": str(dest),
+            "old_rev": old_rev,
+            "phase": phase,
+            "stage_app": stage_app,
+            "target_rev": target_rev,
+        },
+    )
 
 
 def _launch_and_confirm_app(config: UpdaterConfig, run: CommandRunner) -> bool:
@@ -1076,12 +1252,24 @@ def _launch_and_confirm_app(config: UpdaterConfig, run: CommandRunner) -> bool:
             return False
         except PermissionError:
             return True
-    return True
+        return True
+    # Confirm the started process survives a second check when using a fake runner.
+    confirm = run(["pgrep", "-f", f"^{app_exec}$"], None, env, CMD_TIMEOUT_SECONDS)
+    if confirm.returncode != 0:
+        return False
+    return str(started_pid) in {
+        ln.strip() for ln in confirm.stdout.splitlines() if ln.strip().isdigit()
+    }
 
 
 def _restore_backup_app(
-    config: UpdaterConfig, backup_app: Path, backup_dir: Path | None, run: CommandRunner
-) -> None:
+    config: UpdaterConfig,
+    pending_file: Path,
+    backup_app: Path,
+    backup_dir: Path | None,
+    old_rev: str,
+    run: CommandRunner,
+) -> bool:
     if config.app_path.exists() or config.app_path.is_symlink():
         _remove_tree(config.app_path)
     config.app_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1089,7 +1277,17 @@ def _restore_backup_app(
     if backup_dir is not None:
         with contextlib.suppress(OSError):
             backup_dir.rmdir()
-    run(["open", str(config.app_path)], None, _base_env(), CMD_TIMEOUT_SECONDS)
+    _write_pending_install(
+        pending_file,
+        phase="rolling_back",
+        dest=config.app_path,
+        backup_dir="",
+        backup_app="",
+        stage_app="",
+        old_rev=old_rev,
+        target_rev=old_rev,
+    )
+    return _launch_and_confirm_app(config, run)
 
 
 def _recover_pending_install(
@@ -1100,7 +1298,7 @@ def _recover_pending_install(
     *,
     now: float,
     checked_at: str,
-    requested_now: bool,
+    clicked_rev: str | None,
 ) -> dict[str, Any] | None:
     _check_not_symlink(pending_file)
     try:
@@ -1117,7 +1315,7 @@ def _recover_pending_install(
     )
 
     if _is_prompt_or_worker_running(config, run) is not None:
-        err_code = "prompt_running" if requested_now else None
+        err_code = "prompt_running" if _matches_ready_rev(clicked_rev, target_rev) else None
         reason = "Waiting for the current task to finish."
         installed_rev = read_bundle_revision(config.app_path)
         return _write_status(
@@ -1188,6 +1386,54 @@ def _recover_pending_install(
     ):
         return invalid_pending("Pending install stage path is outside updater stage folder.")
 
+    phase = str(pending.get("phase") or "")
+    old_rev = str(pending.get("old_rev") or "")
+
+    # Respect retry backoff and retry limit for failed recovery attempts.
+    retry_target = (
+        target_rev
+        if isinstance(target_rev, str) and FULL_SHA_RE.match(target_rev)
+        else internal.get("target_sha")
+    )
+    blocked_error = internal.get("blocked_error") or internal.get("last_error")
+    if (
+        isinstance(retry_target, str)
+        and internal.get("blocked_sha") == retry_target
+        and blocked_error in _COMMIT_BLOCK_CODES
+    ):
+        installed_rev = read_bundle_revision(config.app_path)
+        return _write_status(
+            config,
+            state="blocked",
+            installed=installed_rev,
+            available=target_rev,
+            build_kind=internal.get("ready_build_kind"),
+            last_error=str(blocked_error),
+            reason=internal.get("blocked_reason") or internal.get("reason"),
+            attempts=int(internal.get("attempts") or 0),
+            next_retry_at=None,
+            last_checked_at=checked_at,
+            last_installed_at=internal.get("last_installed_at"),
+            now=now,
+        )
+    next_retry_at = internal.get("next_retry_at")
+    if isinstance(next_retry_at, (int, float)) and now < float(next_retry_at):
+        installed_rev = read_bundle_revision(config.app_path)
+        return _write_status(
+            config,
+            state="failed",
+            installed=installed_rev,
+            available=target_rev,
+            build_kind=internal.get("ready_build_kind"),
+            last_error=internal.get("last_error"),
+            reason=internal.get("reason"),
+            attempts=int(internal.get("attempts") or 0),
+            next_retry_at=float(next_retry_at),
+            last_checked_at=checked_at,
+            last_installed_at=internal.get("last_installed_at"),
+            now=now,
+        )
+
     def clear_pending_and_temp() -> None:
         with contextlib.suppress(OSError):
             pending_file.unlink()
@@ -1196,19 +1442,46 @@ def _recover_pending_install(
 
     def fail_recovered(code: str, reason: str) -> dict[str, Any]:
         installed_rev = read_bundle_revision(config.app_path)
-        if isinstance(target_rev, str) and FULL_SHA_RE.match(target_rev):
+        if isinstance(retry_target, str) and FULL_SHA_RE.match(retry_target):
             return _record_retryable_failure(
                 config,
                 internal,
                 installed=installed_rev,
-                target_sha=target_rev,
+                target_sha=retry_target,
                 build_kind=internal.get("ready_build_kind"),
                 code=code,
                 reason=reason,
                 now=now,
                 checked_at=checked_at,
             )
-        internal.update(last_error=code, reason=reason)
+        attempts = int(internal.get("attempts") or 0) + 1
+        internal["attempts"] = attempts
+        internal["last_error"] = code
+        internal["reason"] = reason
+        if attempts >= config.max_attempts:
+            block_reason = f"Stopped after {attempts} attempts ({code}): {reason}"
+            internal["last_error"] = "retry_limit_reached"
+            internal["reason"] = block_reason
+            internal["next_retry_at"] = None
+            _save_state(config, internal)
+            return _write_status(
+                config,
+                state="blocked",
+                installed=installed_rev,
+                available=target_rev,
+                build_kind=internal.get("ready_build_kind"),
+                last_error="retry_limit_reached",
+                reason=block_reason,
+                attempts=attempts,
+                next_retry_at=None,
+                last_checked_at=checked_at,
+                last_installed_at=internal.get("last_installed_at"),
+                now=now,
+            )
+        idx = min(attempts - 1, len(config.retry_backoff_seconds) - 1)
+        backoff = config.retry_backoff_seconds[idx] if config.retry_backoff_seconds else 900.0
+        next_retry = now + backoff
+        internal["next_retry_at"] = next_retry
         _save_state(config, internal)
         return _write_status(
             config,
@@ -1218,8 +1491,8 @@ def _recover_pending_install(
             build_kind=internal.get("ready_build_kind"),
             last_error=code,
             reason=reason,
-            attempts=int(internal.get("attempts") or 0),
-            next_retry_at=None,
+            attempts=attempts,
+            next_retry_at=next_retry,
             last_checked_at=checked_at,
             last_installed_at=internal.get("last_installed_at"),
             now=now,
@@ -1227,31 +1500,46 @@ def _recover_pending_install(
 
     if not config.app_path.exists() and not config.app_path.is_symlink():
         if backup_app is not None and backup_app.is_dir():
-            _restore_backup_app(config, backup_app, backup_dir, run)
+            restored_ok = _restore_backup_app(
+                config, pending_file, backup_app, backup_dir, old_rev, run
+            )
+            if not restored_ok:
+                # Keep pending_file so recovery retries with normal backoff.
+                return fail_recovered(
+                    "install_failed",
+                    "Previous install was interrupted; restored previous app but it did not stay running.",
+                )
             clear_pending_and_temp()
             return fail_recovered(
                 "install_interrupted",
                 "Previous install was interrupted; restored previous app.",
             )
-        clear_pending_and_temp()
+        # Keep pending_file: no app and no backup requires retry/attention.
         return fail_recovered(
             "install_interrupted",
             "Previous install was interrupted and no backup was found.",
         )
 
-    # Destination exists: ensure the app is actually running (if killed after swap).
+    # Destination exists: ensure the app is actually running and survives launch.
     running = _app_is_running(config, run)
     if not running:
         running = _launch_and_confirm_app(config, run)
     if not running:
         if backup_app is not None and backup_app.is_dir():
-            _restore_backup_app(config, backup_app, backup_dir, run)
+            restored_ok = _restore_backup_app(
+                config, pending_file, backup_app, backup_dir, old_rev, run
+            )
+            if not restored_ok:
+                return fail_recovered(
+                    "install_failed",
+                    "Interrupted install failed to start; restored previous app but it did not stay running.",
+                )
             clear_pending_and_temp()
             return fail_recovered(
                 "install_failed",
                 "Interrupted install failed to start; restored previous app.",
             )
-        clear_pending_and_temp()
+        # Keep pending_file so recovery retries starting the app with backoff.
         return fail_recovered(
             "install_interrupted",
             "Interrupted install did not start and no backup was found.",
@@ -1264,8 +1552,8 @@ def _recover_pending_install(
         and installed_now is not None
         and (target_rev.startswith(installed_now) or installed_now.startswith(target_rev))
     )
-    if target_matched:
-        _remove_tree(config.state_dir / "ready")
+    if phase != "rolling_back" and target_matched:
+        _clear_ready_cache(config.state_dir)
         internal.update(
             ready_sha=None,
             ready_base_sha=None,
@@ -1295,7 +1583,15 @@ def _recover_pending_install(
             last_installed_at=internal.get("last_installed_at"),
             now=now,
         )
-    return None
+    if phase == "stopping" and not target_matched:
+        return fail_recovered(
+            "install_interrupted",
+            "Previous install was interrupted while stopping the app; restarted previous app.",
+        )
+    return fail_recovered(
+        "install_interrupted",
+        "Previous install was interrupted; previous app is running.",
+    )
 
 
 def _install_ready_app(
@@ -1342,14 +1638,14 @@ def _install_ready_app(
     res = run(["bash", str(install_script)], checkout_dir, env, INSTALL_TIMEOUT_SECONDS)
     _remove_tree(stage_dir)
     if res.returncode == 0:
-        _remove_tree(config.state_dir / "ready")
+        _clear_ready_cache(config.state_dir)
         return "installed"
 
     combined = (res.stderr + "\n" + res.stdout).lower()
     if any(marker in combined for marker in _BUSY_INSTALL_MARKERS):
         return "deferred_busy"
 
-    _remove_tree(config.state_dir / "ready")
+    _clear_ready_cache(config.state_dir)
     if "requirement_mismatch" in combined:
         raise UpdaterBlocked(
             "requirement_mismatch",
@@ -1430,7 +1726,7 @@ def _record_retryable_failure(
     attempts = int(internal.get("attempts") or 0) + 1
     internal["target_sha"] = target_sha
     internal["attempts"] = attempts
-    _remove_tree(config.state_dir / "ready")
+    _clear_ready_cache(config.state_dir)
     internal["ready_sha"] = None
     internal["ready_base_sha"] = None
     internal["ready_build_kind"] = None
@@ -1490,7 +1786,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
     run = config.runner or _default_runner
     now = config.clock()
     checked_at = _iso_utc(now)
-    requested_now = _consume_install_request(config.state_dir)
+    clicked_rev = _consume_install_request(config.state_dir)
     settings = _load_settings(config.state_dir)
     internal: dict[str, Any] = _read_json_dict(config.state_dir / STATE_FILENAME) or {}
     pending_file = config.state_dir / PENDING_INSTALL_FILENAME
@@ -1505,7 +1801,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             run,
             now=now,
             checked_at=checked_at,
-            requested_now=requested_now,
+            clicked_rev=clicked_rev,
         )
     except Exception:
         os.close(lock_fd)
@@ -1551,7 +1847,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         )
 
     def reset_ready(reason: str | None = None, *, clear_block: bool = False) -> None:
-        _remove_tree(config.state_dir / "ready")
+        _clear_ready_cache(config.state_dir)
         internal["ready_sha"] = None
         internal["ready_base_sha"] = None
         internal["ready_build_kind"] = None
@@ -1589,7 +1885,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         try:
             target_sha = _ensure_clone_and_fetch(config, run)
         except (UpdaterBlocked, UpdaterRetryableError) as exc:
-            if requested_now and internal.get("ready_sha"):
+            if _matches_ready_rev(clicked_rev, internal.get("ready_sha")):
                 internal["install_requested_sha"] = internal.get("ready_sha")
             internal.update(last_error=exc.code, reason=exc.reason, last_checked_at=checked_at)
             state: UpdaterState = "blocked" if isinstance(exc, UpdaterBlocked) else "failed"
@@ -1600,7 +1896,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         previous_ready_sha = internal.get("ready_sha")
         if internal.get("target_sha") != target_sha:
             if previous_ready_sha != target_sha:
-                _remove_tree(config.state_dir / "ready")
+                _clear_ready_cache(config.state_dir)
             internal.update(
                 target_sha=target_sha,
                 attempts=0,
@@ -1615,10 +1911,12 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 ready_build_kind=None,
                 install_requested_sha=None,
             )
-        if requested_now:
-            # Tie Install Now to the SHA that was ready when clicked; drop it
-            # if the release target changed before this check ran.
-            if previous_ready_sha == target_sha:
+        if clicked_rev is not None:
+            # Accept Install Now only when it matches the revision that was
+            # ready when clicked and still matches the current target.
+            if previous_ready_sha == target_sha and _matches_ready_rev(
+                clicked_rev, previous_ready_sha
+            ):
                 internal["install_requested_sha"] = target_sha
             else:
                 internal["install_requested_sha"] = None
@@ -1711,67 +2009,95 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
 
         base_key = installed_full if installed_full is not None else "unknown"
         ready_app = config.state_dir / "ready" / "DeskAgent.app"
-        have_ready = (
-            internal.get("ready_sha") == target_sha
-            and internal.get("ready_base_sha") == base_key
-            and internal.get("ready_build_kind") == build_kind
-            and ready_app.is_dir()
-            and (ready_app / "Contents" / "MacOS" / "DeskAgent").is_file()
-        )
-        if not have_ready:
-            _remove_tree(config.state_dir / "ready")
-            emit("building", available=target_sha, build_kind=build_kind, save=False)
-            try:
-                checkout_dir = _prepare_clean_checkout(config, target_sha, run)
-                ready_app = _build_and_verify(
-                    config, checkout_dir, target_sha, build_kind, settings, run
-                )
-            except UpdaterBlocked as exc:
-                if exc.code in _COMMIT_BLOCK_CODES:
-                    internal.update(
-                        blocked_sha=target_sha, blocked_error=exc.code, blocked_reason=exc.reason
-                    )
-                internal.update(last_error=exc.code, reason=exc.reason, next_retry_at=None)
-                return emit(
-                    "blocked",
-                    available=target_sha,
-                    build_kind=build_kind,
-                    last_error=exc.code,
-                    reason=exc.reason,
-                )
-            except UpdaterRetryableError as exc:
-                return retry_fail(exc, target_sha, build_kind)
-            internal.update(
-                ready_sha=target_sha,
-                ready_base_sha=base_key,
-                ready_build_kind=build_kind,
-                last_error=None,
-                reason=None,
-            )
-            _save_state(config, internal)
-
-        checkout_dir = config.state_dir / "checkout"
-        if not (checkout_dir / "packaging" / "macos" / "dev_install.sh").is_file():
-            try:
-                checkout_dir = _prepare_clean_checkout(config, target_sha, run)
-            except UpdaterRetryableError as exc:
-                return retry_fail(exc, target_sha, build_kind)
-
+        manifest_path = config.state_dir / READY_MANIFEST_FILENAME
         defer_outcome: str | None = None
-        if _is_prompt_or_worker_running(config, run) is not None:
-            defer_outcome = "deferred_busy"
-        elif not manual_request:
-            since = _seconds_since_last_run(config, now)
-            if since is not None and since < config.cooldown_seconds:
-                defer_outcome = "deferred_cooldown"
-            elif not _is_screen_unlocked(run):
-                defer_outcome = "deferred_locked"
-            else:
-                idle_s = _hid_idle_seconds(run)
-                if idle_s is None or idle_s < config.hid_idle_seconds:
-                    defer_outcome = "deferred_input"
+        for rebuild_attempt in range(2):
+            have_ready = (
+                internal.get("ready_sha") == target_sha
+                and internal.get("ready_base_sha") == base_key
+                and internal.get("ready_build_kind") == build_kind
+                and ready_app.is_dir()
+                and (ready_app / "Contents" / "MacOS" / "DeskAgent").is_file()
+                and manifest_path.is_file()
+            )
+            if not have_ready:
+                _clear_ready_cache(config.state_dir)
+                emit("building", available=target_sha, build_kind=build_kind, save=False)
+                try:
+                    checkout_dir = _prepare_clean_checkout(config, target_sha, run)
+                    ready_app = _build_and_verify(
+                        config, checkout_dir, target_sha, build_kind, settings, run
+                    )
+                except UpdaterBlocked as exc:
+                    if exc.code in _COMMIT_BLOCK_CODES:
+                        internal.update(
+                            blocked_sha=target_sha,
+                            blocked_error=exc.code,
+                            blocked_reason=exc.reason,
+                        )
+                    internal.update(last_error=exc.code, reason=exc.reason, next_retry_at=None)
+                    return emit(
+                        "blocked",
+                        available=target_sha,
+                        build_kind=build_kind,
+                        last_error=exc.code,
+                        reason=exc.reason,
+                    )
+                except UpdaterRetryableError as exc:
+                    return retry_fail(exc, target_sha, build_kind)
+                internal.update(
+                    ready_sha=target_sha,
+                    ready_base_sha=base_key,
+                    ready_build_kind=build_kind,
+                    last_error=None,
+                    reason=None,
+                )
+                _save_state(config, internal)
 
-        if defer_outcome is None:
+            checkout_dir = config.state_dir / "checkout"
+            if not (checkout_dir / "packaging" / "macos" / "dev_install.sh").is_file():
+                try:
+                    checkout_dir = _prepare_clean_checkout(config, target_sha, run)
+                except UpdaterRetryableError as exc:
+                    return retry_fail(exc, target_sha, build_kind)
+
+            defer_outcome = None
+            if _is_prompt_or_worker_running(config, run) is not None:
+                defer_outcome = "deferred_busy"
+            elif not manual_request:
+                since = _seconds_since_last_run(config, now)
+                if since is not None and since < config.cooldown_seconds:
+                    defer_outcome = "deferred_cooldown"
+                elif not _is_screen_unlocked(run):
+                    defer_outcome = "deferred_locked"
+                else:
+                    idle_s = _hid_idle_seconds(run)
+                    if idle_s is None or idle_s < config.hid_idle_seconds:
+                        defer_outcome = "deferred_input"
+
+            if defer_outcome is not None:
+                break
+
+            if not _verify_bundle_manifest(
+                manifest_path, ready_app, target_sha=target_sha, build_kind=build_kind
+            ):
+                _clear_ready_cache(config.state_dir)
+                internal.update(
+                    ready_sha=None,
+                    ready_base_sha=None,
+                    ready_build_kind=None,
+                )
+                if rebuild_attempt == 0:
+                    continue
+                return retry_fail(
+                    UpdaterRetryableError(
+                        "cache_corrupted",
+                        "Cached app bundle failed integrity verification after rebuild.",
+                    ),
+                    target_sha,
+                    build_kind,
+                )
+
             try:
                 _verify_clean_checkout(config, checkout_dir, target_sha, run)
                 _verify_app_bundle(
@@ -1798,7 +2124,9 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 )
             except UpdaterRetryableError as exc:
                 return retry_fail(exc, target_sha, build_kind)
+            break
 
+        if defer_outcome is None:
             emit("installing", available=target_sha, build_kind=build_kind, save=False)
             try:
                 outcome = _install_ready_app(
