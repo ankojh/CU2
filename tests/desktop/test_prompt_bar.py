@@ -321,8 +321,9 @@ def handle_control_request(obj):
     if subtype == "initialize":
         log("initialize", request=request, request_id=rid, at=time.time())
         if os.path.exists(os.path.join(HOME, "fail_init")):
-            respond(rid, subtype="error", error="refused")
+            # Logged first: the app may stop this process as soon as it reads the reply.
             log("initialize_failed", at=time.time())
+            respond(rid, subtype="error", error="refused")
             return
         if os.path.exists(os.path.join(HOME, "timeout_init")):
             log("initialize_ignored", at=time.time())
