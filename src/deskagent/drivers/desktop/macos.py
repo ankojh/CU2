@@ -424,6 +424,7 @@ class MacHostBridge:
         self._credential_fd = credential_fd
         self._priority_fd = priority_fd
         self._control_fd = control_fd
+        self._control_buffer = bytearray()
         self._control_stop_event = threading.Event()
         self._control_stop_reason: str | None = None
         self._control_credentials: queue.Queue[bytes] = queue.Queue(maxsize=4)
@@ -512,11 +513,23 @@ class MacHostBridge:
         return self._control_fd
 
     def _read_control_frame(self, timeout_s: float) -> tuple[int, bytes]:
+        """Read one control frame. A timeout keeps the part read so far.
+
+        The next call goes on from there: dropping half a frame would lose a stop.
+        """
         if self._control_fd is None:
             raise BridgeClosed("private control descriptor is unavailable")
         deadline = time.monotonic() + timeout_s
-        header = bytearray()
-        while len(header) < 5:
+        buffer = self._control_buffer
+        while True:
+            length = int.from_bytes(buffer[1:5], "big") if len(buffer) >= 5 else 0
+            if length > MAX_CONTROL_PAYLOAD_BYTES:
+                raise BridgeProtocolError("private control frame exceeds the payload limit")
+            needed = 5 + length - len(buffer)
+            if needed <= 0:
+                frame_type, payload = buffer[0], bytes(buffer[5:])
+                buffer.clear()
+                return frame_type, payload
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise BridgeTimeout("private control descriptor timed out")
@@ -527,39 +540,14 @@ class MacHostBridge:
             if not ready:
                 continue
             try:
-                chunk = os.read(self._control_fd, 5 - len(header))
+                chunk = os.read(self._control_fd, needed)
             except InterruptedError:
                 continue
             except OSError as exc:
                 raise BridgeClosed("private control descriptor read failed") from exc
             if not chunk:
                 raise BridgeClosed("private control descriptor closed")
-            header.extend(chunk)
-        frame_type = header[0]
-        length = int.from_bytes(header[1:5], "big")
-        if length < 0 or length > MAX_CONTROL_PAYLOAD_BYTES:
-            raise BridgeProtocolError("private control frame exceeds the payload limit")
-        payload = bytearray()
-        while len(payload) < length:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise BridgeTimeout("private control payload timed out")
-            try:
-                ready, _, _ = select.select([self._control_fd], [], [], min(0.25, remaining))
-            except (OSError, ValueError) as exc:
-                raise BridgeClosed("private control descriptor is unreadable") from exc
-            if not ready:
-                continue
-            try:
-                chunk = os.read(self._control_fd, length - len(payload))
-            except InterruptedError:
-                continue
-            except OSError as exc:
-                raise BridgeClosed("private control descriptor read failed") from exc
-            if not chunk:
-                raise BridgeClosed("private control descriptor closed mid-frame")
-            payload.extend(chunk)
-        return frame_type, bytes(payload)
+            buffer.extend(chunk)
 
     def _control_reader_loop(self) -> None:
         while True:

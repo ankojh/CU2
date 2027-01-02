@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import select
+import signal
 import stat
 import subprocess
 import sys
@@ -4035,6 +4036,50 @@ def test_worker_entry_bad_handshake_fails_closed_without_event_or_ack(tmp_path: 
                 break
             remaining.extend(chunk)
         assert bytes(remaining) == b"", bytes(remaining)
+    finally:
+        _stop_worker(proc, stdin_w, stdout_r, control_w)
+
+
+def test_control_frame_survives_a_timeout_in_the_middle() -> None:
+    fds = [os.pipe() for _ in range(3)]
+    bridge = MacHostBridge(read_fd=fds[0][0], write_fd=fds[1][1], control_fd=fds[2][0])
+    try:
+        frame = _control_frame(b"S", b"stop")
+        for part in (frame[:3], frame[3:5], frame[5:7]):
+            os.write(fds[2][1], part)
+            with pytest.raises(BridgeTimeout):
+                bridge._read_control_frame(0.05)
+        os.write(fds[2][1], frame[7:] + _control_frame(b"I", b"next"))
+        assert bridge._read_control_frame(1.0) == (ord("S"), b"stop")
+        assert bridge._read_control_frame(1.0) == (ord("I"), b"next")
+    finally:
+        for fd in (fd for pair in fds for fd in pair):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def test_stalled_worker_still_confirms_a_priority_stop(tmp_path: Path) -> None:
+    proc, stdin_w, stdout_r, control_w = _spawn_worker_entry(tmp_path)
+    try:
+        nonce = b"Q" * 32
+        os.write(control_w, _control_frame(b"N", nonce))
+        hello = _read_one_line(stdout_r)
+        assert hello is not None and hello["kind"] == "hello"
+        os.write(stdin_w, _hello_response(nonce))
+        time.sleep(0.2)
+        # Longer than the heartbeat limit, so the worker also wants to stop by itself.
+        proc.send_signal(signal.SIGSTOP)
+        os.write(control_w, _control_frame(b"S", b"escape"))
+        time.sleep(0.7)
+        proc.send_signal(signal.SIGCONT)
+        deadline = time.monotonic() + 3.0
+        ack = None
+        while ack is None and time.monotonic() < deadline:
+            line = _read_one_line(stdout_r, timeout=0.1)
+            if line is not None and line["body"].get("type") == "priority_stop_ack":
+                ack = line["body"]["reason"]
+        assert ack == "escape"
+        assert proc.wait(timeout=2.0) == 0
     finally:
         _stop_worker(proc, stdin_w, stdout_r, control_w)
 

@@ -6497,6 +6497,7 @@ enum Harness {
                     hangSemaphore: sem,
                     emitAfterSubscribe: immediateEvents
                 )
+                var emitAfterFirstRead: (() -> Void)?
                 let reader = FakeSignalStateReader(
                     initialValue: initialValue,
                     expectedValue: expectedValue,
@@ -6504,8 +6505,22 @@ enum Harness {
                     clockNs: clockNs,
                     onRead: { seq in
                         src.recordEvent("read_\(seq)")
+                        if seq == 1 { emitAfterFirstRead?() }
                     }
                 )
+                if let emitAfterNs {
+                    // Counted from the first read, so the change never comes before it.
+                    emitAfterFirstRead = { [weak reader] in
+                        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                            deadline: .now() + .nanoseconds(Int(clamping: emitAfterNs))
+                        ) {
+                            if let setValueAfterEmit {
+                                reader?.setValue(setValueAfterEmit)
+                            }
+                            src.emit(pid: pid, windowID: windowID, kind: kAXValueChangedNotification)
+                        }
+                    }
+                }
                 cu14Source = src
                 cu14Reader = reader
                 cu14Relay = nil
@@ -6573,16 +6588,6 @@ enum Harness {
                     dispatch: { _ in
                         cu14DispatchNs = clockNs()
                         src.recordEvent("dispatch")
-                        if let emitAfterNs {
-                            DispatchQueue.global(qos: .userInitiated).asyncAfter(
-                                deadline: .now() + .nanoseconds(Int(clamping: emitAfterNs))
-                            ) {
-                                if let setValueAfterEmit {
-                                    reader.setValue(setValueAfterEmit)
-                                }
-                                src.emit(pid: pid, windowID: windowID, kind: kAXValueChangedNotification)
-                            }
-                        }
                         return fixtureDriverOutcome(mode: driverMode, code: driverCode)
                     }
                 )

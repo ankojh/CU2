@@ -7328,6 +7328,56 @@ async def test_real_time_blocked_post_dispatch_verification_read_keeps_ack_outst
 
 
 @pytest.mark.asyncio
+async def test_real_time_wall_limit_seen_first_by_the_action_is_not_reported_as_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def late_watchdog(state: Any) -> None:
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr("deskagent.runtime.controller._run_deadline_watchdog", late_watchdog)
+    clock = _real_clock()
+    scope = _scope()
+    registry = _registry()
+    controller = StopController(clock=clock)
+    authority = PermitAuthority(controller, clock=clock)
+
+    async def dispatch(driver_obj: _TestDriver, intent: Intent) -> Result:
+        del driver_obj, intent
+        await asyncio.sleep(10)
+        raise AssertionError("the wall limit ends the wait")
+
+    driver = _TestDriver(
+        scope,
+        clock,
+        controller=controller,
+        authority=authority,
+        registry=registry,
+        dispatch_fn=dispatch,
+    )
+    journal = _journal(tmp_path, clock)
+    with journal:
+        report = await run(
+            _task(scope),
+            RuntimePorts(
+                scope=scope,
+                driver=driver,
+                registry=registry,
+                journal=journal,
+                direct_step=_fill_step(),
+                clock=clock,
+                controller=controller,
+                authority=authority,
+                lease_path=_lock_path(tmp_path, "wall-first.lock"),
+                sleep=_no_sleep,
+                hard_wall_ns=300_000_000,
+            ),
+            controller,
+        )
+    assert len(driver.permits) == 1
+    assert (report.status, report.reason) == (TerminalStatus.CANCELLED, "wall_limit_exceeded")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["observe", "planner", "read", "precheck"])
 async def test_real_time_active_budget_timeout_blocks_and_releases_lease(
     tmp_path: Path,

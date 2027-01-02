@@ -259,6 +259,12 @@ def main() -> int:
                 payload = bridge.read_control_intent(0.0)
                 if payload is not None:
                     start_intent(payload)
+            # The worker can also stop by itself, for example when it was stalled
+            # and missed heartbeats. Still confirm a host stop that came meanwhile.
+            reason = bridge.wait_priority_stop(0.1)
+            if reason is not None:
+                finish_host_stop(reason)
+            return
         if not isinstance(priority_fd, int) or priority_fd < 0:
             return
         while not stop_event.is_set():
@@ -291,6 +297,7 @@ def main() -> int:
             break
         stop_event.wait(0.05)
     coordinator.close()
+    priority_thread.join(timeout=0.3)
     thread = coordinator.thread()
     if isinstance(thread, threading.Thread) and thread.is_alive():
         thread.join(timeout=0.6)
