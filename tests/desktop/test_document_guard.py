@@ -370,4 +370,4 @@ def test_prompt_agent_wires_document_guard_and_instruction() -> None:
     assert "/* DocumentGuard.swift in Sources */ = {isa = PBXBuildFile;" in project
     assert "/* DocumentGuard.swift in Sources */," in project
     prompt_tests = (REPO_ROOT / "tests/desktop/test_prompt_bar.py").read_text(encoding="utf-8")
-    assert 'str(MAC / "DocumentGuard.swift")' in prompt_tests
+    assert '    "DocumentGuard.swift",' in prompt_tests
