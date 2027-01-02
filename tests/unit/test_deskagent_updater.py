@@ -633,10 +633,6 @@ def test_retry_limit_backoff_and_reset_on_new_commit(mac: Harness) -> None:
     assert (status["installed"], status["attempts"]) == (head[:12], 0)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a failed fetch overwrites last_error, which lifts the per-commit block",
-)
 def test_fetch_failure_does_not_lift_the_retry_limit(mac: Harness, tmp_path: Path) -> None:
     mac.publish()
     mac.build_returncode = 1
@@ -742,7 +738,7 @@ def test_incomplete_complete_bundle_is_refused(mac: Harness) -> None:
     assert mac.installs() == []
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: dev_build.sh never writes DeskAgentSourceRevision")
+@pytest.mark.xfail(strict=False, reason="SI-1 adds DeskAgentSourceRevision to dev_build.sh (out of scope for SI-3)")
 def test_native_build_script_stamps_the_source_revision() -> None:
     script = (REPO_ROOT / "packaging/macos/dev_build.sh").read_text(encoding="utf-8")
     assert "DeskAgentSourceRevision" in script
@@ -907,7 +903,15 @@ def test_remove_updater_leaves_the_app_and_owner_data(tmp_path: Path, keep_cache
     for name in ("build/x", "stage/x", "ready/x", "state.json", "install-now", "updater.lock"):
         _write(state / name, b"x")
 
-    done = _script(REMOVE_UPDATER, home, *(["--keep-cache"] if keep_cache else []))
+    dry = _script(REMOVE_UPDATER, home, *(["--keep-cache"] if keep_cache else []))
+    assert dry.returncode == 0, dry.stderr
+    assert plist.exists() and (state / "state.json").exists()
+    done = subprocess.run(
+        ["bash", str(REMOVE_UPDATER), "--home", str(home), "--skip-launchctl", *(["--keep-cache"] if keep_cache else [])],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert done.returncode == 0, done.stderr
     assert not plist.exists()
     assert all(path.read_bytes() == b"keep" for path in kept)

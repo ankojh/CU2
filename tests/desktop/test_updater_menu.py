@@ -66,10 +66,6 @@ def test_launch_agent_template() -> None:
     assert agent["ProgramArguments"][:3] == ["__PYTHON__", "__UPDATER_SCRIPT__", "once"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: launchd's default PATH lacks Homebrew, so build_app.sh cannot find uv",
-)
 def test_launch_agent_gives_the_build_a_path_with_uv() -> None:
     path = REPO_ROOT / "packaging/improvement/launchd/com.deskagent.updater.plist"
     agent = plistlib.loads(path.read_bytes())

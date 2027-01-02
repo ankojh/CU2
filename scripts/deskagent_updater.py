@@ -14,6 +14,7 @@ Standard library only; Python 3.12+.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import errno
 import fcntl
@@ -24,7 +25,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -310,10 +310,8 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     except Exception:
         if fd >= 0:
             os.close(fd)
-        try:
+        with contextlib.suppress(OSError):
             tmp_path.unlink()
-        except OSError:
-            pass
         raise
 
 
@@ -422,7 +420,16 @@ def _base_env() -> dict[str, str]:
         val = os.environ.get(key)
         if val is not None:
             env[key] = val
-    env.setdefault("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    default_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    raw_path = env.get("PATH", "")
+    if not raw_path:
+        env["PATH"] = default_path
+    else:
+        parts = [p for p in raw_path.split(":") if p]
+        for extra in ("/opt/homebrew/bin", "/usr/local/bin"):
+            if extra not in parts:
+                parts.append(extra)
+        env["PATH"] = ":".join(parts)
     env.setdefault("LC_ALL", "C")
     return env
 
@@ -830,10 +837,8 @@ def _consume_install_request(state_dir: Path) -> bool:
     except FileNotFoundError:
         return False
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        try:
+        with contextlib.suppress(OSError):
             req_path.unlink()
-        except OSError:
-            pass
         return False
     try:
         req_path.unlink()
@@ -962,8 +967,12 @@ def _record_retryable_failure(
     internal["last_error"] = code
     internal["reason"] = reason
     if attempts >= config.max_attempts:
+        block_reason = f"Stopped after {attempts} attempts ({code}): {reason}"
         internal["blocked_sha"] = target_sha
+        internal["blocked_error"] = "retry_limit_reached"
+        internal["blocked_reason"] = block_reason
         internal["last_error"] = "retry_limit_reached"
+        internal["reason"] = block_reason
         internal["next_retry_at"] = None
         _save_state(config, internal)
         return _write_status(
@@ -973,7 +982,7 @@ def _record_retryable_failure(
             available=target_sha,
             build_kind=build_kind,
             last_error="retry_limit_reached",
-            reason=f"Stopped after {attempts} attempts ({code}): {reason}",
+            reason=block_reason,
             attempts=attempts,
             next_retry_at=None,
             last_checked_at=checked_at,
@@ -1058,6 +1067,8 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         internal["reason"] = reason
         if clear_block:
             internal["blocked_sha"] = None
+            internal["blocked_error"] = None
+            internal["blocked_reason"] = None
 
     def retry_fail(exc: _UpdaterError, target_sha: str, build_kind: BuildKind | None) -> dict[str, Any]:
         return _record_retryable_failure(
@@ -1083,7 +1094,8 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             if internal.get("ready_sha") != target_sha:
                 _remove_tree(config.state_dir / "ready")
             internal.update(
-                target_sha=target_sha, attempts=0, next_retry_at=None, blocked_sha=None,
+                target_sha=target_sha, attempts=0, next_retry_at=None,
+                blocked_sha=None, blocked_error=None, blocked_reason=None,
                 last_error=None, reason=None, ready_sha=None, ready_build_kind=None,
             )
         internal["last_checked_at"] = checked_at
@@ -1094,7 +1106,12 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             if installed_full is None:
                 msg = "Installed build is not in release history; leaving it untouched."
                 reset_ready(msg)
-                internal.update(blocked_sha=target_sha, last_error="installed_revision_missing_in_repo")
+                internal.update(
+                    blocked_sha=target_sha,
+                    blocked_error="installed_revision_missing_in_repo",
+                    blocked_reason=msg,
+                    last_error="installed_revision_missing_in_repo",
+                )
                 return emit("blocked", available=target_sha, last_error="installed_revision_missing_in_repo", reason=msg, attempts=0)
             if installed_full == target_sha:
                 reset_ready(clear_block=True)
@@ -1106,7 +1123,12 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             if _is_ancestor(config, installed_full, target_sha, run) is not True:
                 msg = "Release does not contain the installed build; leaving it untouched."
                 reset_ready(msg)
-                internal.update(blocked_sha=target_sha, last_error="unrelated_history")
+                internal.update(
+                    blocked_sha=target_sha,
+                    blocked_error="unrelated_history",
+                    blocked_reason=msg,
+                    last_error="unrelated_history",
+                )
                 return emit("blocked", available=target_sha, last_error="unrelated_history", reason=msg, attempts=0)
             try:
                 changed = _diff_changed_paths(config, installed_full, target_sha, run)
@@ -1128,10 +1150,12 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             and (ready_app / "Contents" / "MacOS" / "DeskAgent").is_file()
         )
         if not have_ready:
-            if internal.get("blocked_sha") == target_sha and internal.get("last_error") in _COMMIT_BLOCK_CODES:
+            blocked_error = internal.get("blocked_error") or internal.get("last_error")
+            if internal.get("blocked_sha") == target_sha and blocked_error in _COMMIT_BLOCK_CODES:
+                blocked_reason = internal.get("blocked_reason") or internal.get("reason")
                 return emit(
                     "blocked", available=target_sha, build_kind=build_kind,
-                    last_error=str(internal.get("last_error")), reason=internal.get("reason"), save=False,
+                    last_error=str(blocked_error), reason=blocked_reason, save=False,
                 )
             next_retry_at = internal.get("next_retry_at")
             if isinstance(next_retry_at, (int, float)) and now < float(next_retry_at):
@@ -1146,7 +1170,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 ready_app = _build_and_verify(config, checkout_dir, target_sha, build_kind, settings, run)
             except UpdaterBlocked as exc:
                 if exc.code in _COMMIT_BLOCK_CODES:
-                    internal["blocked_sha"] = target_sha
+                    internal.update(blocked_sha=target_sha, blocked_error=exc.code, blocked_reason=exc.reason)
                 internal.update(last_error=exc.code, reason=exc.reason, next_retry_at=None)
                 return emit("blocked", available=target_sha, build_kind=build_kind, last_error=exc.code, reason=exc.reason)
             except UpdaterRetryableError as exc:
@@ -1184,7 +1208,8 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 installed_now = read_bundle_revision(config.app_path) or target_sha
                 done_now = config.clock()
                 internal.update(
-                    ready_sha=None, ready_build_kind=None, blocked_sha=None,
+                    ready_sha=None, ready_build_kind=None,
+                    blocked_sha=None, blocked_error=None, blocked_reason=None,
                     attempts=0, next_retry_at=None, last_error=None, reason=None,
                     last_installed_at=_iso_utc(done_now),
                 )
