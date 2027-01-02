@@ -192,7 +192,17 @@ def lookup_research(
 
     try:
         raw_sources = fetcher(generic)
+        if not isinstance(raw_sources, list):
+            raise ValueError("invalid research result")
     except Exception:
+        # A failed request consumes this topic's weekly budget too.
+        with store.transaction() as conn:
+            conn.execute(
+                """INSERT INTO research_cache(topic_key,generic_terms,sources_json,fetched_at,evidence_only,offline)
+                   VALUES (?,?,'[]',?,1,1) ON CONFLICT(topic_key) DO UPDATE SET
+                   fetched_at=excluded.fetched_at, offline=1""",
+                (topic_key, generic, ref.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            )
         return {
             "topic_key": topic_key,
             "generic_terms": generic,
@@ -256,7 +266,15 @@ def fetch_arxiv_research(
     local paths, identifiers or run data.
     """
     safe_terms = sanitize_generic_terms(generic_terms)
-    query = urllib.parse.quote_plus(safe_terms)
+    # Use research vocabulary instead of internal event names in public requests.
+    if safe_terms.startswith("computer use "):
+        if any(w in safe_terms for w in ("cache", "profile", "scene", "lookup")):
+            safe_terms = '"GUI agents" AND all:memory'
+        elif any(w in safe_terms for w in ("front", "window", "launch", "grounding")):
+            safe_terms = '"GUI agents" AND all:grounding'
+        else:
+            safe_terms = '"computer use agents" AND all:latency'
+    query = urllib.parse.quote_plus(safe_terms, safe=":")
     limit = max(1, min(5, int(max_results)))
     url = (
         f"https://export.arxiv.org/api/query?"

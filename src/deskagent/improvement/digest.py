@@ -9,10 +9,12 @@ branch tests from deployed evidence.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from .analyzer import RankedIssue, rank_issues
+from .research import sanitize_generic_terms
 from .schema import atomic_write_private, is_sensitive_string, utc_now_iso
 from .store import ImprovementStore
 
@@ -51,7 +53,7 @@ def _outcome_totals(store: ImprovementStore) -> dict[str, int]:
     return {str(r["outcome"]): int(r["n"]) for r in rows}
 
 
-_SAFE_REPO_REL_RE_DIGEST = __import__("re").compile(
+_SAFE_REPO_REL_RE_DIGEST = re.compile(
     r"^(?:src|mac|scripts|tests|docs|packaging)/[A-Za-z0-9_./-]+(?::\d+)?$"
 )
 
@@ -76,6 +78,25 @@ def _assert_sanitized(value: Any) -> None:
     elif isinstance(value, list):
         for item in value:
             _assert_sanitized(item)
+
+
+def _reading_for(store: ImprovementStore, issue: RankedIssue) -> dict[str, Any]:
+    """Expose only verified-format identifiers and dates, never feed text or arbitrary links."""
+    terms = sanitize_generic_terms(f"computer use {issue.stage} {issue.flow} latency")
+    row = store.conn.execute(
+        "SELECT sources_json, offline FROM research_cache WHERE generic_terms=? LIMIT 1", (terms,)
+    ).fetchone()
+    papers = []
+    if row:
+        for entry in json.loads(row["sources_json"])[:3]:
+            match = re.fullmatch(
+                r"https://arxiv[.]org/abs/([0-9]{4}[.][0-9]{4,5}(?:v[0-9]+)?)",
+                str(entry.get("url")),
+            )
+            date = str(entry.get("date"))
+            if match and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+                papers.append({"id": match[1], "date": date})
+    return {"offline": bool(row and row["offline"]), "papers": papers}
 
 
 def build_evidence_payload(
@@ -103,6 +124,7 @@ def build_evidence_payload(
         "last_successful_sync": last_sync,
         "summary_counts": store.get_summary_counts(),
         "outcomes": _outcome_totals(store),
+        "reading": _reading_for(store, top_issues[0]) if top_issues else None,
         "cache": _cache_totals(store),
         "issues": [issue.to_dict() for issue in top_issues[:5]],
         "patterns": [
@@ -145,7 +167,25 @@ def build_evidence_payload(
 
 def render_digest_markdown(evidence: dict[str, Any]) -> str:
     lines: list[str] = []
-    lines.append("# CU2 Improvement Digest")
+    lines.append("# DeskAgent performance")
+    issues = evidence["issues"]
+    if issues:
+        first = issues[0]
+        name = first["flow"] if first["stage"] == "action" else first["stage"]
+        lines.extend(
+            [
+                "",
+                f"**Check {name.replace('_', ' ')} first.** Median {first['p50_ms']} ms over {first['count']} observations. {first['recommended_experiment']}",
+            ]
+        )
+    if evidence["outcomes"]:
+        lines.extend(
+            [
+                "",
+                "Run outcomes by generation · "
+                + " · ".join(f"{k} {v}" for k, v in sorted(evidence["outcomes"].items())),
+            ]
+        )
     lines.append("")
     lines.append(f"- **Generated**: `{evidence['generated_at']}`")
     lines.append(f"- **Last successful sync**: `{evidence['last_successful_sync'] or 'never'}`")
@@ -162,8 +202,7 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
     )
     lines.append("")
 
-    issues = evidence["issues"]
-    lines.append("## Top Issues (max 5, max 3 samples each)")
+    lines.append("## Delays and errors")
     lines.append("")
     if not issues:
         lines.append("No issues exceed the minimum sample threshold yet.")
@@ -190,14 +229,17 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
                 f"### {idx}. `{issue['stage']}` / `{issue['flow']}` "
                 f"(`{issue['host']}`, `{issue['warm_class']}`, rev `{issue['source_rev']}`)"
             )
-            lines.append(f"- **Estimated time lost**: {issue['estimated_time_lost_ms']} ms")
+            lines.append(
+                f"- **Estimated time lost** above target is {issue['estimated_time_lost_ms']} ms. "
+                f"Ranking penalty of {issue['priority_penalty_ms']} is excluded."
+            )
             lines.append(
                 f"- **Frequency**: {issue['count']} / {issue['denominator']} "
                 f"(p50={issue['p50_ms']} ms, p95={issue['p95_ms']} ms, baseline={base_txt})"
             )
             lines.append(
                 f"- **Reliability**: timeouts={issue['timeout_count']}, "
-                f"incomplete={issue['incomplete_count']}, retries={issue['retry_count']}, "
+                f"incomplete={issue['incomplete_count']}, failures={issue['failure_count']}, retries={issue['retry_count']}, "
                 f"top_errors={err_txt}"
             )
             lines.append(
@@ -208,6 +250,23 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
             lines.append(f"- **Last attempt**: {last_txt}")
             lines.append("")
 
+    reading = evidence.get("reading")
+    if reading:
+        lines.append("## Research for the leading issue")
+        papers = reading["papers"]
+        if papers:
+            lines.append(
+                "Recent search results to review · "
+                + " · ".join(
+                    f"[arXiv {paper['id']}](https://arxiv.org/abs/{paper['id']}) ({paper['date']})"
+                    for paper in papers
+                )
+            )
+        if reading["offline"]:
+            lines.append("The latest lookup failed. Any listed results are from the local cache.")
+        elif not papers:
+            lines.append("No dated results available for this topic yet.")
+        lines.append("")
     patterns = evidence["patterns"]
     lines.append("## Recurring Verified Tool Patterns (>=3 distinct runs)")
     lines.append("")

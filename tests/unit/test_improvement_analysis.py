@@ -248,13 +248,14 @@ def test_anonymized_bmbp_sample(store: ImprovementStore, tmp_path: Path) -> None
         ("list_windows", "read_only"),
     }
     (row,) = summaries(store)
-    assert (row["retries"], row["verified"], row["ok"], row["outcome"]) == (2, 0, 0, "unknown")
+    assert (row["retries"], row["verified"], row["ok"], row["outcome"]) == (0, 0, 0, "unknown")
     assert row["first_verified_ms"] is None and row["error_code"] is None
     buckets = {
         r["flow"]: r
         for r in store.conn.execute("SELECT * FROM time_buckets WHERE stage = 'action'")
     }
-    assert buckets["bring_to_front"]["retry_count"] == 2
+    assert buckets["bring_to_front"]["retry_count"] == 0
+    assert buckets["bring_to_front"]["failure_count"] == 2
     for tool, count, mean in (
         ("launch_app", 2, 3949),
         ("get_window_state", 7, 199),
@@ -287,7 +288,7 @@ def test_rank_issues_caps_thresholds_and_baseline(store: ImprovementStore, tmp_p
     many_issues(store, tmp_path / "in", "bbbbbbb", 900)
     issues = analyzer.rank_issues(store, baseline_rev="aaaaaaa")
     assert len(issues) == 5
-    lost = [i.estimated_time_lost_ms for i in issues]
+    lost = [i.estimated_time_lost_ms + i.priority_penalty_ms for i in issues]
     assert lost == sorted(lost, reverse=True)
     assert analyzer.rank_issues(store, min_samples=5) == []
 

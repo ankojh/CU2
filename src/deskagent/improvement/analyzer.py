@@ -152,6 +152,15 @@ class RankedIssue:
     recommended_experiment: str
     samples_ms: tuple[float, ...]
     last_attempt: dict[str, Any] | None
+    failure_count: int = 0
+
+    @property
+    def priority_penalty_ms(self) -> float:
+        return (
+            5000 * self.timeout_count
+            + 1000 * self.incomplete_count
+            + 250 * (self.failure_count + self.retry_count)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -173,6 +182,9 @@ class RankedIssue:
             "timeout_count": self.timeout_count,
             "incomplete_count": self.incomplete_count,
             "retry_count": self.retry_count,
+            "failure_count": self.failure_count,
+            "excess_delay_ms": round(self.estimated_time_lost_ms, 2),
+            "priority_penalty_ms": self.priority_penalty_ms,
             "top_errors": [{"code": k, "count": v} for k, v in self.top_errors],
             "confidence": self.confidence,
             "code_location": self.code_location,
@@ -287,10 +299,8 @@ def _summarize_single_run(
             action_spans.append((s_ms, e_ms))
         end_flags = json.loads(str(end_ev["flags_json"]))
         end_err = end_ev.get("error_code")
-        if end_flags.get("ok") is False:
-            if end_err:
-                error_code = str(end_err)
-            retries += 1
+        if end_flags.get("ok") is False and end_err:
+            error_code = str(end_err)
         stage_obs.append(
             {
                 "stage": "action",
@@ -298,7 +308,8 @@ def _summarize_single_run(
                 "duration_ms": max(0.0, e_ms - s_ms),
                 "timeout": end_err == "timeout",
                 "incomplete": False,
-                "retry": end_flags.get("ok") is False,
+                "retry": False,
+                "failure": end_flags.get("ok") is False,
                 "error_code": str(end_err) if end_err else None,
             }
         )
@@ -445,7 +456,8 @@ def _summarize_single_run(
                 }
             )
         elif ev == "scene_ready":
-            dur = max(0.0, float(r["mono_ms"]) - t0_ms)
+            elapsed = float(r["mono_ms"]) - t0_ms
+            dur = max(0.0, elapsed - float(m.get("started_rel_ms", 0)))
             stage_obs.append(
                 {
                     "stage": "scene_ready",
@@ -484,11 +496,11 @@ def _summarize_single_run(
                 timed_out = True
 
     # Independent verification timing (CU-02): first verified change only.
-    if not interrupted and not owner_veto:
+    if not interrupted and not stopped and not owner_veto and run_starts:
         for r in ordered:
             ev = str(r["event"])
             at_ms = float(r["mono_ms"])
-            if at_ms < t0_ms:
+            if at_ms < t0_ms or at_ms > t_end_ms:
                 continue
             step_id = r.get("step_id")
             if ev == "change_verified":
@@ -501,7 +513,12 @@ def _summarize_single_run(
                     break
             if ev == "target_frontmost" and step_id:
                 pair = paired_actions.get(str(step_id))
-                if pair and str(pair[0].get("tool") or "") == "launch_app":
+                if (
+                    pair
+                    and str(pair[0].get("tool") or "") == "launch_app"
+                    and float(pair[1]["mono_ms"]) <= at_ms
+                    and json.loads(pair[1]["flags_json"]).get("ok") is True
+                ):
                     first_verified_ms = max(0.0, at_ms - t0_ms)
                     break
 
@@ -523,7 +540,7 @@ def _summarize_single_run(
         {
             "stage": "run_total",
             "flow": path_kind,
-            "duration_ms": first_verified_ms if first_verified_ms is not None else duration_ms,
+            "duration_ms": max(0.0, duration_ms - human_wait_ms),
             "timeout": timed_out,
             "incomplete": outcome in ("unknown", "interrupted", "timeout", "failed"),
             "retry": retries > 0,
@@ -585,24 +602,28 @@ def _rebuild_time_buckets_for_days(
             )
             run_rows = conn.execute(
                 """
-                SELECT run_id, generation FROM run_summaries
+                SELECT run_id, generation, stages_json FROM run_summaries LEFT JOIN run_observations USING(host,run_id,generation)
                 WHERE day_bucket = ? AND host = ? AND source_rev = ? AND warm_class = ?
                 """,
                 (day_bucket, host, source_rev, warm_class),
             ).fetchall()
             bucket_acc: dict[tuple[str, str], dict[str, Any]] = {}
             for rr in run_rows:
-                ev_rows = conn.execute(
-                    """
-                    SELECT * FROM events
-                    WHERE host = ? AND run_id = ? AND generation = ?
-                    ORDER BY mono_ms, seq
-                    """,
-                    (host, rr["run_id"], rr["generation"]),
-                ).fetchall()
-                if not ev_rows:
-                    continue
-                _, obs = _summarize_single_run([dict(e) for e in ev_rows])
+                if rr["stages_json"] is not None:
+                    obs = json.loads(rr["stages_json"])
+                else:
+                    # One-time migration for an existing summary predating the stage cache.
+                    ev_rows = conn.execute(
+                        "SELECT * FROM events WHERE host = ? AND run_id = ? AND generation = ? ORDER BY mono_ms, seq",
+                        (host, rr["run_id"], rr["generation"]),
+                    ).fetchall()
+                    if not ev_rows:
+                        continue
+                    _, obs = _summarize_single_run([dict(e) for e in ev_rows])
+                    conn.execute(
+                        "INSERT INTO run_observations VALUES (?,?,?,?)",
+                        (host, rr["run_id"], rr["generation"], json.dumps(obs)),
+                    )
                 for item in obs:
                     bk = (str(item["stage"]), str(item["flow"]))
                     acc = bucket_acc.setdefault(
@@ -614,6 +635,7 @@ def _rebuild_time_buckets_for_days(
                             "timeout_count": 0,
                             "incomplete_count": 0,
                             "retry_count": 0,
+                            "failure_count": 0,
                             "errors": Counter(),
                             "samples": [],
                         },
@@ -626,6 +648,8 @@ def _rebuild_time_buckets_for_days(
                         acc["timeout_count"] += 1
                     if item["incomplete"]:
                         acc["incomplete_count"] += 1
+                    if item.get("failure"):
+                        acc["failure_count"] += 1
                     if item["retry"]:
                         acc["retry_count"] += 1
                     if item["error_code"]:
@@ -638,8 +662,8 @@ def _rebuild_time_buckets_for_days(
                     INSERT INTO time_buckets(
                         day_bucket, host, source_rev, warm_class, stage, flow,
                         count, sum_ms, max_ms, timeout_count, incomplete_count,
-                        retry_count, error_counts_json, samples_json, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        retry_count, failure_count, error_counts_json, samples_json, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         day_bucket,
@@ -654,6 +678,7 @@ def _rebuild_time_buckets_for_days(
                         int(acc["timeout_count"]),
                         int(acc["incomplete_count"]),
                         int(acc["retry_count"]),
+                        int(acc["failure_count"]),
                         json.dumps(
                             dict(acc["errors"].most_common(5)),
                             sort_keys=True,
@@ -687,7 +712,13 @@ def recompute_affected_runs(
             ).fetchall()
             if not rows:
                 continue
-            summary, _ = _summarize_single_run([dict(r) for r in rows])
+            old = conn.execute(
+                "SELECT day_bucket, host, source_rev, warm_class FROM run_summaries WHERE host=? AND run_id=? AND generation=?",
+                (host, run_id, generation),
+            ).fetchone()
+            if old is not None:
+                bucket_slices.add(tuple(old))
+            summary, observations = _summarize_single_run([dict(r) for r in rows])
             conn.execute(
                 """
                 INSERT OR REPLACE INTO run_summaries(
@@ -703,6 +734,10 @@ def recompute_affected_runs(
                 )
                 """,
                 tuple(summary.values()),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO run_observations VALUES (?,?,?,?)",
+                (host, run_id, generation, json.dumps(observations, separators=(",", ":"))),
             )
             bucket_slices.add(
                 (
@@ -813,6 +848,7 @@ def rank_issues(
     grouped: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     baselines: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
 
+    totals: Counter[tuple[str, str, str, str]] = Counter()
     for r in rows:
         stage = str(r["stage"])
         flow = str(r["flow"])
@@ -822,6 +858,7 @@ def rank_issues(
         samples = [float(x) for x in json.loads(str(r["samples_json"]))]
         if baseline_rev and rev == baseline_rev:
             baselines[(host, warm, stage, flow)].extend(samples)
+        totals[stage, host, rev, warm] += int(r["count"])
         key = (stage, flow, host, rev, warm)
         acc = grouped.setdefault(
             key,
@@ -832,6 +869,7 @@ def rank_issues(
                 "timeout_count": 0,
                 "incomplete_count": 0,
                 "retry_count": 0,
+                "failure_count": 0,
                 "errors": Counter(),
                 "samples": [],
             },
@@ -842,12 +880,10 @@ def rank_issues(
         acc["timeout_count"] += int(r["timeout_count"])
         acc["incomplete_count"] += int(r["incomplete_count"])
         acc["retry_count"] += int(r["retry_count"])
+        acc["failure_count"] += int(r["failure_count"])
         for ek, ev in json.loads(str(r["error_counts_json"])).items():
             acc["errors"][str(ek)] += int(ev)
         acc["samples"].extend(samples)
-
-    total_runs_row = store.conn.execute("SELECT COUNT(*) AS n FROM run_summaries").fetchone()
-    denominator_runs = int(total_runs_row["n"]) if total_runs_row else 0
 
     candidates = store.list_candidates(limit=100)
     last_attempt_by_finding: dict[str, dict[str, Any]] = {}
@@ -872,11 +908,14 @@ def rank_issues(
         p95 = compute_percentile(samples, 95.0)
         target = _STAGE_TARGET_MS.get(stage, 250.0)
         excess_ms = sum(max(0.0, x - target) for x in samples)
-        # Weight reliability penalties so timeouts/failures/retries surface clearly.
+        # Reliability affects ranking but is not elapsed time. For capped buckets,
+        # scale the bounded sample estimate to the observed number of calls.
+        if samples:
+            excess_ms *= count / len(samples)
         penalty_ms = (
             int(acc["timeout_count"]) * 5000.0
             + int(acc["incomplete_count"]) * 1000.0
-            + int(acc["retry_count"]) * 250.0
+            + (int(acc["retry_count"]) + int(acc["failure_count"])) * 250.0
         )
         time_lost = excess_ms + penalty_ms
         if time_lost <= 0.0:
@@ -894,25 +933,40 @@ def rank_issues(
                 source_rev=rev,
                 warm_class=warm,
                 count=count,
-                denominator=max(count, denominator_runs),
+                denominator=totals[stage, host, rev, warm],
                 p50_ms=p50,
                 p95_ms=p95,
                 baseline_p50_ms=base_p50,
                 delta_ms=delta,
-                estimated_time_lost_ms=time_lost,
+                estimated_time_lost_ms=excess_ms,
                 timeout_count=int(acc["timeout_count"]),
                 incomplete_count=int(acc["incomplete_count"]),
                 retry_count=int(acc["retry_count"]),
+                failure_count=int(acc["failure_count"]),
                 top_errors=tuple(acc["errors"].most_common(3)),
                 confidence=_confidence_label(count),
-                code_location=_STAGE_CODE_LOCATIONS.get(stage, "src/deskagent/improvement"),
-                recommended_experiment=_STAGE_EXPERIMENTS.get(
-                    stage, "Reproduce on matched fixture and measure before/after p50/p95."
+                code_location=(
+                    "mac/DeskAgent/FrontWindow.swift"
+                    if stage == "action" and flow in {"launch_app", "bring_to_front"}
+                    else _STAGE_CODE_LOCATIONS.get(stage, "src/deskagent/improvement")
+                ),
+                recommended_experiment=(
+                    "Check the target window immediately before raising it. Compare failed focus calls and p95 launch time on matched runs."
+                    if stage == "action" and flow in {"bring_to_front", "launch_app"}
+                    else _STAGE_EXPERIMENTS.get(
+                        stage, "Reproduce on matched fixture and measure before/after p50/p95."
+                    )
                 ),
                 samples_ms=tuple(samples[-3:]),
                 last_attempt=last_attempt_by_finding.get(fid),
             )
         )
 
-    issues.sort(key=lambda item: (-item.estimated_time_lost_ms, -item.count, item.finding_id))
+    issues.sort(
+        key=lambda item: (
+            -(item.estimated_time_lost_ms + item.priority_penalty_ms),
+            -item.count,
+            item.finding_id,
+        )
+    )
     return issues[: max(1, limit)]
