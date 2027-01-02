@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000060 /* LocalSpeechInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000060 /* LocalSpeechInput.swift */; };
+		AA0000000000000000000001 /* LocalSpeech in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000002 /* LocalSpeech */; };
 		A10000000000000000000022 /* SpeechLiveCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000022 /* SpeechLiveCheck.swift */; };
 		A10000000000000000000021 /* SpeechInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000021 /* SpeechInput.swift */; };
 		A10000000000000000000020 /* SpeechEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000020 /* SpeechEvents.swift */; };
@@ -76,6 +78,7 @@
 
 /* Begin PBXFileReference section */
 		B10000000000000000000022 /* SpeechLiveCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechLiveCheck.swift; sourceTree = "<group>"; };
+		B10000000000000000000060 /* LocalSpeechInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSpeechInput.swift; sourceTree = "<group>"; };
 		B10000000000000000000021 /* SpeechInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechInput.swift; sourceTree = "<group>"; };
 		B10000000000000000000020 /* SpeechEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechEvents.swift; sourceTree = "<group>"; };
 		B10000000000000000000001 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
@@ -152,6 +155,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA0000000000000000000001 /* LocalSpeech in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -226,6 +230,7 @@
 				B10000000000000000000046 /* CloudSpeechSource.swift */,
 				B10000000000000000000035 /* DevSpeechFile.swift */,
 				B10000000000000000000034 /* SpeechActivityGate.swift */,
+                B10000000000000000000060 /* LocalSpeechInput.swift */,
                 B10000000000000000000021 /* SpeechInput.swift */,
                 B10000000000000000000020 /* SpeechEvents.swift */,
                 B10000000000000000000022 /* SpeechLiveCheck.swift */,
@@ -281,6 +286,9 @@
 			dependencies = (
 			);
 			name = DeskAgent;
+			packageProductDependencies = (
+				AA0000000000000000000002 /* LocalSpeech */,
+			);
 			productName = DeskAgent;
 			productReference = B90000000000000000000001 /* DeskAgent.app */;
 			productType = "com.apple.product-type.application";
@@ -329,6 +337,9 @@
 				Base,
 			);
 			mainGroup = C00000000000000000000001;
+			packageReferences = (
+				AA0000000000000000000003 /* XCLocalSwiftPackageReference "LocalSpeech" */,
+			);
 			productRefGroup = C90000000000000000000001 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -410,6 +421,7 @@
 				A10000000000000000000046 /* CloudSpeechSource.swift in Sources */,
 				A10000000000000000000035 /* DevSpeechFile.swift in Sources */,
 				A10000000000000000000034 /* SpeechActivityGate.swift in Sources */,
+                A10000000000000000000060 /* LocalSpeechInput.swift in Sources */,
                 A10000000000000000000021 /* SpeechInput.swift in Sources */,
                 A10000000000000000000020 /* SpeechEvents.swift in Sources */,
                 A10000000000000000000022 /* SpeechLiveCheck.swift in Sources */,
@@ -581,6 +593,20 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AA0000000000000000000003 /* XCLocalSwiftPackageReference "LocalSpeech" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = LocalSpeech;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA0000000000000000000002 /* LocalSpeech */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = LocalSpeech;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = AB0000000000000000000011 /* Project object */;
 }

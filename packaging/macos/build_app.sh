@@ -69,6 +69,7 @@ ditto "$python_root/" "$resources/python/"
 cp packaging/macos/worker_entry.py "$resources/worker/worker.py"
 cp packaging/macos/licenses/CuaDriver-LICENSE.txt "$resources/licenses/"
 cp packaging/macos/licenses/CuaDriver-THIRD_PARTY_NOTICES.md "$resources/licenses/"
+cp packaging/macos/licenses/LocalSpeech-NOTICES.txt "$resources/licenses/"
 ln -sf python3.12 "$resources/python/bin/python3" 2>/dev/null || true
 
 wheel_tmp="$build_root/wheel"

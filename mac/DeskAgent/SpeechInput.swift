@@ -15,7 +15,13 @@ enum SpeechInput {
         @unknown default: return "unknown"
         }
     }
+    /// Set at launch: wraps Apple's recogniser with the local model.
+    static var makeLocal: ((_ fallback: @escaping () -> SpeechSource) -> SpeechSource)?
     static func make() -> SpeechSource {
+        guard isSupported, let makeLocal else { return makeApple() }
+        return makeLocal { makeApple() }
+    }
+    static func makeApple() -> SpeechSource {
         if #available(macOS 26, *) { return OnDeviceSpeechInput() }
         return UnavailableSpeechInput()
     }
@@ -341,17 +347,10 @@ final class OnDeviceSpeechInput: SpeechSource, SpeechStatusSource, @unchecked Se
 }
 
 enum SpeechTranscribeCommand {
-    static func run(_ arguments: [String]) -> Never {
-        guard let path = arguments.first, #available(macOS 26, *) else {
-            fputs("Usage: DeskAgent --transcribe <file> [--locale en_IN] [--context TextEdit,Notes]\nRequires macOS 26.\n", stderr); exit(2)
-        }
-        func option(_ key: String) -> String? {
-            guard let i = arguments.firstIndex(of: key), i + 1 < arguments.count else { return nil }
-            return arguments[i + 1]
-        }
-        let source = OnDeviceSpeechInput()
+    /// One JSON line per event; levels are left out.
+    static func printer() -> (SpeechEvent) -> Void {
         let start = ProcessInfo.processInfo.systemUptime
-        source.onEvent = { event in
+        return { event in
             var row: [String: Any] = ["time": ProcessInfo.processInfo.systemUptime - start]
             switch event {
             case .started: row["event"] = "started"
@@ -362,6 +361,17 @@ enum SpeechTranscribeCommand {
             }
             if let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]), let line = String(data: data, encoding: .utf8) { print(line); fflush(stdout) }
         }
+    }
+    static func run(_ arguments: [String]) -> Never {
+        guard let path = arguments.first, #available(macOS 26, *) else {
+            fputs("Usage: DeskAgent --transcribe <file> [--engine apple] [--locale en_IN] [--context TextEdit,Notes]\nRequires macOS 26.\n", stderr); exit(2)
+        }
+        func option(_ key: String) -> String? {
+            guard let i = arguments.firstIndex(of: key), i + 1 < arguments.count else { return nil }
+            return arguments[i + 1]
+        }
+        let source = OnDeviceSpeechInput()
+        source.onEvent = printer()
         Task { @MainActor in
             do {
                 try await source.transcribe(file: URL(fileURLWithPath: path), locale: option("--locale") ?? SpeechInput.localeIdentifier,

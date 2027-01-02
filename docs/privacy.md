@@ -120,8 +120,10 @@ provider calls by default.
 - Speech input has three modes (`On-Device` by default, `Cloud`, and `Typed
   Only`):
   - **On-Device (default):** audio does not leave the Mac and is not saved.
-    Apple's on-device Speech framework transcribes in memory; only recognised
-    words become prompt text.
+    A local Parakeet model transcribes in memory (Apple's on-device Speech
+    framework until the model has loaded); only recognised words become prompt
+    text. The model is downloaded once from `huggingface.co`; that request
+    carries no audio or text.
   - **Cloud (opt-in, off by default):** nothing from Apple's Speech framework
     is created, asked for, or downloaded, and there is no fallback to on-device
     speech. Before any microphone capture or WebSocket connection opens, the

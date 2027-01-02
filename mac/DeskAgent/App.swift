@@ -98,6 +98,7 @@ enum DeskAgentHost {
             Darwin.exit(0)
         }
         if let index = CommandLine.arguments.firstIndex(of: "--transcribe") {
+            LocalTranscribeCommand.run(Array(CommandLine.arguments.dropFirst(index + 1)))
             SpeechTranscribeCommand.run(Array(CommandLine.arguments.dropFirst(index + 1)))
         }
         if let index = CommandLine.arguments.firstIndex(of: "--ask") {
@@ -200,6 +201,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = notification
+        if LocalSpeechEngine.isBuiltIn {
+            SpeechInput.makeLocal = { LocalSpeechInput(fallback: $0) }
+            LocalSpeechEngine.shared.onChange = { [weak self] in self?.updateMenuPresentation() }
+        }
         do {
             _ = try ApplicationSupportDirectory.ensure()
         } catch {
@@ -682,6 +687,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         for item in speechModeMenuItems {
             item.state = (item.representedObject as? String) == activeSpeechTag ? .on : .off
+            if item.representedObject as? String == "on_device" {
+                switch LocalSpeechEngine.shared.state {
+                case .downloading(let percent): item.title = "On-Device (downloading better speech, \(percent)%)"
+                case .failed: item.title = "On-Device (Apple speech; better speech did not load)"
+                default: item.title = "On-Device (Mac only)"
+                }
+            }
         }
         speechLanguageMenuItem?.isHidden = (currentSpeechMode != .onDevice)
         let busy = sessionStarted || promptAgent.phase == .running
@@ -1073,6 +1085,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         promptAgent.liveRequestDriver.partialsPrepareOnly = (mode == .cloud)
         switch mode {
         case .onDevice:
+            LocalSpeechEngine.shared.prepare()
             promptBar.voice.replaceSource(SpeechInput.make(), silenceTimeout: 120)
         case .typedOnly:
             promptBar.voice.replaceSource(TypedOnlySpeechSource(), isAvailable: false, silenceTimeout: 120)
