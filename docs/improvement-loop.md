@@ -97,6 +97,7 @@ PYTHONPATH=src python3.12 -m deskagent.improvement.cli --state-dir "$HOME/.local
 
 Subcommands:
 - `cycle [--inbox-dir] [--digest-dir] [--db-path] [--repo-clone] [--worktrees-dir] [--min-samples 2] [--max-candidates-per-day 1] [--cooldown-hours 24] [--baseline-rev REV] [--no-prune-inbox] [--no-edits] [--no-fetch] [--no-research]`
+  - Wires `default_proposal_provider`, `run_trusted_functional_gate`, and `run_trusted_offline_benchmark` by default (pure-Python structural/control-flow verification without executing fetched repository code); iterates ranked eligible issues, skips `deduped_or_cooling`/`no_proposal`, and deduplicates identical `(base_sha, feature_flag)` patches across related findings (e.g. `launch_app` and `bring_to_front`).
 - `ingest [--inbox-dir] [--no-prune-inbox]`
 - `digest [--digest-dir] [--baseline-rev REV] [--print-markdown]`
 - `status`
@@ -192,7 +193,7 @@ Common operator actions:
 - **Dedicated clone `git fetch` failure:** `GIT_TERMINAL_PROMPT=0` prevents hanging; ingestion and digest still complete, edits are deferred (`fetch_status="fetch_failed"`).
 - **Lock contention:** `cycle.lock` (`LOCK_EX | LOCK_NB`) causes overlapping invocations to exit cleanly with `locked_out: true` and no DB/repo changes.
 - **Candidate test failure / regression / no improvement:** isolated worktree is discarded; no branch commit is created.
-- **Post-release regression:** `evaluate_released_candidates` compares matched `deployed` runs against baseline after `release_rev`, marks candidate regressed, disables feature flag, and records revert command.
+- **Post-release regression:** `evaluate_released_candidates` compares strictly matched `deployed` live runs (`source_rev == release_rev`, matching `baseline_host`, `baseline_stage`, `baseline_flow`, `baseline_warm_class`) against recorded `baseline_live_p50_ms` (never synthetic benchmark values, no unmatched fallback), marks candidate regressed, disables feature flag, and records revert command.
 
 ## Real Cache Integration & Measured Result
 
@@ -232,13 +233,31 @@ Seeded in `deskagent.improvement.research` with `evidence_only=True` and `truste
 - **GUI vs. CLI** — prefer structured CLI/API calls over slow UI actions when permitted.
 - **OpenTelemetry sensitive-data guidance** — keep telemetry strictly content-free and allowlisted.
 
-## Swift / macOS Inspection Notes (Read-Only)
+## Deterministic Source Target & Swift Telemetry Notes
 
-`swift` / `swiftc` are not installed on this Linux mini, so no Swift files were modified.
-Read-only inspection found:
-- `mac/DeskAgent/SceneReader.swift`: already implements a bounded in-memory scene cache (`maxAge: TimeInterval = 1`, `maxEntries = 16`, `revision: UInt64`, `invalidate(reason: SceneInvalidationReason)`, lines 616–979). It does not yet emit hit/miss/invalidation counters to `RunLog`.
-- `mac/DeskAgent/RunLog.swift`: JSONL writer (`write(_ line: Data)` at line 80) is the natural place to add content-free cache telemetry counters once verified on macOS with `swiftc`.
-- Follow-up on macOS: add content-free scene cache counter emission and compile/test with Xcode/SwiftPM.
+- **Candidate optimization target (`mac/DeskAgent/FrontWindow.swift` `raiseForLaunch`):**
+  - `deterministic_front_window_launch_proposal` targets `stage="action"`, `flow` in
+    `("launch_app", "bring_to_front")` (matching real BMBP `launch_app` / `bring_to_front`
+    telemetry) and inserts an `if isInFront(target) { complete(true); return }` fast-path
+    immediately before `expectActivation(pid: pid, seconds: bringLimit + 3.0)` while
+    keeping the full raise/poll fallback and `isInFront` safety invariants intact.
+  - Verified offline via `run_trusted_functional_gate` (brace-balanced, comment/string-aware
+    invariant check; zero execution of fetched code) and `run_trusted_offline_benchmark`
+    (`action.launch_app.bring_calls_per_launch` static 8-case trace simulation:
+    `1.0 -> 0.375`, `-62.5%`, `evidence_kind="branch_test"` — **not** a live macOS timing claim).
+- **Content-free scene cache telemetry (`mac/DeskAgent/{RunLog,SceneReader,PromptAgent}.swift`):**
+  - `RunLog.sceneCache(outcome:reason:durationMs:workAvoided:)` emits content-free
+    `event: "cache_event"`, `tool: "scene_cache"` records.
+  - `SceneReader` exposes `onCacheEvent` and counters (`cacheHits`, `coalescedHits`,
+    `cacheMisses`, `cacheInvalidations`), emitting on cache hits (`read_only_hit`),
+    coalesced in-flight hits (`coalesced`), misses (`absent`/`expired`) with capture
+    duration, and active-state invalidations (`hadState` guard, `SceneInvalidationReason.rawValue`).
+  - `PromptAgent.init` wires `sceneReader.onCacheEvent` with `[weak self]`.
+  - No scope, exclusion, revision, TTL (`maxAge = 1`), `maxEntries = 16`, or `budget = 0.150`
+    invariants were weakened.
+  - **Unverified on Linux:** `swift` / `swiftc` are not installed on this host, so macOS
+    compilation, Xcode build, and live macOS runtime verification remain for the macOS
+    verification step.
 
 ## Status Separation
 

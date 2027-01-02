@@ -64,16 +64,21 @@ __all__ = [
     "BenchmarkResult",
     "CycleConfig",
     "CycleResult",
+    "FunctionalGate",
     "ProposalEdit",
     "ProposalInput",
     "ProposalOutput",
     "ProposalValidationError",
     "check_candidate_paths",
+    "default_proposal_provider",
+    "deterministic_front_window_launch_proposal",
     "deterministic_profile_cache_proposal",
     "evaluate_released_candidates",
     "mark_candidate_released",
     "rollback_candidate",
     "run_cycle",
+    "run_trusted_functional_gate",
+    "run_trusted_offline_benchmark",
     "validate_proposal",
 ]
 
@@ -90,6 +95,7 @@ ALLOWED_EDIT_PREFIXES: tuple[str, ...] = (
     "src/deskagent/improvement/cache.py",
     "src/deskagent/improvement/cache_config.json",
     "mac/DeskAgent/SceneReader.swift",
+    "mac/DeskAgent/FrontWindow.swift",
 )
 
 # Prohibited paths/substrings: approval, Stop, isolation, credentials, scheduler,
@@ -246,6 +252,7 @@ class CycleResult:
 
 ProposalProvider = Callable[[ProposalInput, Path], ProposalOutput | None]
 BenchmarkRunner = Callable[[Path, RankedIssue], BenchmarkResult]
+FunctionalGate = Callable[[Path, ProposalOutput], tuple[bool, str]]
 
 
 @contextlib.contextmanager
@@ -341,12 +348,161 @@ def _apply_edits(worktree: Path, edits: Sequence[ProposalEdit]) -> None:
         target.write_text(updated, encoding="utf-8")
 
 
+def _strip_swift_comments_and_strings(src: str, *, keep_strings: bool = False) -> str:
+    """Replace Swift string literal contents and comments with spaces (preserve length/newlines)."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch == '"':
+            out.append('"' if keep_strings else " ")
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(src[i : i + 2] if keep_strings else "  ")
+                    i += 2
+                    continue
+                out.append(c if keep_strings else ("\n" if c == "\n" else " "))
+                i += 1
+                if c == '"':
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_brace_block(src: str, start_anchor: str) -> tuple[str, str] | None:
+    """Return ``(raw_block, masked_block)`` for the first brace block after *start_anchor*."""
+    idx = src.find(start_anchor)
+    if idx < 0:
+        return None
+    masked = _strip_swift_comments_and_strings(src)
+    brace_open = masked.find("{", idx + len(start_anchor))
+    if brace_open < 0:
+        return None
+    depth = 0
+    for pos in range(brace_open, len(masked)):
+        if masked[pos] == "{":
+            depth += 1
+        elif masked[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[brace_open + 1 : pos], masked[brace_open + 1 : pos]
+    return None
+
+
+def _has_raise_for_launch_fast_path(src: str) -> tuple[bool, int, int]:
+    """Check whether ``raiseForLaunch`` skips ``bringToFront`` when ``isInFront(target)`` is true."""
+    extracted = _extract_brace_block(src, "private func raiseForLaunch(")
+    if extracted is None:
+        return False, -1, -1
+    _, masked_body = extracted
+    expect_pos = masked_body.find("expectActivation(")
+    bring_pos = masked_body.find("raiser.bringToFront(")
+    if expect_pos < 0 or bring_pos < 0:
+        return False, -1, -1
+    guard_match = re.search(r"\bif\s+isInFront\s*\(\s*target\s*\)\s*\{", masked_body)
+    if guard_match is None or guard_match.start() >= expect_pos or guard_match.start() >= bring_pos:
+        return False, expect_pos, bring_pos
+    brace_open = guard_match.end() - 1
+    depth = 0
+    guard_end = -1
+    for pos in range(brace_open, len(masked_body)):
+        if masked_body[pos] == "{":
+            depth += 1
+        elif masked_body[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                guard_end = pos
+                break
+    if guard_end < 0:
+        return False, expect_pos, bring_pos
+    guard_inner = masked_body[brace_open + 1 : guard_end]
+    has_complete = re.search(r"\bcomplete\s*\(\s*true\s*\)", guard_inner) is not None
+    has_return = re.search(r"\breturn\b", guard_inner) is not None
+    return (has_complete and has_return), expect_pos, bring_pos
+
+
+_LAUNCH_GUARD_OLD = (
+    "            finish(Self.launchGuidance(app: app, pid: pid, windowID: windowID, inFront: inFront))\n"
+    "        }\n"
+    "        expectActivation(pid: pid, seconds: bringLimit + 3.0)"
+)
+_LAUNCH_GUARD_NEW = (
+    "            finish(Self.launchGuidance(app: app, pid: pid, windowID: windowID, inFront: inFront))\n"
+    "        }\n"
+    "        if isInFront(target) {\n"
+    "            complete(true)\n"
+    "            return\n"
+    "        }\n"
+    "        expectActivation(pid: pid, seconds: bringLimit + 3.0)"
+)
+
+
+def deterministic_front_window_launch_proposal(
+    proposal_input: ProposalInput,
+    repo_root: Path,
+) -> ProposalOutput | None:
+    """Skip redundant ``bringToFront`` after ``launch_app`` when ``isInFront(target)`` is already true."""
+    if proposal_input.stage != "action" or proposal_input.flow not in (
+        "launch_app",
+        "bring_to_front",
+    ):
+        return None
+    rel_path = "mac/DeskAgent/FrontWindow.swift"
+    target = repo_root / rel_path
+    if not target.is_file():
+        return None
+    try:
+        src = target.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    has_fast_path, _, _ = _has_raise_for_launch_fast_path(src)
+    if has_fast_path:
+        return None
+    if src.count(_LAUNCH_GUARD_OLD) != 1:
+        return None
+    return ProposalOutput(
+        finding_id=proposal_input.finding_id,
+        summary="Skip redundant bringToFront in raiseForLaunch when target is already in front",
+        rationale=(
+            "Observed launch_app/bring_to_front latency or failures; check fresh "
+            "isInFront(target) before expectActivation/bringToFront while preserving "
+            "the full raise and poll fallback for non-front windows."
+        ),
+        feature_flag="launch_front_check",
+        edits=(ProposalEdit(path=rel_path, old=_LAUNCH_GUARD_OLD, new=_LAUNCH_GUARD_NEW),),
+    )
+
+
 def deterministic_profile_cache_proposal(
     proposal_input: ProposalInput,
     repo_root: Path,
 ) -> ProposalOutput | None:
     """Deterministic bounded offline optimization for ``cache_config.json`` or profile cache."""
-    if proposal_input.stage not in ("profile_lookup", "scene_cache", "scene_ready"):
+    if proposal_input.stage != "profile_lookup":
         return None
     config_rel = "src/deskagent/improvement/cache_config.json"
     config_path = repo_root / config_rel
@@ -378,6 +534,184 @@ def deterministic_profile_cache_proposal(
         feature_flag="profile_cache",
         edits=(ProposalEdit(path=config_rel, old=old_text, new=new_text),),
     )
+
+
+def default_proposal_provider(
+    proposal_input: ProposalInput,
+    repo_root: Path,
+) -> ProposalOutput | None:
+    """Dispatch across deterministic, safe repository optimizations by stage/flow."""
+    for fn in (
+        deterministic_front_window_launch_proposal,
+        deterministic_profile_cache_proposal,
+    ):
+        proposal = fn(proposal_input, repo_root)
+        if proposal is not None:
+            return proposal
+    return None
+
+
+def _check_front_window_swift_gate(worktree: Path) -> tuple[bool, str]:
+    target = worktree / "mac/DeskAgent/FrontWindow.swift"
+    if not target.is_file():
+        return False, "missing_front_window_swift"
+    try:
+        src = target.read_text(encoding="utf-8")
+    except OSError:
+        return False, "unreadable_front_window_swift"
+    raise_block = _extract_brace_block(src, "private func raiseForLaunch(")
+    in_front_block = _extract_brace_block(src, "func isInFront(_ target: ResolvedTarget) -> Bool")
+    if raise_block is None or in_front_block is None:
+        return False, "unbalanced_or_missing_swift_blocks"
+    has_fast_path, _, _ = _has_raise_for_launch_fast_path(src)
+    if not has_fast_path:
+        return False, "missing_is_in_front_fast_path"
+    raw_raise, masked_raise = raise_block
+    no_comment_raise = _strip_swift_comments_and_strings(raw_raise, keep_strings=True)
+    required_raise = (
+        "let target = ResolvedTarget(pid: pid, windowID: windowID)",
+        "expectActivation(pid: pid, seconds: bringLimit + 3.0)",
+        "raiser.bringToFront(",
+        "pollForFront(",
+        "Self.launchGuidance(",
+    )
+    for token in required_raise:
+        if token not in masked_raise:
+            return False, f"missing_raise_invariant:{token[:24]}"
+    if 'logFrontCheck(tool: "launch_app"' not in no_comment_raise:
+        return False, "missing_raise_invariant:logFrontCheck"
+    _, masked_in_front = in_front_block
+    for token in ("frontmostPid()", "isOnScreen", "confirmedSheets", "sameDisplay"):
+        if token not in masked_in_front:
+            return False, f"missing_in_front_invariant:{token}"
+    return True, "ok"
+
+
+def _check_cache_config_gate(worktree: Path) -> tuple[bool, str]:
+    target = worktree / "src/deskagent/improvement/cache_config.json"
+    if not target.is_file():
+        return False, "missing_cache_config"
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False, "invalid_cache_config_json"
+    if not isinstance(raw, dict):
+        return False, "cache_config_not_object"
+    enabled = raw.get("profile_cache_enabled")
+    max_entries = raw.get("profile_cache_max_entries")
+    ttl_s = raw.get("profile_cache_ttl_s")
+    if not isinstance(enabled, bool):
+        return False, "invalid_enabled_flag"
+    if not isinstance(max_entries, int) or isinstance(max_entries, bool) or not (1 <= max_entries <= 1024):
+        return False, "unsafe_max_entries"
+    if not isinstance(ttl_s, int) or isinstance(ttl_s, bool) or not (1 <= ttl_s <= 3600):
+        return False, "unsafe_ttl_s"
+    return True, "ok"
+
+
+def run_trusted_functional_gate(
+    worktree: Path,
+    proposal: ProposalOutput,
+) -> tuple[bool, str]:
+    """Verify edited files structurally without executing fetched repository code."""
+    root = worktree.resolve()
+    touched = sorted({edit.path for edit in proposal.edits})
+    if not touched:
+        return False, "no_touched_files"
+    for rel_path in touched:
+        try:
+            safe_rel = check_candidate_paths(rel_path, allowed_prefixes=ALLOWED_EDIT_PREFIXES)
+        except ProposalValidationError as exc:
+            return False, f"disallowed_path:{exc}"
+        resolved = (root / safe_rel).resolve()
+        if root not in resolved.parents or not resolved.is_file():
+            return False, f"missing_target:{safe_rel}"
+        if safe_rel == "mac/DeskAgent/FrontWindow.swift":
+            ok, reason = _check_front_window_swift_gate(root)
+        elif safe_rel == "src/deskagent/improvement/cache_config.json":
+            ok, reason = _check_cache_config_gate(root)
+        else:
+            return False, f"no_trusted_gate_for:{safe_rel}"
+        if not ok:
+            return False, reason
+    return True, "ok"
+
+
+# Fixed deterministic offline launch scenarios: (label, is_in_front_after_poll).
+# Static control-flow evaluation only — NOT a live macOS runtime timing claim.
+_LAUNCH_TRACE_CASES: tuple[tuple[str, bool], ...] = (
+    ("already_front_cold_1", True),
+    ("already_front_cold_2", True),
+    ("already_front_warm_1", True),
+    ("already_front_warm_2", True),
+    ("already_front_single_window", True),
+    ("background_app_launch", False),
+    ("occluded_same_display", False),
+    ("offscreen_timeout", False),
+)
+
+_PROFILE_LOOKUP_SEQUENCE: tuple[str, ...] = (
+    "orders.search",
+    "workspace.create_draft",
+    "desktop.basic",
+    "orders.search",
+) * 4
+
+
+def run_trusted_offline_benchmark(worktree: Path, issue: RankedIssue) -> BenchmarkResult:
+    """Evaluate matched deterministic offline trace metrics without executing fetched code."""
+    if issue.stage == "action" and issue.flow in ("launch_app", "bring_to_front"):
+        target = worktree / "mac/DeskAgent/FrontWindow.swift"
+        if not target.is_file():
+            return BenchmarkResult("action.launch_app.bring_calls_per_launch", 0.0, 0, False)
+        try:
+            src = target.read_text(encoding="utf-8")
+        except OSError:
+            return BenchmarkResult("action.launch_app.bring_calls_per_launch", 0.0, 0, False)
+        if _extract_brace_block(src, "private func raiseForLaunch(") is None:
+            return BenchmarkResult("action.launch_app.bring_calls_per_launch", 0.0, 0, False)
+        has_fast_path, expect_pos, bring_pos = _has_raise_for_launch_fast_path(src)
+        if expect_pos < 0 or bring_pos < 0:
+            return BenchmarkResult("action.launch_app.bring_calls_per_launch", 0.0, 0, False)
+        bring_calls = sum(0 if (is_front and has_fast_path) else 1 for _, is_front in _LAUNCH_TRACE_CASES)
+        return BenchmarkResult(
+            metric_name="action.launch_app.bring_calls_per_launch",
+            value=round(bring_calls / len(_LAUNCH_TRACE_CASES), 4),
+            sample_count=len(_LAUNCH_TRACE_CASES),
+            ok=True,
+        )
+
+    if issue.stage == "profile_lookup":
+        target = worktree / "src/deskagent/improvement/cache_config.json"
+        if not target.is_file():
+            return BenchmarkResult("profile_lookup.disk_reads_per_lookup", 0.0, 0, False)
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return BenchmarkResult("profile_lookup.disk_reads_per_lookup", 0.0, 0, False)
+        if not isinstance(raw, dict):
+            return BenchmarkResult("profile_lookup.disk_reads_per_lookup", 0.0, 0, False)
+        enabled = raw.get("profile_cache_enabled") is True
+        max_entries = int(raw.get("profile_cache_max_entries", 0)) if enabled else 0
+        ttl_s = int(raw.get("profile_cache_ttl_s", 0)) if enabled else 0
+        cached: list[str] = []
+        disk_reads = 0
+        for fam in _PROFILE_LOOKUP_SEQUENCE:
+            if enabled and max_entries > 0 and ttl_s >= 1 and fam in cached:
+                continue
+            disk_reads += 1
+            if enabled and max_entries > 0 and ttl_s >= 1 and fam not in cached:
+                if len(cached) >= max_entries:
+                    cached.pop(0)
+                cached.append(fam)
+        return BenchmarkResult(
+            metric_name="profile_lookup.disk_reads_per_lookup",
+            value=round(disk_reads / len(_PROFILE_LOOKUP_SEQUENCE), 4),
+            sample_count=len(_PROFILE_LOOKUP_SEQUENCE),
+            ok=True,
+        )
+
+    return BenchmarkResult(f"{issue.stage}.p50_ms", issue.p50_ms, 0, False)
 
 
 def _git(repo: Path, *args: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
@@ -460,6 +794,11 @@ def _record_candidate(
     changed_files: Sequence[str] = (),
     revert_cmd: str | None = None,
     evidence_kind: str = "branch_test",
+    baseline_host: str | None = None,
+    baseline_stage: str | None = None,
+    baseline_flow: str | None = None,
+    baseline_warm_class: str | None = None,
+    baseline_live_p50_ms: float | None = None,
     cooldown_until: str | None = None,
     notes: str | None = None,
 ) -> None:
@@ -470,9 +809,11 @@ def _record_candidate(
             INSERT OR REPLACE INTO candidates(
                 dedupe_key, finding_id, state, base_sha, candidate_sha, branch_name,
                 metric_name, baseline_value, candidate_value, delta_pct, sample_count,
-                changed_files_json, revert_cmd, evidence_kind, cooldown_until, notes,
+                changed_files_json, revert_cmd, evidence_kind,
+                baseline_host, baseline_stage, baseline_flow, baseline_warm_class,
+                baseline_live_p50_ms, cooldown_until, notes,
                 created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 dedupe_key,
@@ -489,6 +830,11 @@ def _record_candidate(
                 json.dumps(list(changed_files), separators=(",", ":")),
                 revert_cmd,
                 evidence_kind,
+                baseline_host,
+                baseline_stage,
+                baseline_flow,
+                baseline_warm_class,
+                baseline_live_p50_ms,
                 cooldown_until,
                 notes,
                 now_iso,
@@ -506,6 +852,7 @@ def _run_candidate_attempt(
     ref_utc: datetime,
     proposal_provider: ProposalProvider,
     benchmark_runner: BenchmarkRunner | None,
+    functional_gate: FunctionalGate | None = None,
 ) -> tuple[str, str | None, str | None]:
     dedupe_key = hashlib.sha256(f"{issue.finding_id}|{base_sha}".encode()).hexdigest()[:24]
     if _is_deduped_or_cooling(
@@ -525,7 +872,7 @@ def _run_candidate_attempt(
         _git(config.repo_clone, "worktree", "remove", "--force", str(worktree))
         shutil.rmtree(worktree, ignore_errors=True)
 
-    add_wt = _git(config.repo_clone, "worktree", "add", "-B", branch_name, str(worktree), base_sha)
+    add_wt = _git(config.repo_clone, "worktree", "add", "-b", branch_name, str(worktree), base_sha)
     if add_wt.returncode != 0:
         return "worktree_failed", None, None
 
@@ -548,6 +895,19 @@ def _run_candidate_attempt(
         proposal = proposal_provider(proposal_in, worktree)
         if proposal is None:
             return "no_proposal", None, None
+
+        if proposal.feature_flag:
+            dup_flag = store.conn.execute(
+                """
+                SELECT 1 FROM candidates
+                WHERE base_sha = ? AND notes = ?
+                  AND state IN ('tested', 'released', 'regressed', 'rolled_back')
+                LIMIT 1
+                """,
+                (base_sha, proposal.feature_flag),
+            ).fetchone()
+            if dup_flag is not None:
+                return "deduped_or_cooling", None, None
 
         try:
             changed_files = validate_proposal(
@@ -583,13 +943,18 @@ def _run_candidate_attempt(
                 )
                 return "rejected_baseline_failed", None, None
 
-        if not config.test_command and benchmark_runner is None:
+        if not config.test_command and benchmark_runner is None and functional_gate is None:
             _record_candidate(
                 store,
                 dedupe_key=dedupe_key,
                 finding_id=issue.finding_id,
                 state="skipped",
                 base_sha=base_sha,
+                baseline_host=issue.host,
+                baseline_stage=issue.stage,
+                baseline_flow=issue.flow,
+                baseline_warm_class=issue.warm_class,
+                baseline_live_p50_ms=issue.p50_ms,
                 cooldown_until=cooldown_iso,
                 notes="no_verification_gate",
             )
@@ -608,6 +973,26 @@ def _run_candidate_attempt(
                 notes=f"apply_failed:{exc}"[:240],
             )
             return "rejected_apply_failed", None, None
+
+        if functional_gate is not None:
+            gate_ok, gate_reason = functional_gate(worktree, proposal)
+            if not gate_ok:
+                _record_candidate(
+                    store,
+                    dedupe_key=dedupe_key,
+                    finding_id=issue.finding_id,
+                    state="rejected",
+                    base_sha=base_sha,
+                    changed_files=changed_files,
+                    baseline_host=issue.host,
+                    baseline_stage=issue.stage,
+                    baseline_flow=issue.flow,
+                    baseline_warm_class=issue.warm_class,
+                    baseline_live_p50_ms=issue.p50_ms,
+                    cooldown_until=cooldown_iso,
+                    notes=f"functional_gate_failed:{gate_reason}"[:240],
+                )
+                return "rejected_tests_failed", None, None
 
         if config.test_command:
             try:
@@ -733,6 +1118,11 @@ def _run_candidate_attempt(
             changed_files=changed_files,
             revert_cmd=revert_cmd,
             evidence_kind="branch_test",
+            baseline_host=issue.host,
+            baseline_stage=issue.stage,
+            baseline_flow=issue.flow,
+            baseline_warm_class=issue.warm_class,
+            baseline_live_p50_ms=issue.p50_ms,
             notes=proposal.feature_flag,
         )
         keep_branch = True
@@ -794,10 +1184,11 @@ def rollback_candidate(
         sorted_flags = sorted(disabled_features)
         store.set_flag("disabled_features", sorted_flags)
         _write_disabled_features_file(store, sorted_flags)
+    preserved_note = str(row["notes"]) if row["notes"] else (flag or reason[:200])
     with store.transaction() as conn:
         conn.execute(
             "UPDATE candidates SET state = 'rolled_back', updated_at = ?, notes = ? WHERE id = ?",
-            (utc_now_iso(), reason[:200], candidate_id),
+            (utc_now_iso(), preserved_note[:200], candidate_id),
         )
     return {
         "ok": True,
@@ -814,38 +1205,46 @@ def evaluate_released_candidates(
     min_samples: int = DEFAULT_MIN_SAMPLE_COUNT,
     regression_pct: float = DEFAULT_REGRESSION_PCT,
 ) -> int:
-    """Compare matched deployed observations strictly AFTER release_rev is identified."""
+    """Compare strictly matched deployed live observations AFTER release_rev is identified."""
     released = store.conn.execute(
         "SELECT * FROM candidates WHERE state = 'released' AND release_rev IS NOT NULL"
     ).fetchall()
     regressed_count = 0
     for cand in released:
-        release_rev = str(cand["release_rev"])
-        baseline_val = cand["baseline_value"]
-        metric_name = str(cand["metric_name"] or "")
-        if baseline_val is None or float(baseline_val) <= 0:
+        release_rev = str(cand["release_rev"] or "").strip()
+        baseline_host = str(cand["baseline_host"] or "").strip()
+        baseline_stage = str(cand["baseline_stage"] or "").strip()
+        baseline_flow = str(cand["baseline_flow"] or "").strip()
+        baseline_warm = str(cand["baseline_warm_class"] or "").strip()
+        baseline_live = cand["baseline_live_p50_ms"]
+        if (
+            not release_rev
+            or not baseline_host
+            or not baseline_stage
+            or not baseline_flow
+            or not baseline_warm
+            or baseline_live is None
+            or float(baseline_live) <= 0
+        ):
             continue
-        stage = metric_name.split(".", 1)[0] if "." in metric_name else metric_name
-        finding_id = str(cand["finding_id"] or "")
-        all_stage_rows = store.conn.execute(
-            "SELECT host, flow, warm_class, samples_json FROM time_buckets WHERE source_rev = ? AND stage = ?",
-            (release_rev, stage),
+        rows = store.conn.execute(
+            """
+            SELECT samples_json FROM time_buckets
+            WHERE source_rev = ? AND host = ? AND stage = ? AND flow = ? AND warm_class = ?
+            """,
+            (release_rev, baseline_host, baseline_stage, baseline_flow, baseline_warm),
         ).fetchall()
-        matched_rows = [
-            r
-            for r in all_stage_rows
-            if hashlib.sha256(f"{stage}|{r['flow']}|{r['warm_class']}".encode()).hexdigest()[:12]
-            == finding_id.removeprefix("fnd_")
-        ]
-        rows = matched_rows if matched_rows else all_stage_rows
+        if not rows:
+            continue
         samples: list[float] = []
         for r in rows:
             samples.extend(float(x) for x in json.loads(str(r["samples_json"])))
         if len(samples) < min_samples:
             continue
         observed_p50 = compute_percentile(samples, 50.0)
-        threshold = float(baseline_val) * (1.0 + regression_pct / 100.0)
-        delta_pct = round(((observed_p50 - float(baseline_val)) / float(baseline_val)) * 100.0, 2)
+        base_live_f = float(baseline_live)
+        threshold = base_live_f * (1.0 + regression_pct / 100.0)
+        delta_pct = round(((observed_p50 - base_live_f) / base_live_f) * 100.0, 2)
         if observed_p50 > threshold:
             feature = str(cand["notes"] or "")
             disabled_features: list[str] = list(store.get_flag("disabled_features", []))
@@ -896,6 +1295,7 @@ def run_cycle(
     *,
     proposal_provider: ProposalProvider | None = None,
     benchmark_runner: BenchmarkRunner | None = None,
+    functional_gate: FunctionalGate | None = None,
     research_fetcher: Callable[[str], list[dict[str, str]]] | None = None,
     now_utc: datetime | None = None,
 ) -> CycleResult:
@@ -1026,16 +1426,30 @@ def run_cycle(
                         candidate_status = "deferred_no_base"
 
                 if base_sha is not None and issues:
-                    provider = proposal_provider or deterministic_profile_cache_proposal
-                    candidate_status, candidate_branch, candidate_sha = _run_candidate_attempt(
-                        store,
-                        issues[0],
-                        config=config,
-                        base_sha=base_sha,
-                        ref_utc=ref_utc,
-                        proposal_provider=provider,
-                        benchmark_runner=benchmark_runner,
-                    )
+                    provider = proposal_provider or default_proposal_provider
+                    saw_deduped = False
+                    for issue in issues:
+                        attempt_status, attempt_branch, attempt_sha = _run_candidate_attempt(
+                            store,
+                            issue,
+                            config=config,
+                            base_sha=base_sha,
+                            ref_utc=ref_utc,
+                            proposal_provider=provider,
+                            benchmark_runner=benchmark_runner,
+                            functional_gate=functional_gate,
+                        )
+                        if attempt_status == "deduped_or_cooling":
+                            saw_deduped = True
+                            continue
+                        if attempt_status == "no_proposal":
+                            continue
+                        candidate_status = attempt_status
+                        candidate_branch = attempt_branch
+                        candidate_sha = attempt_sha
+                        break
+                    else:
+                        candidate_status = "deduped_or_cooling" if saw_deduped else "no_proposal"
                     # Refresh digest to show latest candidate attempt.
                     issues = rank_issues(
                         store,

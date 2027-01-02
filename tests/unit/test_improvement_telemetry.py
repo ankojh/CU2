@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -621,6 +622,81 @@ def test_file_mode_end_to_end_into_store(tmp_path: Path) -> None:
         assert store.get_summary_counts()["processed_batches"] == 1
     for path in cfg.state_dir.rglob("*"):
         assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
+
+
+# --- Swift scene cache contract -----------------------------------------------
+
+
+def swift(name: str) -> str:
+    return (REPO / "mac" / "DeskAgent" / name).read_text(encoding="utf-8")
+
+
+def swift_scene_reasons() -> set[str]:
+    source = swift("SceneReader.swift")
+    enum = source.split("enum SceneInvalidationReason: String {", 1)[1].split("}", 1)[0]
+    literals = re.findall(r'onCacheEvent\?\("\w+", "(\w+)"', source)
+    misses = re.findall(r'missReason(?:: String)? = "(\w+)"', source)
+    return {*re.findall(r'= "(\w+)"', enum), *literals, *misses}
+
+
+SCENE_REASONS = (
+    "read_only_hit",
+    "coalesced",
+    "absent",
+    "expired",
+    "focus_change",
+    "move",
+    "mutation",
+    "exclusion",
+    "wake",
+    "takeover",
+    "stop",
+    "display_change",
+    "space_change",
+)
+
+
+def test_swift_emits_exactly_the_expected_scene_reasons() -> None:
+    assert swift_scene_reasons() == set(SCENE_REASONS)
+
+
+@pytest.mark.parametrize("outcome", ["hit", "miss", "invalidation"])
+@pytest.mark.parametrize("reason", SCENE_REASONS)
+def test_scene_cache_event_survives_sanitizing(outcome: str, reason: str) -> None:
+    event = sanitize(
+        {
+            "event": "cache_event",
+            "at": 2.0,
+            "tool": "scene_cache",
+            "cache_outcome": outcome,
+            "reason": reason,
+            "duration_ms": 1.5,
+            "work_avoided": 1,
+        }
+    )
+    assert (event["event"], event["tool"]) == ("cache_event", "scene_cache")
+    assert (event["cache_outcome"], event["reason"]) == (outcome, reason)
+    assert event["metrics"] == {"duration_ms": 1.5, "work_avoided": 1}
+
+
+def test_swift_scene_cache_wiring_and_limits() -> None:
+    reader = swift("SceneReader.swift")
+    assert "func sceneCache(" in swift("RunLog.swift")
+    wiring = swift("PromptAgent.swift").split("sceneReader.onCacheEvent", 1)[1][:250]
+    assert "[weak self]" in wiring and "self?.log.sceneCache(" in wiring
+    invalidate = reader.split("func invalidate(reason: SceneInvalidationReason) {", 1)[1]
+    assert "let hadState = !cache.isEmpty || !inFlight.isEmpty || lastTarget != nil" in invalidate
+    assert invalidate.index("let hadState") < invalidate.index("cache.removeAll()")
+    assert re.search(r"if hadState \{\s*cacheInvalidations \+= 1\s*onCacheEvent", invalidate)
+    for token in (
+        "static let maxAge: TimeInterval = 1\n",
+        "static let maxEntries = 16\n",
+        "static let budget: TimeInterval = 0.150\n",
+        "env.isExcluded(snapshot) || Self.isExcludedTarget(",
+        "env.isExcluded(current) || Self.isExcludedTarget(",
+        "if requiresExplicitScope || grantedScope != nil {",
+    ):
+        assert token in reader, token
 
 
 # --- batching, per-run revision and transport error redaction -----------------

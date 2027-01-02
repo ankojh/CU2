@@ -11,11 +11,12 @@ import sys
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
-from deskagent.improvement import loop
+from deskagent.improvement import digest, loop
 from deskagent.improvement.analyzer import RankedIssue, recompute_affected_runs
 from deskagent.improvement.loop import (
     BenchmarkResult,
@@ -24,9 +25,14 @@ from deskagent.improvement.loop import (
     ProposalEdit,
     ProposalInput,
     ProposalOutput,
+    deterministic_front_window_launch_proposal,
+    deterministic_profile_cache_proposal,
+    evaluate_released_candidates,
     mark_candidate_released,
     rollback_candidate,
     run_cycle,
+    run_trusted_functional_gate,
+    run_trusted_offline_benchmark,
 )
 from deskagent.improvement.sender import SenderConfig, run_sender_once
 from deskagent.improvement.store import ImprovementStore
@@ -406,3 +412,608 @@ def test_crash_after_ingest_is_recovered_next_cycle(world: World) -> None:
     with world.store() as store:
         assert recompute_affected_runs(store, ()) == 0
         assert store.get_summary_counts()["run_summaries"] == 3
+
+
+# --- FrontWindow proposal, trusted gates and offline benchmark -----------------
+
+REPO = Path(__file__).resolve().parents[2]
+BASE = "e09e272"
+FRONT_REL = "mac/DeskAgent/FrontWindow.swift"
+GUARD = "if isInFront(target) {"
+
+
+def base_sha() -> str:
+    found = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--verify", "-q", f"{BASE}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if found.returncode != 0:
+        pytest.skip(f"{BASE} is not in this checkout")
+    return found.stdout.strip()
+
+
+def base_front_window() -> str:
+    return git(REPO, "show", f"{base_sha()}:{FRONT_REL}") + "\n"
+
+
+def request(stage: str, flow: str) -> ProposalInput:
+    return ProposalInput(
+        finding_id="fnd_x",
+        stage=stage,
+        flow=flow,
+        base_sha="abc",
+        metric_name=f"{stage}.p50_ms",
+        baseline_p50_ms=3900.0,
+        sample_count=2,
+        allowed_prefixes=loop.ALLOWED_EDIT_PREFIXES,
+        max_files=3,
+        max_diff_lines=120,
+        code_location="x",
+    )
+
+
+def issue(stage: str, flow: str = "x") -> RankedIssue:
+    return cast(RankedIssue, SimpleNamespace(stage=stage, flow=flow, p50_ms=1.0))
+
+
+def tree(root: Path, rel: str, text: str) -> Path:
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_text(text, encoding="utf-8")
+    return root
+
+
+def proposal_for(rel: str) -> ProposalOutput:
+    return ProposalOutput("fnd_x", "s", "r", "f", (ProposalEdit(rel, "a", "b"),))
+
+
+def patched_front_window(root: Path) -> str:
+    original = base_front_window()
+    tree(root, FRONT_REL, original)
+    proposal = deterministic_front_window_launch_proposal(request("action", "launch_app"), root)
+    assert proposal is not None
+    (edit,) = proposal.edits
+    assert original.count(edit.old) == 1
+    return original.replace(edit.old, edit.new)
+
+
+@pytest.mark.parametrize("flow", ["launch_app", "bring_to_front"])
+def test_front_window_proposal_inserts_the_fast_path_once(tmp_path: Path, flow: str) -> None:
+    original = base_front_window()
+    tree(tmp_path, FRONT_REL, original)
+    proposal = deterministic_front_window_launch_proposal(request("action", flow), tmp_path)
+    assert proposal is not None and proposal.feature_flag == "launch_front_check"
+    (edit,) = proposal.edits
+    patched = original.replace(edit.old, edit.new)
+    block = f"        {GUARD}\n            complete(true)\n            return\n        }}\n"
+    anchor = "        expectActivation(pid: pid, seconds: bringLimit + 3.0)\n"
+    assert patched == original.replace(
+        edit.old, edit.old.replace(anchor.rstrip("\n"), block + anchor.rstrip("\n"))
+    )
+    assert patched.count(block + anchor) == 1
+
+    tree(tmp_path, FRONT_REL, patched)
+    assert deterministic_front_window_launch_proposal(request("action", flow), tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("stage", "flow"),
+    [("scene_ready", "launch_app"), ("scene_cache", "bring_to_front"), ("action", "click")],
+)
+def test_unrelated_issues_get_no_front_window_proposal(
+    tmp_path: Path, stage: str, flow: str
+) -> None:
+    tree(tmp_path, FRONT_REL, base_front_window())
+    assert deterministic_front_window_launch_proposal(request(stage, flow), tmp_path) is None
+
+
+@pytest.mark.parametrize("stage", ["scene_cache", "scene_ready", "profile_lookup"])
+def test_profile_cache_proposal_only_for_profile_lookup(tmp_path: Path, stage: str) -> None:
+    tree(tmp_path, CONFIG_REL, DISABLED_CONFIG)
+    proposal = deterministic_profile_cache_proposal(request(stage, "miss"), tmp_path)
+    assert (proposal is not None) is (stage == "profile_lookup")
+
+
+def test_gate_passes_safe_edits(tmp_path: Path) -> None:
+    tree(tmp_path, FRONT_REL, patched_front_window(tmp_path))
+    assert run_trusted_functional_gate(tmp_path, proposal_for(FRONT_REL)) == (True, "ok")
+    tree(tmp_path, CONFIG_REL, DISABLED_CONFIG)
+    assert run_trusted_functional_gate(tmp_path, proposal_for(CONFIG_REL)) == (True, "ok")
+
+
+def in_raise(source: str, old: str, new: str) -> str:
+    head, tail = source.split("private func raiseForLaunch(", 1)
+    assert old in tail
+    return head + "private func raiseForLaunch(" + tail.replace(old, new, 1)
+
+
+def in_is_in_front(source: str, token: str) -> str:
+    head, tail = source.split("func isInFront(_ target: ResolvedTarget) -> Bool", 1)
+    body, rest = tail.split("private static func targetKey", 1)
+    assert token in body
+    return (
+        head
+        + "func isInFront(_ target: ResolvedTarget) -> Bool"
+        + body.replace(token, "removed")
+        + "private static func targetKey"
+        + rest
+    )
+
+
+def test_gate_rejects_unpatched_front_window(tmp_path: Path) -> None:
+    tree(tmp_path, FRONT_REL, base_front_window())
+    ok, reason = run_trusted_functional_gate(tmp_path, proposal_for(FRONT_REL))
+    assert (ok, reason) == (False, "missing_is_in_front_fast_path")
+
+
+@pytest.mark.parametrize("token", ["raiser.bringToFront(", "pollForFront("])
+def test_gate_rejects_a_missing_fallback(tmp_path: Path, token: str) -> None:
+    broken = in_raise(patched_front_window(tmp_path), token, "removed(")
+    tree(tmp_path, FRONT_REL, broken)
+    assert not run_trusted_functional_gate(tmp_path, proposal_for(FRONT_REL))[0]
+
+
+@pytest.mark.parametrize(
+    "token", ["frontmostPid()", "isOnScreen", "confirmedSheets", "sameDisplay"]
+)
+def test_gate_rejects_a_missing_safety_check(tmp_path: Path, token: str) -> None:
+    tree(tmp_path, FRONT_REL, in_is_in_front(patched_front_window(tmp_path), token))
+    ok, reason = run_trusted_functional_gate(tmp_path, proposal_for(FRONT_REL))
+    assert (ok, reason) == (False, f"missing_in_front_invariant:{token}")
+
+
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        "// if isInFront(target) { complete(true); return }",
+        "/* if isInFront(target) { complete(true); return } */",
+        'log("if isInFront(target) { complete(true); return }")',
+    ],
+    ids=["line-comment", "block-comment", "string"],
+)
+def test_gate_ignores_a_hidden_fast_path(tmp_path: Path, decoy: str) -> None:
+    anchor = "        expectActivation(pid: pid, seconds: bringLimit + 3.0)"
+    tree(tmp_path, FRONT_REL, in_raise(base_front_window(), anchor, f"        {decoy}\n{anchor}"))
+    ok, reason = run_trusted_functional_gate(tmp_path, proposal_for(FRONT_REL))
+    assert (ok, reason) == (False, "missing_is_in_front_fast_path")
+    assert run_trusted_offline_benchmark(tmp_path, issue("action", "launch_app")).value == 1.0
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("raiser.bringToFront(", "skip( /* raiser.bringToFront( */ "),
+        ("pollForFront(", "skip( /* pollForFront( */ "),
+        (
+            "            complete(true)\n            return\n",
+            "            // complete(true) return\n",
+        ),
+    ],
+    ids=["raise-commented", "poll-commented", "guard-body-commented"],
+)
+def test_gate_rejects_commented_out_code(tmp_path: Path, old: str, new: str) -> None:
+    broken = in_raise(patched_front_window(tmp_path), old, new)
+    tree(tmp_path, FRONT_REL, broken)
+    assert not run_trusted_functional_gate(tmp_path, proposal_for(FRONT_REL))[0]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"profile_cache_ttl_s": 0},
+        {"profile_cache_max_entries": 9999},
+        {"profile_cache_enabled": "yes"},
+    ],
+)
+def test_gate_rejects_unsafe_cache_config(tmp_path: Path, change: dict[str, Any]) -> None:
+    tree(tmp_path, CONFIG_REL, json.dumps(json.loads(DISABLED_CONFIG) | change))
+    assert not run_trusted_functional_gate(tmp_path, proposal_for(CONFIG_REL))[0]
+
+
+def test_gate_rejects_allowlisted_paths_without_a_gate(tmp_path: Path) -> None:
+    rel = "src/deskagent/learning/other.py"
+    tree(tmp_path, rel, "raise SystemExit('never executed')\n")
+    assert run_trusted_functional_gate(tmp_path, proposal_for(rel)) == (
+        False,
+        f"no_trusted_gate_for:{rel}",
+    )
+
+
+def test_offline_benchmark_values(tmp_path: Path) -> None:
+    launch = issue("action", "launch_app")
+    patched = patched_front_window(tmp_path)
+    before = run_trusted_offline_benchmark(tmp_path, launch)
+    tree(tmp_path, FRONT_REL, patched)
+    after = run_trusted_offline_benchmark(tmp_path, launch)
+    assert before.metric_name == after.metric_name == "action.launch_app.bring_calls_per_launch"
+    assert (before.value, before.sample_count, before.ok) == (1.0, 8, True)
+    assert (after.value, after.sample_count, after.ok) == (0.375, 8, True)
+
+    lookup = issue("profile_lookup", "miss")
+    tree(tmp_path, CONFIG_REL, DISABLED_CONFIG)
+    off = run_trusted_offline_benchmark(tmp_path, lookup)
+    tree(tmp_path, CONFIG_REL, DISABLED_CONFIG.replace("false", "true"))
+    on = run_trusted_offline_benchmark(tmp_path, lookup)
+    assert off.metric_name == on.metric_name == "profile_lookup.disk_reads_per_lookup"
+    assert (off.value, off.sample_count, off.ok) == (1.0, 16, True)
+    # Three distinct families in sixteen lookups: 3 / 16.
+    assert (on.value, on.sample_count, on.ok) == (0.1875, 16, True)
+
+    for stage, flow in (("action", "click"), ("verify_wait", "poll"), ("scene_ready", "x")):
+        assert not run_trusted_offline_benchmark(tmp_path, issue(stage, flow)).ok
+
+
+# --- CLI end to end on the real base commit -------------------------------------
+
+
+def launch_events(*, slow_wait: bool = False) -> list[list[dict[str, Any]]]:
+    runs = []
+    for n, launch_s in enumerate((3.9, 3.998)):
+        events: list[dict[str, Any]] = [
+            {"event": "run_start", "at": 1.0},
+            {"event": "action_start", "at": 2.0, "id": "l", "tool": "launch_app"},
+            {
+                "event": "action_end",
+                "at": 2.0 + launch_s,
+                "id": "l",
+                "tool": "launch_app",
+                "ok": True,
+            },
+            {"event": "action_start", "at": 7.0, "id": "b", "tool": "bring_to_front"},
+            {"event": "action_end", "at": 7.1, "id": "b", "tool": "bring_to_front", "ok": False},
+            {"event": "result", "at": 7.2 + n / 100, "ok": False},
+        ]
+        if slow_wait:
+            events.insert(1, {"event": "change_verified", "at": 1.5})
+            events.insert(1, {"event": "verify_wait", "at": 1.2, "duration_ms": 60_000, "ok": True})
+        runs.append(events)
+    return runs
+
+
+def send_runs(root: Path, inbox: Path, runs: list[list[dict[str, Any]]]) -> None:
+    source = root / "runlogs"
+    source.mkdir()
+    for n, events in enumerate(runs):
+        (source / f"run{n}.jsonl").write_text(
+            "".join(json.dumps({"run": f"run{n}", **e}) + "\n" for e in events)
+        )
+    result = run_sender_once(
+        SenderConfig(host="bmbp", runs_dir=source, state_dir=root / "sender-state", inbox_dir=inbox)
+    )
+    assert result.ok and result.new_events == sum(len(r) for r in runs)
+
+
+@pytest.fixture
+def cli_world(tmp_path: Path) -> tuple[Path, Path, str]:
+    sha = base_sha()
+    remote, clone, state = tmp_path / "remote.git", tmp_path / "clone", tmp_path / "state"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    git(REPO, "push", "-q", str(remote), f"{sha}:refs/heads/main")
+    git(tmp_path, "clone", "-q", str(remote), str(clone))
+
+    source = tmp_path / "runlogs"
+    source.mkdir()
+    for n, events in enumerate(launch_events()):
+        (source / f"run{n}.jsonl").write_text(
+            "".join(json.dumps({"run": f"run{n}", **e}) + "\n" for e in events)
+        )
+    sent = subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "scripts" / "improvement_sender.py"),
+            "--host",
+            "bmbp",
+            "--mode",
+            "file",
+            "--runs-dir",
+            str(source),
+            "--state-dir",
+            str(tmp_path / "sender"),
+            "--inbox-dir",
+            str(state / "inbox"),
+        ],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert sent.returncode == 0, sent.stderr
+    return clone, state, sha
+
+
+def cli_cycle(clone: Path, state: Path) -> dict[str, Any]:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "deskagent.improvement.cli",
+            "--state-dir",
+            str(state),
+            "--json",
+            "cycle",
+            "--repo-clone",
+            str(clone),
+            "--no-research",
+        ],
+        capture_output=True,
+        text=True,
+        env=os.environ | {"PYTHONPATH": str(REPO / "src")},
+        cwd=state.parent,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    result: dict[str, Any] = json.loads(proc.stdout)
+    return result
+
+
+def candidate_rows(state: Path) -> list[dict[str, Any]]:
+    with ImprovementStore(state / "improvement.sqlite3") as store:
+        return store.list_candidates()
+
+
+def improvement_branches(clone: Path) -> list[str]:
+    return git(clone, "for-each-ref", "--format=%(refname)", "refs/heads/improvement").split()
+
+
+def test_cli_cycle_tests_a_front_window_candidate(cli_world: tuple[Path, Path, str]) -> None:
+    clone, state, sha = cli_world
+    result = cli_cycle(clone, state)
+    assert result["candidate_status"] == "tested"
+    (row,) = [r for r in candidate_rows(state) if r["state"] == "tested"]
+    assert json.loads(row["changed_files_json"]) == [FRONT_REL]
+    expected = {
+        "base_sha": sha,
+        "baseline_host": "bmbp",
+        "baseline_stage": "action",
+        "baseline_flow": "launch_app",
+        "baseline_live_p50_ms": 3900.0,
+        "baseline_value": 1.0,
+        "candidate_value": 0.375,
+        "delta_pct": -62.5,
+        "evidence_kind": "branch_test",
+        "notes": "launch_front_check",
+    }
+    assert {k: row[k] for k in expected} == expected
+
+    diff = git(clone, "diff", "-U1", sha, result["candidate_sha"]).splitlines()
+    added = [line[1:] for line in diff if line.startswith("+") and not line.startswith("+++")]
+    removed = [line for line in diff if line.startswith("-") and not line.startswith("---")]
+    assert [line.strip() for line in added] == [GUARD, "complete(true)", "return", "}"]
+    assert removed == []
+    after = diff[max(i for i, line in enumerate(diff) if line.startswith("+")) + 1]
+    assert after.strip() == "expectActivation(pid: pid, seconds: bringLimit + 3.0)"
+    assert git(clone, "rev-parse", "HEAD") == sha
+    assert git(clone, "status", "--porcelain") == ""
+
+
+def age_candidates(state: Path) -> None:
+    yesterday = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with ImprovementStore(state / "improvement.sqlite3") as store:
+        store.conn.execute("UPDATE candidates SET created_at = ?", (yesterday,))
+
+
+def test_cli_next_day_makes_no_duplicate_patch(cli_world: tuple[Path, Path, str]) -> None:
+    clone, state, _ = cli_world
+    assert cli_cycle(clone, state)["candidate_status"] == "tested"
+    age_candidates(state)
+    again = cli_cycle(clone, state)
+    assert again["candidate_branch"] is None
+    assert len(improvement_branches(clone)) == 1
+    assert len([r for r in candidate_rows(state) if r["state"] == "tested"]) == 1
+
+
+def test_cli_next_day_reports_deduped(cli_world: tuple[Path, Path, str]) -> None:
+    clone, state, _ = cli_world
+    cli_cycle(clone, state)
+    age_candidates(state)
+    assert cli_cycle(clone, state)["candidate_status"] == "deduped_or_cooling"
+
+
+def test_rolled_back_patch_is_not_recreated(cli_world: tuple[Path, Path, str]) -> None:
+    clone, state, _ = cli_world
+    cli_cycle(clone, state)
+    with ImprovementStore(state / "improvement.sqlite3") as store:
+        (row,) = [r for r in store.list_candidates() if r["state"] == "tested"]
+        rollback_candidate(store, candidate_id=row["id"])
+    age_candidates(state)
+    assert cli_cycle(clone, state)["candidate_status"] != "tested"
+
+
+def test_library_cycle_without_gates_fails_closed(world: World) -> None:
+    world.telemetry()
+    result = run_cycle(
+        replace(world.config, test_command=None),
+        benchmark_runner=None,
+        functional_gate=None,
+        now_utc=world.clock[0],
+    )
+    assert result.candidate_status == "skipped_no_verification_gate"
+    assert world.branches() == []
+
+
+# --- multi-issue iteration --------------------------------------------------------
+
+
+def trusted_cycle(world: World, **changes: Any) -> CycleResult:
+    return run_cycle(
+        replace(world.config, test_command=None, **changes),
+        functional_gate=run_trusted_functional_gate,
+        benchmark_runner=run_trusted_offline_benchmark,
+        now_utc=world.clock[0],
+    )
+
+
+def add_front_window(world: World) -> None:
+    (world.seed / FRONT_REL).parent.mkdir(parents=True)
+    (world.seed / FRONT_REL).write_text(base_front_window())
+    git(world.seed, "add", FRONT_REL)
+    git(world.seed, "commit", "-qm", "front window")
+    git(world.seed, "push", "-q", "origin", "main")
+
+
+def test_issue_without_a_proposal_is_skipped(world: World) -> None:
+    add_front_window(world)
+    send_runs(world.root, world.config.inbox_dir, launch_events(slow_wait=True))
+    result = trusted_cycle(world)
+    assert result.candidate_status == "tested"
+    digest_issues = json.loads(Path(str(result.evidence_path)).read_text())["issues"]
+    assert digest_issues[0]["stage"] == "verify_wait"
+    with world.store() as store:
+        (row,) = store.list_candidates()
+    assert (row["baseline_stage"], row["baseline_flow"]) == ("action", "launch_app")
+
+
+@pytest.mark.parametrize(("cap", "status"), [(2, "tested"), (1, "daily_cap_reached")])
+def test_deduped_top_issue_moves_on_within_the_cap(world: World, cap: int, status: str) -> None:
+    add_front_window(world)
+    send_runs(world.root, world.config.inbox_dir, launch_events())
+    world.telemetry(duration_ms=60_000)  # profile_lookup now outranks launch_app
+    assert trusted_cycle(world, max_candidates_per_day=cap).candidate_status == "tested"
+    second = trusted_cycle(world, max_candidates_per_day=cap)
+    assert second.candidate_status == status
+    assert len(world.branches()) == (2 if status == "tested" else 1)
+    if status == "tested":
+        with world.store() as store:
+            flags = [r["notes"] for r in store.list_candidates()]
+        assert flags == ["launch_front_check", "profile_cache"]
+
+
+# --- strict deployed comparison and migration ---------------------------------------
+
+RELEASE = "abcdef1"
+
+
+def released_candidate(store: ImprovementStore, **override: Any) -> None:
+    row: dict[str, Any] = {
+        "dedupe_key": "k",
+        "finding_id": "fnd_x",
+        "state": "released",
+        "base_sha": "abc",
+        "metric_name": "action.launch_app.bring_calls_per_launch",
+        "baseline_value": 10.0,
+        "release_rev": RELEASE,
+        "baseline_host": "bmbp",
+        "baseline_stage": "action",
+        "baseline_flow": "launch_app",
+        "baseline_warm_class": "warm",
+        "baseline_live_p50_ms": 500.0,
+        "notes": "launch_front_check",
+        "created_at": "now",
+        "updated_at": "now",
+    } | override
+    store.conn.execute(
+        f"INSERT INTO candidates({','.join(row)}) VALUES({','.join('?' * len(row))})",
+        tuple(row.values()),
+    )
+
+
+def observed(store: ImprovementStore, p50: float, **override: str) -> None:
+    key = {"host": "bmbp", "stage": "action", "flow": "launch_app", "warm_class": "warm"}
+    key |= override
+    store.conn.execute(
+        "INSERT INTO time_buckets(day_bucket, host, source_rev, warm_class, stage, flow, count,"
+        " sum_ms, max_ms, timeout_count, incomplete_count, retry_count, error_counts_json,"
+        " samples_json, updated_at) VALUES('2027-01-01',?,?,?,?,?,2,?,?,0,0,0,'{}',?,'now')",
+        (
+            key["host"],
+            RELEASE,
+            key["warm_class"],
+            key["stage"],
+            key["flow"],
+            p50 * 2,
+            p50,
+            json.dumps([p50, p50]),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [{"host": "mini2"}, {"flow": "bring_to_front"}, {"warm_class": "cold"}, {"stage": "grounding"}],
+)
+def test_mismatched_observations_are_not_evaluated(
+    tmp_path: Path, mismatch: dict[str, str]
+) -> None:
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        released_candidate(store)
+        observed(store, 9000.0, **mismatch)
+        assert evaluate_released_candidates(store) == 0
+        (row,) = store.list_candidates()
+        assert (row["state"], row["candidate_value"]) == ("released", None)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"release_rev": ""},
+        {"baseline_host": None},
+        {"baseline_stage": ""},
+        {"baseline_flow": None},
+        {"baseline_warm_class": ""},
+        {"baseline_live_p50_ms": None},
+        {"baseline_live_p50_ms": 0.0},
+    ],
+)
+def test_incomplete_baseline_is_not_evaluated(tmp_path: Path, missing: dict[str, Any]) -> None:
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        released_candidate(store, **missing)
+        observed(store, 9000.0)
+        assert evaluate_released_candidates(store) == 0
+        assert store.list_candidates()[0]["state"] == "released"
+
+
+@pytest.mark.parametrize(("p50", "regressed"), [(480.0, 0), (600.0, 1)])
+def test_deployed_p50_is_compared_with_the_live_baseline(
+    tmp_path: Path, p50: float, regressed: int
+) -> None:
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        released_candidate(store)
+        observed(store, p50)
+        assert evaluate_released_candidates(store) == regressed
+        assert store.list_candidates()[0]["state"] == ("regressed" if regressed else "released")
+    flags = tmp_path / "db" / "disabled_features.json"
+    assert flags.exists() is bool(regressed)
+    if regressed:
+        assert json.loads(flags.read_text()) == ["launch_front_check"]
+
+
+def test_old_candidates_table_is_migrated_in_place(tmp_path: Path) -> None:
+    path = tmp_path / "db" / "s.sqlite3"
+    columns = ("host", "stage", "flow", "warm_class", "live_p50_ms")
+    added = {f"baseline_{name}" for name in columns}
+    with ImprovementStore(path) as store:
+        released_candidate(store)
+        for column in added:
+            store.conn.execute(f"ALTER TABLE candidates DROP COLUMN {column}")
+    with ImprovementStore(path) as store:
+        (row,) = store.list_candidates()
+    assert (row["dedupe_key"], row["state"], row["baseline_value"]) == ("k", "released", 10.0)
+    assert added <= set(row) and all(row[c] is None for c in added)
+
+
+def test_scene_cache_events_are_aggregated(world: World) -> None:
+    seen = (("miss", "absent", 0), ("hit", "read_only_hit", 1), ("hit", "coalesced", 1))
+    events: list[dict[str, Any]] = [{"event": "run_start", "at": 1.0}]
+    events += [
+        {
+            "event": "cache_event",
+            "at": 2.0,
+            "tool": "scene_cache",
+            "cache_outcome": outcome,
+            "reason": reason,
+            "duration_ms": 1.0,
+            "work_avoided": avoided,
+        }
+        for outcome, reason, avoided in (*seen, ("invalidation", "focus_change", 0))
+    ]
+    send_runs(world.root, world.config.inbox_dir, [events])
+    with world.store() as store:
+        result = store.ingest_inbox(world.config.inbox_dir)
+        recompute_affected_runs(store, result.affected_runs)
+        assert digest.build_evidence_payload(store)["cache"] == {
+            "hits": 2,
+            "misses": 1,
+            "invalidations": 1,
+            "work_avoided": 2,
+        }

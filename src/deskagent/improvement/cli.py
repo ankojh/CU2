@@ -14,13 +14,21 @@ from typing import Any
 
 from .analyzer import detect_recurring_patterns, rank_issues, recompute_affected_runs
 from .digest import build_evidence_payload, render_digest_markdown, write_digest_artifacts
-from .loop import CycleConfig, mark_candidate_released, rollback_candidate, run_cycle
+from .loop import (
+    CycleConfig,
+    default_proposal_provider,
+    mark_candidate_released,
+    rollback_candidate,
+    run_cycle,
+    run_trusted_functional_gate,
+    run_trusted_offline_benchmark,
+)
 from .research import fetch_arxiv_research, lookup_research, seed_baseline_research
 from .store import ImprovementStore
 
 __all__ = ["main"]
 
-DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "deskagent-improvement"
+DEFAULT_STATE_DIR = Path.home() / ".local" / "share" / "cu2-improvement"
 
 
 def _default_inbox(state_dir: Path) -> Path:
@@ -165,7 +173,12 @@ def main(argv: list[str] | None = None) -> int:
             fetch_remote=not args.no_fetch,
             enable_public_research=not args.no_research,
         )
-        result = run_cycle(config)
+        result = run_cycle(
+            config,
+            proposal_provider=default_proposal_provider,
+            functional_gate=run_trusted_functional_gate,
+            benchmark_runner=run_trusted_offline_benchmark,
+        )
         _emit(result.to_dict(), compact=args.json)
         return 0
 

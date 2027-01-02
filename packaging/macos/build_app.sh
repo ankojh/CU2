@@ -62,6 +62,18 @@ app_out="$build_root/DeskAgent.app"
 rm -rf "$app_out"
 ditto "$app_src" "$app_out"
 
+# Stamp clean hex Git source SHA into Info.plist for telemetry revision attribution.
+# Skip when git is unavailable, HEAD is unknown, or the worktree is dirty.
+if command -v git >/dev/null 2>&1 \
+  && git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  && [ -z "$(git -C "$repo_root" status --porcelain)" ]; then
+  source_rev="$(git -C "$repo_root" rev-parse --verify --short=12 HEAD 2>/dev/null || true)"
+  if [[ "$source_rev" =~ ^[0-9a-f]{7,40}$ ]]; then
+    /usr/libexec/PlistBuddy -c "Delete :DeskAgentSourceRevision" "$app_out/Contents/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Add :DeskAgentSourceRevision string $source_rev" "$app_out/Contents/Info.plist"
+  fi
+fi
+
 # Bundle the arm64 Python 3.12 runtime, locked core and worker bootstrap.
 resources="$app_out/Contents/Resources"
 mkdir -p "$resources/python" "$resources/site-packages" "$resources/worker" "$resources/licenses" "$resources/browser"

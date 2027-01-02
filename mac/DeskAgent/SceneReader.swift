@@ -691,14 +691,20 @@ final class SceneReader {
         let id: UInt64
         let key: SceneKey
         let createdRevision: UInt64
+        let startedAt: TimeInterval
+        let missReason: String
+        var coalescedCount = 0
         var waiters: [(String) -> Void]
         var finished = false
         var cancelTimeout: (() -> Void)?
 
-        init(id: UInt64, key: SceneKey, createdRevision: UInt64, waiters: [(String) -> Void]) {
+        init(id: UInt64, key: SceneKey, createdRevision: UInt64,
+             startedAt: TimeInterval, missReason: String, waiters: [(String) -> Void]) {
             self.id = id
             self.key = key
             self.createdRevision = createdRevision
+            self.startedAt = startedAt
+            self.missReason = missReason
             self.waiters = waiters
         }
     }
@@ -714,6 +720,11 @@ final class SceneReader {
     private var requiresExplicitScope = false
     private(set) var revision: UInt64 = 0
     private var nextRequestID: UInt64 = 0
+    private(set) var cacheHits = 0
+    private(set) var coalescedHits = 0
+    private(set) var cacheMisses = 0
+    private(set) var cacheInvalidations = 0
+    var onCacheEvent: ((_ outcome: String, _ reason: String, _ durationMs: Double, _ workAvoided: Int) -> Void)?
 
     var cacheCount: Int { cache.count }
     var inFlightWaiterCount: Int { inFlight.values.reduce(0) { $0 + $1.waiters.count } }
@@ -774,6 +785,7 @@ final class SceneReader {
     /// Invalidates cached scenes, bumps the revision, and releases all pending
     /// waiters once in FIFO order with an empty fallback.
     func invalidate(reason: SceneInvalidationReason) {
+        let hadState = !cache.isEmpty || !inFlight.isEmpty || lastTarget != nil
         revision &+= 1
         cache.removeAll()
         lastTarget = nil
@@ -793,6 +805,10 @@ final class SceneReader {
             cancel?()
             callbacks.append(contentsOf: entry.waiters)
             entry.waiters.removeAll()
+        }
+        if hadState {
+            cacheInvalidations += 1
+            onCacheEvent?("invalidation", reason.rawValue, 0.0, 0)
         }
         for callback in callbacks {
             callback("")
@@ -843,20 +859,27 @@ final class SceneReader {
         }
         lastTarget = target
         pruneCache(now: now)
+        var missReason = "absent"
         if let cached = cache[key] {
             let age = now - cached.at
             if age >= 0 && age <= Self.maxAge {
+                cacheHits += 1
+                let hitMs = (env.now() - now) * 1000.0
+                onCacheEvent?("hit", "read_only_hit", hitMs.isFinite && hitMs > 0 ? hitMs : 0.0, 1)
                 completion(cached.text)
                 return
             }
+            missReason = "expired"
             cache.removeValue(forKey: key)
         }
         if let existing = inFlight[key], !existing.finished, existing.createdRevision == revision {
+            existing.coalescedCount += 1
             existing.waiters.append(completion)
             return
         }
         nextRequestID &+= 1
-        let entry = InFlightEntry(id: nextRequestID, key: key, createdRevision: revision, waiters: [completion])
+        let entry = InFlightEntry(id: nextRequestID, key: key, createdRevision: revision,
+                                  startedAt: now, missReason: missReason, waiters: [completion])
         inFlight[key] = entry
         let deadline = now + Self.budget
         entry.cancelTimeout = env.scheduleTimeout(Self.budget) { [weak self, weak entry] in
@@ -985,6 +1008,15 @@ final class SceneReader {
                 cache.removeValue(forKey: oldest)
             }
             cache[entry.key] = CacheEntry(at: now, text: text)
+        }
+        let elapsedMs = (env.now() - entry.startedAt) * 1000.0
+        cacheMisses += 1
+        onCacheEvent?("miss", entry.missReason, elapsedMs.isFinite && elapsedMs > 0 ? elapsedMs : 0.0, 0)
+        if valid && entry.coalescedCount > 0 {
+            for _ in 0..<entry.coalescedCount {
+                coalescedHits += 1
+                onCacheEvent?("hit", "coalesced", 0.0, 1)
+            }
         }
         let callbacks = entry.waiters
         entry.waiters.removeAll()

@@ -329,6 +329,9 @@ final class PromptAgent: ObservableObject {
         }
         gate.onInterruptBatch = { [weak self] in self?.batchWasInterrupted() }
         gate.onFocusChange = { [weak self] in self?.sceneReader.invalidate(reason: .focusChange) }
+        sceneReader.onCacheEvent = { [weak self] outcome, reason, durationMs, workAvoided in
+            self?.log.sceneCache(outcome: outcome, reason: reason, durationMs: durationMs, workAvoided: workAvoided)
+        }
         gate.panel = { [weak self] in self?.panelKeyboard }
         gate.gateLimit = { [weak self] in self?.gateLimit ?? ActionGateRunner.limit }
         gate.appNameForPid = { pid in

@@ -163,6 +163,16 @@ CREATE TABLE IF NOT EXISTS run_summaries (
 CREATE INDEX IF NOT EXISTS idx_run_summaries_day
     ON run_summaries(day_bucket, host, source_rev, warm_class);
 
+CREATE TABLE IF NOT EXISTS run_observations (
+    host TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    stages_json TEXT NOT NULL,
+    PRIMARY KEY (host, run_id, generation),
+    FOREIGN KEY (host, run_id, generation)
+        REFERENCES run_summaries(host, run_id, generation) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS time_buckets (
     day_bucket TEXT NOT NULL,
     host TEXT NOT NULL,
@@ -176,6 +186,7 @@ CREATE TABLE IF NOT EXISTS time_buckets (
     timeout_count INTEGER NOT NULL,
     incomplete_count INTEGER NOT NULL,
     retry_count INTEGER NOT NULL,
+    failure_count INTEGER NOT NULL DEFAULT 0,
     error_counts_json TEXT NOT NULL,
     samples_json TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -238,6 +249,11 @@ CREATE TABLE IF NOT EXISTS candidates (
     changed_files_json TEXT NOT NULL DEFAULT '[]',
     revert_cmd TEXT,
     evidence_kind TEXT NOT NULL DEFAULT 'branch_test',
+    baseline_host TEXT,
+    baseline_stage TEXT,
+    baseline_flow TEXT,
+    baseline_warm_class TEXT,
+    baseline_live_p50_ms REAL,
     release_rev TEXT,
     released_at TEXT,
     cooldown_until TEXT,
@@ -312,11 +328,35 @@ class ImprovementStore:
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._secure_files()
         self._conn.executescript(_SCHEMA_SQL)
+        with self.transaction() as conn:
+            if "failure_count" not in {
+                r["name"] for r in conn.execute("PRAGMA table_info(time_buckets)")
+            }:
+                conn.execute(
+                    "ALTER TABLE time_buckets ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0"
+                )
+        self._migrate_schema()
         self._conn.execute(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('version', ?)",
             (str(DB_SCHEMA_VERSION),),
         )
         self._secure_files()
+
+    def _migrate_schema(self) -> None:
+        """Apply additive migrations for existing SQLite databases."""
+        cols = {
+            str(r["name"]) for r in self._conn.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        additions = (
+            ("baseline_host", "TEXT"),
+            ("baseline_stage", "TEXT"),
+            ("baseline_flow", "TEXT"),
+            ("baseline_warm_class", "TEXT"),
+            ("baseline_live_p50_ms", "REAL"),
+        )
+        for col_name, col_type in additions:
+            if col_name not in cols:
+                self._conn.execute(f"ALTER TABLE candidates ADD COLUMN {col_name} {col_type}")
 
     def _secure_files(self) -> None:
         for suffix in ("", "-wal", "-shm", "-journal"):

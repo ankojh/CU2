@@ -146,6 +146,21 @@ final class RunLog {
         return stateDirURL.appendingPathComponent("prompt-state-\(getpid()).json")
     }
 
+    /// Validated lowercase hex Git commit SHA from Info.plist
+    /// (`DeskAgentSourceRevision`), or nil when absent/non-hex.
+    static let bundleSourceRevision: String? = {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "DeskAgentSourceRevision") as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard (7...40).contains(trimmed.count),
+              trimmed.unicodeScalars.allSatisfy({
+                  (48...57).contains($0.value) || (97...102).contains($0.value)
+              })
+        else { return nil }
+        return trimmed
+    }()
+
     /// Monotonic now, for callers that must stamp an event before acting.
     func now() -> Double { clock() }
 
@@ -170,6 +185,7 @@ final class RunLog {
         ]
         if let path { start["path"] = path }
         if let driverWarm { start["driver_warm"] = driverWarm }
+        if let rev = Self.bundleSourceRevision { start["source_rev"] = rev }
         if Self.logTextEnabled, let text {
             start["text"] = Self.sanitize(text)
         }
@@ -847,6 +863,24 @@ final class RunLog {
         // The result line and the idle state must be on disk before the run is
         // reported as finished, and before the app quits.
         queue.sync {}
+    }
+
+    /// Writes a content-free scene cache telemetry event (outcome, reason,
+    /// elapsed ms, work avoided). Never includes window contents or labels.
+    func sceneCache(outcome: String, reason: String, durationMs: Double, workAvoided: Int = 0) {
+        let time = clock()
+        let safeDuration = durationMs.isFinite && durationMs > 0 ? durationMs : 0.0
+        emit { run in
+            run.timed([
+                "event": "cache_event",
+                "at": time,
+                "tool": "scene_cache",
+                "cache_outcome": outcome,
+                "reason": reason,
+                "duration_ms": safeDuration,
+                "work_avoided": max(0, workAvoided),
+            ])
+        }
     }
 
     /// Writes a content-free cloud speech lifecycle event (provider, state,
