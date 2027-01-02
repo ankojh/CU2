@@ -27,7 +27,6 @@ import shutil
 import signal
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 import xml.parsers.expat
@@ -1353,7 +1352,7 @@ def _check_bundle_health(config: UpdaterConfig, app_path: Path, run: CommandRunn
     """Return ``good``, ``broken``, or ``unknown`` for ``app_path``."""
     if not _is_bundle_startable(app_path):
         return "broken"
-    if sys.platform == "darwin" or config.runner is not None:
+    if os.uname().sysname == "Darwin" or config.runner is not None:
         verify = run(
             ["codesign", "--verify", "--deep", "--strict", str(app_path)],
             None,
