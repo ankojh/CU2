@@ -125,11 +125,12 @@ def fixture(
     )
     window: int | None = None
 
-    def challenge(keep: bool = False) -> Challenge:
+    def challenge(keep: bool = False, banner: str | None = None) -> Challenge:
         nonlocal window
         require(proc.poll() is None, "fixture exited")
         with closing(http.client.HTTPConnection("127.0.0.1", app.port, timeout=2)) as conn:
-            body = json.dumps({"action": "probe", "params": {"keep": keep}})
+            params = {"keep": keep} if banner is None else {"keep": keep, "banner": banner}
+            body = json.dumps({"action": "probe", "params": params})
             conn.request("POST", "/command", body, {"X-Session": secret})
             response = conn.getresponse()
             require(response.status == 200, "fixture challenge")

@@ -185,6 +185,7 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
     private var probeOwner: pid_t?
     private var probePointer: NSPoint?
     private var probeClicks = 0
+    private let banner = NSTextField(labelWithString: "")
 
     init(config: FixtureConfig) {
         self.config = config
@@ -210,9 +211,17 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
         renderRows()
         persistState()
         if config.fault == "session_probe" {
-            if config.targetId == 2 {
-                mainWindow.setFrameOrigin(NSPoint(x: 480, y: 80))
+            // Side by side as far as the screen allows, so both stay visible.
+            if let area = NSScreen.main?.visibleFrame {
+                let right = max(area.minX, min(area.minX + 770, area.maxX - mainWindow.frame.width))
+                mainWindow.setFrameOrigin(NSPoint(x: config.targetId == 2 ? right : area.minX,
+                                                  y: area.minY + 40))
             }
+            banner.font = .boldSystemFont(ofSize: 30)
+            banner.textColor = .systemRed
+            banner.frame = NSRect(x: 20, y: 16, width: 720, height: 90)
+            banner.maximumNumberOfLines = 2
+            mainWindow.contentView?.addSubview(banner)
             mainWindow.orderFrontRegardless()
             return
         }
@@ -628,6 +637,7 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
             // it also answers while the front app is changing.
             let keep = (params["keep"] as? Bool) ?? false
             let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if let text = params["banner"] as? String { banner.stringValue = text }
             guard let button = recordButtons[config.targetId], mainWindow.isVisible,
                   keep || owner != nil else {
                 return (409, ["code": "BLOCKED"])

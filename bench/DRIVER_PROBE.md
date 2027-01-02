@@ -97,6 +97,23 @@ DESKAGENT_MAC_LIVE=1 DESKAGENT_TWO_TASKS_LIVE=1 .venv/bin/python -m pytest -q -s
   tests/desktop/test_two_tasks.py::test_two_tasks_live
 ```
 
+## The owner's own input
+
+Prepared, not yet run with real input. `test_own_input_live` needs the owner at the Mac and their separate approval. Both tasks work in their own fixture window, side by side, and the windows show in large letters what to do. Each step waits up to 60 s.
+
+| Step | The owner | What must hold |
+| --- | --- | --- |
+| `click` | Clicks once in A's window | Only A pauses, with `owner_window_hit`, and sends nothing more. B goes on |
+| `scroll` | Scrolls over B's window | Only B pauses. A goes on |
+| `key` | Presses one letter while A's window is in front | Only A pauses. B only reads here, because a key goes to whichever window is in front |
+
+Before each step both tasks work for a moment without any owner input, and neither may pause. The report counts the watcher's events by kind and origin, never which key or where. `test_own_input_rehearsal` runs the same steps on any Mac with a simulated driver and simulated input, without windows.
+
+```sh
+DESKAGENT_MAC_LIVE=1 DESKAGENT_OWN_INPUT_LIVE=1 .venv/bin/python -m pytest -q -s \
+  tests/desktop/test_two_tasks.py::test_own_input_live
+```
+
 ## Observed `0.55.0` schema mismatch on BMBP
 
 The pinned column below is the Linux build's definition. The macOS build of the same release differs in five tools (first seen on 2026-12-31).

@@ -8069,6 +8069,12 @@ enum Harness {
                         twoTaskSources.append(source)
                         return source
                     }
+                } else {
+                    coord.makeOwnerTakeoverSource = {
+                        let source = CU26FakeEventSource()
+                        cu26Source = source
+                        return source
+                    }
                 }
                 let frontFile = NSHomeDirectory() + "/front"
                 let frontPid: () -> pid_t? = {
@@ -8081,6 +8087,12 @@ enum Harness {
                         FrontWindowInfo(windowID: w[1], pid: pid_t(w[0]), layer: 0,
                                         bounds: CGRect(x: w[1] * 10, y: 0, width: 600, height: 400),
                                         isOnScreen: true, ownerName: nil, title: nil, zIndex: index)
+                    }
+                }
+                if !live {
+                    coord.ownerTakeoverFrontmostPID = frontPid
+                    coord.readOwnerTakeoverWindows = {
+                        list().map { OwnerTakeoverWindow(windowID: $0.windowID, pid: $0.pid, bounds: $0.bounds) }
                     }
                 }
                 for key in ["A", "B"] {

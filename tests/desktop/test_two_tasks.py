@@ -13,8 +13,8 @@ import subprocess
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -71,7 +71,7 @@ class DriverLink:
                 return reply
 
 
-def call(label, short, args):
+def call(label, short, args, shown=None):
     # Returns (outcome, result). Outcomes: denied, accepted, refused, unknown.
     global _driver
     handle = start_tool(short, args)
@@ -95,17 +95,18 @@ def call(label, short, args):
         images = [c for c in result.get("content") or [] if c.get("type") == "image"]
         _cu23_post(handle["tool"], "post-" + handle["id"],
                    [*images, {"type": "text", "text": text}] if images else text)
-    finish_tool(handle, content=result.get("content") or [], is_error=bool(result.get("isError")))
+    finish_tool(handle, content=shown or result.get("content") or [],
+                is_error=bool(result.get("isError")))
     facts = result.get("structuredContent") or {}
     refused = result.get("isError") or facts.get("status") == "refused"
     return ("refused" if refused else "accepted"), facts
 
 
-def token_for(label, plan, kind):
+def token_for(label, plan, kind, shown=None):
     outcome, facts = call(label, "get_window_state", {
         "pid": plan["pid"], "window_id": plan["window_id"],
         "include_screenshot": plan["screenshots"], "tree_format": "elements",
-        "include_accessibility_tree": True})
+        "include_accessibility_tree": True}, shown)
     if outcome != "accepted":
         return None, outcome + ": " + (facts if isinstance(facts, str) else json.dumps(facts)[:300])
     start = ("Note " if kind == "type" else "") + "Fixture " + str(plan["number"]) + " "
@@ -140,6 +141,19 @@ def act(gen, label, plan, step):
     log("act", label=label, do=step["do"], text=step.get("text"), outcome="given up")
 
 
+def keep_busy(gen, label, plan, step, until):
+    # One click after the other, or only reads, until the check says it is over. The app sees
+    # a plain "read" each time, because looking at the same window again is no lack of progress.
+    while not os.path.exists(until) and not is_interrupted(gen):
+        token, why = token_for(label, plan, "click", "read")
+        outcome = "read"
+        if token and step["act"]:
+            outcome, why = call(label, "click", {
+                "pid": plan["pid"], "window_id": plan["window_id"], "element_token": token})
+        log("busy", label=label, outcome=outcome if token else "no token", reason=str(why)[:200])
+        time.sleep(step["rest"])
+
+
 def scenario_twotask(gen, label):
     with open(os.path.join(HOME, "plan_" + label + ".json")) as handle:
         plan = json.load(handle)
@@ -166,6 +180,8 @@ def scenario_twotask(gen, label):
             outcome, facts = call(label, "click", {**step["args"], "element_token": token})
             log("foreign", label=label, outcome=outcome, had_token=bool(token),
                 reason=facts if isinstance(facts, str) else facts.get("code"))
+        elif step["do"] == "keep":
+            keep_busy(gen, label, plan, step, shared)
         elif step["do"] == "done":
             open(shared, "w").close()
         else:
@@ -262,6 +278,7 @@ class Window(NamedTuple):
     window_id: int
     look: Callable[[], tuple[int, str]]  # clicks and field text, from the window itself
     texts: list[str]  # every field text seen, because typing may replace what was there
+    say: Callable[[str], object] = lambda text: None  # shows the owner an instruction
 
     def sample(self) -> int:
         clicks, text = self.look()
@@ -405,9 +422,96 @@ def run_two_tasks(
     part("after", {"A": _rounds("d", 1)})
 
 
-@pytest.mark.macos
-def test_two_tasks_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # noqa: F811
-    agent = Agent(harness_binary, tmp_path, DESKAGENT_DISABLE_PERFORMANCE="scene,spare")
+# What the owner does, in whose window, what they are asked, and whether the other task acts too.
+# A key goes to the window in front, so the other task only reads during that step.
+OWN_INPUT = (
+    ("click", "A", "Please CLICK ONCE on this text", True),
+    ("scroll", "B", "Please SCROLL over this text", True),
+    ("key", "A", "Please press the letter A once", False),
+)
+
+
+def run_own_input(
+    agent: Agent,
+    windows: dict[str, Window],
+    report: dict[str, Any],
+    owner: Callable[[str, Window], object] = lambda kind, window: None,
+    patience: float = 60,
+    rest: float = 1.0,
+) -> None:
+    """The owner uses one task's window: that task pauses, the other goes on."""
+    agent.send("cu20Prepare")
+    _wait(lambda: len(agent.events("initialized")) >= 2, "both tasks to be ready")
+
+    def done(label: str) -> int:
+        return sum(
+            e["label"] == label and e["outcome"] in ("accepted", "read")
+            for e in agent.events("busy")
+        )
+
+    def part(kind: str, used: str, text: str, both_act: bool) -> None:
+        other = "B" if used == "A" else "A"
+        row = report[kind] = {}
+        over = f"over_{kind}"
+        for window in windows.values():
+            window.say("Please wait, hands off")
+        for key, window in windows.items():
+            step = {"do": "keep", "file": over, "act": both_act or key == used, "rest": rest}
+            _plan(agent, kind + key, window, [step], False)
+            agent.send("cu20Run", key=key, text=f"twotask {kind}{key}")
+        _wait(lambda: min(done(kind + k) for k in "AB") >= 2, "both tasks to work", timeout=45)
+        state = agent.send("twoTaskState")
+        row["seen_before"] = state["input_seen"]
+        assert not state["A"]["paused"] and not state["B"]["paused"], (kind, row)
+
+        windows[used].say(text)
+        owner(kind, windows[used])
+
+        def paused() -> dict[str, Any] | None:
+            now = agent.send("twoTaskState")
+            return now if now["A"]["paused"] or now["B"]["paused"] else None
+
+        try:
+            state = dict(_wait(paused, f"CU2 to notice the {kind}", timeout=patience))
+        finally:
+            row["seen"] = agent.send("twoTaskState")["input_seen"]
+        windows[used].say("Thank you. Please wait, hands off")
+        row["reason"] = state[used]["owner_pause_code"]
+        row["other_paused"] = state[other]["paused"]
+        assert state[used]["paused"] and row["reason"] == "owner_window_hit", (kind, row)
+        assert not state[other]["paused"], (kind, row)
+
+        time.sleep(1.5)  # An action sent just before the pause may still land.
+        clicks, more = windows[used].look()[0], done(kind + other)
+        _wait(lambda: done(kind + other) >= more + 2, "the other task to go on", timeout=20)
+        row["other_went_on"] = done(kind + other) - more
+        row["clicks_while_paused"] = windows[used].look()[0] - clicks
+        assert row["clicks_while_paused"] == 0, (kind, row)
+        state = agent.send("twoTaskState")
+        assert state[used]["paused"] and not state[other]["paused"], (kind, row)
+
+        (agent.home / over).touch()
+        _wait(
+            lambda: agent.send("cu20State")[other]["phase"] == "done",
+            "the other task to end",
+            timeout=20,
+        )
+        agent.send("cu20Stop", key=used)
+        _wait(lambda: agent.send("cu20State")[used]["phase"] != "running", "the paused task to end")
+
+    for row in OWN_INPUT:
+        part(*row)
+    for window in windows.values():
+        window.say("Done. Thank you!")
+
+
+@contextmanager
+def rehearsal(
+    harness_binary: Path,  # noqa: F811
+    root: Path,
+) -> Iterator[tuple[Agent, Window, Window]]:
+    """Two tasks with a simulated driver, and two windows that exist only on paper."""
+    agent = Agent(harness_binary, root, DESKAGENT_DISABLE_PERFORMANCE="scene,spare")
     sleepers = [subprocess.Popen(["/bin/sleep", "120"]) for _ in "AB"]
     try:
         _script(agent.home / ".local" / "bin" / "claude", CLAUDE)
@@ -429,13 +533,8 @@ def test_two_tasks_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # n
 
         one, two = (window(n, p.pid) for n, p in enumerate(sleepers, 1))
         pairs = [[w.pid, w.window_id] for w in (one, two)]
-        assert agent.send("twoTaskSetup", dir=str(tmp_path / "logs"), windows=pairs)["ok"]
-        report: dict[str, Any] = {}
-        try:
-            # Task B reads with a screenshot, which Claude hands to the app in another shape.
-            run_two_tasks(agent, one, two, report, screenshots=True)
-        finally:
-            print(json.dumps(report, indent=2))
+        assert agent.send("twoTaskSetup", dir=str(root / "logs"), windows=pairs)["ok"]
+        yield agent, one, two
     finally:
         agent.close()
         for sleeper in sleepers:
@@ -443,12 +542,13 @@ def test_two_tasks_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # n
             sleeper.wait()
 
 
-@pytest.mark.macos
-@pytest.mark.allow_loopback
-def test_two_tasks_live(harness_binary: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
-    """Opens two test windows, brings them forward in turn, and clicks and types in them."""
-    if {os.environ.get(k) for k in ("DESKAGENT_MAC_LIVE", "DESKAGENT_TWO_TASKS_LIVE")} != {"1"}:
-        pytest.skip("needs the owner's yes for this run")
+@contextmanager
+def real_desktop(
+    harness_binary: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    report: dict[str, Any],
+) -> Iterator[tuple[Agent, Window, Window]]:
+    """Two tasks with the real driver in two disposable windows. Prints the report."""
     from bench.driver_probe import driver, fixture, use_built_fixture
 
     from deskagent.drivers.desktop import load_desktop_profile, verify_cua_installation
@@ -458,7 +558,6 @@ def test_two_tasks_live(harness_binary: Path, monkeypatch: pytest.MonkeyPatch) -
     use_built_fixture()
     pin = load_desktop_profile().manifest.macos
     assert pin is not None
-    report: dict[str, Any] = {}
     try:
         with ExitStack() as stack:
             stack.enter_context(acquire_session_lock(owner="cu04"))
@@ -479,22 +578,24 @@ def test_two_tasks_live(harness_binary: Path, monkeypatch: pytest.MonkeyPatch) -
             (settings / "config.json").write_text('{"telemetry_enabled": false}\n')
 
             def window(number: int) -> Window:
-                look = fixture(stack, root, number, {}, steady=False)
-                seen = look()
+                probe = fixture(stack, root, number, {}, steady=False)
+                seen = probe()
 
-                def count() -> tuple[int, str]:
-                    now = look(True)
+                def look() -> tuple[int, str]:
+                    now = probe(True)
                     return now.clicks, now.note
 
-                return Window(number, seen.pid, seen.window, count, [])
+                return Window(
+                    number, seen.pid, seen.window, look, [], lambda text: probe(True, text)
+                )
 
             one, two = window(1), window(2)
             setup = agent.send("twoTaskSetup", dir=str(root / "logs"), live=True)
             assert setup["listen_access"], "the mouse and key watcher has no access"
             try:
-                run_two_tasks(agent, one, two, report)
+                yield agent, one, two
             finally:
-                shown = ("sent", "act", "retry", "foreign", "hook_reply", "tool_denied")
+                shown = ("sent", "act", "busy", "retry", "foreign", "hook_reply", "tool_denied")
                 report["events"] = [
                     {
                         k: str(v)[:160]
@@ -509,7 +610,59 @@ def test_two_tasks_live(harness_binary: Path, monkeypatch: pytest.MonkeyPatch) -
                 report["input_seen"] = last["input_seen"]
                 report["pauses"] = {k: last[k]["owner_pause_code"] for k in "AB"}
                 report["retries"] = [
-                    (e["label"], e["do"], e["reason"][:120]) for e in agent.events("retry")
+                    (e["label"], e["do"], e["reason"][:300]) for e in agent.events("retry")
                 ]
     finally:
         print(json.dumps(report, indent=2))
+
+
+def _approved(name: str) -> None:
+    if {os.environ.get(k) for k in ("DESKAGENT_MAC_LIVE", name)} != {"1"}:
+        pytest.skip("needs the owner's yes for this run")
+
+
+@pytest.mark.macos
+def test_two_tasks_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # noqa: F811
+    report: dict[str, Any] = {}
+    with rehearsal(harness_binary, tmp_path) as (agent, one, two):
+        try:
+            # Task B reads with a screenshot, which Claude hands to the app in another shape.
+            run_two_tasks(agent, one, two, report, screenshots=True)
+        finally:
+            print(json.dumps(report, indent=2))
+
+
+@pytest.mark.macos
+def test_own_input_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # noqa: F811
+    report: dict[str, Any] = {}
+    with rehearsal(harness_binary, tmp_path) as (agent, one, two):
+
+        def owner(kind: str, window: Window) -> None:
+            # A point that only this window covers; the two overlap in the simulated list.
+            agent.send("cu26InjectEvent", kind=kind, x=115 if window is one else 805, y=10)
+
+        try:
+            run_own_input(agent, {"A": one, "B": two}, report, owner, patience=5, rest=0.1)
+        finally:
+            print(json.dumps(report, indent=2))
+
+
+@pytest.mark.macos
+@pytest.mark.allow_loopback
+def test_two_tasks_live(harness_binary: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """Opens two test windows, brings them forward in turn, and clicks and types in them."""
+    _approved("DESKAGENT_TWO_TASKS_LIVE")
+    report: dict[str, Any] = {}
+    with real_desktop(harness_binary, monkeypatch, report) as (agent, one, two):
+        run_two_tasks(agent, one, two, report)
+
+
+@pytest.mark.macos
+@pytest.mark.allow_loopback
+def test_own_input_live(harness_binary: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """Both tasks work while the owner follows the instructions in the two test windows."""
+    _approved("DESKAGENT_OWN_INPUT_LIVE")
+    report: dict[str, Any] = {}
+    with real_desktop(harness_binary, monkeypatch, report) as (agent, one, two):
+        run_own_input(agent, {"A": one, "B": two}, report)
+        time.sleep(2)  # Leaves the last message readable.
