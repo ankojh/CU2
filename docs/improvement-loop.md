@@ -344,3 +344,32 @@ test the change on the relevant OS, and push only that branch after passing
 verification. Record the disposition in `requests/<id>.result.json`. A push
 does not count as deployment. Mark a release only after the installed build
 has been verified, then compare matched live measurements.
+
+## MacBook Pro release updater (`scripts/deskagent_updater.py`)
+
+The companion updater runs apart from any checkout under
+`~/Library/Application Support/DeskAgent/updater/` via the
+`com.deskagent.updater` LaunchAgent (`packaging/improvement/launchd/com.deskagent.updater.plist`):
+
+- Fetches only `refs/heads/release` from `https://github.com/ankojh/CU2.git`
+  over HTTPS with `GIT_TERMINAL_PROMPT=0` and no credentials.
+- Compares `origin/release` with `DeskAgentSourceRevision` in the installed
+  app's `Info.plist`. Skips when already contained; refuses unrelated or
+  missing history unless the installed revision is unknown.
+- Skips builds when only docs, tests, CI, or non-app files changed.
+  `src/deskagent/improvement/{__init__.py,cache.py,cache_config.json}` count
+  as app inputs and trigger a complete bundle (`build_app.sh`).
+- Verifies `DeskAgentSourceRevision`, rejects dev-harness builds, refuses
+  builds that lost `LocalSpeech` when the installed app has it, and checks
+  `codesign --verify --deep --strict` plus a non-`cdhash` requirement on
+  `dev_build.sh` outputs (`build_app.sh` bundles are signed and deeply
+  verified by `dev_install.sh`).
+- Installs via `dev_install.sh` only when idle (no active run/worker, at
+  least 5 minutes since the last run, screen unlocked), or on **Update ready:
+  Install Now** from the **DA** menu (which writes the empty `install-now`
+  trigger file; its contents are never read as a command, path, or revision).
+- Retries the same commit at most 3 times with growing waits (15m, 60m),
+  uses an exclusive advisory lock (`updater.lock`), writes atomic `0600`
+  `status.json`, and deletes build/stage outputs after each run.
+- Install with `bash packaging/macos/install_updater.sh` and remove with
+  `bash packaging/macos/remove_updater.sh`.
