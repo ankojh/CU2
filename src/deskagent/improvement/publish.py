@@ -768,6 +768,12 @@ def _update_candidate(store: ImprovementStore, candidate_id: int, **fields: Any)
         conn.execute(f"UPDATE candidates SET {assignments} WHERE id = ?", values)
 
 
+def _apply_candidate_update(conn: Any, candidate_id: int, fields: dict[str, Any]) -> None:
+    assignments = ", ".join(f"{col} = ?" for col in fields)
+    values = [*fields.values(), candidate_id]
+    conn.execute(f"UPDATE candidates SET {assignments} WHERE id = ?", values)
+
+
 def _hold_candidate(
     store: ImprovementStore,
     row: Any,
@@ -775,40 +781,58 @@ def _hold_candidate(
     *,
     state: str = "held",
     cooldown_until: str | None = None,
+    ci_status: str | None = None,
 ) -> None:
     safe_reason = _sanitize_reason(reason)
-    updates: dict[str, Any] = {"state": state, "hold_reason": safe_reason}
+    now_iso = utc_now_iso()
+    updates: dict[str, Any] = {"state": state, "hold_reason": safe_reason, "updated_at": now_iso}
     if cooldown_until is not None and not row["cooldown_until"]:
         updates["cooldown_until"] = cooldown_until
-    _update_candidate(store, int(row["id"]), **updates)
-    if str(row["kind"] or "change") == "revert" and row["revert_of_id"] is not None:
-        _update_candidate(
-            store,
-            int(row["revert_of_id"]),
-            state="held",
-            hold_reason=_sanitize_reason(f"revert_{state}:{safe_reason}"),
-        )
+    if ci_status is not None:
+        updates["ci_status"] = ci_status
+    is_revert = str(row["kind"] or "change") == "revert" and row["revert_of_id"] is not None
+    with store.transaction() as conn:
+        _apply_candidate_update(conn, int(row["id"]), updates)
+        if is_revert:
+            _apply_candidate_update(
+                conn,
+                int(row["revert_of_id"]),
+                {
+                    "state": "held",
+                    "hold_reason": _sanitize_reason(f"revert_{state}:{safe_reason}"),
+                    "updated_at": now_iso,
+                },
+            )
 
 
 def _mark_merged(store: ImprovementStore, row: Any, merged_sha: str, now_iso: str) -> None:
-    _update_candidate(
-        store,
-        int(row["id"]),
-        state="merged",
-        merged_sha=merged_sha,
-        merged_at=now_iso,
-        ci_status="success",
-        hold_reason=None,
-        revert_cmd=f"git revert {merged_sha}",
-    )
-    if str(row["kind"] or "change") == "revert" and row["revert_of_id"] is not None:
-        _update_candidate(
-            store,
-            int(row["revert_of_id"]),
-            state="reverted",
-            hold_reason=None,
-            revert_cmd=f"git revert {merged_sha}",
+    stamp = utc_now_iso()
+    is_revert = str(row["kind"] or "change") == "revert" and row["revert_of_id"] is not None
+    with store.transaction() as conn:
+        _apply_candidate_update(
+            conn,
+            int(row["id"]),
+            {
+                "state": "merged",
+                "merged_sha": merged_sha,
+                "merged_at": now_iso,
+                "ci_status": "success",
+                "hold_reason": None,
+                "revert_cmd": f"git revert {merged_sha}",
+                "updated_at": stamp,
+            },
         )
+        if is_revert:
+            _apply_candidate_update(
+                conn,
+                int(row["revert_of_id"]),
+                {
+                    "state": "reverted",
+                    "hold_reason": None,
+                    "revert_cmd": f"git revert {merged_sha}",
+                    "updated_at": stamp,
+                },
+            )
 
 
 def has_in_flight_candidate(store: ImprovementStore) -> bool:
@@ -952,8 +976,8 @@ def _start_revert_if_needed(
     regressed = store.conn.execute(
         """
         SELECT * FROM candidates
-        WHERE state = 'regressed' AND kind = 'change'
-        ORDER BY id ASC LIMIT 1
+        WHERE state IN ('regressed', 'reverting') AND kind = 'change'
+        ORDER BY CASE WHEN state = 'reverting' THEN 0 ELSE 1 END, id ASC LIMIT 1
         """
     ).fetchone()
     if regressed is None:
@@ -977,7 +1001,11 @@ def _start_revert_if_needed(
     if existing_rev is not None:
         rev_state = str(existing_rev["state"])
         if rev_state == "merged":
-            _update_candidate(store, orig_id, state="reverted", hold_reason=None)
+            rev_sha = str(existing_rev["merged_sha"] or existing_rev["candidate_sha"] or "")
+            updates: dict[str, Any] = {"state": "reverted", "hold_reason": None}
+            if rev_sha:
+                updates["revert_cmd"] = f"git revert {rev_sha}"
+            _update_candidate(store, orig_id, **updates)
             return None, "revert_completed"
         if rev_state in ("ci_failed", "held"):
             _update_candidate(
@@ -1254,8 +1282,14 @@ def _advance_one(
     # state == "pushed": check CI without waiting.
     ci = ci_reader(cand_sha)
     if ci.state == "failed":
-        _hold_candidate(store, row, ci.detail, state="ci_failed", cooldown_until=cooldown_iso)
-        _update_candidate(store, cand_id, ci_status="failure")
+        _hold_candidate(
+            store,
+            row,
+            ci.detail,
+            state="ci_failed",
+            cooldown_until=cooldown_iso,
+            ci_status="failure",
+        )
         return PublishResult(
             "ci_failed", cand_id, "ci_failed", branch_name, cand_sha, detail=ci.detail
         )
@@ -1265,8 +1299,14 @@ def _advance_one(
         elapsed_s = (now_utc - pushed_at).total_seconds()
         if elapsed_s >= ci_timeout_s:
             reason = f"ci_timeout:{ci.state}:{ci.detail}"
-            _hold_candidate(store, row, reason, state="ci_failed", cooldown_until=cooldown_iso)
-            _update_candidate(store, cand_id, ci_status="timeout")
+            _hold_candidate(
+                store,
+                row,
+                reason,
+                state="ci_failed",
+                cooldown_until=cooldown_iso,
+                ci_status="timeout",
+            )
             return PublishResult(
                 "ci_failed", cand_id, "ci_failed", branch_name, cand_sha, detail=reason
             )

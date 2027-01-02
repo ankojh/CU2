@@ -18,7 +18,7 @@ import pytest
 
 from deskagent.improvement import cli, digest, publish
 from deskagent.improvement.analyzer import rank_issues
-from deskagent.improvement.loop import CycleResult, run_cycle
+from deskagent.improvement.loop import CycleResult, mark_candidate_released, run_cycle
 from deskagent.improvement.publish import (
     REQUIRED_CI_CHECKS,
     CiCheckResult,
@@ -1047,3 +1047,99 @@ def test_fixable_finding_ranked_sixth_is_still_tried(world: World) -> None:
     assert second.candidate_status == "deduped_or_cooling"
     assert len(world.branches()) == 1
     assert len(rows(world)) == 1
+
+
+@pytest.mark.parametrize(
+    ("rev_state", "expected_orig", "expected_status"),
+    [
+        ("merged", "reverted", "revert_completed"),
+        ("ci_failed", "held", "revert_ci_failed"),
+        ("held", "held", "revert_held"),
+    ],
+)
+def test_stuck_reverting_original_recovers_after_crash(
+    world: World, rev_state: str, expected_orig: str, expected_status: str
+) -> None:
+    """If an original row is left in 'reverting' with a finished revert row, recover it."""
+    ci = FakeCi()
+    orig_id, sha = enqueue(world, write(CONFIG_REL, ENABLED_CONFIG), feature_flag="profile_cache")
+    assert step(world, ci).status == "pushed"
+    ci.states[sha] = "success"
+    assert step(world, ci).status == "merged"
+
+    with world.store() as store:
+        assert mark_candidate_released(store, candidate_id=orig_id, release_rev=sha)
+    world.telemetry(source_rev=sha, duration_ms=900)
+    with world.store() as store:
+        store.conn.execute(
+            "UPDATE candidates SET baseline_host='bmbp', baseline_stage='profile_lookup',"
+            " baseline_flow='miss', baseline_warm_class='warm', baseline_live_p50_ms=500.0"
+            " WHERE id = ?",
+            (orig_id,),
+        )
+    rev_sha = commit(world, write(CONFIG_REL, DISABLED_CONFIG), "improvement/revert-crash")
+    with world.store() as store:
+        store.conn.execute("UPDATE candidates SET state = 'reverting' WHERE id = ?", (orig_id,))
+        store.conn.execute(
+            "INSERT INTO candidates(dedupe_key, finding_id, state, base_sha, candidate_sha,"
+            " merged_sha, branch_name, kind, revert_of_id, hold_reason, created_at, updated_at)"
+            " VALUES('rev-crash', 'fnd_x', ?, ?, ?, ?, 'improvement/revert-crash', 'revert', ?,"
+            " 'fake_reason', 'now', 'now')",
+            (rev_state, sha, rev_sha, rev_sha if rev_state == "merged" else None, orig_id),
+        )
+        assert publish.has_in_flight_candidate(store) is True
+
+    res = step(world, ci)
+    assert res.status == expected_status
+    with world.store() as store:
+        assert publish.has_in_flight_candidate(store) is False
+        recovered = store.conn.execute(
+            "SELECT state, hold_reason, revert_cmd FROM candidates WHERE id = ?", (orig_id,)
+        ).fetchone()
+    assert recovered["state"] == expected_orig
+    if expected_orig == "reverted":
+        assert recovered["revert_cmd"] == f"git revert {rev_sha}"
+    else:
+        assert recovered["hold_reason"] == f"revert_{rev_state}:fake_reason"
+
+
+def test_mark_merged_and_hold_candidate_update_both_rows_atomically(world: World) -> None:
+    """_mark_merged and _hold_candidate commit revert and original updates in one transaction."""
+    orig_id, sha = enqueue(world, write(CONFIG_REL, ENABLED_CONFIG))
+    with world.store() as store:
+        store.conn.execute("UPDATE candidates SET state = 'reverting' WHERE id = ?", (orig_id,))
+        store.conn.execute(
+            "INSERT INTO candidates(dedupe_key, finding_id, state, base_sha, candidate_sha,"
+            " branch_name, kind, revert_of_id, created_at, updated_at)"
+            " VALUES('rev-atomic', 'fnd_x', 'pushed', ?, ?, 'improvement/revert-atomic',"
+            " 'revert', ?, 'now', 'now')",
+            (sha, sha, orig_id),
+        )
+        rev_row = store.conn.execute(
+            "SELECT * FROM candidates WHERE dedupe_key = 'rev-atomic'"
+        ).fetchone()
+
+        statements: list[str] = []
+        store.conn.set_trace_callback(statements.append)
+        publish._mark_merged(store, rev_row, sha, "2027-01-02T00:00:00Z")
+        store.conn.set_trace_callback(None)
+        assert sum(s.upper().startswith("BEGIN") for s in statements) == 1
+        assert (
+            store.conn.execute("SELECT state FROM candidates WHERE id = ?", (orig_id,)).fetchone()[
+                "state"
+            ]
+            == "reverted"
+        )
+
+        statements.clear()
+        store.conn.set_trace_callback(statements.append)
+        publish._hold_candidate(store, rev_row, "ci_boom", state="ci_failed", ci_status="failure")
+        store.conn.set_trace_callback(None)
+        assert sum(s.upper().startswith("BEGIN") for s in statements) == 1
+        orig_after = store.conn.execute(
+            "SELECT state, hold_reason FROM candidates WHERE id = ?", (orig_id,)
+        ).fetchone()
+        assert (orig_after["state"], orig_after["hold_reason"]) == (
+            "held",
+            "revert_ci_failed:ci_boom",
+        )
