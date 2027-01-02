@@ -635,7 +635,8 @@ def swift_scene_reasons() -> set[str]:
     source = swift("SceneReader.swift")
     enum = source.split("enum SceneInvalidationReason: String {", 1)[1].split("}", 1)[0]
     literals = re.findall(r'onCacheEvent\?\("\w+", "(\w+)"', source)
-    misses = re.findall(r'missReason(?:: String)? = "(\w+)"', source)
+    assignment = next(line for line in source.splitlines() if "let missReason = " in line)
+    misses = re.findall(r'"(\w+)"', assignment)
     return {*re.findall(r'= "(\w+)"', enum), *literals, *misses}
 
 

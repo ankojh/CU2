@@ -7618,6 +7618,13 @@ def test_scene_scope_coalescing_late_callback_and_timeout_stop_order(
     scope(op="set", clock=2.5)
     state = scope(op="read", waiter="w4")
     assert state["workCount"] == 2
+    state = scope(op="complete", index=1, text="SCENE_REFRESHED")
+    assert state["cacheEvents"] == [
+        {"outcome": "miss", "reason": "absent", "durationMs": 0, "avoided": 0},
+        {"outcome": "hit", "reason": "coalesced", "durationMs": 0, "avoided": 1},
+        {"outcome": "hit", "reason": "read_only_hit", "durationMs": 0, "avoided": 1},
+        {"outcome": "miss", "reason": "expired", "durationMs": 0, "avoided": 0},
+    ]
 
     # Late A callback cannot fulfill B.
     assert scope(op="reset")["ok"] is True

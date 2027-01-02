@@ -858,19 +858,15 @@ final class SceneReader {
             return
         }
         lastTarget = target
+        // Remember whether this target was present before pruning expired entries.
+        let missReason = cache[key] == nil ? "absent" : "expired"
         pruneCache(now: now)
-        var missReason = "absent"
         if let cached = cache[key] {
-            let age = now - cached.at
-            if age >= 0 && age <= Self.maxAge {
-                cacheHits += 1
-                let hitMs = (env.now() - now) * 1000.0
-                onCacheEvent?("hit", "read_only_hit", hitMs.isFinite && hitMs > 0 ? hitMs : 0.0, 1)
-                completion(cached.text)
-                return
-            }
-            missReason = "expired"
-            cache.removeValue(forKey: key)
+            cacheHits += 1
+            let hitMs = (env.now() - now) * 1000.0
+            onCacheEvent?("hit", "read_only_hit", hitMs.isFinite && hitMs > 0 ? hitMs : 0.0, 1)
+            completion(cached.text)
+            return
         }
         if let existing = inFlight[key], !existing.finished, existing.createdRevision == revision {
             existing.coalescedCount += 1

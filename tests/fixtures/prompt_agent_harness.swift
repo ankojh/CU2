@@ -2108,6 +2108,7 @@ private final class SceneScopeFixture {
     var work: [WorkItem] = []
     var timeouts: [TimeoutItem] = []
     var events: [[String: Any]] = []
+    private var cacheEvents: [[String: Any]] = []
     private var reader: SceneReader!
 
     init() {
@@ -2169,6 +2170,11 @@ private final class SceneScopeFixture {
             }
         )
         reader = SceneReader(environment: env)
+        reader.onCacheEvent = { [weak self] outcome, reason, durationMs, avoided in
+            self?.cacheEvents.append([
+                "outcome": outcome, "reason": reason, "durationMs": durationMs, "avoided": avoided
+            ])
+        }
     }
 
     func read(waiter: String, scope: String) {
@@ -2224,6 +2230,7 @@ private final class SceneScopeFixture {
             "timeouts": timeouts.map { ["id": $0.id, "cancelled": $0.cancelled] },
             "revision": Int(reader.revision),
             "cacheCount": reader.cacheCount,
+            "cacheEvents": cacheEvents,
             "inFlightKeyCount": reader.inFlightKeyCount,
             "inFlightWaiterCount": reader.inFlightWaiterCount,
             "needsFreshScope": reader.needsFreshScope,
