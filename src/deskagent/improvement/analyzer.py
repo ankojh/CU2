@@ -430,10 +430,15 @@ def _summarize_single_run(
             attempts = int(m.get("attempts", 1))
             retries += max(0, attempts - 1)
             dur = float(m.get("duration_ms", 0.0))
-            if dur <= 0.0 and "request_start_ms" in m:
-                end_mark = m.get("first_valid_tool_ms") or m.get("first_byte_ms")
+            measured = "duration_ms" in m
+            if not measured and "request_start_ms" in m:
+                end_mark = next(
+                    (m[k] for k in ("first_valid_tool_ms", "first_byte_ms", "first_dispatch_ms") if k in m),
+                    None,
+                )
                 if end_mark is not None and float(end_mark) >= float(m["request_start_ms"]):
                     dur = float(end_mark) - float(m["request_start_ms"])
+                    measured = True
             bad = r.get("outcome") in ("fail", "failed", "error", "timeout")
             if r.get("error_kind") == "timeout" or r.get("outcome") == "timeout":
                 timed_out = True
@@ -444,6 +449,9 @@ def _summarize_single_run(
                 cache_hits += 1
             elif r.get("cache_outcome") == "miss":
                 cache_misses += 1
+            # Token-usage-only records carry no latency sample.
+            if not measured and not bad:
+                continue
             stage_obs.append(
                 {
                     "stage": "planner_attempt",
@@ -536,18 +544,6 @@ def _summarize_single_run(
         outcome = "unknown"
 
     model_time_ms = max(0.0, duration_ms - action_time_ms - human_wait_ms)
-    stage_obs.append(
-        {
-            "stage": "run_total",
-            "flow": path_kind,
-            "duration_ms": max(0.0, duration_ms - human_wait_ms),
-            "timeout": timed_out,
-            "incomplete": outcome in ("unknown", "interrupted", "timeout", "failed"),
-            "retry": retries > 0,
-            "error_code": error_code,
-        }
-    )
-
     summary = {
         "host": host,
         "run_id": run_id,
@@ -614,12 +610,16 @@ def _rebuild_time_buckets_for_days(
                 else:
                     # One-time migration for an existing summary predating the stage cache.
                     ev_rows = conn.execute(
-                        "SELECT * FROM events WHERE host = ? AND run_id = ? AND generation = ? ORDER BY mono_ms, seq",
-                        (host, rr["run_id"], rr["generation"]),
+                        "SELECT * FROM events WHERE host = ? AND run_id = ? ORDER BY mono_ms, seq",
+                        (host, rr["run_id"]),
                     ).fetchall()
                     if not ev_rows:
                         continue
-                    _, obs = _summarize_single_run([dict(e) for e in ev_rows])
+                    obs = next(
+                        (stages for meta, stages in _summarize_generations([dict(e) for e in ev_rows])
+                         if meta["generation"] == rr["generation"]),
+                        [],
+                    )
                     conn.execute(
                         "INSERT INTO run_observations VALUES (?,?,?,?)",
                         (host, rr["run_id"], rr["generation"], json.dumps(obs)),
@@ -690,64 +690,108 @@ def _rebuild_time_buckets_for_days(
                 )
 
 
+def _summarize_generations(
+    rows: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """Keep step pairing generation-local but count each run clock just once."""
+    groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        groups[int(row["generation"])].append(row)
+    parts = {gen: _summarize_single_run(events) for gen, events in groups.items()}
+    # Untagged usage and message records can occupy a separate generation 0.
+    # Only the generation containing run_start owns the run's elapsed time.
+    start = next((r for r in rows if r["event"] == "run_start"), None)
+    if start is None:
+        return list(parts.values())
+    owner = int(start["generation"])
+    end = next(
+        (r for r in rows if r["event"] == "result" and r["mono_ms"] >= start["mono_ms"]),
+        None,
+    )
+    last = end or rows[-1]
+    elapsed = max(0.0, float(last["mono_ms"]) - float(start["mono_ms"]))
+    waits = sum(float(summary["human_wait_ms"]) for summary, _ in parts.values())
+    initial = parts[owner][0]
+    terminal = parts[int(last["generation"])][0]
+    interrupted = any(summary["interrupted"] for summary, _ in parts.values())
+    outcome = "interrupted" if interrupted else str(terminal["outcome"])
+    if end is None and not interrupted:
+        outcome = "incomplete"
+    parts[owner][1].append(
+        {
+            "stage": "run_total",
+            "flow": initial["path_kind"],
+            "duration_ms": max(0.0, elapsed - waits),
+            "run_outcome": outcome,
+            "incomplete": end is None or interrupted or outcome == "timeout",
+            "failure": outcome == "failed",
+            "timeout": outcome == "timeout",
+            "retry": any(summary["retries"] for summary, _ in parts.values()),
+            "error_code": terminal["error_code"] or initial["error_code"],
+        }
+    )
+    return list(parts.values())
+
+
 def recompute_affected_runs(
     store: ImprovementStore,
     affected_runs: Iterable[tuple[str, str, int]],
 ) -> int:
     """Incrementally recompute run_summaries and impacted time_buckets only."""
-    targets = sorted(set(affected_runs))
+    targets = sorted({(host, run_id) for host, run_id, _ in affected_runs})
     if not targets:
         return 0
     bucket_slices: set[tuple[str, str, str, str]] = set()
     updated = 0
     with store.transaction() as conn:
-        for host, run_id, generation in targets:
+        for host, run_id in targets:
             rows = conn.execute(
                 """
                 SELECT * FROM events
-                WHERE host = ? AND run_id = ? AND generation = ?
+                WHERE host = ? AND run_id = ?
                 ORDER BY mono_ms, seq
                 """,
-                (host, run_id, generation),
-            ).fetchall()
-            if not rows:
-                continue
-            old = conn.execute(
-                "SELECT day_bucket, host, source_rev, warm_class FROM run_summaries WHERE host=? AND run_id=? AND generation=?",
-                (host, run_id, generation),
-            ).fetchone()
-            if old is not None:
-                bucket_slices.add(tuple(old))
-            summary, observations = _summarize_single_run([dict(r) for r in rows])
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO run_summaries(
-                    host, run_id, generation, source_rev, day_bucket, input_kind,
-                    path_kind, warm_class, model_class, outcome, ok, verified,
-                    interrupted, stopped, timed_out, duration_ms, action_time_ms,
-                    model_time_ms, verify_wait_ms, hook_wait_ms, human_wait_ms,
-                    first_verified_ms, retries, error_code, tool_sequence_json,
-                    cache_hits, cache_misses, cache_invalidations, work_avoided,
-                    event_count, updated_at
-                ) VALUES (
-                    ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                (host, run_id),
+            )
+            parts = _summarize_generations([dict(r) for r in rows])
+            if parts:
+                updated += 1
+            for summary, observations in parts:
+                generation = summary["generation"]
+                old = conn.execute(
+                    "SELECT day_bucket, host, source_rev, warm_class FROM run_summaries WHERE host=? AND run_id=? AND generation=?",
+                    (host, run_id, generation),
+                ).fetchone()
+                if old is not None:
+                    bucket_slices.add(tuple(old))
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO run_summaries(
+                        host, run_id, generation, source_rev, day_bucket, input_kind,
+                        path_kind, warm_class, model_class, outcome, ok, verified,
+                        interrupted, stopped, timed_out, duration_ms, action_time_ms,
+                        model_time_ms, verify_wait_ms, hook_wait_ms, human_wait_ms,
+                        first_verified_ms, retries, error_code, tool_sequence_json,
+                        cache_hits, cache_misses, cache_invalidations, work_avoided,
+                        event_count, updated_at
+                    ) VALUES (
+                        ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                    )
+                    """,
+                    tuple(summary.values()),
                 )
-                """,
-                tuple(summary.values()),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO run_observations VALUES (?,?,?,?)",
-                (host, run_id, generation, json.dumps(observations, separators=(",", ":"))),
-            )
-            bucket_slices.add(
-                (
-                    str(summary["day_bucket"]),
-                    str(summary["host"]),
-                    str(summary["source_rev"]),
-                    str(summary["warm_class"]),
+                conn.execute(
+                    "INSERT OR REPLACE INTO run_observations VALUES (?,?,?,?)",
+                    (host, run_id, generation, json.dumps(observations, separators=(",", ":"))),
                 )
-            )
-            updated += 1
+                bucket_slices.add(
+                    (
+                        str(summary["day_bucket"]),
+                        str(summary["host"]),
+                        str(summary["source_rev"]),
+                        str(summary["warm_class"]),
+                    )
+                )
     _rebuild_time_buckets_for_days(store, bucket_slices)
     return updated
 

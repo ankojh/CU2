@@ -48,7 +48,10 @@ def _cache_totals(store: ImprovementStore) -> dict[str, int]:
 
 def _outcome_totals(store: ImprovementStore) -> dict[str, int]:
     rows = store.conn.execute(
-        "SELECT outcome, COUNT(*) AS n FROM run_summaries GROUP BY outcome"
+        """
+        SELECT json_extract(stages_json, '$[#-1].run_outcome') AS outcome, COUNT(*) AS n
+        FROM run_observations WHERE outcome IS NOT NULL GROUP BY outcome
+        """
     ).fetchall()
     return {str(r["outcome"]): int(r["n"]) for r in rows}
 
@@ -111,6 +114,9 @@ def build_evidence_payload(
         if issues is not None
         else rank_issues(store, limit=max_issues, baseline_rev=baseline_rev)
     )
+    leading = next((i for i in top_issues if i.stage != "run_total"), None)
+    if leading is None and top_issues:
+        leading = top_issues[0]
     health = store.list_health()
     last_sync_times = [str(h["last_sync_at"]) for h in health if h.get("last_sync_at")]
     last_sync = max(last_sync_times) if last_sync_times else None
@@ -124,7 +130,7 @@ def build_evidence_payload(
         "last_successful_sync": last_sync,
         "summary_counts": store.get_summary_counts(),
         "outcomes": _outcome_totals(store),
-        "reading": _reading_for(store, top_issues[0]) if top_issues else None,
+        "reading": _reading_for(store, leading) if leading else None,
         "cache": _cache_totals(store),
         "issues": [issue.to_dict() for issue in top_issues[:5]],
         "patterns": [
@@ -157,7 +163,7 @@ def build_evidence_payload(
         ],
         "disabled_features": store.get_flag("disabled_features", []),
         "unverified_live": [
-            "Swift changes/hooks on macOS must be compiled and verified separately on BMBP.",
+            "Each Swift candidate needs its own macOS build and test before release.",
             "Branch tests are not deployed evidence until a release revision is observed live.",
         ],
     }
@@ -170,19 +176,21 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
     lines.append("# DeskAgent performance")
     issues = evidence["issues"]
     if issues:
-        first = issues[0]
+        first = next((i for i in issues if i["stage"] != "run_total"), issues[0])
         name = first["flow"] if first["stage"] == "action" else first["stage"]
+        if name == "launch_app":
+            name = "app launches"
         lines.extend(
             [
                 "",
-                f"**Check {name.replace('_', ' ')} first.** Median {first['p50_ms']} ms over {first['count']} observations. {first['recommended_experiment']}",
+                f"**Check {name.replace('_', ' ')} first.** Nearest-rank p50 {first['p50_ms']} ms over {first['count']} observations. {first['recommended_experiment']}",
             ]
         )
     if evidence["outcomes"]:
         lines.extend(
             [
                 "",
-                "Run outcomes by generation · "
+                f"{sum(evidence['outcomes'].values())} runs · "
                 + " · ".join(f"{k} {v}" for k, v in sorted(evidence["outcomes"].items())),
             ]
         )
@@ -192,8 +200,8 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
     lines.append(f"- **Loop disabled**: `{'yes' if evidence['disabled'] else 'no'}`")
     counts = evidence["summary_counts"]
     lines.append(
-        f"- **Stored**: `{counts['events']}` events, `{counts['run_summaries']}` run summaries, "
-        f"`{counts['processed_batches']}` batches (`{counts['invalid_batches']}` invalid)"
+        f"- **Stored**: `{counts['events']}` events, `{counts['run_summaries']}` generation summaries, "
+        f"batches received `{counts['processed_batches']}` (`{counts['invalid_batches']}` invalid)"
     )
     cache = evidence["cache"]
     lines.append(
@@ -252,7 +260,7 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
 
     reading = evidence.get("reading")
     if reading:
-        lines.append("## Research for the leading issue")
+        lines.append("## Research for the recommended experiment")
         papers = reading["papers"]
         if papers:
             lines.append(
@@ -264,6 +272,11 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
             )
         if reading["offline"]:
             lines.append("The latest lookup failed. Any listed results are from the local cache.")
+            if not papers and issues and first["flow"] in {"launch_app", "bring_to_front"}:
+                lines.append(
+                    "Background reading · [EchoPath](https://arxiv.org/abs/2609.16635) "
+                    "(September 2026). Check current window identity before reuse."
+                )
         elif not papers:
             lines.append("No dated results available for this topic yet.")
         lines.append("")

@@ -187,3 +187,62 @@ def test_digest_separates_failures_and_measured_excess(
     (lost,) = [line for line in section.splitlines() if "Estimated time lost" in line]
     assert "1500" in lost
     assert "penalty" in section.lower()
+
+
+def test_metadata_and_generation_changes_preserve_one_run_clock(
+    store: ImprovementStore, tmp_path: Path
+) -> None:
+    inbox = tmp_path / "in"
+    ingest(
+        store,
+        inbox,
+        {
+            "mixed": [
+                ev("run_start", 1, generation=28),
+                ev("message", 1.1),
+                ev("usage", 1.3),
+                ev("action_start", 2, generation=28, tool="click", id="same"),
+                ev("interrupt", 2.1, generation=28),
+            ]
+        },
+    )
+    ingest(
+        store,
+        inbox,
+        {
+            "mixed": [
+                ev("action_end", 3, generation=29, tool="click", id="same", ok=True),
+                ev("result", 4, generation=29, ok=True),
+            ]
+        },
+    )
+    (row,) = store.conn.execute("SELECT * FROM time_buckets WHERE stage = 'run_total'")
+    assert (row["count"], row["sum_ms"]) == (1, 3000)
+    assert not store.conn.execute("SELECT 1 FROM time_buckets WHERE stage='action'").fetchall()
+    assert digest.build_evidence_payload(store)["outcomes"] == {"interrupted": 1}
+    affected = seed(store, inbox, {"mixed": [ev("usage", 4.1), ev("usage", 4.2, generation=29)]})
+    assert analyzer.recompute_affected_runs(store, affected) == 1
+
+
+def test_completed_unverified_is_not_missing_and_untimed_planner_is_not_zero(
+    store: ImprovementStore, tmp_path: Path
+) -> None:
+    ingest(
+        store,
+        tmp_path / "in",
+        {
+            "one": [
+                ev("run_start", 1, generation=3),
+                ev("usage", 1.1),
+                ev("planner_attempt", 1.5, generation=3, cache_outcome="hit"),
+                ev("planner_attempt", 2, generation=3, duration_ms=500),
+                ev("result", 3, generation=3, ok=True),
+            ]
+        },
+    )
+    by_stage = {r["stage"]: r for r in store.conn.execute("SELECT * FROM time_buckets")}
+    assert by_stage["run_total"]["incomplete_count"] == 0
+    assert by_stage["planner_attempt"]["count"] == 1
+    evidence = digest.build_evidence_payload(store)
+    assert evidence["outcomes"] == {"unknown": 1}
+    assert evidence["cache"]["hits"] == 1

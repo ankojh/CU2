@@ -1469,7 +1469,7 @@ def run_cycle(
                 baseline_rev=config.baseline_rev,
             )
             if issues and (research_fetcher is not None or config.enable_public_research):
-                top = issues[0]
+                top = next((i for i in issues if i.stage != "run_total"), issues[0])
                 active_fetcher = (
                     research_fetcher if research_fetcher is not None else fetch_arxiv_research
                 )
