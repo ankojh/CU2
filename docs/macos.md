@@ -493,6 +493,28 @@ behaviour above (words appear as you speak; Stop always works).
   verify_release,install,uninstall}.sh` scripts are the release path for
   `/Applications/DeskAgent.app` and still apply to the bundles.
 
+- **Automatic updates from `release` (MacBook Pro):**
+  `bash packaging/macos/install_updater.sh` installs the standalone updater
+  (`scripts/deskagent_updater.py`) under
+  `~/Library/Application Support/DeskAgent/updater/` and loads the
+  `com.deskagent.updater` LaunchAgent (every 5 minutes while awake, plus
+  `WatchPaths` on `install-now`). It fetches only `refs/heads/release` from
+  `https://github.com/ankojh/CU2.git` over HTTPS without credentials, compares
+  with `DeskAgentSourceRevision`, skips docs/tests/CI-only changes, refuses
+  unrelated histories or builds that lose `LocalSpeech` or carry a wrong
+  revision stamp, and builds at low priority (`dev_build.sh` for native-only
+  changes, `build_app.sh` when Python/prompts/profiles/skills/schemas/lockfile
+  or `improvement/{cache.py,cache_config.json}` change). It installs through
+  `dev_install.sh` (local signing identity, backup, start-check rollback)
+  only when no task/worker is active, no run ended in the last 5 minutes,
+  and the screen is unlocked. When installed, the **DA** menu shows the
+  installed build plus **Update ready: Install Now** (writes `install-now`),
+  **Installing update…**, or a blocked/failed reason; nothing is shown when
+  the updater is not installed. Remove it with
+  `bash packaging/macos/remove_updater.sh` (pass `--keep-cache` to keep the
+  Git clone). Pass `--python-root` and `--playwright-browsers` to
+  `install_updater.sh` if the installed app does not carry them.
+
 ## Ticket 12 operator integration (signed host and bundled CLI)
 
 This section documents the older **Advanced** menu session: it is still built

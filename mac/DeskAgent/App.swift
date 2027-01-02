@@ -148,6 +148,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var speechModeMenuItems: [NSMenuItem] = []
     private var speechLanguageMenuItem: NSMenuItem?
     private var directAPIMenuItem: NSMenuItem?
+    private var updateSeparatorMenuItem: NSMenuItem?
+    private var updateActionMenuItem: NSMenuItem?
+    private var updateBuildMenuItem: NSMenuItem?
     /// Apps the worker has targeted in this session. Only their exit stops it.
     private var controlledPIDs = Set<pid_t>()
     private var bridge: StrictBridge?
@@ -653,10 +656,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let deleteSpeechCredential = NSMenuItem(title: "Delete Cloud Speech Key…", action: #selector(deleteSpeechCredentialMenuClicked), keyEquivalent: "")
         deleteSpeechCredential.target = self
         advanced.addItem(deleteSpeechCredential)
+        let updateSeparator = NSMenuItem.separator()
+        updateSeparator.isHidden = true
+        updateSeparatorMenuItem = updateSeparator
+        menu.addItem(updateSeparator)
+        let updateAction = NSMenuItem(title: "", action: #selector(installUpdateMenuClicked), keyEquivalent: "")
+        updateAction.target = self
+        updateAction.isHidden = true
+        updateAction.isEnabled = false
+        updateActionMenuItem = updateAction
+        menu.addItem(updateAction)
+        let updateBuild = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        updateBuild.isHidden = true
+        updateBuild.isEnabled = false
+        updateBuildMenuItem = updateBuild
+        menu.addItem(updateBuild)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit DeskAgent", action: #selector(quitMenuClicked), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
+        refreshUpdateMenu()
     }
 
     private func updateMenuPresentation() {
@@ -827,6 +846,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         refreshIdlePermissionStatus()
         refreshFrontmostApp()
+        refreshUpdateMenu()
     }
 
     /// Idle equivalent of the permission part of heartbeatTick: keeps the menu's
@@ -1572,6 +1592,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupWindow?.orderOut(nil)
         setupWindow?.close()
         setupWindow = nil
+    }
+
+    private func refreshUpdateMenu() {
+        let dir = UpdaterMenu.defaultDirectory()
+        let view = UpdaterMenu.presentation(status: UpdaterMenu.loadStatus(from: dir))
+        updateSeparatorMenuItem?.isHidden = !view.isVisible
+        if let title = view.actionTitle {
+            updateActionMenuItem?.title = title
+            updateActionMenuItem?.isEnabled = view.actionEnabled
+            updateActionMenuItem?.isHidden = !view.isVisible
+        } else {
+            updateActionMenuItem?.isEnabled = false
+            updateActionMenuItem?.isHidden = true
+        }
+        if let buildTitle = view.buildTitle, view.isVisible {
+            updateBuildMenuItem?.title = buildTitle
+            updateBuildMenuItem?.isHidden = false
+        } else {
+            updateBuildMenuItem?.isHidden = true
+        }
+    }
+
+    @objc private func installUpdateMenuClicked() {
+        let dir = UpdaterMenu.defaultDirectory()
+        if UpdaterMenu.requestInstallNow(in: dir) {
+            updateActionMenuItem?.title = "Installing update…"
+            updateActionMenuItem?.isEnabled = false
+        }
     }
 
     @objc private func quitMenuClicked() {
