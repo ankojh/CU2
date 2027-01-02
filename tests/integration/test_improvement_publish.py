@@ -26,7 +26,9 @@ from deskagent.improvement.publish import (
     advance_release_branch,
     enqueue_candidate,
     evaluate_check_runs,
+    evaluate_workflow_jobs,
     make_gh_ci_reader,
+    select_latest_ci_workflow_run,
     step_publish_pipeline,
 )
 
@@ -424,30 +426,85 @@ def test_evaluate_check_runs_is_strict(payload: Any, state: str) -> None:
     assert evaluate_check_runs(payload, SHA).state == state
 
 
+def workflow_run(
+    sha: str = SHA,
+    *,
+    run_id: int = 100,
+    run_number: int = 1,
+    run_attempt: int = 1,
+    repo: str = "owner/repo",
+    event: str = "push",
+    path: str = ".github/workflows/ci.yml",
+    created_at: str = "2027-01-02T10:00:00Z",
+    status: str = "completed",
+    conclusion: str | None = "success",
+) -> dict[str, Any]:
+    return {
+        "id": run_id,
+        "run_number": run_number,
+        "run_attempt": run_attempt,
+        "head_sha": sha,
+        "event": event,
+        "path": path,
+        "repository": {"full_name": repo},
+        "created_at": created_at,
+        "status": status,
+        "conclusion": conclusion,
+    }
+
+
+def workflow_job(
+    name: str,
+    sha: str = SHA,
+    *,
+    run_id: int = 100,
+    run_attempt: int = 1,
+    status: str = "completed",
+    conclusion: str | None = "success",
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "head_sha": sha,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "status": status,
+        "conclusion": conclusion,
+    }
+
+
 def test_gh_reader_uses_an_argument_list_without_a_shell(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[tuple[Any, dict[str, Any]]] = []
-    green = [{"check_runs": [check_run(n, SHA) for n in REQUIRED_CI_CHECKS]}]
+    runs_page = [{"workflow_runs": [workflow_run(run_id=42, run_attempt=2)]}]
+    jobs_page = [{"jobs": [workflow_job(n, run_id=42, run_attempt=2) for n in REQUIRED_CI_CHECKS]}]
 
     def fake_run(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen.append((cmd, kwargs))
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(green), "")
+        body = runs_page if "/actions/runs?" in cmd[-1] else jobs_page
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     reader = make_gh_ci_reader(gh_bin="/opt/gh", github_repo="owner/repo")
     assert reader(SHA).state == "success"
-    ((cmd, kwargs),) = seen
-    assert cmd == [
+    assert len(seen) == 2
+    assert seen[0][0] == [
         "/opt/gh",
         "api",
         "--paginate",
         "--slurp",
-        f"repos/owner/repo/commits/{SHA}/check-runs?per_page=100&filter=latest",
+        f"repos/owner/repo/actions/runs?head_sha={SHA}&event=push&per_page=100",
     ]
-    assert not kwargs.get("shell")
+    assert seen[1][0] == [
+        "/opt/gh",
+        "api",
+        "--paginate",
+        "--slurp",
+        "repos/owner/repo/actions/runs/42/attempts/2/jobs?per_page=100",
+    ]
+    assert all(not kw.get("shell") for _, kw in seen)
     assert reader("$(id)").state == "unreadable"
-    assert len(seen) == 1
+    assert len(seen) == 2
 
 
 @pytest.mark.parametrize(
@@ -977,8 +1034,9 @@ def test_status_and_digest_expose_the_pipeline(
     with world.store() as store:
         md, evidence = digest.write_digest_artifacts(store, world.config.digest_dir)
     (candidate,) = json.loads(evidence.read_text())["candidates"]
-    assert (candidate["ci_status"], candidate["hold_reason"]) == ("failure", "fake_failed")
-    assert "reason=`fake_failed`" in md.read_text()
+    assert (candidate["ci_status"], candidate["hold_reason"]) == ("failure", "other")
+    assert "reason=`other`" in md.read_text()
+    assert row(world)["hold_reason"] == "fake_failed"
 
 
 def test_cli_cycle_passes_publish_options(
@@ -1286,3 +1344,264 @@ def test_improvement_modules_always_blocked_even_with_wider_allowlist(blocked: s
         )
         == "src/deskagent/improvement/cache_config.json"
     )
+
+
+# --- SI-2 review regressions ---------------------------------------------------------
+
+
+def test_ci_reader_rejects_stale_green_run_and_wrong_workflow_or_repo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Newer in-progress run must beat an older completed green run.
+    older_green = workflow_run(
+        run_id=10,
+        run_number=1,
+        created_at="2027-01-02T09:00:00Z",
+        status="completed",
+        conclusion="success",
+    )
+    newer_pending = workflow_run(
+        run_id=11,
+        run_number=2,
+        created_at="2027-01-02T10:00:00Z",
+        status="in_progress",
+        conclusion=None,
+    )
+    _, _, err = select_latest_ci_workflow_run(
+        {"workflow_runs": [older_green, newer_pending]}, SHA, expected_repo="owner/repo"
+    )
+    assert err is not None and err.state == "pending"
+
+    # 2. Same run_id, newer in-progress attempt beats earlier green attempt.
+    att1 = workflow_run(run_id=10, run_attempt=1, status="completed", conclusion="success")
+    att2 = workflow_run(run_id=10, run_attempt=2, status="in_progress", conclusion=None)
+    _, _, err = select_latest_ci_workflow_run(
+        {"workflow_runs": [att1, att2]}, SHA, expected_repo="owner/repo"
+    )
+    assert err is not None and err.state == "pending"
+
+    # 3. Other workflow, pull_request event, wrong repo, or wrong SHA never count.
+    wrong = [
+        workflow_run(path=".github/workflows/other.yml"),
+        workflow_run(event="pull_request"),
+        workflow_run(repo="evil/repo"),
+        workflow_run(sha="b" * 40),
+    ]
+    _, _, err = select_latest_ci_workflow_run(
+        {"workflow_runs": wrong}, SHA, expected_repo="owner/repo"
+    )
+    assert err is not None and err.state == "missing"
+
+    # 4. Jobs payload must match exact run_id, run_attempt and head_sha.
+    bad_jobs = [
+        {"jobs": [workflow_job(n, run_id=99, run_attempt=1) for n in REQUIRED_CI_CHECKS]},
+        {"jobs": [workflow_job(n, run_id=10, run_attempt=1) for n in REQUIRED_CI_CHECKS]},
+        {"jobs": [workflow_job(n, "b" * 40, run_id=10, run_attempt=2) for n in REQUIRED_CI_CHECKS]},
+    ]
+    for payload in bad_jobs:
+        assert evaluate_workflow_jobs(payload, SHA, run_id=10, run_attempt=2).state == "missing"
+
+    # 5. evaluate_check_runs ranks by started_at/id, never completed_at.
+    linux, mac = REQUIRED_CI_CHECKS
+    checks = {
+        "check_runs": [
+            check_run(
+                linux,
+                SHA,
+                id=1,
+                started_at="2027-01-02T09:00:00Z",
+                completed_at="2027-01-02T09:10:00Z",
+            ),
+            check_run(
+                mac,
+                SHA,
+                id=2,
+                started_at="2027-01-02T09:00:00Z",
+                completed_at="2027-01-02T09:10:00Z",
+            ),
+            check_run(
+                mac,
+                SHA,
+                id=3,
+                started_at="2027-01-02T10:00:00Z",
+                completed_at=None,
+                status="in_progress",
+                conclusion=None,
+            ),
+        ]
+    }
+    assert evaluate_check_runs(checks, SHA).state == "pending"
+
+
+def test_multi_commit_branch_that_restores_protected_file_is_held(world: World) -> None:
+    base = main_sha(world)
+    git(world.clone, "fetch", "-q", "origin", "main")
+    tree = world.root / "multi"
+    git(world.clone, "worktree", "add", "-q", "-b", "improvement/multi", str(tree), "origin/main")
+    protected = tree / "src/deskagent/learning/actiongate.py"
+    protected.parent.mkdir(parents=True, exist_ok=True)
+    protected.write_text("BYPASS = True\n")
+    git(tree, "add", "-A")
+    git(tree, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", "touch")
+    protected.unlink()
+    write(LEARNED, LEARNED_TEXT)(tree)
+    git(tree, "add", "-A")
+    git(tree, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", "restore")
+    sha = git(tree, "rev-parse", "HEAD")
+    git(world.clone, "worktree", "remove", "--force", str(tree))
+
+    with world.store() as store:
+        enqueue_candidate(
+            store,
+            finding_id="fnd_multi",
+            base_sha=base,
+            candidate_sha=sha,
+            branch_name="improvement/multi",
+        )
+    assert step(world, FakeCi(), advance_release=False).status == "held"
+    assert row(world)["hold_reason"] == "merge_gate_failed:multiple_commits_from_base"
+    assert main_sha(world) == base
+
+    # Rebase of a multi-commit branch onto moved main is also held.
+    push_main(world)
+    with world.store() as store:
+        store.conn.execute("UPDATE candidates SET state = 'tested', hold_reason = NULL")
+    assert step(world, FakeCi(), advance_release=False).status == "held"
+    assert row(world)["hold_reason"] == "multiple_commits_from_base"
+
+
+def test_delete_plus_add_and_case_collision_are_held(world: World) -> None:
+    seed_learned(world)
+    before = main_sha(world)
+
+    def delete_and_add(tree: Path) -> None:
+        (tree / LEARNED).unlink()
+        write("src/deskagent/learning/replacement.py", "X = 999\n" * 10)(tree)
+
+    enqueue(world, delete_and_add, branch="improvement/da", finding="fnd_da")
+    assert step(world, FakeCi(), advance_release=False).status == "held"
+    assert row(world, 1)["hold_reason"] == "merge_gate_failed:delete_and_add_pair"
+
+    def case_collision(tree: Path) -> None:
+        write("src/deskagent/learning/A.py", "X = 1\n")(tree)
+
+    enqueue(world, case_collision, branch="improvement/cc", finding="fnd_cc")
+    assert step(world, FakeCi(), advance_release=False).status == "held"
+    assert row(world, 2)["hold_reason"].startswith("merge_gate_failed:case_collision:")
+    assert main_sha(world) == before
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "Makefile",
+        "uv.lock",
+        "mac/DeskAgent.xcodeproj/project.pbxproj",
+        "src/deskagent/contracts/export.py",
+        "scripts/collect_release_evidence.py",
+        "bench/evaluate.py",
+    ],
+)
+def test_ci_and_build_files_always_blocked_even_with_wider_allowlist(path: str) -> None:
+    from deskagent.improvement.loop import ProposalValidationError, check_candidate_paths
+
+    for wide in ((path,), ("src/",), ("scripts/",), ("mac/",), ("bench/",)):
+        with pytest.raises(ProposalValidationError):
+            check_candidate_paths(path, allowed_prefixes=wide)
+
+
+@pytest.mark.parametrize("switch", ["PAUSE_EDITS", "DISABLED"])
+def test_pause_placed_during_ci_read_stops_merge_and_release_push(
+    world: World, switch: str
+) -> None:
+    _, sha = enqueue(world)
+    ci = FakeCi()
+    assert step(world, ci, advance_release=False).status == "pushed"
+    before = main_sha(world)
+
+    def _pause(_sha: str) -> None:
+        (world.config.state_dir / switch).write_text("stop\n")
+
+    ci.on_read = _pause
+    expected = "paused" if switch == "PAUSE_EDITS" else "disabled"
+    res = step(world, ci, advance_release=True)
+    assert res.status == expected
+    assert res.release_status == expected
+    assert main_sha(world) == before
+    assert remote_ref(world, "release") is None
+    assert row(world)["state"] == "pushed"
+    assert sha != before
+
+
+@pytest.mark.parametrize("switch", ["PAUSE_EDITS", "DISABLED"])
+def test_pause_placed_during_fetch_stops_revert(
+    world: World, switch: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orig_id, _ = enqueue(world, write(CONFIG_REL, ENABLED_CONFIG), feature_flag="profile_cache")
+    ci = FakeCi()
+    assert step(world, ci, advance_release=False).status == "pushed"
+    assert step(world, ci, advance_release=False).status == "merged"
+    with world.store() as store:
+        store.conn.execute("UPDATE candidates SET state = 'regressed' WHERE id = ?", (orig_id,))
+
+    real_fetch = publish._fetch_remote_branch
+
+    def pause_on_fetch(repo: Path, remote_name: str, branch: str) -> tuple[bool, str | None]:
+        out = real_fetch(repo, remote_name, branch)
+        (world.config.state_dir / switch).write_text("stop\n")
+        return out
+
+    monkeypatch.setattr(publish, "_fetch_remote_branch", pause_on_fetch)
+    expected = "paused" if switch == "PAUSE_EDITS" else "disabled"
+    res = step(world, ci, advance_release=False)
+    assert res.status == expected
+    assert row(world, orig_id)["state"] == "regressed"
+    assert len(rows(world)) == 1
+
+
+def test_digest_uses_fixed_hold_codes_for_sensitive_reasons(world: World) -> None:
+    enqueue(world)
+    secret_reason = (
+        "merge_gate_failed:disallowed_path:sk-SYNTHETIC1234 "
+        "https://example.invalid/secret /Users/alice/private.py"
+    )
+    with world.store() as store:
+        store.conn.execute(
+            "UPDATE candidates SET state = 'held', hold_reason = ? WHERE id = 1",
+            (secret_reason,),
+        )
+        md, evidence = digest.write_digest_artifacts(store, world.config.digest_dir)
+    payload = json.loads(evidence.read_text())
+    assert payload["candidates"][0]["hold_reason"] == "merge_gate_failed"
+    md_text = md.read_text()
+    assert "reason=`merge_gate_failed`" in md_text
+    assert "sk-SYNTHETIC1234" not in md_text
+    assert "example.invalid" not in md_text
+    assert "alice" not in md_text
+
+
+def test_release_scan_resumes_across_cycles_beyond_lookback(world: World) -> None:
+    # Seed 1 green ancestor, then 35 pending commits on top (lookback=30).
+    green_sha = push_main(world, "r0.txt", "0\n")
+    for idx in range(1, 36):
+        push_main(world, f"r{idx}.txt", f"{idx}\n")
+    ci = FakeCi(default="pending")
+    ci.states[green_sha] = "success"
+
+    assert release(world, ci) == ("no_green_commit", None)
+    assert len(ci.calls) == 30
+    assert remote_ref(world, "release") is None
+
+    ci.calls.clear()
+    assert release(world, ci) == ("created", green_sha)
+    assert len(ci.calls) <= 30
+    assert remote_ref(world, "release") == green_sha
+    with world.store() as store:
+        assert store.get_flag("release_scan_cursor") is None
+
+    # A newer green commit on main resets the scan and advances release directly to it.
+    newest_green = push_main(world, "newest.txt", "new\n")
+    ci.states[newest_green] = "success"
+    ci.calls.clear()
+    assert release(world, ci) == ("advanced", newest_green)
+    assert remote_ref(world, "release") == newest_green

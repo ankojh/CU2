@@ -989,3 +989,58 @@ def test_status_and_digest_show_requests_without_secrets(
     for output in (json.dumps(status), evidence_text, markdown):
         assert "hooks.example" not in output
         assert "hook-secret-path" not in output
+
+
+def test_submit_result_refuses_multiple_commits_and_merge_commit(
+    world: World, webhook: Webhook, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rid = open_request(world)
+    base = str(record(world, rid)["base_sha"])
+    agent = world.root / "agent_multi"
+    git(world.root, "clone", "-q", str(world.remote), str(agent))
+    branch = f"improvement/req-{rid}"
+    git(agent, "checkout", "-q", "-B", branch, base)
+    write(FIX, "STEP = 1\n")(agent)
+    git(agent, "add", "-A")
+    git(agent, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", "first")
+    write(FIX, "STEP = 2\n")(agent)
+    git(agent, "add", "-A")
+    git(agent, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", "second")
+    git(agent, "push", "-q", "-f", "origin", branch)
+    tip = git(agent, "rev-parse", "HEAD")
+
+    code, out = submit(world, capsys, rid, tip)
+    assert (code, out["error"]) == (2, "multiple_commits")
+    assert record(world, rid)["status"] == "open"
+    assert rows(world) == []
+
+    # Merge commit is also refused.
+    git(agent, "checkout", "-q", "-B", "side-tmp", base)
+    write("src/deskagent/learning/side.py", "S = 1\n")(agent)
+    git(agent, "add", "-A")
+    git(agent, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", "side")
+    side = git(agent, "rev-parse", "HEAD")
+    git(agent, "checkout", "-q", "-B", branch, base)
+    write(FIX, "M = 1\n")(agent)
+    git(agent, "add", "-A")
+    git(agent, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", "left")
+    git(
+        agent,
+        "-c",
+        "user.name=A",
+        "-c",
+        "user.email=a@local.invalid",
+        "merge",
+        "-q",
+        "--no-ff",
+        "-m",
+        "merge",
+        side,
+    )
+    git(agent, "push", "-q", "-f", "origin", branch)
+    merge_tip = git(agent, "rev-parse", "HEAD")
+
+    code, out = submit(world, capsys, rid, merge_tip)
+    assert (code, out["error"]) == (2, "non_linear_commit")
+    assert record(world, rid)["status"] == "open"
+    assert rows(world) == []

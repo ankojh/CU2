@@ -35,7 +35,7 @@ Before editing code:
 ## 3. Work on your own branch within the limits
 
 1. Create branch `improvement/req-<request_id>` from `origin/main` (or `base_sha`).
-2. Keep a single-parent linear history (no merge commits).
+2. Include **exactly one commit** whose only parent is `origin/main` (or `base_sha`). Squash multiple commits before pushing; no merge commits.
 3. Stay strictly within the limits for requested code:
    - Allowed code prefixes: `src/deskagent/` and `mac/DeskAgent/`
    - At most `10` changed files and `400` total changed lines (added + deleted)
@@ -84,6 +84,7 @@ Notes:
 
 - Both commands take `cycle.lock`. If a cycle is running, they exit non-zero with `"error": "cycle_locked"`; retry shortly.
 - Submitting the exact same `(request_id, branch, sha)` twice is harmless and exits `0` with `"already_submitted": true`.
+- Branches with more than one commit on top of `origin/main` or `base_sha` exit non-zero with `"error": "multiple_commits"`; merge commits exit non-zero with `"error": "non_linear_commit"`.
 - Unknown, malformed, expired, rejected, or already-submitted-with-different-SHA requests exit non-zero with a clear error.
 - `--summary` and `--reason` are collapsed to one line, capped at 200 characters, validated against sensitive patterns, and never placed in commit messages.
 

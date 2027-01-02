@@ -601,6 +601,7 @@ def submit_result(
         _commit_exists,
         _ensure_commit_present,
         _fetch_remote_branch,
+        _git,
         _is_ancestor,
         _is_safe_branch_name,
         _resolve_remote_ref,
@@ -754,6 +755,33 @@ def submit_result(
                 "ok": False,
                 "error": "branch_not_based_on_main",
                 "message": f"Commit {cand_sha} does not build on {remote_name}/{remote_branch} or request base.",
+            }
+
+        parents_proc = _git(clone, "rev-list", "--parents", "-n", "1", cand_sha)
+        p_tokens = parents_proc.stdout.strip().split()
+        if parents_proc.returncode != 0 or not p_tokens or p_tokens[0] != cand_sha:
+            return {
+                "ok": False,
+                "error": "commit_unavailable",
+                "message": f"Could not inspect parents of commit {cand_sha}.",
+            }
+        if len(p_tokens) != 2:
+            return {
+                "ok": False,
+                "error": "non_linear_commit",
+                "message": (
+                    "Submitted branch must be a single non-merge commit on top of "
+                    f"{remote_name}/{remote_branch} or request base."
+                ),
+            }
+        if p_tokens[1] != effective_base:
+            return {
+                "ok": False,
+                "error": "multiple_commits",
+                "message": (
+                    "Submitted branch must contain exactly one commit on top of "
+                    f"{remote_name}/{remote_branch} or request base; squash before submitting."
+                ),
             }
 
         success_metric = entry.get("success_metric") or {}
