@@ -931,6 +931,18 @@ def test_replaced_or_truncated_file_forgets_its_origin(tmp_path: Path) -> None:
     assert run_sender_once(cfg).new_events == 1
 
 
+def test_batch_queued_before_origins_existed_does_not_block_the_queue(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    outbox = cfg.state_dir / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / f"{1:012d}-{'a' * 32}.json").write_bytes(non_user_batch(None))
+    write(cfg, "a.jsonl", raw())
+    result = run_sender_once(cfg)
+    assert (result.ok, result.sent_batches, result.pending_outbox) == (True, 1, 0)
+    assert skipped(cfg, result) == NO_SKIPS | {"missing": 1}
+    assert [e["origin"] for e in inbox_events(tmp_path / "inbox")] == ["user"]
+
+
 def test_schema_origin_is_a_closed_enum() -> None:
     assert frozenset({"user", "command", "test"}) == schema.ALLOWED_ORIGINS
     event = sanitize({"event": "run_start", "at": 1})

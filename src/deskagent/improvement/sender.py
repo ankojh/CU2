@@ -677,6 +677,36 @@ def _verify_ack(ack: dict[str, Any], *, expected_host: str, expected_batch_id: s
     )
 
 
+def _drop_non_user_batch(
+    path: Path, raw: bytes, config: SenderConfig, state: dict[str, Any]
+) -> bool:
+    """Drop a queued batch the receiver would refuse for its origin.
+
+    Batches queued before runs carried an origin can never be accepted, and one
+    refused batch at the head would block every later one.
+    """
+    try:
+        batch = validate_v1_batch(
+            parse_strict_json_bytes(raw, max_bytes=config.max_batch_bytes),
+            expected_host=config.host,
+            max_events=config.max_events_per_batch,
+        )
+    except SchemaValidationError:
+        return False
+    runs: dict[str, str] = {}
+    for event in batch["events"]:
+        origin = _classify_run_origin(event)
+        if origin != "user":
+            runs[str(event["run"])] = origin
+    if not runs:
+        return False
+    counts = state["skipped_by_origin"]
+    for bucket in runs.values():
+        counts[bucket] = int(counts.get(bucket, 0)) + 1
+    path.unlink()
+    return True
+
+
 def run_sender_once(
     config: SenderConfig,
     *,
@@ -779,6 +809,8 @@ def run_sender_once(
     else:
         for batch_path in queued:
             raw = batch_path.read_bytes()
+            if _drop_non_user_batch(batch_path, raw, config, state):
+                continue
             try:
                 parsed = parse_strict_json_bytes(raw, max_bytes=config.max_batch_bytes)
                 validated = validate_v1_batch(
