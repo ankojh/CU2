@@ -18,9 +18,10 @@ struct StubVerification {
 enum PermissionsController { static func verifyCuaInstallation() -> StubVerification { StubVerification() } }
 
 private final class FixedSplitPlanner: TaskSplitPlanner {
+    var requests: [String: String] = ["a": "nothing a", "b": "nothing b"]
     func plan(for request: String, completion: @escaping (Result<Data, TaskSplitPlanError>) -> Void) {
         let goals: [[String: Any]] = ["a", "b"].map { id in
-            ["id": id, "request": "nothing \(id)", "effect": "read",
+            ["id": id, "request": requests[id] ?? "nothing \(id)", "effect": "read",
              "targets": [["app": "App\(id.uppercased())"]], "produces": [], "needs": []]
         }
         completion(.success(try! JSONSerialization.data(withJSONObject: ["version": 1, "goals": goals])))
@@ -81,6 +82,11 @@ enum Harness {
             case "split":
                 let coord = TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
                 coord.makeOwnerTakeoverSource = { IdleEventSource() }
+                if let reqs = command["requests"] as? [String: String] {
+                    planner.requests = reqs
+                } else {
+                    planner.requests = ["a": "nothing a", "b": "nothing b"]
+                }
                 coord.splitPlanner = planner
                 coord.splitTargetResolver = { target in
                     let app = target.app ?? ""
@@ -96,16 +102,20 @@ enum Harness {
                 }
                 coord.setFocusedWorker(parent!)
                 parent!.run(text)
-            case "runSecond": second?.run(text)
+            case "runSecond":
+                let target = second ?? coordinator?.activeWorkers().first(where: { $0 !== parent })
+                target?.run(text)
             case "state": break
             default: fatalError("unknown command")
             }
+            let other = second ?? coordinator?.activeWorkers().first(where: { $0 !== parent })
             return [
                 "phase": "\(agent.phase)",
                 "splitActive": coordinator?.activeSplitRunner?.isActive ?? false,
                 "parentRunning": parent?.phase == .running,
-                "secondRunning": second?.phase == .running,
-                "secondOrigin": (second ?? coordinator?.activeWorkers().first(where: { $0 !== parent }))?.resolveRunOrigin().rawValue as Any? ?? NSNull(),
+                "secondRunning": other?.phase == .running,
+                "secondPresent": other != nil,
+                "secondOrigin": other?.resolveRunOrigin().rawValue as Any? ?? NSNull(),
             ]
         }
 

@@ -550,6 +550,7 @@ def _apply_header_tuple(
 def _reset_file_meta(meta: dict[str, Any]) -> None:
     meta["run_t0_s"] = None
     meta["ended"] = False
+    meta.pop("unread_tail", None)
     meta.pop("source_rev", None)
     meta.pop("origin", None)
     meta.pop("origin_counted", None)
@@ -887,12 +888,14 @@ def _apply_scan_commit(
         return
     if not scan.items:
         meta["offset"] = scan.end_offset
+        meta.pop("unread_tail", None)
         state["health"]["malformed"] += scan.trailing_malformed
         meta["run_hint"] = scan.run_hint
         meta["last_seen_at"] = utc_now_iso()
         return
     if consumed == 0:
         meta["offset"] = scan.base_offset
+        meta["unread_tail"] = True
         meta["run_hint"] = scan.run_hint
         return
     accepted = scan.items[:consumed]
@@ -908,9 +911,11 @@ def _apply_scan_commit(
             meta["run_t0_s"] = item.run_t0_s
     if consumed >= len(scan.items):
         meta["offset"] = scan.end_offset
+        meta.pop("unread_tail", None)
         state["health"]["malformed"] += scan.trailing_malformed
     else:
         meta["offset"] = accepted[-1].end_offset
+        meta["unread_tail"] = True
     meta["run_hint"] = scan.run_hint
     meta["last_seen_at"] = utc_now_iso()
 
@@ -1103,13 +1108,39 @@ def _flush_outbox(
     )
 
 
+def _outbox_has_items_and_is_full(config: SenderConfig) -> bool:
+    outbox = ensure_private_dir(_outbox_dir(config.state_dir))
+    existing = _outbox_files(outbox)
+    if not existing:
+        return False
+    if len(existing) >= config.max_outbox_batches:
+        return True
+    return sum(_file_size_safe(p) for p in existing) >= config.max_outbox_bytes
+
+
+def _list_run_candidates(runs_dir: Path) -> list[Path]:
+    entries: list[tuple[float, str, Path]] = []
+    for p in runs_dir.iterdir():
+        if not p.name.endswith(".jsonl"):
+            continue
+        try:
+            st = p.lstat()
+        except OSError:
+            continue
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+            continue
+        entries.append((st.st_mtime, p.name, p))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in entries]
+
+
 def run_sender_once(
     config: SenderConfig,
     *,
     now_s: Callable[[], float] = time.time,
     ssh_transport: Callable[[bytes, SenderConfig], dict[str, Any]] | None = None,
 ) -> SenderRunResult:
-    """Flush queued batches first, then scan new complete lines without dropping on full outbox."""
+    """Scan into the outbox first while there is room, then send in turns until done."""
     validate_host_id(config.host)
     if config.mode not in ("ssh", "file"):
         raise ValueError("mode must be 'ssh' or 'file'")
@@ -1118,132 +1149,155 @@ def run_sender_once(
     state = _load_state(config.state_dir)
     now = now_s()
 
-    # Send queued batches first to free outbox capacity before scanning new lines.
-    first_flush = _flush_outbox(config, state, now=now, ssh_transport=ssh_transport)
-    _save_state(config.state_dir, state)
-
     new_events = 0
-    enqueued = 0
-    scanned_files = 0
+    enqueued_total = 0
+    sent = 0
+    duplicates = 0
+    deferred = False
+    last_error: str | None = state["retry"]["last_error"]
+    ok = True
+    scanned_files_seen: set[str] = set()
+    seen_before_flush: set[str] = set()
     is_initial = not bool(state.get("backfill_done", False))
+    initial_cutoff_done = False
     files_state: dict[str, dict[str, Any]] = state["files"]
+    outbox = ensure_private_dir(_outbox_dir(config.state_dir))
 
-    if config.runs_dir.exists() and config.runs_dir.is_dir():
-        candidates = sorted(
-            (p for p in config.runs_dir.iterdir() if p.is_file() and p.name.endswith(".jsonl")),
-            key=lambda p: (p.stat().st_mtime, p.name),
-        )
-        present_hashes: set[str] = set()
-        if is_initial and len(candidates) > config.backfill_files:
-            cutoff = len(candidates) - config.backfill_files
-            skipped = candidates[:cutoff]
-            candidates = candidates[cutoff:]
-            for s_path in skipped:
-                try:
-                    with _open_regular_nofollow(s_path) as s_fh:
-                        st_skip = os.fstat(s_fh.fileno())
-                        s_hash_header, _, _, _, _ = _read_header_from_fh(s_fh)
-                        skip_partial = False
-                        if int(st_skip.st_size) > 0:
-                            s_fh.seek(int(st_skip.st_size) - 1)
-                            skip_partial = s_fh.read(1) != b"\n"
-                except (OSError, SchemaValidationError):
-                    state["health"]["gaps"] += 1
-                    continue
-                s_hash = _file_name_hash(s_path.name, salt)
-                present_hashes.add(s_hash)
-                meta_skip: dict[str, Any] = {
-                    "dev": int(st_skip.st_dev),
-                    "ino": int(st_skip.st_ino),
-                    "offset": int(st_skip.st_size),
-                    "ended": True,
-                    "skip_partial": skip_partial,
-                    "run_t0_s": None,
-                    "start_sent": False,
-                }
-                if s_hash_header is not None:
-                    meta_skip["header_hash"] = s_hash_header
-                files_state[s_hash] = meta_skip
-            state["health"]["backfill_truncated"] += len(skipped)
-
-        # Record all present files before scanning so stopping early on a full
-        # outbox never miscounts untouched files as pruned.
-        for path in candidates:
-            present_hashes.add(_file_name_hash(path.name, salt))
-
-        initial_seq = int(state["seq"])
-        all_events: list[dict[str, Any]] = []
-        file_entries: list[tuple[dict[str, Any], _FileScanResult, int, int]] = []
-        for path in candidates:
-            try:
-                reject_symlink(path)
-            except (OSError, SchemaValidationError):
-                state["health"]["gaps"] += 1
-                continue
-            f_hash = _file_name_hash(path.name, salt)
-            meta = files_state.setdefault(f_hash, {"offset": 0, "ended": False})
-            scanned_files += 1
-            try:
-                scan = _scan_single_file(
-                    path,
-                    meta=meta,
-                    salt=salt,
-                    config=config,
-                    state=state,
-                    is_initial_backfill=is_initial,
-                )
-            except OSError:
-                state["health"]["gaps"] += 1
-                continue
-            start_idx = len(all_events)
-            if scan.items:
-                state["seq"] = int(scan.items[-1].event["seq"])
-            all_events.extend(item.event for item in scan.items)
-            end_idx = len(all_events)
-            file_entries.append((meta, scan, start_idx, end_idx))
-
-        enqueued, consumed, accepted, _ = _enqueue_events(all_events, config=config, state=state)
-        new_events = accepted
-        for meta, scan, start_idx, end_idx in file_entries:
-            file_consumed = max(0, min(consumed, end_idx) - start_idx)
-            _apply_scan_commit(scan, file_consumed, meta=meta, state=state)
-        state["seq"] = int(all_events[consumed - 1]["seq"]) if consumed > 0 else initial_seq
-
-        # Track pruned files (DeskAgent prunes at 50 files).
+    def _reconcile_disappeared(present_hashes: set[str]) -> None:
         disappeared = [h for h in list(files_state.keys()) if h not in present_hashes]
         for h in disappeared:
             old_meta = files_state.pop(h)
+            seen_before_flush.discard(h)
             state["health"]["pruned_files"] += 1
-            if not old_meta.get("ended"):
+            if not old_meta.get("ended") or old_meta.get("unread_tail"):
                 state["health"]["gaps"] += 1
-        state["backfill_done"] = True
-    else:
-        state["health"]["gaps"] += 1
-    _save_state(config.state_dir, state)
+        untracked_gone = [h for h in list(seen_before_flush) if h not in present_hashes]
+        for h in untracked_gone:
+            seen_before_flush.discard(h)
+            state["health"]["pruned_files"] += 1
+            state["health"]["gaps"] += 1
 
-    sent = first_flush.sent
-    duplicates = first_flush.duplicates
-    deferred = first_flush.deferred
-    last_error = first_flush.last_error
-    ok = first_flush.ok
+    while True:
+        hit_limit = False
+        consumed_this_turn = 0
+        if config.runs_dir.exists() and config.runs_dir.is_dir():
+            candidates = _list_run_candidates(config.runs_dir)
+            present_hashes: set[str] = set()
+            if is_initial and not initial_cutoff_done and len(candidates) > config.backfill_files:
+                cutoff = len(candidates) - config.backfill_files
+                skipped = candidates[:cutoff]
+                candidates = candidates[cutoff:]
+                for s_path in skipped:
+                    try:
+                        with _open_regular_nofollow(s_path) as s_fh:
+                            st_skip = os.fstat(s_fh.fileno())
+                            s_hash_header, _, _, _, _ = _read_header_from_fh(s_fh)
+                            skip_partial = False
+                            if int(st_skip.st_size) > 0:
+                                s_fh.seek(int(st_skip.st_size) - 1)
+                                skip_partial = s_fh.read(1) != b"\n"
+                    except (OSError, SchemaValidationError):
+                        state["health"]["gaps"] += 1
+                        continue
+                    s_hash = _file_name_hash(s_path.name, salt)
+                    present_hashes.add(s_hash)
+                    meta_skip: dict[str, Any] = {
+                        "dev": int(st_skip.st_dev),
+                        "ino": int(st_skip.st_ino),
+                        "offset": int(st_skip.st_size),
+                        "ended": True,
+                        "skip_partial": skip_partial,
+                        "run_t0_s": None,
+                        "start_sent": False,
+                    }
+                    if s_hash_header is not None:
+                        meta_skip["header_hash"] = s_hash_header
+                    files_state[s_hash] = meta_skip
+                state["health"]["backfill_truncated"] += len(skipped)
+            initial_cutoff_done = True
 
-    if enqueued > 0 and first_flush.ok and not first_flush.deferred:
-        second_flush = _flush_outbox(config, state, now=now, ssh_transport=ssh_transport)
-        sent += second_flush.sent
-        duplicates += second_flush.duplicates
-        deferred = second_flush.deferred
-        last_error = second_flush.last_error
-        ok = second_flush.ok
+            # Record all present files before scanning so stopping early on a full
+            # outbox never miscounts untouched files as pruned, and any file that
+            # disappears during the upload is counted as a gap.
+            for path in candidates:
+                h = _file_name_hash(path.name, salt)
+                present_hashes.add(h)
+                seen_before_flush.add(h)
+
+            if _outbox_has_items_and_is_full(config):
+                hit_limit = True
+            else:
+                initial_seq = int(state["seq"])
+                all_events: list[dict[str, Any]] = []
+                file_entries: list[tuple[dict[str, Any], _FileScanResult, int, int]] = []
+                for path in candidates:
+                    try:
+                        reject_symlink(path)
+                    except (OSError, SchemaValidationError):
+                        state["health"]["gaps"] += 1
+                        continue
+                    f_hash = _file_name_hash(path.name, salt)
+                    meta = files_state.setdefault(f_hash, {"offset": 0, "ended": False})
+                    scanned_files_seen.add(f_hash)
+                    try:
+                        scan = _scan_single_file(
+                            path,
+                            meta=meta,
+                            salt=salt,
+                            config=config,
+                            state=state,
+                            is_initial_backfill=is_initial,
+                        )
+                    except OSError:
+                        state["health"]["gaps"] += 1
+                        continue
+                    start_idx = len(all_events)
+                    if scan.items:
+                        state["seq"] = int(scan.items[-1].event["seq"])
+                    all_events.extend(item.event for item in scan.items)
+                    end_idx = len(all_events)
+                    file_entries.append((meta, scan, start_idx, end_idx))
+
+                enqueued, consumed, accepted, hit_limit = _enqueue_events(
+                    all_events, config=config, state=state
+                )
+                enqueued_total += enqueued
+                consumed_this_turn = consumed
+                new_events += accepted
+                for meta, scan, start_idx, end_idx in file_entries:
+                    file_consumed = max(0, min(consumed, end_idx) - start_idx)
+                    _apply_scan_commit(scan, file_consumed, meta=meta, state=state)
+                state["seq"] = int(all_events[consumed - 1]["seq"]) if consumed > 0 else initial_seq
+                state["backfill_done"] = True
+
+            # Track pruned files (DeskAgent prunes at 50 files).
+            _reconcile_disappeared(present_hashes)
+        else:
+            state["health"]["gaps"] += 1
         _save_state(config.state_dir, state)
 
-    outbox = ensure_private_dir(_outbox_dir(config.state_dir))
+        outbox_before = len(_outbox_files(outbox))
+        flush = _flush_outbox(config, state, now=now, ssh_transport=ssh_transport)
+        sent += flush.sent
+        duplicates += flush.duplicates
+        deferred = flush.deferred
+        last_error = flush.last_error
+        ok = flush.ok
+        _save_state(config.state_dir, state)
+
+        if not hit_limit or not flush.ok or flush.deferred:
+            break
+        outbox_after = len(_outbox_files(outbox))
+        if outbox_after >= outbox_before and consumed_this_turn == 0:
+            break
+
     pending_after = len(_outbox_files(outbox))
     health = state["health"]
     return SenderRunResult(
         ok=ok,
-        scanned_files=scanned_files,
+        scanned_files=len(scanned_files_seen),
         new_events=new_events,
-        enqueued_batches=enqueued,
+        enqueued_batches=enqueued_total,
         sent_batches=sent,
         duplicate_batches=duplicates,
         pending_outbox=pending_after,

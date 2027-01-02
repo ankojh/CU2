@@ -23267,3 +23267,38 @@ def test_split_children_inherit_the_parent_origin(
         )
     else:
         assert state["secondOrigin"] in ("user", None)
+
+
+@pytest.mark.macos
+def test_finished_split_worker_survives_follow_up_until_it_ends(
+    make_origin_agent: Callable[..., Agent],
+) -> None:
+    agent = make_origin_agent()
+    agent.send(
+        "split",
+        origin="user",
+        idle=False,
+        text="Check AppA and check AppB now",
+        requests={"a": "cu27 hold 100 101 AppA parent", "b": "nothing b"},
+    )
+    _wait(lambda: (agent.home / "cu27_started_parent").exists(), "the parent split child to start")
+    _wait(lambda: len(_run_origins(agent)) == 2 or None, "a run_start from each split child")
+    agent.until(
+        lambda s: s["splitActive"] and s["secondPresent"] and not s["secondRunning"],
+        "the created split worker to finish first",
+    )
+
+    agent.send("runSecond", text="cu27 hold 200 201 AppB follow")
+    _wait(lambda: (agent.home / "cu27_started_follow").exists(), "the follow-up task to start")
+
+    (agent.home / "cu27_go_parent").write_text("go", encoding="utf-8")
+    joined = agent.until(
+        lambda s: not s["splitActive"] and not s["parentRunning"],
+        "the split to join",
+    )
+    assert joined["secondPresent"] is True
+    assert joined["secondRunning"] is True
+
+    (agent.home / "cu27_go_follow").write_text("go", encoding="utf-8")
+    agent.until(lambda s: not s["secondPresent"], "the idle follow-up worker to be released")
+    _wait(lambda: len(_run_origins(agent)) == 3 or None, "all three run_start events")
