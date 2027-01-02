@@ -2521,6 +2521,7 @@ enum Harness {
             private let live = LiveOwnerTakeoverEventSource()
             private let lock = NSLock()
             private var seen: [String: Int] = [:]
+            private var stopped = false
             var onEvent: ((OwnerTakeoverEvent) -> Void)?
             var onFault: ((OwnerTakeoverSourceFault) -> Void)?
             var isRunning: Bool { live.isRunning }
@@ -2534,14 +2535,18 @@ enum Harness {
                     self?.onEvent?(event)
                 }
                 live.onFault = { [weak self] fault in
-                    self?.count("fault_\(fault.rawValue)")
+                    // Switching the tap off also arrives as a fault, which the app ignores.
+                    if let self, !self.lock.withLock({ self.stopped }) { self.count("fault_\(fault.rawValue)") }
                     self?.onFault?(fault)
                 }
             }
 
             private func count(_ key: String) { lock.withLock { seen[key, default: 0] += 1 } }
             func start() -> Bool { live.start() }
-            func stop() { live.stop() }
+            func stop() {
+                lock.withLock { stopped = true }
+                live.stop()
+            }
             func retryEnableOnce() -> Bool { live.retryEnableOnce() }
             func hasListenAccess() -> Bool { live.hasListenAccess() }
             func isSecureEventInputEnabled() -> Bool { live.isSecureEventInputEnabled() }
@@ -8093,6 +8098,12 @@ enum Harness {
                         gate.frontmostPid = frontPid
                         gate.windows = list
                         gate.allWindows = list
+                        // The gate also hears this Mac's real app switches. Ignore them here,
+                        // or someone using the Mac meanwhile would pause a task.
+                        let isOther = gate.isOtherTaskTarget
+                        gate.isOtherTaskTarget = { pid in
+                            isOther(pid) || !windows.contains { pid_t($0[0]) == pid }
+                        }
                         clicks.windows = list
                         clicks.allWindows = list
                         cu20FrontGates[key] = gate

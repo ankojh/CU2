@@ -56,7 +56,7 @@ The fixtures report the click count and field text themselves, so the driver's r
 
 ## Two tasks inside the app
 
-Prepared, not yet run with the real driver. `tests/desktop/test_two_tasks.py` runs two tasks through the app's own coordinator, window checks, leases and driver connections. Claude is a script, so nothing is sent to a model. The product still allows one task: `driverSessionsProven` stays `false`.
+Passed once on BMBP on 2027-01-01 with the real driver (22 s). `tests/desktop/test_two_tasks.py` runs two tasks through the app's own coordinator, window checks, leases and driver connections. Claude is a script, so nothing is sent to a model. The product still allows one task: `driverSessionsProven` stays `false`.
 
 | Part | What happens | What must hold |
 | --- | --- | --- |
@@ -71,6 +71,26 @@ Prepared, not yet run with the real driver. `tests/desktop/test_two_tasks.py` ru
 - After a read with a screenshot, the app refused that read's own tokens and asked for a new read. Claude Code 2.1.358 passes such a reply on as a list (image, then text), which the window check did not read. This affected single tasks too.
 
 `test_two_tasks_live` uses the real driver and two fixture windows. It needs the owner's separate approval. The windows come to the front in turn and take the focus, the pointer may move, and the app's own mouse and key watcher runs. The report counts the events the watcher saw by kind and origin (hardware, driver, other), never keys, characters or positions. No screenshots are requested.
+
+It needs the fixture built as shown under "Reproduce", and a Mac nobody uses meanwhile: a real switch of apps may pause a task.
+
+Two earlier starts that day stopped before the driver did anything: the test suite's network guard blocked the fixture's loopback port, then an older fixture build was opened. Both are fixed.
+
+| Result of the run | |
+| --- | --- |
+| `together` | PASS. Each window got its own 2 clicks and 2 texts once, neither task was paused. 10.4 s for 8 actions |
+| `foreign` | PASS. Both calls denied by the app |
+| `stop` | PASS. One driver restart. A's click was in flight, its outcome unknown to the app, and it did not land. B had one call denied and one broken connection, looked again and finished |
+| `after` | PASS |
+| Mouse and key watcher | No click, scroll or key press seen from any source during the 14 completed actions, and no pause. The app pauses every task when the watcher fails, so it was running. Clicks and typing by element token therefore did not look like the owner's input |
+
+Limits and open points:
+
+- One run with native AppKit controls and element tokens. Coordinates, keys, scrolling, web and Electron fields were not tried, and no model was involved.
+- Nobody touched the Mac, so the run does not show that the watcher sees the owner's real clicks and keys.
+- Foreground actions take turns, at about 1.1 to 1.3 s each. Two tasks that only click and type do not finish sooner than one after the other.
+- The first window read of each task was refused once and worked on the second try. The report did not keep the reason; it does now.
+- The system idle time was reset again about 1 s before the end without a click or key press being seen. The cause is still unknown.
 
 ```sh
 DESKAGENT_MAC_LIVE=1 DESKAGENT_TWO_TASKS_LIVE=1 .venv/bin/python -m pytest -q -s \

@@ -624,8 +624,12 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
     private func dispatchCommand(_ action: String, _ params: [String: Any]) -> (Int, [String: Any]) {
         switch action {
         case "probe" where config.fault == "session_probe":
+            // `keep` only looks: it changes no label, so a token taken before stays valid, and
+            // it also answers while the front app is changing.
+            let keep = (params["keep"] as? Bool) ?? false
+            let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
             guard let button = recordButtons[config.targetId], mainWindow.isVisible,
-                  let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+                  keep || owner != nil else {
                 return (409, ["code": "BLOCKED"])
             }
             // Fresh AX challenge and independent samples. Keep owner and coordinates local.
@@ -634,18 +638,18 @@ final class FixtureController: NSObject, NSWindowDelegate, NSSearchFieldDelegate
                 probeOwner = owner
                 probePointer = pointer
             }
-            // `keep` only looks, so an element token taken before stays comparable.
-            let keep = (params["keep"] as? Bool) ?? false
             let label = keep
                 ? button.title
                 : "Fixture \(config.targetId) " + String(UUID().uuidString.prefix(8))
-            button.title = label
-            button.setAccessibilityLabel(label)
-            noteField.setAccessibilityLabel("Note " + label)
-            noteField.cell?.setAccessibilityLabel("Note " + label)
+            if !keep {
+                button.title = label
+                button.setAccessibilityLabel(label)
+                noteField.setAccessibilityLabel("Note " + label)
+                noteField.cell?.setAccessibilityLabel("Note " + label)
+            }
             return (200, [
                 "pid": Int(getpid()), "window": mainWindow.windowNumber, "label": label,
-                "focus": owner == probeOwner && owner != getpid() && !mainWindow.isKeyWindow,
+                "focus": owner != nil && owner == probeOwner && owner != getpid() && !mainWindow.isKeyWindow,
                 "pointer": pointer == probePointer, "clicks": probeClicks,
                 "note": noteField.currentEditor()?.string ?? noteField.stringValue,
             ])

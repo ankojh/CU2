@@ -107,11 +107,12 @@ def token_for(label, plan, kind):
         "include_screenshot": plan["screenshots"], "tree_format": "elements",
         "include_accessibility_tree": True})
     if outcome != "accepted":
-        return None, outcome + ": " + (facts if isinstance(facts, str) else "read")
+        return None, outcome + ": " + (facts if isinstance(facts, str) else json.dumps(facts)[:300])
     start = ("Note " if kind == "type" else "") + "Fixture " + str(plan["number"]) + " "
     for row in facts.get("elements") or []:
         if any(str(row.get(k) or "").startswith(start) for k in ("label", "title", "description")):
-            return row["element_token"], None
+            if row.get("element_token"):
+                return row["element_token"], None
     return None, "control not found"
 
 
@@ -260,6 +261,13 @@ class Window(NamedTuple):
     pid: int
     window_id: int
     look: Callable[[], tuple[int, str]]  # clicks and field text, from the window itself
+    texts: list[str]  # every field text seen, because typing may replace what was there
+
+    def sample(self) -> int:
+        clicks, text = self.look()
+        if text not in self.texts:
+            self.texts.append(text)
+        return clicks
 
 
 def _plan(
@@ -283,25 +291,29 @@ def _rounds(label: str, count: int) -> list[dict[str, Any]]:
     ]
 
 
-def _settle(agent: Agent, keys: str) -> dict[str, Any]:
+def _settle(agent: Agent, keys: str, windows: dict[str, Window]) -> dict[str, Any]:
     """Wait until the named tasks ended or paused, and nothing waits for the driver."""
 
     def ended() -> dict[str, Any] | None:
+        for window in windows.values():
+            window.sample()
         state = agent.send("twoTaskState")
         over = all(state[k]["phase"] != "running" or state[k]["paused"] for k in keys)
         return state if over and state["A"]["driver_reset_active"] is False else None
 
-    return dict(_wait(ended, f"tasks {keys} to end", timeout=45, interval=0.005))
+    return dict(_wait(ended, f"tasks {keys} to end", timeout=45, interval=0.05))
 
 
-def _judge(agent: Agent, label: str, before: tuple[int, str], after: tuple[int, str]) -> Any:
+def _judge(agent: Agent, label: str, window: Window, before: int) -> Any:
     """Compare what one task sent with what its window counted."""
     acts = [e for e in agent.events("act") if e["label"] == label]
     sent = Counter((e["do"], e["outcome"]) for e in acts)
-    clicks, added = after[0] - before[0], after[1]
+    clicks = window.sample() - before
     for event in acts:
-        if event["do"] == "type" and event["outcome"] == "accepted":
-            assert added.count(event["text"]) == 1, (label, event, added)
+        if event["do"] == "type":
+            copies = max(text.count(event["text"]) for text in window.texts)
+            fewest = 1 if event["outcome"] == "accepted" else 0
+            assert fewest <= copies <= 1, (label, event, window.texts)
     # A click whose answer never came may or may not have landed, but only once.
     started = [e for e in agent.events("sent") if e["label"] == label and e["tool"] == "click"]
     assert sent["click", "accepted"] <= clicks <= len(started), (label, sent, clicks)
@@ -321,7 +333,7 @@ def run_two_tasks(
     def part(name: str, steps: dict[str, list[dict[str, Any]]], stop_a: bool = False) -> None:
         row = report[name] = {}
         windows = {"A": one, "B": two}
-        before = {key: windows[key].look() for key in "AB"}
+        before = {key: windows[key].sample() for key in "AB"}
         for key, plan in steps.items():
             _plan(agent, name + key, windows[key], plan, screenshots and key == "B")
         started = time.monotonic()
@@ -334,7 +346,7 @@ def run_two_tasks(
                 interval=0.002,
             )
             agent.send("cu20Stop", key="A")
-        state = _settle(agent, "".join(steps))
+        state = _settle(agent, "".join(steps), windows)
         row["seconds"] = round(time.monotonic() - started, 1)
         time.sleep(0.5)  # An action sent just before a stop may still land.
         row["input_seen"] = state["input_seen"]
@@ -342,7 +354,7 @@ def run_two_tasks(
             row[key] = {
                 "phase": state[key]["phase"],
                 "paused": state[key]["paused"] and (state[key]["pause_reason"] or True),
-                **_judge(agent, name + key, before[key], windows[key].look()),
+                **_judge(agent, name + key, windows[key], before[key]),
             }
             assert not state[key]["paused"], (name, key, row)
             expected = "stopped" if stop_a and key == "A" else "done"
@@ -413,7 +425,7 @@ def test_two_tasks_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # n
                 typed = "".join(e[2] for e in mine)
                 return sum(e[1] == "click" for e in mine), typed
 
-            return Window(number, pid, number * 10 + 1, look)
+            return Window(number, pid, number * 10 + 1, look, [])
 
         one, two = (window(n, p.pid) for n, p in enumerate(sleepers, 1))
         pairs = [[w.pid, w.window_id] for w in (one, two)]
@@ -432,15 +444,18 @@ def test_two_tasks_rehearsal(harness_binary: Path, tmp_path: Path) -> None:  # n
 
 
 @pytest.mark.macos
-def test_two_tasks_live(harness_binary: Path) -> None:  # noqa: F811
+@pytest.mark.allow_loopback
+def test_two_tasks_live(harness_binary: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     """Opens two test windows, brings them forward in turn, and clicks and types in them."""
     if {os.environ.get(k) for k in ("DESKAGENT_MAC_LIVE", "DESKAGENT_TWO_TASKS_LIVE")} != {"1"}:
         pytest.skip("needs the owner's yes for this run")
-    from bench.driver_probe import driver, fixture
+    from bench.driver_probe import driver, fixture, use_built_fixture
 
     from deskagent.drivers.desktop import load_desktop_profile, verify_cua_installation
     from deskagent.runtime.lease import acquire_session_lock
 
+    monkeypatch.setenv("DESKAGENT_APPKIT_FIXTURE", "")  # restores it afterwards
+    use_built_fixture()
     pin = load_desktop_profile().manifest.macos
     assert pin is not None
     report: dict[str, Any] = {}
@@ -466,9 +481,12 @@ def test_two_tasks_live(harness_binary: Path) -> None:  # noqa: F811
             def window(number: int) -> Window:
                 look = fixture(stack, root, number, {}, steady=False)
                 seen = look()
-                return Window(
-                    number, seen.pid, seen.window, lambda: (look(True).clicks, look(True).note)
-                )
+
+                def count() -> tuple[int, str]:
+                    now = look(True)
+                    return now.clicks, now.note
+
+                return Window(number, seen.pid, seen.window, count, [])
 
             one, two = window(1), window(2)
             setup = agent.send("twoTaskSetup", dir=str(root / "logs"), live=True)
@@ -476,6 +494,17 @@ def test_two_tasks_live(harness_binary: Path) -> None:  # noqa: F811
             try:
                 run_two_tasks(agent, one, two, report)
             finally:
+                shown = ("sent", "act", "retry", "foreign", "hook_reply", "tool_denied")
+                report["events"] = [
+                    {
+                        k: str(v)[:160]
+                        for k, v in e.items()
+                        if k not in ("event", "pid", "updatedInput")
+                    }
+                    | {"event": e["event"]}
+                    for e in agent.all_events()
+                    if e["event"] in shown
+                ][-80:]
                 last = agent.send("twoTaskState")
                 report["input_seen"] = last["input_seen"]
                 report["pauses"] = {k: last[k]["owner_pause_code"] for k in "AB"}

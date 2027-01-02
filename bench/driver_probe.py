@@ -80,6 +80,16 @@ def require(ok: bool, reason: str) -> None:
         raise Blocked(reason)
 
 
+def use_built_fixture() -> None:
+    """Launch this checkout's own build, not an older copy beside the fixture's sources."""
+    binary = (
+        Path(__file__).resolve().parents[1]
+        / "build/cu04/Build/Products/Debug/DeskAgentFixture.app/Contents/MacOS/DeskAgentFixture"
+    )
+    require(binary.is_file() and os.access(binary, os.X_OK), "build the CU-04 fixture")
+    os.environ["DESKAGENT_APPKIT_FIXTURE"] = str(binary)
+
+
 def fixture(
     stack: ExitStack, root: Path, number: int, report: Report, steady: bool = True
 ) -> Target:
@@ -545,12 +555,7 @@ def main() -> int:
         pin = manifest.macos
         if pin is None or pin.app_version != "0.55.0":
             raise Blocked("unreviewed version")
-        binary = (
-            Path(__file__).resolve().parents[1]
-            / "build/cu04/Build/Products/Debug/DeskAgentFixture.app/Contents/MacOS/DeskAgentFixture"
-        )
-        require(binary.is_file() and os.access(binary, os.X_OK), "build the CU-04 fixture")
-        os.environ["DESKAGENT_APPKIT_FIXTURE"] = str(binary)
+        use_built_fixture()
         with ExitStack() as stack:
             stack.enter_context(acquire_session_lock(owner="cu04"))
             installed = verify_cua_installation(pin)
