@@ -288,10 +288,13 @@ def test_fetch_failure_still_ingests_and_writes_digest(world: World) -> None:
 
 def test_daily_cap(world: World) -> None:
     world.telemetry()
-    assert world.cycle().candidate_status == "tested"
-    world.advance_remote()
+    for created in range(1, 5):
+        assert world.cycle().candidate_status == "tested"
+        assert len(world.branches()) == created
+        world.clock[0] += timedelta(minutes=1)  # gives advance_remote new content
+        world.advance_remote()
     assert world.cycle().candidate_status == "daily_cap_reached"
-    assert len(world.branches()) == 1
+    assert len(world.branches()) == 4
     world.clock[0] += timedelta(days=1)
     assert world.cycle().candidate_status == "tested"
 
@@ -1173,13 +1176,17 @@ def test_incomparable_benchmarks_cannot_pass(world: World, change: dict[str, Any
 
 def test_timeout_discards_candidate(world: World) -> None:
     world.telemetry()
-    result = world.cycle(test_timeout_s=0.05, test_command=(sys.executable, "-c", "while True: pass"))
+    result = world.cycle(
+        test_timeout_s=0.05, test_command=(sys.executable, "-c", "while True: pass")
+    )
     assert result.candidate_status == "rejected_tests_timeout"
     assert not world.branches()
     world.assert_source_untouched()
 
 
-def test_git_fetch_timeout_preserves_ingestion(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_git_fetch_timeout_preserves_ingestion(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
     world.telemetry()
 
     def timeout(*args: Any, **kwargs: Any) -> None:
