@@ -1608,13 +1608,21 @@ final class TaskCoordinator {
 
     private final class PromptAgentSplitChild: TaskSplitChild {
         weak var agent: PromptAgent?
+        /// Keeps a worker created specifically for this split alive until the split ends.
+        private let retainedAgent: PromptAgent?
         let childID: String
         /// What the owner had in front when asking; both parts get it, like one task would.
         let context: String
         let origin: RunLog.Origin
 
-        init(_ agent: PromptAgent, context: String, origin: RunLog.Origin? = nil) {
+        init(
+            _ agent: PromptAgent,
+            context: String,
+            origin: RunLog.Origin? = nil,
+            retain: Bool = false
+        ) {
             self.agent = agent
+            self.retainedAgent = retain ? agent : nil
             self.context = context
             self.origin = origin ?? agent.resolveRunOrigin()
             self.childID = agent.workerID
@@ -1751,7 +1759,7 @@ final class TaskCoordinator {
                     return PromptAgentSplitChild(existing, context: context, origin: parentOrigin)
                 }
                 guard let created = try? self.createWorker() else { return nil }
-                return PromptAgentSplitChild(created, context: context, origin: parentOrigin)
+                return PromptAgentSplitChild(created, context: context, origin: parentOrigin, retain: true)
             },
             budgetProvider: { [weak self] in
                 guard let self else { return nil }

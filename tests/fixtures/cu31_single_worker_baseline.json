@@ -100,7 +100,8 @@
         "event": "run_start",
         "generation": 0,
         "input": "typed",
-        "model": "haiku"
+        "model": "haiku",
+        "origin": "test"
       },
       {
         "clock": "system_uptime",

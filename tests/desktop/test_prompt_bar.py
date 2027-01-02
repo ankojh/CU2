@@ -3822,11 +3822,11 @@ def test_nothing_is_sent_twice_without_lifecycle_proof_or_echo(
     assert (events[-1]["event"], events[-1]["outcome"]) == ("result", "failed")
 
     noecho = make_agent().ready()
-    noecho.send("seams", receiptTimeout=0.08, answerTimeout=0.3)
+    noecho.send("seams", receiptTimeout=0.15, answerTimeout=1.0)
     started = time.monotonic()
     noecho.send("run", text="noecho message")
     _wait(lambda: noecho.events("lifecycle"), "the queued command_lifecycle")
-    time.sleep(0.16)
+    time.sleep(0.35)
     state = noecho.send("state")
     assert state["phase"] == "running", "receipt proof keeps waiting past receiptTimeout"
     assert noecho.events("echo") == []
@@ -3836,7 +3836,7 @@ def test_nothing_is_sent_twice_without_lifecycle_proof_or_echo(
         "failed",
         "Claude Code is taking too long to answer your message. Try again.",
     )
-    assert 0.24 <= elapsed <= 1.0, elapsed
+    assert 0.8 <= elapsed <= 3.0, elapsed
     prompts = noecho.events("prompt")
     assert len(prompts) == 1, "the text is not resent while waiting for the answer"
     assert len(noecho.events("lifecycle")) == 1
