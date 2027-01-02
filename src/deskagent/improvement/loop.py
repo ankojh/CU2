@@ -98,6 +98,7 @@ __all__ = [
 ]
 
 DEFAULT_MAX_CANDIDATES_PER_DAY = 4
+DEFAULT_CANDIDATE_SEARCH_LIMIT = 25
 DEFAULT_COOLDOWN_HOURS = 24
 DEFAULT_MAX_FILES = 3
 DEFAULT_MAX_DIFF_LINES = 120
@@ -1526,7 +1527,7 @@ def run_cycle(
             regressed = 0
             issues = rank_issues(
                 store,
-                limit=5,
+                limit=DEFAULT_CANDIDATE_SEARCH_LIMIT,
                 min_samples=config.min_samples,
                 baseline_rev=config.baseline_rev,
             )
@@ -1691,7 +1692,7 @@ def run_cycle(
                     )
                     issues = rank_issues(
                         store,
-                        limit=5,
+                        limit=DEFAULT_CANDIDATE_SEARCH_LIMIT,
                         min_samples=config.min_samples,
                         baseline_rev=config.baseline_rev,
                     )
@@ -1730,7 +1731,7 @@ def run_cycle(
                     # Refresh digest to show latest candidate attempt.
                     issues = rank_issues(
                         store,
-                        limit=5,
+                        limit=DEFAULT_CANDIDATE_SEARCH_LIMIT,
                         min_samples=config.min_samples,
                         baseline_rev=config.baseline_rev,
                     )
