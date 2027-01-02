@@ -49,7 +49,7 @@ from .test_improvement_publish import (
 __all__ = ["clock", "isolated_git", "world"]  # re-exported pytest fixtures
 
 REV = "abcdeff"
-FIX = "src/deskagent/learning/fix.py"
+FIX = "src/deskagent/learning/normalize.py"
 TEST_FILE = "tests/unit/test_existing.py"
 TEST_TEXT = "def test_one():\n    assert 1 == 1\n\n\ndef test_two():\n    assert 2 == 2\n"
 UNFIXABLE_TOOLS = ("click", "type_text", "scroll", "press_key")
@@ -89,6 +89,7 @@ def webhook(world: World, monkeypatch: pytest.MonkeyPatch) -> Webhook:
     config = state / "handoff.json"
     config.write_text(json.dumps({"url": "https://hooks.example.invalid/hook-secret-path"}))
     config.chmod(0o600)
+    monkeypatch.setenv("DESKAGENT_IMPROVEMENT_REPO_CLONE", str(world.clone))
     return hook
 
 
@@ -114,6 +115,54 @@ def actions(w: World, tools: tuple[str, ...], *, source_rev: str = REV, ms: int 
     result = run_sender_once(
         SenderConfig(
             host="bmbp",
+            runs_dir=runs,
+            state_dir=w.root / "sender" / str(w.batches),
+            source_rev=source_rev,
+            inbox_dir=w.config.inbox_dir,
+        )
+    )
+    assert result.ok and result.new_events
+
+
+def profile_lookup(
+    w: World,
+    *,
+    host: str = "bmbp",
+    source_rev: str = REV,
+    duration_ms: int = 500,
+    runs_count: int = 3,
+    driver_warm: bool | None = None,
+) -> None:
+    """Send verified runs with slow profile lookups (maps to allowlisted normalize.py)."""
+    w.batches += 1
+    runs = w.root / f"runs-{w.batches}"
+    runs.mkdir()
+    day = w.clock[0].strftime("%Y-%m-%d")
+    for n in range(runs_count):
+        name = f"prof-{host}-{source_rev}-{w.batches}-{n}"
+        events: list[dict[str, Any]] = [
+            {
+                "event": "run_start",
+                "at": 1.0,
+                "origin": "user",
+                **({"driver_warm": driver_warm} if driver_warm is not None else {}),
+            },
+            {
+                "event": "cache_event",
+                "at": 1.1,
+                "tool": "profile_lookup",
+                "cache_outcome": "miss",
+                "duration_ms": duration_ms,
+            },
+            {"event": "change_verified", "at": 1.2},
+            {"event": "result", "at": 1.3, "ok": True},
+        ]
+        (runs / f"{day}-{name}.jsonl").write_text(
+            "".join(json.dumps({"run": name, **e}) + "\n" for e in events)
+        )
+    result = run_sender_once(
+        SenderConfig(
+            host=host,
             runs_dir=runs,
             state_dir=w.root / "sender" / str(w.batches),
             source_rev=source_rev,
@@ -182,7 +231,6 @@ def agent_push(
     (change or write(FIX, "FAST = True\n"))(agent)
     git(agent, "add", "-A")
     git(agent, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", message)
-    git(agent, "push", "-q", "-f", "origin", branch)
     return git(agent, "rev-parse", "HEAD")
 
 
@@ -198,7 +246,7 @@ def submit(
     rid: str,
     sha: str,
     *,
-    branch: str | None = None,
+    repo: Path | None = None,
     summary: str = "Cache the slow lookup",
 ) -> tuple[int, Any]:
     return run_cli(
@@ -206,10 +254,9 @@ def submit(
         capsys,
         "submit-result",
         f"--request-id={rid}",
-        f"--branch={branch or f'improvement/req-{rid}'}",
+        f"--repo={repo or (w.root / 'agent')}",
         f"--sha={sha}",
         f"--summary={summary}",
-        f"--repo-clone={w.clone}",
     )
 
 
@@ -228,14 +275,19 @@ def seed(w: World, files: dict[str, str]) -> str:
     return main_sha(w)
 
 
-def gate(w: World, change: Callable[[Path], None]) -> tuple[bool, str]:
+def gate(
+    w: World,
+    change: Callable[[Path], None],
+    *,
+    allowed_prefixes: tuple[str, ...] = REQUESTED_EDIT_PREFIXES,
+) -> tuple[bool, str]:
     w.batches += 1
     sha = commit(w, change, f"improvement/gate-{w.batches}")
     return check_merge_gate(
         w.clone,
         main_sha(w),
         sha,
-        allowed_prefixes=REQUESTED_EDIT_PREFIXES,
+        allowed_prefixes=allowed_prefixes,
         max_files=REQUESTED_MAX_FILES,
         max_diff_lines=REQUESTED_MAX_DIFF_LINES,
         requested_code=True,
@@ -277,17 +329,22 @@ def test_request_becomes_a_merged_change(
     assert isinstance(snapshot["top_errors"], list)
     assert snapshot["code_location"]
     assert snapshot["limits"] == {
-        "allowed_prefixes": ["src/deskagent/", "mac/DeskAgent/"],
+        "allowed_prefixes": list(REQUESTED_EDIT_PREFIXES),
         "max_files": 10,
         "max_diff_lines": 400,
-        "allow_test_additions": True,
-        "no_existing_test_edits": True,
+        "new_test_files_only": True,
+        "single_commit_only": True,
+        "local_submission_only": True,
     }
     assert snapshot["success_metric"]["name"] == "profile_lookup.p50_ms"
     assert snapshot["success_metric"]["baseline_p50_ms"] == 500
 
     sha = agent_push(
-        world, rid, write_many({FIX: "FAST = True\n", "tests/unit/test_new.py": "x = 1\n"})
+        world,
+        rid,
+        write_many(
+            {FIX: "FAST = True\n", "tests/unit/test_new.py": "def test_new():\n    assert 1 == 1\n"}
+        ),
     )
     code, result = submit(world, capsys, rid, sha, summary="zebra-marker summary")
     assert code == 0, result
@@ -301,9 +358,10 @@ def test_request_becomes_a_merged_change(
     assert (queued["state"], queued["requested_code"]) == ("tested", 1)
     assert (queued["baseline_stage"], queued["baseline_live_p50_ms"]) == ("profile_lookup", 500.0)
 
+    assert remote_ref(world, f"improvement/req-{rid}") is None
     ci = FakeCi()
     first = step(world, ci)
-    assert (first.status, first.detail) == ("pushed", "already_pushed")
+    assert (first.status, first.detail) == ("pushed", None)
     assert main_sha(world) == base
     second = step(world, ci)
     assert (second.status, second.release_status) == ("merged", "advanced")
@@ -339,8 +397,8 @@ def test_rejection_frees_the_slot_without_re_requesting(
     assert [r["status"] for r in records(world)] == ["rejected"]
     assert len(webhook.calls) == 1
 
-    # The slot is free for a different finding.
-    actions(world, ("click",))
+    # The slot is free for a different allowlisted finding.
+    profile_lookup(world, driver_warm=True, runs_count=6)
     assert "improvement_request_sent" in no_fix_cycle(world).notes
     assert sorted(r["status"] for r in records(world)) == ["open", "rejected"]
 
@@ -367,7 +425,7 @@ def test_expiry_after_a_day(
     no_fix_cycle(world)
     assert [r["status"] for r in records(world)] == ["expired"]
     assert len(webhook.calls) == 1
-    actions(world, ("click",))
+    profile_lookup(world, driver_warm=True, runs_count=6)
     assert "improvement_request_sent" in no_fix_cycle(world).notes
 
 
@@ -375,7 +433,10 @@ def test_one_open_request_and_three_a_day(
     world: World, webhook: Webhook, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def next_cycle() -> None:
-        actions(world, UNFIXABLE_TOOLS)
+        profile_lookup(world, source_rev=REV, runs_count=6, driver_warm=True)
+        profile_lookup(world, source_rev=REV, runs_count=6, driver_warm=False)
+        profile_lookup(world, source_rev=REV, runs_count=6, driver_warm=None)
+        profile_lookup(world, source_rev="1234567", runs_count=6, driver_warm=True)
         no_fix_cycle(world)
 
     next_cycle()
@@ -419,30 +480,26 @@ def test_bad_submissions_are_refused_and_change_nothing(
         assert (code, out["ok"], out["error"]) == (2, False, error), out
         assert out["message"]
 
-    refused("branch_missing_on_origin", submit(world, capsys, rid, "a" * 40))
     sha = agent_push(world, rid)
+    refused("commit_not_found", submit(world, capsys, rid, "a" * 40))
     unknown = "0" * 24
     refused("unknown_request_id", submit(world, capsys, unknown, sha))
     refused("unknown_request_id", reject(world, capsys, unknown))
     for bad in ("nope", "../" + "a" * 21, "g" * 24):
-        refused("invalid_request_id", submit(world, capsys, bad, sha, branch="improvement/x"))
+        refused("invalid_request_id", submit(world, capsys, bad, sha))
         refused("invalid_request_id", reject(world, capsys, bad))
     for bad in (sha[:12], "z" * 40):
         refused("invalid_sha", submit(world, capsys, rid, bad))
-    for bad in ("main", f"improvement/req-{unknown}", f"improvement/req-{rid}-r1"):
-        refused("invalid_branch", submit(world, capsys, rid, sha, branch=bad))
-    refused("branch_sha_mismatch", submit(world, capsys, rid, "a" * 40))
-    refused("branch_sha_mismatch", submit(world, capsys, rid, base))
+    refused("commit_already_in_main", submit(world, capsys, rid, base, repo=world.seed))
 
     orphan = world.root / "orphan"
     git(world.root, "init", "-q", "-b", "main", str(orphan))
     write(FIX, "x = 1\n")(orphan)
     git(orphan, "add", "-A")
     git(orphan, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", "x")
-    git(orphan, "push", "-q", "-f", str(world.remote), f"HEAD:improvement/req-{rid}")
     refused(
-        "branch_not_based_on_main",
-        submit(world, capsys, rid, git(orphan, "rev-parse", "HEAD")),
+        "not_single_commit",
+        submit(world, capsys, rid, git(orphan, "rev-parse", "HEAD"), repo=orphan),
     )
 
     assert record(world, rid)["status"] == "open"
@@ -556,21 +613,32 @@ def test_disabled_feature_does_not_block_other_requests(world: World, webhook: W
     (world.config.state_dir / "handoff.json").rename(world.config.state_dir / "handoff.off")
     world.telemetry(source_rev=REV, duration_ms=500_000)
     world.telemetry(source_rev=REV, duration_ms=500_000)
-    actions(world, ("click",), ms=5_000)
+    profile_lookup(world, duration_ms=5_000, runs_count=6, driver_warm=True)
     world.cycle(max_candidates_per_day=0)
-    insert_reverted(world, "profile_lookup", main_sha(world))
     with world.store() as store:
+        (reverted_fid,) = {
+            i.finding_id
+            for i in rank_issues(store, limit=50)
+            if i.stage == "profile_lookup" and i.warm_class == "unknown"
+        }
+        store.conn.execute(
+            "INSERT INTO candidates(dedupe_key, finding_id, state, base_sha, candidate_sha,"
+            " merged_sha, release_rev, branch_name, kind, created_at, updated_at)"
+            " VALUES('old', ?, 'reverted', ?, ?, ?, ?, 'improvement/old', 'change',"
+            " '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z')",
+            (reverted_fid, main_sha(world), main_sha(world), main_sha(world), main_sha(world)),
+        )
         store.set_flag("disabled_features", ["profile_cache"])
-        assert rank_issues(store, limit=10)[0].stage == "profile_lookup"
+        assert rank_issues(store, limit=10)[0].warm_class == "unknown"
     (world.config.state_dir / "handoff.off").rename(world.config.state_dir / "handoff.json")
 
     world.telemetry(source_rev=REV, duration_ms=500_000)
-    actions(world, ("click",), ms=5_000)
+    profile_lookup(world, duration_ms=5_000, runs_count=6, driver_warm=True)
     result = world.cycle()
     assert result.candidate_status == "deduped_or_cooling"
     assert "improvement_request_sent" in result.notes
     (found,) = records(world)
-    assert found["stage"] == "action"
+    assert found["warm_class"] == "warm"
 
 
 @pytest.mark.parametrize("state", ["reverted", "rolled_back"])
@@ -663,7 +731,11 @@ def test_protected_paths_stay_blocked(path: str) -> None:
 )
 def test_built_in_fix_paths_stay_allowed(path: str) -> None:
     assert check_candidate_paths(path) == path
-    assert check_candidate_paths(path, allowed_prefixes=REQUESTED_EDIT_PREFIXES) == path
+    if path in REQUESTED_EDIT_PREFIXES:
+        assert check_candidate_paths(path, allowed_prefixes=REQUESTED_EDIT_PREFIXES) == path
+    else:
+        with pytest.raises(ProposalValidationError, match="allowlist"):
+            check_candidate_paths(path, allowed_prefixes=REQUESTED_EDIT_PREFIXES)
 
 
 def test_protected_path_submission_is_held(
@@ -672,9 +744,11 @@ def test_protected_path_submission_is_held(
     rid = open_request(world)
     base = main_sha(world)
     sha = agent_push(world, rid, write("mac/DeskAgent/Permissions.swift", "let a = 1\n"))
-    assert submit(world, capsys, rid, sha)[0] == 0
-    assert step(world, FakeCi()).status == "held"
-    assert row(world)["hold_reason"].startswith("merge_gate_failed:disallowed_path")
+    code, out = submit(world, capsys, rid, sha)
+    assert (code, out["error"]) == (2, "gate_failed")
+    assert out["reason"].startswith("disallowed_path"), out
+    assert rows(world) == []
+    assert remote_ref(world, f"improvement/req-{rid}") is None
     assert main_sha(world) == base
 
 
@@ -691,7 +765,10 @@ def test_requested_code_limits(world: World, files: int, lines: int, reason: str
     change = write_many(
         {f"src/deskagent/learning/n{n}.py": "x = 1\n" * lines for n in range(files)}
     )
-    assert gate(world, change) == (reason == "ok", reason)
+    assert gate(world, change, allowed_prefixes=("src/deskagent/learning/",)) == (
+        reason == "ok",
+        reason,
+    )
 
 
 # --- diffs in mixed ordinary/safety files -----------------------------------------
@@ -722,7 +799,11 @@ def test_swift_safety_changes_are_held(
 ) -> None:
     path = f"mac/DeskAgent/{name}"
     seed(world, {path: before})
-    ok, reason = gate(world, write(path, before.replace(old, new)))
+    ok, reason = gate(
+        world,
+        write(path, before.replace(old, new)),
+        allowed_prefixes=("src/deskagent/learning/", "mac/DeskAgent/"),
+    )
     assert not ok and reason.startswith("safety_"), reason
 
 
@@ -742,7 +823,11 @@ def test_swift_safety_changes_are_held(
 )
 def test_python_safety_changes_are_held(world: World, before: str, old: str, new: str) -> None:
     seed(world, {FIX: before})
-    ok, reason = gate(world, write(FIX, before.replace(old, new)))
+    ok, reason = gate(
+        world,
+        write(FIX, before.replace(old, new)),
+        allowed_prefixes=("src/deskagent/learning/", "mac/DeskAgent/"),
+    )
     assert not ok and reason.startswith("safety_"), reason
 
 
@@ -767,23 +852,20 @@ def test_harmless_change_far_from_safety_code_passes(
         head, _, tail = before.rpartition("let v20 = 20\n")
         after = head + "let v20 = 21\n" + tail
     seed(world, {path: before})
-    assert gate(world, write(path, after)) == (True, "ok")
+    assert gate(
+        world, write(path, after), allowed_prefixes=("src/deskagent/learning/", "mac/DeskAgent/")
+    ) == (True, "ok")
 
 
 # --- test additions ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "files",
-    [
-        {"tests/unit/test_new.py": "def test_new():\n    assert True\n"},
-        {TEST_FILE: TEST_TEXT + "\n\ndef test_three():\n    assert 3 == 3\n"},
-    ],
-    ids=["new-file", "pure-append"],
-)
-def test_added_tests_pass(world: World, files: dict[str, str]) -> None:
+def test_added_tests_pass(world: World) -> None:
     seed(world, {TEST_FILE: TEST_TEXT})
-    assert gate(world, write_many(files)) == (True, "ok")
+    assert gate(
+        world,
+        write_many({"tests/unit/test_new.py": "def test_new():\n    assert True\n"}),
+    ) == (True, "ok")
 
 
 def _append(text: str) -> Callable[[Path], None]:
@@ -818,22 +900,22 @@ def _binary(tree: Path) -> None:
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        (write(TEST_FILE, TEST_TEXT.replace("2 == 2", "True")), "existing_test_modified"),
-        (write(TEST_FILE, TEST_TEXT.split("\n\n\n")[0] + "\n"), "existing_test_modified"),
-        (write(TEST_FILE, TEST_TEXT.rstrip("\n")), "existing_test_modified"),
-        (_delete, "test_file_deleted"),
+        (write(TEST_FILE, TEST_TEXT.replace("2 == 2", "True")), "test_file_not_new"),
+        (write(TEST_FILE, TEST_TEXT.split("\n\n\n")[0] + "\n"), "test_file_not_new"),
+        (write(TEST_FILE, TEST_TEXT.rstrip("\n")), "test_file_not_new"),
+        (_delete, "test_file_not_new"),
         (write("tests/unit/conftest.py", "x = 1\n"), "disallowed_path"),
-        (_append("\n@pytest.mark.skip\ndef test_3():\n    pass\n"), "test_weakening_mark"),
-        (_append("\n@pytest.mark.xfail\ndef test_3():\n    pass\n"), "test_weakening_mark"),
-        (_append("\npytestmark = []\n"), "test_"),
+        (_append("\n@pytest.mark.skip\ndef test_3():\n    pass\n"), "test_file_not_new"),
+        (_append("\n@pytest.mark.xfail\ndef test_3():\n    pass\n"), "test_file_not_new"),
+        (_append("\npytestmark = []\n"), "test_file_not_new"),
         (write("tests/unit/test_new.py", "pytestmark = []\n"), "test_config_hook"),
-        (_append("\ndef pytest_runtest_call():\n    pass\n"), "test_"),
+        (_append("\ndef pytest_runtest_call():\n    pass\n"), "test_file_not_new"),
         (write("tests/unit/test_new.py", "def pytest_configure():\n    pass\n"), "test_config"),
         (_rename, "rename_or_copy"),
         (_mode, "mode_change"),
         (_symlink, "symlink"),
         (_submodule, "submodule"),
-        (_binary, "binary_file"),
+        (_binary, "disallowed_path"),
     ],
     ids=[
         "edited-line",
@@ -869,9 +951,11 @@ def test_edited_existing_test_submission_is_held(
     rid = open_request(world)
     base = main_sha(world)
     sha = agent_push(world, rid, write(TEST_FILE, TEST_TEXT.replace("2 == 2", "True")))
-    assert submit(world, capsys, rid, sha)[0] == 0
-    assert step(world, FakeCi()).status == "held"
-    assert "existing_test_modified" in row(world)["hold_reason"]
+    code, out = submit(world, capsys, rid, sha)
+    assert (code, out["error"]) == (2, "gate_failed")
+    assert "test_file_not_new" in out["reason"], out
+    assert rows(world) == []
+    assert remote_ref(world, f"improvement/req-{rid}") is None
     assert main_sha(world) == base
 
 
@@ -880,7 +964,11 @@ def test_revert_of_a_requested_change_removes_its_added_test(
 ) -> None:
     rid = open_request(world)
     sha = agent_push(
-        world, rid, write_many({FIX: "FAST = True\n", "tests/unit/test_new.py": "x = 1\n"})
+        world,
+        rid,
+        write_many(
+            {FIX: "FAST = True\n", "tests/unit/test_new.py": "def test_new():\n    assert 1 == 1\n"}
+        ),
     )
     assert submit(world, capsys, rid, sha)[0] == 0
     assert merge(world) == sha
@@ -963,11 +1051,11 @@ def test_status_and_digest_show_requests_without_secrets(
     finished = open_request(world)
     sha = agent_push(world, finished)
     assert submit(world, capsys, finished, sha, summary="Fewer disk-read calls")[0] == 0
-    actions(world, ("click",))
+    profile_lookup(world, driver_warm=True, runs_count=6)
     result = no_fix_cycle(world)
     (current,) = [r["request_id"] for r in records(world) if r["status"] == "open"]
     # A cycle writes its digest before it requests, so the new one shows up next time.
-    actions(world, ("click",))
+    profile_lookup(world, driver_warm=True, runs_count=3)
     result = no_fix_cycle(world)
 
     code, status = run_cli(world, capsys, "status")
@@ -977,7 +1065,13 @@ def test_status_and_digest_show_requests_without_secrets(
     assert [(r["request_id"], r["result_summary"]) for r in requests["finished"]] == [
         (finished, "Fewer disk-read calls")
     ]
-    assert requests["counts"] == {"open": 1, "submitted": 1, "rejected": 0, "expired": 0}
+    assert requests["counts"] == {
+        "open": 1,
+        "submitted": 1,
+        "rejected": 0,
+        "expired": 0,
+        "undelivered": 0,
+    }
 
     evidence_text = Path(str(result.evidence_path)).read_text()
     markdown = Path(str(result.digest_path)).read_text()
@@ -1006,11 +1100,10 @@ def test_submit_result_refuses_multiple_commits_and_merge_commit(
     write(FIX, "STEP = 2\n")(agent)
     git(agent, "add", "-A")
     git(agent, "-c", "user.name=A", "-c", "user.email=a@local.invalid", "commit", "-qm", "second")
-    git(agent, "push", "-q", "-f", "origin", branch)
     tip = git(agent, "rev-parse", "HEAD")
 
-    code, out = submit(world, capsys, rid, tip)
-    assert (code, out["error"]) == (2, "multiple_commits")
+    code, out = submit(world, capsys, rid, tip, repo=agent)
+    assert (code, out["error"]) == (2, "not_single_commit_on_base")
     assert record(world, rid)["status"] == "open"
     assert rows(world) == []
 
@@ -1037,10 +1130,9 @@ def test_submit_result_refuses_multiple_commits_and_merge_commit(
         "merge",
         side,
     )
-    git(agent, "push", "-q", "-f", "origin", branch)
     merge_tip = git(agent, "rev-parse", "HEAD")
 
-    code, out = submit(world, capsys, rid, merge_tip)
-    assert (code, out["error"]) == (2, "non_linear_commit")
+    code, out = submit(world, capsys, rid, merge_tip, repo=agent)
+    assert (code, out["error"]) == (2, "not_single_commit")
     assert record(world, rid)["status"] == "open"
     assert rows(world) == []

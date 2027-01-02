@@ -157,15 +157,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--offline", action="store_true")
 
     p_sub_res = sub.add_parser(
-        "submit-result", help="Submit a pushed branch for an open code request."
+        "submit-result", help="Submit a local commit for an open code request."
     )
     p_sub_res.add_argument("--request-id", required=True)
-    p_sub_res.add_argument("--branch", required=True)
+    p_sub_res.add_argument("--repo", type=Path, required=True)
     p_sub_res.add_argument("--sha", required=True)
     p_sub_res.add_argument("--summary", required=True)
-    p_sub_res.add_argument("--repo-clone", type=Path, default=None)
-    p_sub_res.add_argument("--remote-name", default="origin")
-    p_sub_res.add_argument("--remote-branch", default="main")
 
     p_rej = sub.add_parser("reject-request", help="Reject an open code request with a reason.")
     p_rej.add_argument("--request-id", required=True)
@@ -303,12 +300,9 @@ def main(argv: list[str] | None = None) -> int:
                 state_dir,
                 store,
                 request_id=args.request_id,
-                branch=args.branch,
+                repo=args.repo,
                 sha=args.sha,
                 summary=args.summary,
-                repo_clone=args.repo_clone,
-                remote_name=str(args.remote_name),
-                remote_branch=str(args.remote_branch),
             )
             _emit(res_sub, compact=args.json)
             return 0 if res_sub.get("ok") else 2
@@ -318,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
                 state_dir,
                 request_id=args.request_id,
                 reason=args.reason,
+                store=store,
             )
             _emit(res_rej, compact=args.json)
             return 0 if res_rej.get("ok") else 2
