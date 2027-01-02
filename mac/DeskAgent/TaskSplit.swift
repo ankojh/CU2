@@ -2183,6 +2183,8 @@ final class TaskSplitRunner {
     private func clearCallbacks() {
         let ended = activePlan?.onEnded
         activePlan = nil
+        childA = nil
+        childB = nil
         preparePlan = nil
         activePlannerCancel = nil
         fallbackSingle = nil

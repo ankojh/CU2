@@ -1906,12 +1906,12 @@ final class TaskCoordinator {
     private func selectIdleWorker(
         actionMode: WorkerActionMode,
         preferring focusedWorker: PromptAgent
-    ) -> PromptAgent? {
+    ) -> (worker: PromptAgent, created: Bool)? {
         if focusedWorker.actionMode == actionMode,
            focusedWorker.phase != .running,
            !focusedWorker.paused,
            !focusedWorker.isShuttingDown {
-            return focusedWorker
+            return (focusedWorker, false)
         }
         if let existing = activeWorkers().first(where: {
             $0.actionMode == actionMode
@@ -1919,9 +1919,12 @@ final class TaskCoordinator {
                 && !$0.paused
                 && !$0.isShuttingDown
         }) {
-            return existing
+            return (existing, false)
         }
-        return try? createWorker(actionMode: actionMode)
+        guard let created = try? createWorker(actionMode: actionMode) else {
+            return nil
+        }
+        return (created, true)
     }
 
     /// Builds an execution plan when `browserSplitChildFactory` is installed and
@@ -1974,15 +1977,15 @@ final class TaskCoordinator {
         }
 
         // Only allow background mode when independent AND app is proven in capability list.
-        var backgroundWorker: PromptAgent?
+        var backgroundSelection: (worker: PromptAgent, created: Bool)?
         if isIndependent,
            let support = backgroundActionSupport,
            let bundleID = resolveNativeBundleID(for: appLabel),
            support.hasProvenActions(forBundleID: bundleID) {
-            backgroundWorker = selectIdleWorker(actionMode: .background, preferring: focusedWorker)
+            backgroundSelection = selectIdleWorker(actionMode: .background, preferring: focusedWorker)
         }
 
-        let queued = isIndependent && backgroundWorker == nil
+        let queued = isIndependent && backgroundSelection == nil
         lastMixedSplitTimeline = MixedSplitTimeline(
             browserGoalID: browserGoal.id,
             nativeGoalID: nativeGoal.id,
@@ -2063,9 +2066,13 @@ final class TaskCoordinator {
         }
 
         // Case 1: Independent + proven background -> overlap both simultaneously.
-        if let bgWorker = backgroundWorker {
+        if let bgSelection = backgroundSelection {
             let nativeChild = PromptAgentSplitChild(
-                bgWorker, context: context, origin: parentOrigin, retain: bgWorker !== focusedWorker)
+                bgSelection.worker,
+                context: context,
+                origin: parentOrigin,
+                retain: bgSelection.created
+            )
             let togetherFirst: TaskSplitChild = goalA.id == browserGoal.id ? browserChild : nativeChild
             let togetherSecond: TaskSplitChild = goalA.id == browserGoal.id ? nativeChild : browserChild
             notifyTaskControlsChanged()
@@ -2086,12 +2093,16 @@ final class TaskCoordinator {
         // missing, OR dependent where native waits for verified browser facts).
         let nativeFirst = !isIndependent && goalA.id == nativeGoal.id
         if nativeFirst {
-            guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
+            guard let fgSelection = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
                 clearActiveBrowserSplit()
                 return nil
             }
             let nativeChild = PromptAgentSplitChild(
-                fgWorker, context: context, origin: parentOrigin, retain: fgWorker !== focusedWorker)
+                fgSelection.worker,
+                context: context,
+                origin: parentOrigin,
+                retain: fgSelection.created
+            )
             notifyTaskControlsChanged()
             return TaskSplitRunnerPlan(
                 decision: decision,
@@ -2106,17 +2117,21 @@ final class TaskCoordinator {
             )
         }
 
-        guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
+        guard let fgSelection = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
             clearActiveBrowserSplit()
             return nil
         }
         let nativeChild = PromptAgentSplitChild(
-                fgWorker, context: context, origin: parentOrigin, retain: fgWorker !== focusedWorker)
+            fgSelection.worker,
+            context: context,
+            origin: parentOrigin,
+            retain: fgSelection.created
+        )
         let waitReason = isIndependent
             ? "Waiting for the browser lookup to finish before bringing \(appLabel) forward."
             : "Waiting for the browser lookup to verify its result before drafting in \(appLabel)."
-        queuedNativeWorker = fgWorker
-        fgWorker.setWaitNotice(waitReason)
+        queuedNativeWorker = fgSelection.worker
+        fgSelection.worker.setWaitNotice(waitReason)
 
         // Bounded queue wait: never silent, never endless.
         cancelMixedQueueWaitTimer()
