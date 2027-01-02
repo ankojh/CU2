@@ -473,7 +473,9 @@ appear as you speak; Stop always works).
   draw, autorun prompt, event recorder, speech live check) and embeds a marker
   that `dev_install.sh` refuses. `bash packaging/macos/dev_install.sh` installs
   the regular build to `~/Applications/DeskAgent.app`, keeping timestamped
-  backups. A first install has no bundled Python, so the prompt panel works
+  backups. It replaces only the native program and keeps the installed bundled
+  Python. To update both, build a complete bundle with `build_app.sh` and
+  install it with `DESKAGENT_BUILD_APP=build/macos/DeskAgent.app`. A first install has no bundled Python, so the prompt panel works
   but the older **Advanced** session does not. The older `packaging/macos/{build_app,sign_app,notarize,build_dmg,
   verify_release,install,uninstall}.sh` scripts are the release path for
   `/Applications/DeskAgent.app` and still apply to the bundles.

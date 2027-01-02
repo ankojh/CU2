@@ -6,6 +6,8 @@
 #   - swap it in, start it, and restore the backup automatically if it fails to start
 # With no app installed yet, the built app itself is installed (without the
 # bundled Python that the older Advanced session needs; see build_app.sh).
+# A complete bundle from build_app.sh (DESKAGENT_BUILD_APP=build/macos/DeskAgent.app)
+# replaces the whole app, bundled Python included.
 # For testing against a throwaway app, override DESKAGENT_APP_DEST,
 # DESKAGENT_BUILD_APP, DESKAGENT_SUPPORT_DIR, DESKAGENT_STAGE_DIR and
 # DESKAGENT_BACKUP_DIR. Never run tests against ~/Applications/DeskAgent.app.
@@ -100,11 +102,12 @@ fi
 
 # Stage the new bundle by cloning the installed app (its Resources, including
 # the bundled Python, stay as they are) and replacing the native executable.
+# A build that brings its own bundled Python is staged as it is.
 rm -rf "$stage_root"
 mkdir -p "$stage_root"
 stage_app="$stage_root/DeskAgent.app"
 stage_source="$dest"
-if [ "$first_install" -eq 1 ]; then stage_source="$build_app"; fi
+if [ "$first_install" -eq 1 ] || [ -d "$build_app/Contents/Resources/site-packages" ]; then stage_source="$build_app"; fi
 cp -cR "$stage_source" "$stage_app" 2>/dev/null || cp -R "$stage_source" "$stage_app"
 cp "$build_app/Contents/MacOS/DeskAgent" "$stage_app/Contents/MacOS/DeskAgent"
 if [ -f "$build_app/Contents/Info.plist" ]; then
