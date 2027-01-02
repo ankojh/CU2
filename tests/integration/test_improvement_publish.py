@@ -1470,7 +1470,7 @@ def test_multi_commit_branch_that_restores_protected_file_is_held(world: World) 
     assert row(world)["hold_reason"] == "multiple_commits_from_base"
 
 
-def test_delete_plus_add_and_case_collision_are_held(world: World) -> None:
+def test_delete_plus_add_is_held(world: World) -> None:
     seed_learned(world)
     before = main_sha(world)
 
@@ -1481,13 +1481,23 @@ def test_delete_plus_add_and_case_collision_are_held(world: World) -> None:
     enqueue(world, delete_and_add, branch="improvement/da", finding="fnd_da")
     assert step(world, FakeCi(), advance_release=False).status == "held"
     assert row(world, 1)["hold_reason"] == "merge_gate_failed:delete_and_add_pair"
+    assert main_sha(world) == before
+
+
+def test_case_collision_is_held(world: World) -> None:
+    probe = world.root / "case-probe"
+    probe.touch()
+    if (world.root / "CASE-PROBE").exists():
+        pytest.skip("needs a case-sensitive file system, like the one the loop runs on")
+    seed_learned(world)
+    before = main_sha(world)
 
     def case_collision(tree: Path) -> None:
         write("src/deskagent/learning/A.py", "X = 1\n")(tree)
 
     enqueue(world, case_collision, branch="improvement/cc", finding="fnd_cc")
     assert step(world, FakeCi(), advance_release=False).status == "held"
-    assert row(world, 2)["hold_reason"].startswith("merge_gate_failed:case_collision:")
+    assert row(world, 1)["hold_reason"].startswith("merge_gate_failed:case_collision:")
     assert main_sha(world) == before
 
 
