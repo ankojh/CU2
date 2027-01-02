@@ -63,8 +63,14 @@ Optional limits: `--max-bytes` (default `1048576`), `--max-events` (default `200
   --ssh-bin /usr/bin/ssh \
   --ssh-alias cu2-mini \
   --ssh-config "/Users/ankojh/.config/cu2-improvement/ssh_config" \
-  --source-rev "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  --source-rev unknown
 ```
+
+Use the app's own revision when available. Clean macOS builds stamp the 12-character
+Git revision in `DeskAgentSourceRevision`. The sender reads it from `run_start`,
+remembers it across scans and batches different revisions separately. Keep the
+fallback `unknown` unless you know the installed app's revision. The sender and
+developer checkout can each run a different version.
 
 Other sender actions/modes:
 - Status: `improvement_sender.py status --host bmbp --state-dir <dir>`
@@ -141,7 +147,7 @@ All directories are created with mode `0700` and files with mode `0600` (symlink
 |---------|---------|
 | Batch max bytes | `1 MiB` (`1048576`) |
 | Batch max events | `2000` |
-| Event line max bytes | `16384` |
+| Event line max bytes | `65536` |
 | Initial backfill cap | `10` files, `500` lines/file, `256 KiB`/file (EOF cursor on skipped files; `backfill_truncated` counter) |
 | Incremental read cap | `4 MiB` per file per scan |
 | Durable outbox cap | `128` batches / `16 MiB` (`dropped_overflow` counter) |
@@ -174,18 +180,18 @@ Templates live under `packaging/improvement/`:
 Common operator actions:
 - Check mini loop status: `python3.12 -m deskagent.improvement.cli status`
 - Check sender status: `scripts/improvement_sender.py status --host bmbp --state-dir <dir>`
-- Pause / disable edits persistently: `python3.12 -m deskagent.improvement.cli disable` (creates `DISABLED` sentinel and sets DB flag)
+- Suspend the full cycle including ingestion: `python3.12 -m deskagent.improvement.cli disable` (creates `DISABLED` sentinel and sets DB flag)
 - Resume: `python3.12 -m deskagent.improvement.cli enable`
 - Remove mini timer: `systemctl --user disable --now deskagent-improvement.timer`
 - Remove BMBP LaunchAgent: `launchctl bootout "gui/$(id -u)/com.deskagent.improvement.sender"`
 - Mark a tested branch as deployed: `python3.12 -m deskagent.improvement.cli mark-released --candidate-id <id> --release-rev <rev>`
-- Roll back & disable feature flag: `python3.12 -m deskagent.improvement.cli rollback --candidate-id <id> --feature-flag profile_cache`
+- Mark a candidate rolled back and block future attempts for the feature: `python3.12 -m deskagent.improvement.cli rollback --candidate-id <id> --feature-flag profile_cache`
 - Restore state: stop timer, restore `improvement.sqlite3` + `inbox/` from owner-only backup (`0700`/`0600`), verify `status`.
 
 ## Failure Handling
 
 - **Mini offline / SSH failure:** sender leaves batches in durable outbox, applies exponential backoff (`15s` base, `900s` max), resumes cleanly when reachable.
-- **Outbox overflow:** oldest overflow rejected and counted in `dropped_overflow` (surfaced in `sender status`, `ingestion_health`, and `digest.md`).
+- **Outbox overflow:** new events beyond capacity are dropped and counted in `dropped_overflow` (surfaced in `sender status`, `ingestion_health`, and `digest.md`).
 - **Partial / malformed / oversized lines:** partial lines wait for `\n`; malformed or oversized lines are skipped and counted in `malformed`.
 - **Log rotation / replacement / truncation / 50-file pruning:** detected via `(st_dev, st_ino)` and byte size; counters updated in `replaced_files` and `pruned_files`.
 - **Duplicate replay:** matching `batch_id` + SHA-256 returns `duplicate: true`; store uses `UNIQUE(event_key)` and `MAX(...)` for monotonic sender health counters. Conflicting bytes for the same `batch_id` are refused (`batch_id_conflict`).
@@ -259,25 +265,49 @@ Seeded in `deskagent.improvement.research` with `evidence_only=True` and `truste
     compilation, Xcode build, and live macOS runtime verification remain for the macOS
     verification step.
 
-## Status Separation
+## Operating the installed Linux mini
 
-### Code status
-- Implemented on local branch `feature/mini-improvement-loop`:
-  - `src/deskagent/improvement/` (11 Python modules + `cache_config.json`)
-  - `src/deskagent/learning/normalize.py` (`BoundedSemanticCache` integration)
-  - `scripts/improvement_receiver.py` & `scripts/improvement_sender.py`
-  - `packaging/improvement/` (systemd, launchd, SSH templates, dry-run `install.sh`)
-  - `docs/improvement-loop.md`
-  - Unit & integration tests (delegated test worker)
+The installed user service runs `bin/scheduled-cycle`. It uses a pinned interpreter,
+the versioned `current` symlink and a separate clone at `source`. The example
+service in Git starts in ingest-only mode until configured. The sender and
+receiver install independently of the running macOS app.
 
-### Deployment status
-- **Not deployed.** No systemd timer enabled, no LaunchAgent loaded, no SSH keys
-  created or modified, no `authorized_keys` entries added, no branch pushed or
-  merged to `main`, and no live RunLog directories touched.
+```bash
+base="$HOME/.local/share/cu2-improvement"
+readlink "$base/current"
+systemctl --user list-timers deskagent-improvement.timer
+journalctl --user -u deskagent-improvement.service -n 35 --no-pager
+"$base/bin/cu2" status
+"$base/bin/cu2" candidates
+cat "$base/digest/digest.md"
+```
 
-### Unverified live behavior
-- Live BMBP -> Mac mini SSH forced-command transport and `launchd` wake/sleep behavior.
-- Real `~/Library/Application Support/DeskAgent/runs` log shapes on macOS beyond fixtures matching `RunLog.swift`.
-- `systemd --user` timer persistence across mini reboots.
-- Swift `SceneReader.swift` cache telemetry hook (not written or compiled on Linux).
-- Production end-to-end latency speedup under real user tasks (only local synthetic microbenchmark measured so far).
+To pause new branches while keeping ingestion, reports, fetch and release checks
+active, run `touch "$base/PAUSE_EDITS"`. Remove that marker with
+`unlink "$base/PAUSE_EDITS"` to resume. To stop the entire cycle use
+`"$base/bin/cu2" disable` and later `"$base/bin/cu2" enable`. The restricted SSH
+receiver still accepts queued batches while the cycle is disabled. Monitor disk
+space during a long interruption.
+
+### What a candidate means
+
+The default scheduler can add an early front-window check for a slow launch or
+focus action, or tune the profile cache when a compatible configuration exists.
+Other findings stay in the digest for investigation. The scheduler checks
+structure and compares a fixed set of modeled operations locally. It never
+executes fetched code or public research. A passing candidate stays on a local
+branch for review. Build and test Swift changes on macOS before shipping them.
+
+After deploying an approved build, use the exact revision emitted by that build.
+
+```bash
+"$base/bin/cu2" mark-released --candidate-id "$id" --release-rev "$rev"
+```
+
+The database retains the offline comparison in `branch_evidence_<id>` and
+starts a separate live median series. The digest waits for observations with
+the selected build, host, stage, flow and warm state. A regression or manual
+rollback suppresses that feature on future bases and writes the mini's local
+`disabled_features.json`. This affects consumers of that file only. Reverting
+a release on another host still requires the normal application release process.
+The timer never pushes, merges or replaces a running app.

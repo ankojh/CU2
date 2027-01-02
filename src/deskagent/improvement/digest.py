@@ -303,10 +303,15 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
         lines.append("## Candidate Attempts")
         lines.append("")
         for c in candidates:
+            live = c["evidence_kind"] == "deployed"
+            result = "awaiting matched observations" if live else "no comparison"
+            if c["delta_pct"] is not None:
+                source = "live median" if live else "offline estimate"
+                result = f"{source} `{c['metric_name']}` {c['delta_pct']:+.2f}%"
             lines.append(
                 f"- `{c['finding_id']}` **{c['state']}** (`{c['evidence_kind']}`): "
                 f"base=`{c['base_sha'][:8]}`, cand=`{(c['candidate_sha'] or '-')[:8]}`, "
-                f"branch=`{c['branch_name'] or '-'}`, delta=`{c['delta_pct']}`"
+                f"branch=`{c['branch_name'] or '-'}`, {result}"
             )
         lines.append("")
 

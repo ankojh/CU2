@@ -25,6 +25,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -291,7 +292,10 @@ def check_candidate_paths(
     for banned in PROHIBITED_PATH_SUBSTRINGS:
         if banned in lowered:
             raise ProposalValidationError(f"prohibited path blocked ({banned}): {rel_path}")
-    if not any(rel_path == prefix or rel_path.startswith(prefix) for prefix in allowed_prefixes):
+    if not any(
+        rel_path == prefix or (prefix.endswith("/") and rel_path.startswith(prefix))
+        for prefix in allowed_prefixes
+    ):
         raise ProposalValidationError(f"path outside edit allowlist: {rel_path}")
     return rel_path
 
@@ -334,7 +338,7 @@ def _apply_edits(worktree: Path, edits: Sequence[ProposalEdit]) -> None:
     root = worktree.resolve()
     for edit in edits:
         target = (root / edit.path).resolve()
-        if root not in target.parents:
+        if root not in target.parents or target != root / edit.path:
             raise ProposalValidationError(f"edit escapes worktree: {edit.path}")
         if not target.is_file():
             raise ProposalValidationError(f"target file does not exist: {edit.path}")
@@ -473,7 +477,7 @@ def deterministic_front_window_launch_proposal(
         return None
     rel_path = "mac/DeskAgent/FrontWindow.swift"
     target = repo_root / rel_path
-    if not target.is_file():
+    if target.resolve() != repo_root.resolve() / rel_path or not target.is_file():
         return None
     try:
         src = target.read_text(encoding="utf-8")
@@ -506,7 +510,9 @@ def deterministic_profile_cache_proposal(
         return None
     config_rel = "src/deskagent/improvement/cache_config.json"
     config_path = repo_root / config_rel
-    if not config_path.is_file():
+    if config_path.resolve() != repo_root.resolve() / config_rel:
+        return None
+    if not _check_cache_config_gate(repo_root)[0]:
         return None
     try:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -624,7 +630,7 @@ def run_trusted_functional_gate(
         except ProposalValidationError as exc:
             return False, f"disallowed_path:{exc}"
         resolved = (root / safe_rel).resolve()
-        if root not in resolved.parents or not resolved.is_file():
+        if root not in resolved.parents or resolved != root / safe_rel or not resolved.is_file():
             return False, f"missing_target:{safe_rel}"
         if safe_rel == "mac/DeskAgent/FrontWindow.swift":
             ok, reason = _check_front_window_swift_gate(root)
@@ -735,7 +741,10 @@ def _fetch_dedicated_clone(
 ) -> tuple[bool, str | None, str]:
     if not (repo_clone / ".git").exists():
         return False, None, "clone_missing"
-    fetch = _git(repo_clone, "fetch", "--no-tags", "--quiet", remote_name, remote_branch)
+    try:
+        fetch = _git(repo_clone, "fetch", "--no-tags", "--quiet", remote_name, remote_branch)
+    except (subprocess.TimeoutExpired, OSError):
+        return False, None, "fetch_failed"
     if fetch.returncode != 0:
         return False, None, "fetch_failed"
     rev = _git(repo_clone, "rev-parse", f"{remote_name}/{remote_branch}")
@@ -863,6 +872,16 @@ def _run_candidate_attempt(
     if _candidates_created_today(store, ref_utc) >= config.max_candidates_per_day:
         return "daily_cap_reached", None, None
 
+    if proposal_provider is default_proposal_provider:
+        if issue.stage == "profile_lookup":
+            flag = "profile_cache"
+        elif issue.stage == "action" and issue.flow in ("launch_app", "bring_to_front"):
+            flag = "launch_front_check"
+        else:
+            return "no_proposal", None, None
+        if flag in store.get_flag("disabled_features", []):
+            return "deduped_or_cooling", None, None
+
     assert config.repo_clone is not None
     short_id = dedupe_key[:8]
     branch_name = f"improvement/{ref_utc.strftime('%Y%m%d')}-{short_id}"
@@ -896,6 +915,8 @@ def _run_candidate_attempt(
             return "no_proposal", None, None
 
         if proposal.feature_flag:
+            if proposal.feature_flag in store.get_flag("disabled_features", []):
+                return "deduped_or_cooling", None, None
             dup_flag = store.conn.execute(
                 """
                 SELECT 1 FROM candidates
@@ -930,7 +951,13 @@ def _run_candidate_attempt(
         baseline_bench: BenchmarkResult | None = None
         if benchmark_runner is not None:
             baseline_bench = benchmark_runner(worktree, issue)
-            if not baseline_bench.ok:
+            if (
+                not baseline_bench.ok
+                or not math.isfinite(baseline_bench.value)
+                or baseline_bench.value <= 0
+                or baseline_bench.sample_count < 1
+                or not baseline_bench.metric_name
+            ):
                 _record_candidate(
                     store,
                     dedupe_key=dedupe_key,
@@ -1035,6 +1062,22 @@ def _run_candidate_attempt(
         sample_count = issue.count
         if benchmark_runner is not None and baseline_bench is not None:
             cand_bench = benchmark_runner(worktree, issue)
+            if (
+                not math.isfinite(cand_bench.value)
+                or cand_bench.value < 0
+                or cand_bench.metric_name != baseline_bench.metric_name
+                or cand_bench.sample_count != baseline_bench.sample_count
+            ):
+                _record_candidate(
+                    store,
+                    dedupe_key=dedupe_key,
+                    finding_id=issue.finding_id,
+                    state="rejected",
+                    base_sha=base_sha,
+                    cooldown_until=cooldown_iso,
+                    notes="incomparable_benchmark",
+                )
+                return "rejected_incomparable", None, None
             metric_name = cand_bench.metric_name
             base_val = baseline_bench.value
             cand_val = cand_bench.value
@@ -1150,10 +1193,26 @@ def mark_candidate_released(
         return False
     now_iso = released_at or utc_now_iso()
     with store.transaction() as conn:
+        # Keep simulated branch evidence separate from the live latency series.
+        row = conn.execute(
+            """
+            SELECT metric_name, baseline_value, candidate_value, delta_pct, sample_count
+            FROM candidates WHERE id = ? AND state = 'tested'
+            """,
+            (candidate_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        conn.execute(
+            "INSERT OR REPLACE INTO control_flags(key, value_json, updated_at) VALUES(?, ?, ?)",
+            (f"branch_evidence_{candidate_id}", json.dumps(dict(row)), now_iso),
+        )
         cur = conn.execute(
             """
             UPDATE candidates
             SET state = 'released', evidence_kind = 'deployed',
+                metric_name = baseline_stage || '.p50_ms', baseline_value = baseline_live_p50_ms,
+                candidate_value = NULL, delta_pct = NULL, sample_count = 0,
                 release_rev = ?, released_at = ?, updated_at = ?
             WHERE id = ? AND state = 'tested'
             """,

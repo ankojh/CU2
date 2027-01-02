@@ -1025,7 +1025,7 @@ def test_scene_cache_events_are_aggregated(world: World) -> None:
 # --- release, rollback, worktree and path safeguards --------------------------------
 
 
-def tested_candidate(world: World) -> int:
+def _tested_candidate(world: World) -> int:
     world.telemetry()
     assert world.cycle().candidate_status == "tested"
     with world.store() as store:
@@ -1037,7 +1037,7 @@ def tested_candidate(world: World) -> int:
     "release_rev", ["unknown", "", "abcdef1-dirty", "zzzzzzz", "main", "abc123", "a" * 41]
 )
 def test_unidentified_release_revisions_are_refused(world: World, release_rev: str) -> None:
-    candidate_id = tested_candidate(world)
+    candidate_id = _tested_candidate(world)
     with world.store() as store:
         assert not mark_candidate_released(
             store, candidate_id=candidate_id, release_rev=release_rev
@@ -1051,10 +1051,15 @@ def test_unidentified_release_revisions_are_refused(world: World, release_rev: s
 
 
 def test_release_replaces_synthetic_numbers_with_the_live_baseline(world: World) -> None:
-    candidate_id = tested_candidate(world)
+    candidate_id = _tested_candidate(world)
     with world.store() as store:
+        (branch,) = store.list_candidates()
         assert mark_candidate_released(store, candidate_id=candidate_id, release_rev="abcdef1")
         (row,) = store.list_candidates()
+        saved = store.get_flag(f"branch_evidence_{candidate_id}", {})
+        assert saved["metric_name"] == branch["metric_name"]
+        assert saved["delta_pct"] == branch["delta_pct"]
+        assert row["sample_count"] == 0
     assert row["metric_name"] == f"{row['baseline_stage']}.p50_ms"
     assert row["baseline_value"] == row["baseline_live_p50_ms"] == 500.0
     assert (row["candidate_value"], row["delta_pct"]) == (None, None)
@@ -1073,7 +1078,7 @@ def test_release_replaces_synthetic_numbers_with_the_live_baseline(world: World)
 
 @pytest.mark.parametrize("via", ["rollback", "regression"])
 def test_disabled_feature_stays_disabled_on_a_new_base(world: World, via: str) -> None:
-    candidate_id = tested_candidate(world)
+    candidate_id = _tested_candidate(world)
     with world.store() as store:
         if via == "rollback":
             assert rollback_candidate(store, candidate_id=candidate_id)["ok"]
@@ -1131,3 +1136,61 @@ def test_allowlisted_files_do_not_admit_suffixes(path: str) -> None:
 def test_allowlisted_files_and_directory_are_still_accepted() -> None:
     for path in (FRONT_REL, CONFIG_REL, "src/deskagent/learning/normalize.py"):
         assert check_candidate_paths(path) == path
+
+
+@pytest.mark.parametrize("release_rev", ["unknown", "zzzzzzz", "abcdef1-dirty", "main"])
+def test_evaluator_skips_unidentified_release_revisions(tmp_path: Path, release_rev: str) -> None:
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        released_candidate(store, release_rev=release_rev)
+        observed(store, 9000.0)
+        store.conn.execute("UPDATE time_buckets SET source_rev = ?", (release_rev,))
+        assert evaluate_released_candidates(store) == 0
+        (row,) = store.list_candidates()
+    assert (row["state"], row["candidate_value"]) == ("released", None)
+
+
+@pytest.mark.parametrize(
+    "change", [{"metric_name": "seconds"}, {"sample_count": 1}, {"value": float("nan")}]
+)
+def test_incomparable_benchmarks_cannot_pass(world: World, change: dict[str, Any]) -> None:
+    world.telemetry()
+    before = BenchmarkResult("milliseconds", 500, 3, True)
+    after = replace(BenchmarkResult("milliseconds", 400, 3, True), **change)
+    results = iter((before, after))
+    result = run_cycle(
+        world.config, benchmark_runner=lambda *_: next(results), now_utc=world.clock[0]
+    )
+    assert result.candidate_status == "rejected_incomparable"
+    assert not world.branches()
+    world.assert_source_untouched()
+
+
+def test_timeout_discards_candidate(world: World) -> None:
+    world.telemetry()
+    result = world.cycle(test_timeout_s=0.05, test_command=(sys.executable, "-c", "while True: pass"))
+    assert result.candidate_status == "rejected_tests_timeout"
+    assert not world.branches()
+    world.assert_source_untouched()
+
+
+def test_git_fetch_timeout_preserves_ingestion(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.telemetry()
+
+    def timeout(*args: Any, **kwargs: Any) -> None:
+        raise subprocess.TimeoutExpired("git fetch", 30)
+
+    monkeypatch.setattr(loop, "_git", timeout)
+    result = world.cycle()
+    assert result.candidate_status == "deferred_fetch_failed"
+    assert result.events_inserted == 12
+    assert result.digest_path and Path(result.digest_path).is_file()
+
+
+def test_cache_config_symlink_is_ineligible(tmp_path: Path) -> None:
+    actual = tmp_path / "other.json"
+    actual.write_text(DISABLED_CONFIG)
+    link = tmp_path / CONFIG_REL
+    link.parent.mkdir(parents=True)
+    link.symlink_to(actual)
+    assert deterministic_profile_cache_proposal(request("profile_lookup", "miss"), tmp_path) is None
+    assert not run_trusted_functional_gate(tmp_path, proposal_for(CONFIG_REL))[0]
