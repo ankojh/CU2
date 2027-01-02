@@ -151,6 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var updateSeparatorMenuItem: NSMenuItem?
     private var updateActionMenuItem: NSMenuItem?
     private var updateBuildMenuItem: NSMenuItem?
+    private var readyUpdateRevision: String?
     /// Apps the worker has targeted in this session. Only their exit stops it.
     private var controlledPIDs = Set<pid_t>()
     private var bridge: StrictBridge?
@@ -1597,6 +1598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshUpdateMenu() {
         let dir = UpdaterMenu.defaultDirectory()
         let view = UpdaterMenu.presentation(status: UpdaterMenu.loadStatus(from: dir))
+        readyUpdateRevision = view.readyRevision
         updateSeparatorMenuItem?.isHidden = !view.isVisible
         if let title = view.actionTitle {
             updateActionMenuItem?.title = title
@@ -1615,8 +1617,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func installUpdateMenuClicked() {
+        guard let revision = readyUpdateRevision else { return }
         let dir = UpdaterMenu.defaultDirectory()
-        if UpdaterMenu.requestInstallNow(in: dir) {
+        if UpdaterMenu.requestInstallNow(in: dir, revision: revision) {
+            readyUpdateRevision = nil
             updateActionMenuItem?.title = "Installing update…"
             updateActionMenuItem?.isEnabled = false
         }

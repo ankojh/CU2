@@ -29,7 +29,7 @@ private struct UpdaterMenuHarness {
 
         // Updater not installed: no folder, no file; nothing is created.
         precondition(view() == .hidden, "missing folder")
-        precondition(!UpdaterMenu.requestInstallNow(in: dir), "request without folder")
+        precondition(!UpdaterMenu.requestInstallNow(in: dir, revision: "abcdef012345"), "request without folder")
         precondition(!files.fileExists(atPath: dir.path), "folder was created")
         try files.createDirectory(at: dir, withIntermediateDirectories: true)
         precondition(view() == .hidden, "missing status")
@@ -66,7 +66,7 @@ private struct UpdaterMenuHarness {
         let linked = root.appendingPathComponent("linked", isDirectory: false)
         try files.createSymbolicLink(at: linked, withDestinationURL: dir)
         precondition(UpdaterMenu.loadStatus(from: linked) == nil, "symlink folder")
-        precondition(!UpdaterMenu.requestInstallNow(in: linked), "request through symlink folder")
+        precondition(!UpdaterMenu.requestInstallNow(in: linked, revision: "abcdef012345"), "request through symlink folder")
         precondition(!files.fileExists(atPath: requestURL.path))
 
         // States.
@@ -79,8 +79,10 @@ private struct UpdaterMenuHarness {
         precondition(building.actionTitle == "Building update…" && !building.actionEnabled)
         let installing = status("installing")
         precondition(installing.actionTitle == "Installing update…" && !installing.actionEnabled)
-        let ready = status("ready")
-        precondition(ready.isVisible && ready.actionEnabled)
+        let readyNoAvail = status("ready")
+        precondition(readyNoAvail.isVisible && !readyNoAvail.actionEnabled && readyNoAvail.readyRevision == nil)
+        let ready = status("ready", ", \"available\": \"abcdef012345\"")
+        precondition(ready.isVisible && ready.actionEnabled && ready.readyRevision == "abcdef012345")
         precondition(ready.actionTitle == "Update ready: Install Now")
 
         let blocked = status("blocked", ", \"last_error\": \"local_speech_lost\"")
@@ -125,10 +127,14 @@ private struct UpdaterMenuHarness {
             precondition(lstat(requestURL.path, &info) == 0)
             return info.st_mode & 0o7777
         }
-        precondition(UpdaterMenu.requestInstallNow(in: dir))
+        for badRev in ["", "1\n", "abc123", "not-hex"] {
+            precondition(!UpdaterMenu.requestInstallNow(in: dir, revision: badRev), badRev)
+        }
+        precondition(UpdaterMenu.requestInstallNow(in: dir, revision: "ABCDEF012345"))
+        precondition((try? String(contentsOf: requestURL, encoding: .utf8)) == "abcdef012345\n")
         precondition(mode() == 0o600, "\(mode())")
         precondition(chmod(requestURL.path, 0o644) == 0)
-        precondition(UpdaterMenu.requestInstallNow(in: dir), "repeat click")
+        precondition(UpdaterMenu.requestInstallNow(in: dir, revision: "abcdef012345"), "repeat click")
         precondition(mode() == 0o600, "\(mode())")
 
         let victim = root.appendingPathComponent("victim")
@@ -136,7 +142,7 @@ private struct UpdaterMenuHarness {
         for target in [victim, root.appendingPathComponent("absent")] {
             try files.removeItem(at: requestURL)
             try files.createSymbolicLink(at: requestURL, withDestinationURL: target)
-            precondition(!UpdaterMenu.requestInstallNow(in: dir), "symlink request")
+            precondition(!UpdaterMenu.requestInstallNow(in: dir, revision: "abcdef012345"), "symlink request")
         }
         let kept = try String(contentsOf: victim, encoding: .utf8)
         precondition(kept == "keep")

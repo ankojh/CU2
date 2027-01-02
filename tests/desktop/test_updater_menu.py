@@ -33,7 +33,7 @@ def test_updater_menu_reads_status_and_writes_the_request() -> None:
 def test_app_menu_uses_the_updater_menu() -> None:
     app = (MAC / "App.swift").read_text(encoding="utf-8")
     assert "UpdaterMenu.loadStatus(from: dir)" in app
-    assert "UpdaterMenu.requestInstallNow(in: dir)" in app
+    assert "UpdaterMenu.requestInstallNow(in: dir, revision: revision)" in app
     assert "#selector(installUpdateMenuClicked)" in app
     will_open = app[app.index("func menuWillOpen") :]
     assert "refreshUpdateMenu()" in will_open[: will_open.index("\n    }")]
@@ -100,3 +100,13 @@ def test_updater_menu_checks_status_file_before_open() -> None:
     assert "O_NONBLOCK" in load_fn[open_pos : open_pos + 120]
     for code in ("requirement_mismatch", "release_not_on_main", "install_interrupted"):
         assert f'case "{code}":' in source
+
+
+def test_updater_menu_writes_displayed_revision_to_install_now() -> None:
+    source = (MAC / "UpdaterMenu.swift").read_text(encoding="utf-8")
+    assert "static func requestInstallNow(in directory: URL, revision: String) -> Bool" in source
+    assert "guard let validated = validatedRevision(revision) else { return false }" in source
+    assert r'let bytes = Array("\(validated)\n".utf8)' in source
+    app = (MAC / "App.swift").read_text(encoding="utf-8")
+    assert "readyUpdateRevision = view.readyRevision" in app
+    assert "guard let revision = readyUpdateRevision else { return }" in app
