@@ -115,8 +115,11 @@ Runs on BMBP with real input (2027-01-01):
 | --- | --- |
 | 1 | `scroll` held. `click` paused only A, but after three clicks. `key` proved nothing: a click had caused the pause. The check did not look at the cause then |
 | 2 | All three steps held, each on the first try. The pause came 0.02 s after the click, 0.03 s after the scroll and 0.01 s after the key. Six scroll events 1.5 s before the one that paused B, and one after it, counted as `elsewhere` |
+| 3 | At `9321fe1`, with the change below: all three steps held, each on the first try, in 42 s. The watcher saw one click, six scroll events and one key. None counted as `elsewhere`, and the first one of each step paused the right task within 0.02 s. The click and all six scroll events lay under one of the driver's own windows |
 
-What the seven `elsewhere` events of run 2 hit is not known. The driver shows its cursor in a window of its own above the target, and the app took any window at the normal level for the one that receives the input. The app now looks through windows of the verified driver. The rehearsal has such a window over everything and fails without that change. With real input this is still unproven.
+The driver shows its cursor in a window of its own above the target, at the normal window level. Until run 2 the app took such a window for the one that receives the input. That most likely explains the `elsewhere` events of run 2, which did not record it. The app now looks through windows of the verified driver. The rehearsal has such a window over everything and fails without that change.
+
+This watcher runs only while two tasks are registered, so the product does not use it today. A single task keeps the switch-away check.
 
 ```sh
 DESKAGENT_MAC_LIVE=1 DESKAGENT_OWN_INPUT_LIVE=1 .venv/bin/python -m pytest -q -s \

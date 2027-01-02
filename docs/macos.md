@@ -96,8 +96,9 @@ model choices, **Speech Language** (on macOS 26 and later), the older
     tagged drawing events, verified pinned driver events, clicks/scrolls/keys
     inside DeskAgent's own windows (panel, approval, setup, review), or input
     in an app that no worker targets. Worker cursors let clicks through, so a
-    click on one counts for the window below it. The same holds for floating or
-    invisible windows of other apps, because macOS does not say whether those
+    click on one counts for the window below it. The same holds for the verified
+    driver's own windows, which show its cursor, and for floating or invisible
+    windows of other apps, because macOS does not say whether those
     take the click.
   - **Stop wins over pause:** **Stop** works while paused, while the tap is
     broken, and during an event storm; any takeover event that arrives after a
