@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.deskagent.improvement.sender</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <!-- Keep installed sender files separate from any Git clone; replace python/script paths. -->
+    <string>/ABS/PATH/TO/python3.12</string>
+    <string>/ABS/PATH/TO/installed-sender/scripts/improvement_sender.py</string>
+    <string>once</string>
+    <string>--host</string>
+    <string>bmbp</string>
+    <string>--runs-dir</string>
+    <string>/Users/ankojh/Library/Application Support/DeskAgent/runs</string>
+    <string>--state-dir</string>
+    <string>/Users/ankojh/Library/Application Support/DeskAgent/improvement-sender-state</string>
+    <string>--mode</string>
+    <string>ssh</string>
+    <string>--ssh-bin</string>
+    <string>/usr/bin/ssh</string>
+    <string>--ssh-alias</string>
+    <string>cu2-mini</string>
+    <string>--ssh-config</string>
+    <string>/Users/ankojh/.config/cu2-improvement/ssh_config</string>
+    <string>--source-rev</string>
+    <string>unknown</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Every 5 minutes while awake; does not wake the laptop. -->
+  <key>StartInterval</key>
+  <integer>300</integer>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/ankojh/Library/Logs/deskagent-improvement-sender.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/ankojh/Library/Logs/deskagent-improvement-sender.err.log</string>
+</dict>
+</plist>

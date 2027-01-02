@@ -1,0 +1,5 @@
+{
+  "profile_cache_enabled": true,
+  "profile_cache_max_entries": 64,
+  "profile_cache_ttl_s": 30
+}

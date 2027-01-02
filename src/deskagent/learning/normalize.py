@@ -14,9 +14,17 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 from ..contracts.types import JsonScalar, SlotKind, SlotOrigin, Task
+from ..improvement.cache import (
+    DEFAULT_CACHE_MAX_ENTRIES,
+    DEFAULT_CACHE_TTL_S,
+    BoundedSemanticCache,
+    CacheInvalidationReason,
+    CacheKey,
+)
 from ..knowledge.registry import KnowledgeRegistry, LoadedBundle
 from ..knowledge.schema import (
     Anchor,
@@ -39,10 +47,14 @@ __all__ = [
     "NormalizedProcedure",
     "ReviewedMap",
     "group_key_for",
+    "invalidate_profile_cache",
     "load_maps_from_registry",
     "load_reviewed_profile",
     "normalize_trace",
+    "profile_cache_stats",
     "profile_name_for_family",
+    "reset_profile_cache_stats",
+    "set_profile_cache_enabled",
 ]
 
 _SLOT_TYPES = ("text", "int", "bool", "resource")
@@ -71,7 +83,130 @@ _DESTINATION_ARG_NAMES = frozenset(
     }
 )
 _SAFE_SUFFIX_RE = re.compile(r"[^A-Za-z0-9_]+")
-_PROFILE_CACHE: dict[str, Mapping[str, Any]] = {}
+_PROFILE_NAMES = ("orders", "tools", "desktop", "base")
+_CACHE_CONFIG_PATH = Path(__file__).resolve().parent.parent / "improvement" / "cache_config.json"
+
+
+def _load_profile_cache_config() -> tuple[bool, int, float]:
+    """Load bounded profile cache defaults from improvement/cache_config.json."""
+    try:
+        raw = json.loads(_CACHE_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_TTL_S
+    if not isinstance(raw, dict):
+        return True, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_TTL_S
+    enabled = bool(raw.get("profile_cache_enabled", True))
+    try:
+        max_entries = max(1, int(raw.get("profile_cache_max_entries", DEFAULT_CACHE_MAX_ENTRIES)))
+    except (TypeError, ValueError):
+        max_entries = DEFAULT_CACHE_MAX_ENTRIES
+    try:
+        ttl_s = max(0.1, float(raw.get("profile_cache_ttl_s", DEFAULT_CACHE_TTL_S)))
+    except (TypeError, ValueError):
+        ttl_s = DEFAULT_CACHE_TTL_S
+    return enabled, max_entries, ttl_s
+
+
+_CFG_ENABLED, _CFG_MAX_ENTRIES, _CFG_TTL_S = _load_profile_cache_config()
+_PROFILE_CACHE: BoundedSemanticCache[Mapping[str, Any]] = BoundedSemanticCache(
+    name="learning_profiles",
+    max_entries=_CFG_MAX_ENTRIES,
+    ttl_s=_CFG_TTL_S,
+    enabled=_CFG_ENABLED,
+)
+_PROFILE_NAME_CACHE: BoundedSemanticCache[str] = BoundedSemanticCache(
+    name="learning_profile_names",
+    max_entries=_CFG_MAX_ENTRIES,
+    ttl_s=_CFG_TTL_S,
+    enabled=_CFG_ENABLED,
+)
+_LAST_PROFILES_REVISION: str | None = None
+
+
+def _profiles_revision() -> str:
+    """Compute a lightweight revision token from profile file metadata."""
+    parts: list[str] = []
+    for name in _PROFILE_NAMES:
+        try:
+            st = resource_path(f"profiles/{name}.json").stat()
+            parts.append(f"{name}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append(f"{name}:missing")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _is_feature_disabled_on_disk(feature: str = "profile_cache") -> bool:
+    import os
+
+    env_disabled = os.environ.get("DESKAGENT_DISABLED_FEATURES", "")
+    if feature in {item.strip() for item in env_disabled.split(",") if item.strip()}:
+        return True
+    state_root = os.environ.get("DESKAGENT_IMPROVEMENT_STATE_DIR")
+    if state_root:
+        df_path = Path(state_root) / "disabled_features.json"
+    else:
+        df_path = Path.home() / ".local" / "share" / "cu2-improvement" / "disabled_features.json"
+    try:
+        raw = json.loads(df_path.read_text(encoding="utf-8"))
+        return isinstance(raw, list) and feature in raw
+    except (OSError, ValueError):
+        return False
+
+
+def _sync_revision() -> str:
+    global _LAST_PROFILES_REVISION
+    if _is_feature_disabled_on_disk("profile_cache"):
+        set_profile_cache_enabled(False)
+    rev = _profiles_revision()
+    if _LAST_PROFILES_REVISION is not None and rev != _LAST_PROFILES_REVISION:
+        _PROFILE_CACHE.invalidate("drift")
+        _PROFILE_NAME_CACHE.invalidate("drift")
+    _LAST_PROFILES_REVISION = rev
+    return rev
+
+
+def profile_cache_stats() -> dict[str, int | float | bool]:
+    """Return combined content-free stats for the bounded profile caches."""
+    body = _PROFILE_CACHE.stats()
+    names = _PROFILE_NAME_CACHE.stats()
+    hits = body.hits + names.hits
+    misses = body.misses + names.misses
+    total = hits + misses
+    return {
+        "hits": hits,
+        "misses": misses,
+        "stores": body.stores + names.stores,
+        "invalidations": body.invalidations + names.invalidations,
+        "evictions": body.evictions + names.evictions,
+        "bypassed": body.bypassed + names.bypassed,
+        "rejected_non_cacheable": body.rejected_non_cacheable + names.rejected_non_cacheable,
+        "work_avoided": body.work_avoided + names.work_avoided,
+        "hit_rate": round(hits / total, 4) if total > 0 else 0.0,
+        "size": body.size + names.size,
+        "max_entries": body.max_entries,
+        "ttl_s": body.ttl_s,
+        "enabled": body.enabled and names.enabled,
+        "epoch": body.epoch,
+    }
+
+
+def invalidate_profile_cache(
+    reason: CacheInvalidationReason = "manual",
+) -> int:
+    """Invalidate cached profile lookups immediately."""
+    return _PROFILE_CACHE.invalidate(reason) + _PROFILE_NAME_CACHE.invalidate(reason)
+
+
+def set_profile_cache_enabled(enabled: bool) -> None:
+    """Enable or disable bounded profile caching with clean fallback."""
+    _PROFILE_CACHE.set_enabled(enabled)
+    _PROFILE_NAME_CACHE.set_enabled(enabled)
+
+
+def reset_profile_cache_stats() -> None:
+    """Reset telemetry counters on both profile caches."""
+    _PROFILE_CACHE.reset_stats()
+    _PROFILE_NAME_CACHE.reset_stats()
 
 
 class NormalizationSkip(Exception):
@@ -118,33 +253,70 @@ class NormalizedProcedure:
 
 def load_reviewed_profile(family: str) -> Mapping[str, Any]:
     """Load the reviewed policy/profile capability metadata for one family."""
+    rev = _sync_revision()
     key = profile_name_for_family(family)
-    cached = _PROFILE_CACHE.get(key)
-    if cached is not None:
-        return cached
-    path = resource_path(f"profiles/{key}.json")
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise LearningValidationError(
-            "reviewed profile capability metadata is unavailable"
-        ) from exc
-    if not isinstance(raw, dict):
-        raise LearningValidationError("reviewed profile capability metadata is malformed")
-    result = cast(Mapping[str, Any], raw)
-    _PROFILE_CACHE[key] = result
-    return result
+    cache_key = CacheKey(
+        scope="learning_profiles",
+        revision=rev,
+        namespace="profile_body",
+        item_id=key,
+    )
+
+    def _load() -> Mapping[str, Any]:
+        path = resource_path(f"profiles/{key}.json")
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise LearningValidationError(
+                "reviewed profile capability metadata is unavailable"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise LearningValidationError("reviewed profile capability metadata is malformed")
+        return cast(Mapping[str, Any], raw)
+
+    value, _hit = _PROFILE_CACHE.get_or_load(
+        cache_key,
+        _load,
+        effect_kind="read_only",
+        work_cost=1,
+    )
+    return value
 
 
-def profile_name_for_family(family: str) -> str:
-    for name in ("orders", "tools", "desktop", "base"):
+def _scan_profile_name(family: str) -> tuple[str, int]:
+    files_read = 0
+    for name in _PROFILE_NAMES:
+        files_read += 1
         raw = json.loads(resource_path(f"profiles/{name}.json").read_text(encoding="utf-8"))
         aliases = raw.get("aliases", [])
         if raw.get("id") == family or (isinstance(aliases, list) and family in aliases):
-            return name
+            return name, files_read
         if family.startswith(str(raw.get("id", "")) + "."):
-            return name
-    return "base"
+            return name, files_read
+    return "base", files_read
+
+
+def profile_name_for_family(family: str) -> str:
+    rev = _sync_revision()
+    cache_key = CacheKey(
+        scope="learning_profiles",
+        revision=rev,
+        namespace="profile_name",
+        item_id=family or "__empty__",
+    )
+    lookup = _PROFILE_NAME_CACHE.get(cache_key, effect_kind="read_only")
+    if lookup.hit and lookup.value is not None:
+        return lookup.value
+    start_epoch = _PROFILE_NAME_CACHE.epoch
+    name, files_read = _scan_profile_name(family)
+    _PROFILE_NAME_CACHE.put(
+        cache_key,
+        name,
+        effect_kind="read_only",
+        work_cost=files_read,
+        expected_epoch=start_epoch,
+    )
+    return name
 
 
 def _map_source_digest(map_doc: MapDocument, rules: Sequence[Rule]) -> str:

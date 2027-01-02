@@ -1,0 +1,22 @@
+# Example pinned SSH client configuration for BMBP sender.
+# Save as /Users/ankojh/.config/cu2-improvement/ssh_config with mode 0600.
+# Populate the pinned known_hosts file from a verified host key fingerprint
+# before enabling the LaunchAgent (never accept unknown keys).
+# Invoked as: /usr/bin/ssh -F /Users/ankojh/.config/cu2-improvement/ssh_config cu2-mini
+
+Host cu2-mini
+  HostName REPLACE_WITH_MINI_TAILNET_OR_LAN_HOST
+  User REPLACE_WITH_MINI_USERNAME
+  Port 22
+  IdentityFile /Users/ankojh/.config/cu2-improvement/id_ed25519_cu2_ingest_bmbp
+  IdentitiesOnly yes
+  UserKnownHostsFile /Users/ankojh/.config/cu2-improvement/known_hosts
+  StrictHostKeyChecking yes
+  BatchMode yes
+  ClearAllForwardings yes
+  ForwardAgent no
+  ForwardX11 no
+  RequestTTY no
+  ConnectTimeout 15
+  ServerAliveInterval 15
+  ServerAliveCountMax 2

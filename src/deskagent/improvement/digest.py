@@ -1,0 +1,283 @@
+"""Concise Markdown digest and bounded machine-readable evidence writer.
+
+Caps output to the top 5 ranked issues and 3 sanitized numeric samples each.
+Includes cache hit/miss/invalidation totals, recurring verified patterns,
+ingestion health, last sync timestamp and candidate state distinguishing
+branch tests from deployed evidence.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from .analyzer import RankedIssue, rank_issues
+from .schema import atomic_write_private, is_sensitive_string, utc_now_iso
+from .store import ImprovementStore
+
+__all__ = [
+    "build_evidence_payload",
+    "render_digest_markdown",
+    "write_digest_artifacts",
+]
+
+
+def _cache_totals(store: ImprovementStore) -> dict[str, int]:
+    row = store.conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(cache_hits), 0) AS hits,
+            COALESCE(SUM(cache_misses), 0) AS misses,
+            COALESCE(SUM(cache_invalidations), 0) AS invalidations,
+            COALESCE(SUM(work_avoided), 0) AS work_avoided
+        FROM run_summaries
+        """
+    ).fetchone()
+    if row is None:
+        return {"hits": 0, "misses": 0, "invalidations": 0, "work_avoided": 0}
+    return {
+        "hits": int(row["hits"]),
+        "misses": int(row["misses"]),
+        "invalidations": int(row["invalidations"]),
+        "work_avoided": int(row["work_avoided"]),
+    }
+
+
+def _outcome_totals(store: ImprovementStore) -> dict[str, int]:
+    rows = store.conn.execute(
+        "SELECT outcome, COUNT(*) AS n FROM run_summaries GROUP BY outcome"
+    ).fetchall()
+    return {str(r["outcome"]): int(r["n"]) for r in rows}
+
+
+_SAFE_REPO_REL_RE_DIGEST = __import__("re").compile(
+    r"^(?:src|mac|scripts|tests|docs|packaging)/[A-Za-z0-9_./-]+(?::\d+)?$"
+)
+
+
+def _assert_sanitized(value: Any) -> None:
+    if isinstance(value, str):
+        if _SAFE_REPO_REL_RE_DIGEST.fullmatch(value) is not None and ".." not in value:
+            return
+        if (
+            is_sensitive_string(value)
+            or "://" in value
+            or "-----BEGIN" in value
+            or "sk-" in value
+            or "ghp_" in value
+        ):
+            raise ValueError("refusing to emit sensitive string in digest")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and is_sensitive_string(k):
+                raise ValueError("refusing to emit sensitive key in digest")
+            _assert_sanitized(v)
+    elif isinstance(value, list):
+        for item in value:
+            _assert_sanitized(item)
+
+
+def build_evidence_payload(
+    store: ImprovementStore,
+    *,
+    issues: list[RankedIssue] | None = None,
+    max_issues: int = 5,
+    baseline_rev: str | None = None,
+) -> dict[str, Any]:
+    top_issues = (
+        issues[:max_issues]
+        if issues is not None
+        else rank_issues(store, limit=max_issues, baseline_rev=baseline_rev)
+    )
+    health = store.list_health()
+    last_sync_times = [str(h["last_sync_at"]) for h in health if h.get("last_sync_at")]
+    last_sync = max(last_sync_times) if last_sync_times else None
+    patterns = store.list_patterns(min_runs=3)[:5]
+    candidates = store.list_candidates(limit=10)
+    payload: dict[str, Any] = {
+        "v": 1,
+        "format": "deskagent.improvement.evidence.v1",
+        "generated_at": utc_now_iso(),
+        "disabled": store.is_disabled(),
+        "last_successful_sync": last_sync,
+        "summary_counts": store.get_summary_counts(),
+        "outcomes": _outcome_totals(store),
+        "cache": _cache_totals(store),
+        "issues": [issue.to_dict() for issue in top_issues[:5]],
+        "patterns": [
+            {
+                "pattern_id": p["pattern_id"],
+                "tool_sequence": json.loads(str(p["tool_sequence_json"])),
+                "distinct_run_count": int(p["distinct_run_count"]),
+                "sample_runs": json.loads(str(p["sample_runs_json"]))[:3],
+                "note": p["note"],
+            }
+            for p in patterns
+        ],
+        "ingestion_health": health,
+        "candidates": [
+            {
+                "finding_id": c["finding_id"],
+                "state": c["state"],
+                "evidence_kind": c["evidence_kind"],
+                "base_sha": c["base_sha"],
+                "candidate_sha": c["candidate_sha"],
+                "branch_name": c["branch_name"],
+                "metric_name": c["metric_name"],
+                "baseline_value": c["baseline_value"],
+                "candidate_value": c["candidate_value"],
+                "delta_pct": c["delta_pct"],
+                "release_rev": c["release_rev"],
+                "revert_cmd": c["revert_cmd"],
+            }
+            for c in candidates
+        ],
+        "disabled_features": store.get_flag("disabled_features", []),
+        "unverified_live": [
+            "Swift changes/hooks on macOS must be compiled and verified separately on BMBP.",
+            "Branch tests are not deployed evidence until a release revision is observed live.",
+        ],
+    }
+    _assert_sanitized(payload)
+    return payload
+
+
+def render_digest_markdown(evidence: dict[str, Any]) -> str:
+    lines: list[str] = []
+    lines.append("# CU2 Improvement Digest")
+    lines.append("")
+    lines.append(f"- **Generated**: `{evidence['generated_at']}`")
+    lines.append(f"- **Last successful sync**: `{evidence['last_successful_sync'] or 'never'}`")
+    lines.append(f"- **Loop disabled**: `{'yes' if evidence['disabled'] else 'no'}`")
+    counts = evidence["summary_counts"]
+    lines.append(
+        f"- **Stored**: `{counts['events']}` events, `{counts['run_summaries']}` run summaries, "
+        f"`{counts['processed_batches']}` batches (`{counts['invalid_batches']}` invalid)"
+    )
+    cache = evidence["cache"]
+    lines.append(
+        f"- **Cache**: hits=`{cache['hits']}`, misses=`{cache['misses']}`, "
+        f"invalidations=`{cache['invalidations']}`, work_avoided=`{cache['work_avoided']}`"
+    )
+    lines.append("")
+
+    issues = evidence["issues"]
+    lines.append("## Top Issues (max 5, max 3 samples each)")
+    lines.append("")
+    if not issues:
+        lines.append("No issues exceed the minimum sample threshold yet.")
+        lines.append("")
+    else:
+        for idx, issue in enumerate(issues[:5], start=1):
+            base_txt = (
+                f"{issue['baseline_p50_ms']} ms (delta {issue['delta_ms']:+} ms)"
+                if issue["baseline_p50_ms"] is not None and issue["delta_ms"] is not None
+                else "no baseline"
+            )
+            last_att = issue.get("last_attempt")
+            last_txt = (
+                f"{last_att['state']} ({last_att['evidence_kind']}, branch={last_att.get('branch_name') or '-'})"
+                if isinstance(last_att, dict)
+                else "none"
+            )
+            err_txt = (
+                ", ".join(f"{e['code']}({e['count']})" for e in issue["top_errors"])
+                if issue["top_errors"]
+                else "none"
+            )
+            lines.append(
+                f"### {idx}. `{issue['stage']}` / `{issue['flow']}` "
+                f"(`{issue['host']}`, `{issue['warm_class']}`, rev `{issue['source_rev']}`)"
+            )
+            lines.append(f"- **Estimated time lost**: {issue['estimated_time_lost_ms']} ms")
+            lines.append(
+                f"- **Frequency**: {issue['count']} / {issue['denominator']} "
+                f"(p50={issue['p50_ms']} ms, p95={issue['p95_ms']} ms, baseline={base_txt})"
+            )
+            lines.append(
+                f"- **Reliability**: timeouts={issue['timeout_count']}, "
+                f"incomplete={issue['incomplete_count']}, retries={issue['retry_count']}, "
+                f"top_errors={err_txt}"
+            )
+            lines.append(
+                f"- **Confidence**: {issue['confidence']} | **Code**: `{issue['code_location']}`"
+            )
+            lines.append(f"- **Experiment**: {issue['recommended_experiment']}")
+            lines.append(f"- **Samples (ms)**: {issue['samples_ms'][:3]}")
+            lines.append(f"- **Last attempt**: {last_txt}")
+            lines.append("")
+
+    patterns = evidence["patterns"]
+    lines.append("## Recurring Verified Tool Patterns (>=3 distinct runs)")
+    lines.append("")
+    if not patterns:
+        lines.append("None meet the 3-distinct-verified-run threshold.")
+    else:
+        for pat in patterns:
+            seq = " -> ".join(pat["tool_sequence"])
+            lines.append(
+                f"- `{pat['pattern_id']}` ({pat['distinct_run_count']} distinct runs): `{seq}` — {pat['note']}"
+            )
+    lines.append("")
+
+    health = evidence["ingestion_health"]
+    lines.append("## Ingestion Health")
+    lines.append("")
+    if not health:
+        lines.append("No host batches ingested yet.")
+    else:
+        lines.append(
+            "| Host | Last Sync | Batches | Events | Dups | Invalid | Gaps | Malformed | Overflow | Unknown |"
+        )
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for h in health:
+            lines.append(
+                f"| `{h['host']}` | `{h['last_sync_at'] or '-'}` | {h['total_batches']} | "
+                f"{h['total_events']} | {h['total_duplicates']} | {h['total_invalid_batches']} | "
+                f"{h['gaps']} | {h['malformed']} | {h['dropped_overflow']} | {h['unknown_events']} |"
+            )
+    lines.append("")
+
+    candidates = evidence["candidates"]
+    if candidates:
+        lines.append("## Candidate Attempts")
+        lines.append("")
+        for c in candidates:
+            lines.append(
+                f"- `{c['finding_id']}` **{c['state']}** (`{c['evidence_kind']}`): "
+                f"base=`{c['base_sha'][:8]}`, cand=`{(c['candidate_sha'] or '-')[:8]}`, "
+                f"branch=`{c['branch_name'] or '-'}`, delta=`{c['delta_pct']}`"
+            )
+        lines.append("")
+
+    if evidence["disabled_features"]:
+        lines.append(f"## Disabled Features: `{', '.join(evidence['disabled_features'])}`")
+        lines.append("")
+
+    lines.append("## Unverified / Scope Notes")
+    lines.append("")
+    for note in evidence["unverified_live"]:
+        lines.append(f"- {note}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_digest_artifacts(
+    store: ImprovementStore,
+    out_dir: Path,
+    *,
+    issues: list[RankedIssue] | None = None,
+    baseline_rev: str | None = None,
+) -> tuple[Path, Path]:
+    """Write ``digest.md`` and ``evidence.json`` atomically with mode 0600."""
+    evidence = build_evidence_payload(store, issues=issues, baseline_rev=baseline_rev)
+    markdown = render_digest_markdown(evidence)
+    md_path = out_dir / "digest.md"
+    json_path = out_dir / "evidence.json"
+    atomic_write_private(md_path, markdown.encode("utf-8"))
+    atomic_write_private(
+        json_path,
+        (json.dumps(evidence, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"),
+    )
+    return md_path, json_path

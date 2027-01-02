@@ -1,0 +1,12 @@
+[Unit]
+Description=Run CU2 mini improvement loop every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=30s
+Persistent=true
+Unit=deskagent-improvement.service
+
+[Install]
+WantedBy=timers.target

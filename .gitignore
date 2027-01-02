@@ -28,3 +28,9 @@ Thumbs.db
 # Local scratch
 tmp/
 scratch/
+
+# Improvement loop runtime state (never commit telemetry or local DBs)
+improvement-state/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

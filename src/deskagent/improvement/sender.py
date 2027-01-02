@@ -1,0 +1,833 @@
+"""Incremental JSONL tailer, sanitizer, durable outbox and batch sender.
+
+Reads only new complete newline-terminated lines from DeskAgent's local run log
+directory (default ``~/Library/Application Support/DeskAgent/runs``), persists
+file identity, byte offset and pending sanitized batches atomically in a
+separate owner-only sender state directory, and uploads batches over either:
+- ``ssh``: pinned SSH config alias with no shell, no forwarding and strict host
+  key verification, sending batch JSON on stdin to the forced receiver.
+- ``file``: fixture/offline mode writing validated batches atomically to an
+  inbox directory and verifying durable persistence.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import re
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .receiver import receive_batch_bytes
+from .schema import (
+    BATCH_FORMAT_V1,
+    INITIAL_BACKFILL_FILES,
+    INITIAL_BACKFILL_LINES_PER_FILE,
+    MAX_BATCH_BYTES,
+    MAX_EVENT_LINE_BYTES,
+    MAX_EVENTS_PER_BATCH,
+    MAX_OUTBOX_BATCHES,
+    MAX_OUTBOX_BYTES,
+    SCHEMA_VERSION,
+    SchemaValidationError,
+    atomic_write_private,
+    ensure_private_dir,
+    load_or_create_salt,
+    parse_strict_json_bytes,
+    reject_symlink,
+    sanitize_raw_event,
+    utc_now_iso,
+    validate_host_id,
+    validate_source_rev,
+    validate_v1_batch,
+)
+
+__all__ = [
+    "DEFAULT_BACKOFF_BASE_S",
+    "DEFAULT_BACKOFF_MAX_S",
+    "DEFAULT_RUNS_DIR",
+    "INITIAL_BACKFILL_MAX_BYTES",
+    "MAX_INCREMENTAL_READ_BYTES",
+    "SenderConfig",
+    "SenderRunResult",
+    "build_ssh_command",
+    "main",
+    "run_sender_once",
+    "sender_status",
+]
+
+DEFAULT_RUNS_DIR = Path.home() / "Library" / "Application Support" / "DeskAgent" / "runs"
+DEFAULT_BACKOFF_BASE_S = 15.0
+DEFAULT_BACKOFF_MAX_S = 900.0
+INITIAL_BACKFILL_MAX_BYTES = 256 * 1024
+MAX_INCREMENTAL_READ_BYTES = 4 * MAX_BATCH_BYTES
+_FILENAME_DAY_RUN_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-([A-Za-z0-9-]+)\.jsonl$")
+
+
+@dataclass(frozen=True)
+class SenderConfig:
+    host: str
+    runs_dir: Path
+    state_dir: Path
+    source_rev: str = "unknown"
+    mode: str = "file"
+    inbox_dir: Path | None = None
+    ssh_alias: str | None = None
+    ssh_config: Path | None = None
+    known_hosts: Path | None = None
+    identity_file: Path | None = None
+    ssh_bin: str = "ssh"
+    ssh_timeout_s: float = 30.0
+    max_batch_bytes: int = MAX_BATCH_BYTES
+    max_events_per_batch: int = MAX_EVENTS_PER_BATCH
+    backfill_files: int = INITIAL_BACKFILL_FILES
+    backfill_lines: int = INITIAL_BACKFILL_LINES_PER_FILE
+    backfill_max_bytes: int = INITIAL_BACKFILL_MAX_BYTES
+    max_outbox_batches: int = MAX_OUTBOX_BATCHES
+    max_outbox_bytes: int = MAX_OUTBOX_BYTES
+    backoff_base_s: float = DEFAULT_BACKOFF_BASE_S
+    backoff_max_s: float = DEFAULT_BACKOFF_MAX_S
+    force_retry: bool = False
+
+
+@dataclass(frozen=True)
+class SenderRunResult:
+    ok: bool
+    scanned_files: int
+    new_events: int
+    enqueued_batches: int
+    sent_batches: int
+    duplicate_batches: int
+    pending_outbox: int
+    dropped_overflow: int
+    gaps: int
+    malformed: int
+    unknown_events: int
+    pruned_files: int
+    replaced_files: int
+    backfill_truncated: int
+    deferred_backoff: bool
+    last_error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "scanned_files": self.scanned_files,
+            "new_events": self.new_events,
+            "enqueued_batches": self.enqueued_batches,
+            "sent_batches": self.sent_batches,
+            "duplicate_batches": self.duplicate_batches,
+            "pending_outbox": self.pending_outbox,
+            "dropped_overflow": self.dropped_overflow,
+            "gaps": self.gaps,
+            "malformed": self.malformed,
+            "unknown_events": self.unknown_events,
+            "pruned_files": self.pruned_files,
+            "replaced_files": self.replaced_files,
+            "backfill_truncated": self.backfill_truncated,
+            "deferred_backoff": self.deferred_backoff,
+            "last_error": self.last_error,
+        }
+
+
+def _default_state() -> dict[str, Any]:
+    return {
+        "v": 1,
+        "backfill_done": False,
+        "seq": 0,
+        "files": {},
+        "health": {
+            "gaps": 0,
+            "malformed": 0,
+            "dropped_overflow": 0,
+            "unknown_events": 0,
+            "pruned_files": 0,
+            "replaced_files": 0,
+            "backfill_truncated": 0,
+        },
+        "retry": {
+            "consecutive_failures": 0,
+            "next_attempt_at": 0.0,
+            "last_error": None,
+            "last_sync_at": None,
+        },
+    }
+
+
+def _state_path(state_dir: Path) -> Path:
+    return state_dir / "tail_state.json"
+
+
+def _outbox_dir(state_dir: Path) -> Path:
+    return state_dir / "outbox"
+
+
+def _load_state(state_dir: Path) -> dict[str, Any]:
+    ensure_private_dir(state_dir)
+    path = _state_path(state_dir)
+    reject_symlink(path)
+    if not path.exists():
+        return _default_state()
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        state = _default_state()
+        state["health"]["gaps"] += 1
+        return state
+    if not isinstance(parsed, dict) or parsed.get("v") != 1:
+        return _default_state()
+    base = _default_state()
+    base["backfill_done"] = bool(parsed.get("backfill_done", False))
+    base["seq"] = int(parsed.get("seq", 0)) if type(parsed.get("seq")) is int else 0
+    if isinstance(parsed.get("files"), dict):
+        base["files"] = parsed["files"]
+    if isinstance(parsed.get("health"), dict):
+        for k in base["health"]:
+            v = parsed["health"].get(k, 0)
+            if type(v) is int and v >= 0:
+                base["health"][k] = v
+    if isinstance(parsed.get("retry"), dict):
+        r = parsed["retry"]
+        if type(r.get("consecutive_failures")) is int and r["consecutive_failures"] >= 0:
+            base["retry"]["consecutive_failures"] = r["consecutive_failures"]
+        if type(r.get("next_attempt_at")) in (int, float) and r["next_attempt_at"] >= 0:
+            base["retry"]["next_attempt_at"] = float(r["next_attempt_at"])
+        if isinstance(r.get("last_error"), str) or r.get("last_error") is None:
+            base["retry"]["last_error"] = r.get("last_error")
+        if isinstance(r.get("last_sync_at"), str) or r.get("last_sync_at") is None:
+            base["retry"]["last_sync_at"] = r.get("last_sync_at")
+    return base
+
+
+def _save_state(state_dir: Path, state: dict[str, Any]) -> None:
+    payload = (json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    atomic_write_private(_state_path(state_dir), payload)
+
+
+def _file_name_hash(name: str, salt: bytes) -> str:
+    return hashlib.sha256(salt + b"\x00file\x00" + name.encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def _extract_filename_hints(name: str) -> tuple[str | None, str | None]:
+    match = _FILENAME_DAY_RUN_RE.match(name)
+    if match:
+        return match.group(1), match.group(2)
+    return None, None
+
+
+def _is_self_event(raw: dict[str, Any]) -> bool:
+    if raw.get("improvement_self") is True:
+        return True
+    src = raw.get("source")
+    return isinstance(src, str) and src.strip().lower() == "improvement_loop"
+
+
+def _make_batch_id(host: str, seq_start: int, events: list[dict[str, Any]]) -> str:
+    material = {
+        "host": host,
+        "seq_start": seq_start,
+        "keys": [str(e.get("event_key", "")) for e in events],
+    }
+    raw = json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _outbox_files(outbox: Path) -> list[Path]:
+    ensure_private_dir(outbox)
+    return sorted(p for p in outbox.iterdir() if p.is_file() and p.name.endswith(".json"))
+
+
+def _enqueue_events(
+    events: list[dict[str, Any]],
+    *,
+    config: SenderConfig,
+    state: dict[str, Any],
+) -> int:
+    if not events:
+        return 0
+    outbox = ensure_private_dir(_outbox_dir(config.state_dir))
+    existing = _outbox_files(outbox)
+    current_count = len(existing)
+    current_bytes = sum(p.stat().st_size for p in existing)
+    enqueued = 0
+
+    idx = 0
+    while idx < len(events):
+        chunk: list[dict[str, Any]] = []
+        while idx < len(events) and len(chunk) < config.max_events_per_batch:
+            chunk.append(events[idx])
+            idx += 1
+            pending_total = current_count + enqueued
+            health_snapshot = dict(state["health"])
+            health_snapshot["pending_outbox"] = pending_total
+            batch_id = _make_batch_id(config.host, int(chunk[0]["seq"]), chunk)
+            candidate = {
+                "v": SCHEMA_VERSION,
+                "format": BATCH_FORMAT_V1,
+                "batch_id": batch_id,
+                "host": config.host,
+                "source_rev": validate_source_rev(config.source_rev),
+                "created_at": utc_now_iso(),
+                "events": chunk,
+                "health": health_snapshot,
+            }
+            encoded = (
+                json.dumps(candidate, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+            ).encode("utf-8")
+            if len(encoded) > config.max_batch_bytes:
+                if len(chunk) == 1:
+                    # Single event cannot fit cap; surface as malformed/dropped.
+                    state["health"]["malformed"] += 1
+                    chunk.pop()
+                    break
+                # Put back last event and finalize current chunk.
+                chunk.pop()
+                idx -= 1
+                break
+        if not chunk:
+            continue
+
+        health_snapshot = dict(state["health"])
+        health_snapshot["pending_outbox"] = current_count + enqueued
+        batch_id = _make_batch_id(config.host, int(chunk[0]["seq"]), chunk)
+        batch = {
+            "v": SCHEMA_VERSION,
+            "format": BATCH_FORMAT_V1,
+            "batch_id": batch_id,
+            "host": config.host,
+            "source_rev": validate_source_rev(config.source_rev),
+            "created_at": utc_now_iso(),
+            "events": chunk,
+            "health": health_snapshot,
+        }
+        validate_v1_batch(batch, expected_host=config.host, max_events=config.max_events_per_batch)
+        data = (
+            json.dumps(batch, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
+
+        if (
+            current_count + enqueued >= config.max_outbox_batches
+            or current_bytes + len(data) > config.max_outbox_bytes
+        ):
+            state["health"]["dropped_overflow"] += len(chunk)
+            continue
+
+        seq_tag = int(chunk[0]["seq"])
+        target = outbox / f"{seq_tag:012d}-{batch_id}.json"
+        atomic_write_private(target, data)
+        enqueued += 1
+        current_bytes += len(data)
+
+    return enqueued
+
+
+def _scan_single_file(
+    path: Path,
+    *,
+    meta: dict[str, Any],
+    salt: bytes,
+    config: SenderConfig,
+    state: dict[str, Any],
+    is_initial_backfill: bool,
+) -> list[dict[str, Any]]:
+    st = path.stat()
+    dev = int(st.st_dev)
+    ino = int(st.st_ino)
+    size = int(st.st_size)
+
+    prev_dev = meta.get("dev")
+    prev_ino = meta.get("ino")
+    prev_offset = int(meta.get("offset", 0))
+    if prev_dev is not None and prev_ino is not None and (prev_dev != dev or prev_ino != ino):
+        state["health"]["replaced_files"] += 1
+        prev_offset = 0
+        meta["run_t0_s"] = None
+        meta["ended"] = False
+    elif size < prev_offset:
+        state["health"]["gaps"] += 1
+        prev_offset = 0
+        meta["run_t0_s"] = None
+        meta["ended"] = False
+
+    meta["dev"] = dev
+    meta["ino"] = ino
+
+    # Handle bounded initial backfill (bytes + lines) without skipping future appends.
+    start_offset = prev_offset
+    if is_initial_backfill and prev_offset == 0 and size > 0:
+        max_bytes = max(1, int(config.backfill_max_bytes))
+        tail_start = max(0, size - max_bytes)
+        with path.open("rb") as fh:
+            if tail_start > 0:
+                fh.seek(tail_start)
+            raw_tail = fh.read(max_bytes)
+        base_offset = tail_start
+        if tail_start > 0:
+            first_nl = raw_tail.find(b"\n")
+            if first_nl < 0:
+                # Entire trailing window is one incomplete line; advance to EOF on complete later.
+                meta["offset"] = size
+                state["health"]["backfill_truncated"] += 1
+                return []
+            raw_tail = raw_tail[first_nl + 1 :]
+            base_offset = tail_start + first_nl + 1
+            state["health"]["backfill_truncated"] += 1
+        last_nl = raw_tail.rfind(b"\n")
+        if last_nl < 0:
+            meta["offset"] = base_offset
+            return []
+        complete_region = raw_tail[: last_nl + 1]
+        lines_with_offsets: list[tuple[int, bytes]] = []
+        pos = base_offset
+        for line in complete_region.splitlines(keepends=True):
+            lines_with_offsets.append((pos, line))
+            pos += len(line)
+        if len(lines_with_offsets) > config.backfill_lines:
+            state["health"]["backfill_truncated"] += len(lines_with_offsets) - config.backfill_lines
+            # Find run_start timestamp if it appeared before truncation window.
+            for _, early_line in lines_with_offsets[
+                : len(lines_with_offsets) - config.backfill_lines
+            ]:
+                with contextlib.suppress(Exception):
+                    parsed = parse_strict_json_bytes(
+                        early_line.rstrip(b"\r\n"), max_bytes=MAX_EVENT_LINE_BYTES
+                    )
+                    if isinstance(parsed, dict) and parsed.get("event") == "run_start":
+                        at_val = parsed.get("at")
+                        if isinstance(at_val, (int, float)) and not isinstance(at_val, bool):
+                            meta["run_t0_s"] = float(at_val)
+            lines_with_offsets = lines_with_offsets[-config.backfill_lines :]
+        new_offset = base_offset + last_nl + 1
+    else:
+        if size == start_offset:
+            return []
+        with path.open("rb") as fh:
+            fh.seek(start_offset)
+            chunk = fh.read(MAX_INCREMENTAL_READ_BYTES)
+            if meta.get("skip_partial"):
+                first_nl = chunk.find(b"\n")
+                if first_nl < 0:
+                    if len(chunk) == MAX_INCREMENTAL_READ_BYTES:
+                        meta["offset"] = start_offset + len(chunk)
+                    return []
+                start_offset += first_nl + 1
+                chunk = chunk[first_nl + 1 :]
+                meta["skip_partial"] = False
+            last_nl = chunk.rfind(b"\n")
+            if last_nl < 0:
+                if len(chunk) >= MAX_INCREMENTAL_READ_BYTES:
+                    # Single line exceeds read window; discard until next newline to avoid stalling.
+                    state["health"]["malformed"] += 1
+                    meta["offset"] = start_offset + len(chunk)
+                    meta["skip_partial"] = True
+                    return []
+                # Only a partial line written so far; wait for trailing newline.
+                return []
+        complete_region = chunk[: last_nl + 1]
+        lines_with_offsets = []
+        pos = start_offset
+        for line in complete_region.splitlines(keepends=True):
+            lines_with_offsets.append((pos, line))
+            pos += len(line)
+        new_offset = start_offset + last_nl + 1
+
+    day_hint, run_hint = _extract_filename_hints(path.name)
+    file_hash = _file_name_hash(path.name, salt)
+    run_t0_s: float | None = (
+        float(meta["run_t0_s"]) if type(meta.get("run_t0_s")) in (int, float) else None
+    )
+    sanitized_events: list[dict[str, Any]] = []
+
+    for line_offset, raw_line in lines_with_offsets:
+        body = raw_line.rstrip(b"\r\n")
+        if not body:
+            continue
+        if len(body) > MAX_EVENT_LINE_BYTES:
+            state["health"]["malformed"] += 1
+            continue
+        try:
+            parsed = parse_strict_json_bytes(body, max_bytes=MAX_EVENT_LINE_BYTES)
+        except (SchemaValidationError, OverflowError, RecursionError, ValueError):
+            state["health"]["malformed"] += 1
+            continue
+        if not isinstance(parsed, dict):
+            state["health"]["malformed"] += 1
+            continue
+        if _is_self_event(parsed):
+            continue
+        if parsed.get("event") == "run_start":
+            at_val = parsed.get("at")
+            if isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and at_val >= 0:
+                try:
+                    run_t0_s = float(at_val)
+                    meta["run_t0_s"] = run_t0_s
+                except OverflowError:
+                    state["health"]["malformed"] += 1
+                    continue
+        if parsed.get("event") == "result":
+            meta["ended"] = True
+
+        seq = int(state["seq"]) + 1
+        try:
+            event = sanitize_raw_event(
+                parsed,
+                host_id=config.host,
+                id_salt=salt,
+                source_rev=config.source_rev,
+                seq=seq,
+                file_hash=file_hash,
+                line_offset=line_offset,
+                run_hint=meta.get("run_hint") or run_hint,
+                run_t0_s=run_t0_s,
+                default_day=day_hint,
+            )
+        except (SchemaValidationError, OverflowError, RecursionError, ValueError):
+            state["health"]["malformed"] += 1
+            continue
+        state["seq"] = seq
+        if event.get("event_bucket") == "unknown":
+            state["health"]["unknown_events"] += 1
+        sanitized_events.append(event)
+
+    meta["offset"] = new_offset
+    meta["run_hint"] = meta.get("run_hint") or run_hint
+    meta["last_seen_at"] = utc_now_iso()
+    return sanitized_events
+
+
+def build_ssh_command(config: SenderConfig) -> list[str]:
+    """Build a hardened SSH invocation with pinned host key and no shell/forwarding."""
+    if not config.ssh_alias:
+        raise ValueError("ssh_alias is required in ssh mode")
+    if config.ssh_alias.startswith("-") or "\x00" in config.ssh_alias:
+        raise ValueError("invalid ssh_alias")
+    cmd = [config.ssh_bin]
+    if config.ssh_config is not None:
+        cmd.extend(["-F", str(config.ssh_config)])
+    if config.known_hosts is not None:
+        cmd.extend(["-o", f"UserKnownHostsFile={config.known_hosts}"])
+    if config.identity_file is not None:
+        cmd.extend(["-i", str(config.identity_file), "-o", "IdentitiesOnly=yes"])
+    cmd.extend(
+        [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+            "-o",
+            "RequestTTY=no",
+            "-o",
+            "ConnectTimeout=15",
+            "--",
+            config.ssh_alias,
+        ]
+    )
+    return cmd
+
+
+def _send_batch_ssh(data: bytes, config: SenderConfig) -> dict[str, Any]:
+    cmd = build_ssh_command(config)
+    proc = subprocess.run(
+        cmd,
+        input=data,
+        capture_output=True,
+        timeout=config.ssh_timeout_s,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ssh_exit_{proc.returncode}")
+    try:
+        ack = parse_strict_json_bytes(proc.stdout.strip(), max_bytes=16_384)
+    except SchemaValidationError as exc:
+        raise RuntimeError("invalid_receiver_ack") from exc
+    if not isinstance(ack, dict):
+        raise RuntimeError("invalid_receiver_ack")
+    return ack
+
+
+def _send_batch_file(data: bytes, config: SenderConfig) -> dict[str, Any]:
+    if config.inbox_dir is None:
+        raise ValueError("inbox_dir is required in file mode")
+    return receive_batch_bytes(
+        data,
+        host=config.host,
+        inbox_dir=config.inbox_dir,
+        max_bytes=config.max_batch_bytes,
+        max_events=config.max_events_per_batch,
+        check_ssh_original_command=False,
+    )
+
+
+def _verify_ack(ack: dict[str, Any], *, expected_host: str, expected_batch_id: str) -> bool:
+    return (
+        ack.get("ok") is True
+        and ack.get("persisted") is True
+        and ack.get("host") == expected_host
+        and ack.get("batch_id") == expected_batch_id
+    )
+
+
+def run_sender_once(
+    config: SenderConfig,
+    *,
+    now_s: Callable[[], float] = time.time,
+    ssh_transport: Callable[[bytes, SenderConfig], dict[str, Any]] | None = None,
+) -> SenderRunResult:
+    """Scan new complete lines, enqueue sanitized batches and attempt upload."""
+    validate_host_id(config.host)
+    if config.mode not in ("ssh", "file"):
+        raise ValueError("mode must be 'ssh' or 'file'")
+    ensure_private_dir(config.state_dir)
+    salt = load_or_create_salt(config.state_dir)
+    state = _load_state(config.state_dir)
+
+    all_events: list[dict[str, Any]] = []
+    scanned_files = 0
+    is_initial = not bool(state.get("backfill_done", False))
+    files_state: dict[str, dict[str, Any]] = state["files"]
+
+    if config.runs_dir.exists() and config.runs_dir.is_dir():
+        candidates = sorted(
+            (p for p in config.runs_dir.iterdir() if p.is_file() and p.name.endswith(".jsonl")),
+            key=lambda p: (p.stat().st_mtime, p.name),
+        )
+        present_hashes: set[str] = set()
+        if is_initial and len(candidates) > config.backfill_files:
+            cutoff = len(candidates) - config.backfill_files
+            skipped = candidates[:cutoff]
+            candidates = candidates[cutoff:]
+            for s_path in skipped:
+                try:
+                    reject_symlink(s_path)
+                    st_skip = s_path.stat()
+                except (OSError, SchemaValidationError):
+                    state["health"]["gaps"] += 1
+                    continue
+                s_hash = _file_name_hash(s_path.name, salt)
+                present_hashes.add(s_hash)
+                skip_partial = False
+                if int(st_skip.st_size) > 0:
+                    with s_path.open("rb") as s_fh:
+                        s_fh.seek(int(st_skip.st_size) - 1)
+                        skip_partial = s_fh.read(1) != b"\n"
+                files_state[s_hash] = {
+                    "dev": int(st_skip.st_dev),
+                    "ino": int(st_skip.st_ino),
+                    "offset": int(st_skip.st_size),
+                    "ended": True,
+                    "skip_partial": skip_partial,
+                    "run_t0_s": None,
+                }
+            state["health"]["backfill_truncated"] += len(skipped)
+
+        for path in candidates:
+            reject_symlink(path)
+            f_hash = _file_name_hash(path.name, salt)
+            present_hashes.add(f_hash)
+            meta = files_state.setdefault(f_hash, {"offset": 0, "ended": False})
+            scanned_files += 1
+            try:
+                events = _scan_single_file(
+                    path,
+                    meta=meta,
+                    salt=salt,
+                    config=config,
+                    state=state,
+                    is_initial_backfill=is_initial,
+                )
+            except OSError:
+                state["health"]["gaps"] += 1
+                continue
+            all_events.extend(events)
+
+        # Track pruned files (DeskAgent prunes at 50 files).
+        disappeared = [h for h in list(files_state.keys()) if h not in present_hashes]
+        for h in disappeared:
+            old_meta = files_state.pop(h)
+            state["health"]["pruned_files"] += 1
+            if not old_meta.get("ended"):
+                state["health"]["gaps"] += 1
+        state["backfill_done"] = True
+    else:
+        state["health"]["gaps"] += 1
+    enqueued = _enqueue_events(all_events, config=config, state=state)
+    _save_state(config.state_dir, state)
+
+    # Flush durable outbox respecting retry backoff.
+    outbox = ensure_private_dir(_outbox_dir(config.state_dir))
+    queued = _outbox_files(outbox)
+    now = now_s()
+    next_attempt = float(state["retry"]["next_attempt_at"])
+    sent = 0
+    duplicates = 0
+    deferred = False
+    last_error: str | None = state["retry"]["last_error"]
+    ok = True
+
+    if queued and not config.force_retry and now < next_attempt:
+        deferred = True
+    else:
+        for batch_path in queued:
+            raw = batch_path.read_bytes()
+            try:
+                parsed = parse_strict_json_bytes(raw, max_bytes=config.max_batch_bytes)
+                validated = validate_v1_batch(
+                    parsed,
+                    expected_host=config.host,
+                    max_events=config.max_events_per_batch,
+                )
+                batch_id = str(validated["batch_id"])
+                if config.mode == "file":
+                    ack = _send_batch_file(raw, config)
+                else:
+                    transport = ssh_transport or _send_batch_ssh
+                    ack = transport(raw, config)
+                if not _verify_ack(ack, expected_host=config.host, expected_batch_id=batch_id):
+                    raise RuntimeError("receiver_ack_mismatch")
+                if ack.get("duplicate") is True:
+                    duplicates += 1
+                batch_path.unlink()
+                sent += 1
+                state["retry"]["consecutive_failures"] = 0
+                state["retry"]["next_attempt_at"] = 0.0
+                state["retry"]["last_error"] = None
+                state["retry"]["last_sync_at"] = utc_now_iso()
+                last_error = None
+            except Exception as exc:
+                ok = False
+                failures = int(state["retry"]["consecutive_failures"]) + 1
+                delay = min(config.backoff_max_s, config.backoff_base_s * (2 ** (failures - 1)))
+                state["retry"]["consecutive_failures"] = failures
+                state["retry"]["next_attempt_at"] = now + delay
+                error_code = str(exc)[:64] or "send_failed"
+                state["retry"]["last_error"] = error_code
+                last_error = error_code
+                break
+
+    _save_state(config.state_dir, state)
+    pending_after = len(_outbox_files(outbox))
+    health = state["health"]
+    return SenderRunResult(
+        ok=ok,
+        scanned_files=scanned_files,
+        new_events=len(all_events),
+        enqueued_batches=enqueued,
+        sent_batches=sent,
+        duplicate_batches=duplicates,
+        pending_outbox=pending_after,
+        dropped_overflow=int(health["dropped_overflow"]),
+        gaps=int(health["gaps"]),
+        malformed=int(health["malformed"]),
+        unknown_events=int(health["unknown_events"]),
+        pruned_files=int(health["pruned_files"]),
+        replaced_files=int(health["replaced_files"]),
+        backfill_truncated=int(health["backfill_truncated"]),
+        deferred_backoff=deferred,
+        last_error=last_error,
+    )
+
+
+def sender_status(state_dir: Path) -> dict[str, Any]:
+    """Return sanitized sender status without leaking filenames or content."""
+    state = _load_state(state_dir)
+    outbox = _outbox_dir(state_dir)
+    queued = _outbox_files(outbox) if outbox.exists() else []
+    total_bytes = sum(p.stat().st_size for p in queued)
+    return {
+        "ok": True,
+        "backfill_done": bool(state["backfill_done"]),
+        "tracked_files": len(state["files"]),
+        "seq": int(state["seq"]),
+        "pending_outbox_batches": len(queued),
+        "pending_outbox_bytes": total_bytes,
+        "health": dict(state["health"]),
+        "retry": dict(state["retry"]),
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="improvement-sender",
+        description="Incremental content-free CU2 RunLog tailer and batch sender.",
+    )
+    parser.add_argument("action", nargs="?", choices=("once", "status"), default="once")
+    parser.add_argument("--host", required=True, help="Pseudonymous host alias (e.g. bmbp).")
+    parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    parser.add_argument(
+        "--state-dir", type=Path, required=True, help="Separate owner-only sender state directory."
+    )
+    parser.add_argument("--source-rev", default="unknown")
+    parser.add_argument("--mode", choices=("ssh", "file"), default="ssh")
+    parser.add_argument(
+        "--inbox-dir", type=Path, default=None, help="Target inbox dir for file mode."
+    )
+    parser.add_argument("--ssh-alias", default=None, help="Pinned SSH config host alias.")
+    parser.add_argument(
+        "--ssh-config", type=Path, default=None, help="Optional pinned SSH config file."
+    )
+    parser.add_argument(
+        "--known-hosts", type=Path, default=None, help="Optional pinned known_hosts file."
+    )
+    parser.add_argument(
+        "--identity-file", type=Path, default=None, help="Dedicated per-host SSH key."
+    )
+    parser.add_argument("--ssh-bin", default="ssh")
+    parser.add_argument("--max-batch-bytes", type=int, default=MAX_BATCH_BYTES)
+    parser.add_argument("--max-events", type=int, default=MAX_EVENTS_PER_BATCH)
+    parser.add_argument("--backfill-files", type=int, default=INITIAL_BACKFILL_FILES)
+    parser.add_argument("--backfill-lines", type=int, default=INITIAL_BACKFILL_LINES_PER_FILE)
+    parser.add_argument("--backfill-max-bytes", type=int, default=INITIAL_BACKFILL_MAX_BYTES)
+    parser.add_argument("--max-outbox-batches", type=int, default=MAX_OUTBOX_BATCHES)
+    parser.add_argument("--max-outbox-bytes", type=int, default=MAX_OUTBOX_BYTES)
+    parser.add_argument("--force-retry", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.action == "status":
+        payload = sender_status(args.state_dir)
+        print(json.dumps(payload, indent=2 if not args.json else None, sort_keys=True))
+        return 0
+    config = SenderConfig(
+        host=args.host,
+        runs_dir=args.runs_dir,
+        state_dir=args.state_dir,
+        source_rev=args.source_rev,
+        mode=args.mode,
+        inbox_dir=args.inbox_dir,
+        ssh_alias=args.ssh_alias,
+        ssh_config=args.ssh_config,
+        known_hosts=args.known_hosts,
+        identity_file=args.identity_file,
+        ssh_bin=args.ssh_bin,
+        max_batch_bytes=args.max_batch_bytes,
+        max_events_per_batch=args.max_events,
+        backfill_files=args.backfill_files,
+        backfill_lines=args.backfill_lines,
+        backfill_max_bytes=args.backfill_max_bytes,
+        max_outbox_batches=args.max_outbox_batches,
+        max_outbox_bytes=args.max_outbox_bytes,
+        force_retry=args.force_retry,
+    )
+    result = run_sender_once(config)
+    print(json.dumps(result.to_dict(), indent=2 if not args.json else None, sort_keys=True))
+    return 0 if result.ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

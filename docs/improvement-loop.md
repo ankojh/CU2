@@ -1,0 +1,264 @@
+# CU2 Recurring Computer-Use Improvement Loop
+
+A privacy-first, stdlib-only Python 3.12 telemetry, analysis, bounded-cache, and
+isolated candidate-branch loop designed to run on the Mac mini while ingesting
+content-free run timing metadata from enrolled macOS hosts (starting with `bmbp`).
+
+> **Scope note:** All runtime modules under `src/deskagent/improvement/` use the
+> Python 3.12 standard library only (zero third-party dependencies). Only the
+> optional `bench-cache` subcommand imports `deskagent.learning.normalize`.
+
+## Architecture & Data Flow
+
+```text
+BMBP (macOS, awake)
+  ~/Library/Application Support/DeskAgent/runs/*.jsonl   (read-only, never modified)
+        │
+        ▼
+  scripts/improvement_sender.py (LaunchAgent every 300s)
+  - separate owner-only state dir (dev/ino + byte offset + durable bounded outbox)
+  - strict JSONL parse, content-free v1 sanitization, HMAC-SHA256 ID remapping
+  - excludes improvement_self / source="improvement_loop"
+  - sends over pinned SSH alias (BatchMode, StrictHostKeyChecking=yes, no shell/forwarding/TTY)
+        │  (stdin JSON batch, <= 1 MiB, <= 2000 events)
+        ▼
+Mac mini (Linux)
+  authorized_keys forced command (unique keypair per host)
+  scripts/improvement_receiver.py --host bmbp --inbox-dir <inbox>
+  - ignores stdin host, binds fixed --host
+  - refuses any non-empty SSH_ORIGINAL_COMMAND
+  - strict v1 validation + atomic 0700/0600 persist + fsync BEFORE JSON ACK
+  - idempotent duplicate replay (matching SHA-256 -> duplicate: true)
+        │
+        ▼
+  deskagent.improvement.cli cycle (systemd user timer every 15m)
+  - non-blocking exclusive advisory lock (cycle.lock) + persistent disable flag
+  - transactional SQLite WAL store (synchronous=FULL, secure_delete=ON, 0700/0600)
+  - run timing recompute (strict pairing, span union, human-wait split, unknown on missing verify)
+  - recurring pattern detection (>= 3 distinct verified runs)
+  - digest.md + evidence.json (max 5 issues, max 3 sanitized samples each)
+  - optional isolated git worktree candidate in dedicated clone only (never touches working checkout)
+```
+
+## Exact CLI Invocations
+
+### 1. Standalone receiver (Mac mini `authorized_keys`)
+
+```bash
+/ABS/PATH/TO/python3.12 /ABS/PATH/TO/scripts/improvement_receiver.py \
+  --host bmbp \
+  --inbox-dir "$HOME/.local/share/cu2-improvement/inbox"
+```
+
+Optional limits: `--max-bytes` (default `1048576`), `--max-events` (default `2000`).
+
+### 2. Standalone sender (BMBP LaunchAgent)
+
+```bash
+/ABS/PATH/TO/python3.12 /ABS/PATH/TO/scripts/improvement_sender.py once \
+  --host bmbp \
+  --runs-dir "$HOME/Library/Application Support/DeskAgent/runs" \
+  --state-dir "$HOME/Library/Application Support/DeskAgent/improvement-sender-state" \
+  --mode ssh \
+  --ssh-bin /usr/bin/ssh \
+  --ssh-alias cu2-mini \
+  --ssh-config "/Users/ankojh/.config/cu2-improvement/ssh_config" \
+  --source-rev "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+```
+
+Other sender actions/modes:
+- Status: `improvement_sender.py status --host bmbp --state-dir <dir>`
+- Offline fixture mode: `--mode file --inbox-dir <inbox>`
+- Retry immediately past backoff: `--force-retry`
+- Compact JSON output: `--json`
+
+### 3. Minimal off-repo standalone bundle
+
+If deploying off-repo with plain Python 3.12 (no virtualenv), copy:
+
+```text
+<bundle>/
+  scripts/improvement_receiver.py
+  scripts/improvement_sender.py
+  deskagent/improvement/__init__.py
+  deskagent/improvement/schema.py
+  deskagent/improvement/receiver.py
+  deskagent/improvement/sender.py
+```
+
+Both wrapper scripts bootstrap `<bundle>` onto `sys.path` automatically (as well as
+`<repo>/src` when run inside the repository).
+
+### 4. Mini loop CLI
+
+```bash
+PYTHONPATH=src python3.12 -m deskagent.improvement.cli --state-dir "$HOME/.local/share/cu2-improvement" <command>
+```
+
+Subcommands:
+- `cycle [--inbox-dir] [--digest-dir] [--db-path] [--repo-clone] [--worktrees-dir] [--min-samples 2] [--max-candidates-per-day 1] [--cooldown-hours 24] [--baseline-rev REV] [--no-prune-inbox] [--no-edits] [--no-fetch] [--no-research]`
+- `ingest [--inbox-dir] [--no-prune-inbox]`
+- `digest [--digest-dir] [--baseline-rev REV] [--print-markdown]`
+- `status`
+- `patterns`
+- `candidates`
+- `disable` / `enable`
+- `mark-released --candidate-id ID --release-rev REV`
+- `rollback --candidate-id ID [--feature-flag FLAG] [--reason TEXT]`
+- `research [TERMS] [--offline]` (queries public arXiv Atom API with generic terms only unless `--offline`)
+- `bench-cache [--iterations 200]`
+
+## Owner-Only Data Paths & Permissions
+
+All directories are created with mode `0700` and files with mode `0600` (symlinks refused):
+
+| Path | Host | Purpose |
+|------|------|---------|
+| `~/Library/Application Support/DeskAgent/runs` | BMBP | Source RunLog JSONL (read-only input; never edited) |
+| `~/Library/Application Support/DeskAgent/improvement-sender-state` | BMBP | Separate sender offsets, HMAC salt, retry state, bounded outbox |
+| `~/.local/share/cu2-improvement/inbox/<host>/<batch_id>.json` | Mini | Validated incoming batches awaiting transactional ingest |
+| `~/.local/share/cu2-improvement/improvement.sqlite3` | Mini | SQLite WAL store (events, summaries, buckets, health, patterns, candidates, flags) |
+| `~/.local/share/cu2-improvement/digest/{digest.md,evidence.json}` | Mini | Sanitized human/agent digest outputs |
+| `~/.local/share/cu2-improvement/cycle.lock` | Mini | Non-blocking exclusive advisory lock |
+| `~/.local/share/cu2-improvement/DISABLED` | Mini | Persistent kill-switch sentinel (paired with `control_flags`) |
+| `~/.local/share/cu2-improvement/source` | Mini | Dedicated clone for isolated candidate edits (never the operator checkout) |
+| `~/.local/share/cu2-improvement/worktrees` | Mini | Temporary `git worktree` directories per candidate |
+
+## Schema v1 & Privacy Contract
+
+- Every event is validated against `deskagent.improvement.schema` v1 (`validate_v1_event` / `validate_v1_batch`).
+- Strict JSON parsing rejects duplicate keys, NUL bytes, and `NaN`/`Infinity`.
+- Content-free allowlist only: event type, pseudonymous `host`, HMAC-SHA256 remapped `run_id`/`step_id`/`file_hash`, monotonic relative timestamps, enum outcomes/states, known tool-family IDs, numeric durations/counts, and booleans.
+- Forbidden content keys (prompts, messages, transcripts, screenshots, clipboard, window titles, AX text, DOM, URLs, file paths, emails, tokens, secrets) are stripped at sanitization and rejected if present in incoming batches.
+- Sensitive string patterns (URLs, absolute paths, emails, bearer/API tokens, control chars) fail validation on both sender and receiver.
+- Unknown tool names are rejected; unknown event types are dropped and counted under `unknown_events`.
+- Self-activity (`improvement_self` or `source="improvement_loop"`) is excluded at both sender and store ingest.
+
+## Budgets, Limits & Retention
+
+| Control | Default |
+|---------|---------|
+| Batch max bytes | `1 MiB` (`1048576`) |
+| Batch max events | `2000` |
+| Event line max bytes | `16384` |
+| Initial backfill cap | `10` files, `500` lines/file, `256 KiB`/file (EOF cursor on skipped files; `backfill_truncated` counter) |
+| Incremental read cap | `4 MiB` per file per scan |
+| Durable outbox cap | `128` batches / `16 MiB` (`dropped_overflow` counter) |
+| Raw events retention | `30` days |
+| Aggregate buckets retention | `90` days |
+| Candidate rate limit | `1` candidate/day, `24h` cooldown per finding |
+| Candidate diff limit | `<= 3` files, `<= 120` changed lines, allowlisted paths only |
+| Research cache rate limit | `1` lookup per topic per `7` days (offline seeded fallback) |
+| Digest cap | Top `5` issues, max `3` sanitized samples per issue |
+| Sender schedule (BMBP) | Every `300s` (`5m`) while awake (`ProcessType=Background`) |
+| Mini loop schedule | Every `15m` (`OnUnitActiveSec=15min`, `Persistent=true`) |
+
+## Multi-Host Enrollment (No Shared Keys)
+
+1. Generate a **unique** Ed25519 keypair for the new host (e.g. `id_ed25519_cu2_ingest_<host>`).
+2. Add one dedicated line in the mini's `~/.ssh/authorized_keys` with:
+   - `restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc`
+   - `command="... improvement_receiver.py --host <alias> --inbox-dir ..."`
+3. Keep each host's sender state directory separate; store partitions batches under `inbox/<host>/` and keys events and health counters per `host`.
+4. To revoke one host, delete only its line from `~/.ssh/authorized_keys`.
+
+## Operations: Install, Status, Pause, Disable, Remove, Restore
+
+Templates live under `packaging/improvement/`:
+- `systemd/deskagent-improvement.service` & `.timer`
+- `launchd/com.deskagent.improvement.sender.plist`
+- `ssh/authorized_keys.example` & `config.bmbp.example`
+- `install.sh` (dry-run command reference only; installs nothing)
+
+Common operator actions:
+- Check mini loop status: `python3.12 -m deskagent.improvement.cli status`
+- Check sender status: `scripts/improvement_sender.py status --host bmbp --state-dir <dir>`
+- Pause / disable edits persistently: `python3.12 -m deskagent.improvement.cli disable` (creates `DISABLED` sentinel and sets DB flag)
+- Resume: `python3.12 -m deskagent.improvement.cli enable`
+- Remove mini timer: `systemctl --user disable --now deskagent-improvement.timer`
+- Remove BMBP LaunchAgent: `launchctl bootout "gui/$(id -u)/com.deskagent.improvement.sender"`
+- Mark a tested branch as deployed: `python3.12 -m deskagent.improvement.cli mark-released --candidate-id <id> --release-rev <rev>`
+- Roll back & disable feature flag: `python3.12 -m deskagent.improvement.cli rollback --candidate-id <id> --feature-flag profile_cache`
+- Restore state: stop timer, restore `improvement.sqlite3` + `inbox/` from owner-only backup (`0700`/`0600`), verify `status`.
+
+## Failure Handling
+
+- **Mini offline / SSH failure:** sender leaves batches in durable outbox, applies exponential backoff (`15s` base, `900s` max), resumes cleanly when reachable.
+- **Outbox overflow:** oldest overflow rejected and counted in `dropped_overflow` (surfaced in `sender status`, `ingestion_health`, and `digest.md`).
+- **Partial / malformed / oversized lines:** partial lines wait for `\n`; malformed or oversized lines are skipped and counted in `malformed`.
+- **Log rotation / replacement / truncation / 50-file pruning:** detected via `(st_dev, st_ino)` and byte size; counters updated in `replaced_files` and `pruned_files`.
+- **Duplicate replay:** matching `batch_id` + SHA-256 returns `duplicate: true`; store uses `UNIQUE(event_key)` and `MAX(...)` for monotonic sender health counters. Conflicting bytes for the same `batch_id` are refused (`batch_id_conflict`).
+- **Invalid incoming batch on mini:** quarantined to `invalid_batches` table; never silently dropped.
+- **Dedicated clone `git fetch` failure:** `GIT_TERMINAL_PROMPT=0` prevents hanging; ingestion and digest still complete, edits are deferred (`fetch_status="fetch_failed"`).
+- **Lock contention:** `cycle.lock` (`LOCK_EX | LOCK_NB`) causes overlapping invocations to exit cleanly with `locked_out: true` and no DB/repo changes.
+- **Candidate test failure / regression / no improvement:** isolated worktree is discarded; no branch commit is created.
+- **Post-release regression:** `evaluate_released_candidates` compares matched `deployed` runs against baseline after `release_rev`, marks candidate regressed, disables feature flag, and records revert command.
+
+## Real Cache Integration & Measured Result
+
+`src/deskagent/learning/normalize.py` previously used an unbounded `_PROFILE_CACHE`
+dict for profile bodies while `profile_name_for_family(family)` re-read and parsed
+up to 4 JSON profile files (`orders`, `tools`, `desktop`, `base`) on every call,
+with no capacity bound, TTL, drift invalidation, disable switch, or telemetry.
+
+It now uses `BoundedSemanticCache` (`src/deskagent/improvement/cache.py`), configured
+from `src/deskagent/improvement/cache_config.json` (`profile_cache_enabled: true`,
+`profile_cache_max_entries: 64`, `profile_cache_ttl_s: 30`), keyed by
+`(scope="learning_profiles", revision=<profile metadata hash>, namespace, item_id)`
+with fail-closed `effect_kind="read_only"` eligibility, immediate invalidation on
+drift, disable fallback, and exposed helpers (`profile_cache_stats`,
+`invalidate_profile_cache`, `set_profile_cache_enabled`, `reset_profile_cache_stats`).
+
+Measured locally on Linux (`uv run --no-sync python -m deskagent.improvement.cli bench-cache --iterations 200`, 800 `load_reviewed_profile` calls / 1600 inner lookups):
+
+| Mode | Wall Time (ms) | Hits | Misses | Hit Rate | Work Avoided (file reads) |
+|------|----------------|------|--------|----------|---------------------------|
+| Disabled baseline | `2072.146` | `0` | `1600` | `0.0000` | `0` |
+| Bounded cache enabled | `1168.182` | `1594` | `6` | `0.9962` | `2589` |
+
+Speedup: **`1.77x`** on this synthetic local microbenchmark.
+
+Next candidate optimization observed while profiling: `_profiles_revision()`
+currently calls `resource_path(f"profiles/{name}.json").stat()` 4 times per lookup
+(6,400 `stat()` calls per 800 `load_reviewed_profile` calls). Throttling revision
+metadata checks by a short monotonic interval (while retaining explicit invalidation
+hooks) should recover additional overhead.
+
+## Research Hypotheses Tracked (Evidence-Only)
+
+Seeded in `deskagent.improvement.research` with `evidence_only=True` and `trusted=False`:
+- **EchoPath** — bounded replay/lookup caching for verified read-only state.
+- **Reuse / Rewrite / Reject** — reuse only when preconditions hold; invalidate on drift.
+- **GUI vs. CLI** — prefer structured CLI/API calls over slow UI actions when permitted.
+- **OpenTelemetry sensitive-data guidance** — keep telemetry strictly content-free and allowlisted.
+
+## Swift / macOS Inspection Notes (Read-Only)
+
+`swift` / `swiftc` are not installed on this Linux mini, so no Swift files were modified.
+Read-only inspection found:
+- `mac/DeskAgent/SceneReader.swift`: already implements a bounded in-memory scene cache (`maxAge: TimeInterval = 1`, `maxEntries = 16`, `revision: UInt64`, `invalidate(reason: SceneInvalidationReason)`, lines 616–979). It does not yet emit hit/miss/invalidation counters to `RunLog`.
+- `mac/DeskAgent/RunLog.swift`: JSONL writer (`write(_ line: Data)` at line 80) is the natural place to add content-free cache telemetry counters once verified on macOS with `swiftc`.
+- Follow-up on macOS: add content-free scene cache counter emission and compile/test with Xcode/SwiftPM.
+
+## Status Separation
+
+### Code status
+- Implemented on local branch `feature/mini-improvement-loop`:
+  - `src/deskagent/improvement/` (11 Python modules + `cache_config.json`)
+  - `src/deskagent/learning/normalize.py` (`BoundedSemanticCache` integration)
+  - `scripts/improvement_receiver.py` & `scripts/improvement_sender.py`
+  - `packaging/improvement/` (systemd, launchd, SSH templates, dry-run `install.sh`)
+  - `docs/improvement-loop.md`
+  - Unit & integration tests (delegated test worker)
+
+### Deployment status
+- **Not deployed.** No systemd timer enabled, no LaunchAgent loaded, no SSH keys
+  created or modified, no `authorized_keys` entries added, no branch pushed or
+  merged to `main`, and no live RunLog directories touched.
+
+### Unverified live behavior
+- Live BMBP -> Mac mini SSH forced-command transport and `launchd` wake/sleep behavior.
+- Real `~/Library/Application Support/DeskAgent/runs` log shapes on macOS beyond fixtures matching `RunLog.swift`.
+- `systemd --user` timer persistence across mini reboots.
+- Swift `SceneReader.swift` cache telemetry hook (not written or compiled on Linux).
+- Production end-to-end latency speedup under real user tasks (only local synthetic microbenchmark measured so far).

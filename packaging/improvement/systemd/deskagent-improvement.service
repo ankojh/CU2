@@ -1,0 +1,32 @@
+[Unit]
+Description=CU2 mini computer-use improvement loop cycle
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment="PYTHONDONTWRITEBYTECODE=1"
+Environment="GIT_TERMINAL_PROMPT=0"
+Environment="DESKAGENT_IMPROVEMENT_STATE_DIR=%h/.local/share/cu2-improvement"
+Environment="DESKAGENT_IMPROVEMENT_INBOX_DIR=%h/.local/share/cu2-improvement/inbox"
+Environment="DESKAGENT_IMPROVEMENT_DIGEST_DIR=%h/.local/share/cu2-improvement/digest"
+Environment="DESKAGENT_IMPROVEMENT_REPO_CLONE=%h/.local/share/cu2-improvement/source"
+Environment="DESKAGENT_IMPROVEMENT_WORKTREES_DIR=%h/.local/share/cu2-improvement/worktrees"
+# Keep installed CLI/receiver files separate from the dedicated Git clone.
+WorkingDirectory=%h/.local/share/cu2-improvement
+# Replace /ABS/PATH/TO/python3.12 and /ABS/PATH/TO/installed-src with pinned paths.
+# Add --no-edits to run ingestion + digest only.
+ExecStart=/usr/bin/env PYTHONPATH=/ABS/PATH/TO/installed-src /ABS/PATH/TO/python3.12 -m deskagent.improvement.cli \
+  --state-dir ${DESKAGENT_IMPROVEMENT_STATE_DIR} \
+  cycle \
+  --inbox-dir ${DESKAGENT_IMPROVEMENT_INBOX_DIR} \
+  --digest-dir ${DESKAGENT_IMPROVEMENT_DIGEST_DIR} \
+  --repo-clone ${DESKAGENT_IMPROVEMENT_REPO_CLONE} \
+  --worktrees-dir ${DESKAGENT_IMPROVEMENT_WORKTREES_DIR} \
+  --no-edits
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=900

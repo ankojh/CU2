@@ -1,0 +1,14 @@
+# Example forced-command authorized_keys entry on the Mac mini.
+# One unique keypair per source host; NEVER reuse a key across hosts.
+# Keep installed receiver CLI files separate from the dedicated Git clone
+# (~/.local/share/cu2-improvement/source).
+#
+# Permissions required:
+#   ~/.ssh                         -> 0700
+#   ~/.ssh/authorized_keys         -> 0600
+#   ~/.local/share/cu2-improvement -> 0700
+#
+# Receiver binds host identity via --host bmbp and refuses any non-empty
+# SSH_ORIGINAL_COMMAND, shell execution, forwarding, or PTY allocation.
+
+command="/ABS/PATH/TO/python3.12 /ABS/PATH/TO/installed-receiver/scripts/improvement_receiver.py --host bmbp --inbox-dir /ABS/PATH/TO/.local/share/cu2-improvement/inbox",restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPLACEHOLDER_REPLACE_WITH_UNIQUE_BMBP_PUBLIC_KEY bmbp-cu2-telemetry

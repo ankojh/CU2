@@ -1,0 +1,623 @@
+"""Offline sender/receiver tests for the CU2 improvement telemetry (ticket section 4)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from deskagent.improvement import receiver, schema, sender
+from deskagent.improvement.receiver import ReceiverError, receive_batch_bytes
+from deskagent.improvement.schema import SchemaValidationError
+from deskagent.improvement.sender import SenderConfig, SenderRunResult, run_sender_once
+from deskagent.improvement.store import ImprovementStore
+
+SALT = b"s" * 32
+REPO = Path(__file__).resolve().parents[2]
+
+SECRETS = (
+    "https://internal.example.com/x?q=1",
+    "/Users/alice/Documents/plan.txt",
+    "alice@example.com",
+    "sk-SYNTHETIC0123456789",
+    "ghp_SYNTHETICabcdef",
+    "Bearer abc.def.ghi",
+    "line1\nline2\x07",
+)
+
+
+def raw(event: str = "run_start", at: float = 1.0, run: str = "run-a", **extra: Any) -> str:
+    return json.dumps({"event": event, "at": at, "run": run, **extra}) + "\n"
+
+
+def sanitize(payload: dict[str, Any], seq: int = 1) -> dict[str, Any]:
+    return schema.sanitize_raw_event(
+        payload, host_id="bmbp", id_salt=SALT, seq=seq, file_hash="f", line_offset=seq
+    )
+
+
+def batch_bytes(
+    *,
+    host: str = "bmbp",
+    batch_id: str = "a" * 32,
+    events: list[dict[str, Any]] | None = None,
+    health: dict[str, int] | None = None,
+) -> bytes:
+    batch = {
+        "v": 1,
+        "format": schema.BATCH_FORMAT_V1,
+        "batch_id": batch_id,
+        "host": host,
+        "source_rev": "unknown",
+        "created_at": "2027-01-01T00:00:00Z",
+        "events": events if events is not None else [sanitize({"event": "run_start", "at": 1})],
+        "health": health or {},
+    }
+    return json.dumps(batch).encode()
+
+
+def config(root: Path, **kwargs: Any) -> SenderConfig:
+    (root / "runs").mkdir(parents=True, exist_ok=True)
+    kwargs.setdefault("host", "bmbp")
+    kwargs.setdefault("inbox_dir", root / "inbox")
+    return SenderConfig(runs_dir=root / "runs", state_dir=root / "state", **kwargs)
+
+
+def write(cfg: SenderConfig, name: str, text: str, mode: str = "a") -> Path:
+    path = cfg.runs_dir / name
+    with path.open(mode, encoding="utf-8") as handle:
+        handle.write(text)
+    return path
+
+
+def inbox_events(inbox: Path, host: str = "bmbp") -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for path in sorted((inbox / host).glob("*.json")):
+        events.extend(json.loads(path.read_text())["events"])
+    return sorted(events, key=lambda e: int(e["seq"]))
+
+
+def failing_transport(data: bytes, cfg: SenderConfig) -> dict[str, Any]:
+    raise RuntimeError("offline")
+
+
+def good_transport(inbox: Path) -> Any:
+    def send(data: bytes, cfg: SenderConfig) -> dict[str, Any]:
+        return receive_batch_bytes(
+            data, host=cfg.host, inbox_dir=inbox, check_ssh_original_command=False
+        )
+
+    return send
+
+
+# --- schema -----------------------------------------------------------------
+
+
+def test_sanitize_drops_content_and_synthetic_secrets() -> None:
+    payload: dict[str, Any] = {
+        "event": "action_end",
+        "at": 2.0,
+        "run": SECRETS[0],
+        "id": SECRETS[1],
+    }
+    for index, key in enumerate(sorted(schema.FORBIDDEN_CONTENT_KEYS)):
+        payload[key] = SECRETS[index % len(SECRETS)]
+    # Arbitrary content under permitted keys must be bucketed or dropped too.
+    for key in ("outcome", "reason", "code", "error_code", "route", "source", "model", "tool"):
+        payload[key] = SECRETS[3]
+    payload["worker"] = SECRETS[2]
+    payload["attempts"] = SECRETS[4]
+    payload["ok"] = SECRETS[5]
+    event = sanitize(payload)
+    serialized = json.dumps(event)
+    for secret in (*SECRETS, "SYNTHETIC", "alice", "internal.example"):
+        assert secret not in serialized
+    assert event["tool"] == "other"
+    assert "metrics" not in event and "flags" not in event
+    assert not set(event) & schema.FORBIDDEN_CONTENT_KEYS
+
+
+def test_unknown_event_and_tool_use_safe_buckets() -> None:
+    event = sanitize({"event": "evil /home/x", "at": 1, "tool": "rm -rf"})
+    assert (event["event"], event["event_bucket"]) == ("unknown_event", "unknown")
+    assert (event["tool"], event["tool_family"]) == ("other", "other")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"prompt": "x"},
+        {"extra": 1},
+        {"outcome": SECRETS[0]},
+        {"metrics": {"duration_ms": float("inf")}},
+        {"metrics": {"duration_ms": -1}},
+        {"metrics": {"secret_metric": 1}},
+        {"flags": {"ok": 1}},
+        {"run": "raw-run-name"},
+        {"host": "other-host"},
+    ],
+)
+def test_validator_rejects_unsafe_events(mutation: dict[str, Any]) -> None:
+    event = sanitize({"event": "run_start", "at": 1}) | mutation
+    with pytest.raises(SchemaValidationError):
+        schema.validate_v1_event(event, expected_host="bmbp")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"{not json",
+        b'{"a":1,"a":2}',
+        b'{"a":"\x00"}',
+        b'{"a":NaN}',
+        b'{"a":Infinity}',
+        b'{"a":-Infinity}',
+        b"\xff\xfe",
+        b'{"a":"' + b"x" * 200 + b'"}',
+    ],
+)
+def test_strict_json_rejects(payload: bytes) -> None:
+    with pytest.raises(SchemaValidationError):
+        schema.parse_strict_json_bytes(payload, max_bytes=100)
+
+
+# --- receiver ---------------------------------------------------------------
+
+
+def run_receiver_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    data: bytes,
+    args: list[str],
+) -> tuple[int, dict[str, Any]]:
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    code = receiver.main(args)
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_receiver_cli_binds_host_and_rejects_remote_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["--host", "bmbp", "--inbox-dir", str(tmp_path / "in")]
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    code, ack = run_receiver_cli(monkeypatch, capsys, batch_bytes(host="intruder"), args)
+    assert (code, ack["persisted"]) == (receiver.EXIT_BAD_REQUEST, False)
+
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "cat /etc/passwd")
+    code, ack = run_receiver_cli(monkeypatch, capsys, batch_bytes(), args)
+    assert (code, ack["error"]) == (receiver.EXIT_BAD_REQUEST, "command_rejected")
+    assert not (tmp_path / "in").exists()
+
+
+def test_receiver_cli_caps_stdin_before_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    stream = io.BytesIO(b"{" * 10_000)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stream))
+    code = receiver.main(["--host", "bmbp", "--inbox-dir", str(tmp_path), "--max-bytes", "64"])
+    assert code == receiver.EXIT_BAD_REQUEST
+    assert json.loads(capsys.readouterr().out)["error"] == "payload_too_large"
+    assert stream.tell() <= 10_000
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_receiver_persists_privately_before_ack_and_replays(tmp_path: Path) -> None:
+    inbox = tmp_path / "in"
+    ack = receive_batch_bytes(batch_bytes(), host="bmbp", inbox_dir=inbox)
+    target = inbox / "bmbp" / f"{'a' * 32}.json"
+    assert ack["persisted"] and not ack["duplicate"] and target.is_file()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+    stored = target.read_bytes()
+
+    # Identical bytes: the captured_at inside the event must not be regenerated.
+    replay = receive_batch_bytes(stored, host="bmbp", inbox_dir=inbox)
+    assert replay["duplicate"] is True
+    with pytest.raises(ReceiverError) as conflict:
+        receive_batch_bytes(batch_bytes(health={"gaps": 9}), host="bmbp", inbox_dir=inbox)
+    assert conflict.value.code == "batch_id_conflict"
+    assert target.read_bytes() == stored
+
+
+def test_receiver_does_not_ack_when_persistence_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(path: Path, data: bytes) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(receiver, "atomic_write_private", boom)
+    with pytest.raises(ReceiverError) as failure:
+        receive_batch_bytes(batch_bytes(), host="bmbp", inbox_dir=tmp_path)
+    assert failure.value.code == "storage_error"
+
+
+def test_receiver_rejects_symlinks(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep")
+    (tmp_path / "in" / "bmbp").mkdir(parents=True)
+    (tmp_path / "in" / "bmbp" / f"{'a' * 32}.json").symlink_to(outside)
+    with pytest.raises(ReceiverError):
+        receive_batch_bytes(batch_bytes(), host="bmbp", inbox_dir=tmp_path / "in")
+    assert outside.read_text() == "keep"
+
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "in2").mkdir()
+    (tmp_path / "in2" / "bmbp").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ReceiverError):
+        receive_batch_bytes(batch_bytes(), host="bmbp", inbox_dir=tmp_path / "in2")
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
+def test_standalone_receiver_script(tmp_path: Path) -> None:
+    env = {k: v for k, v in os.environ.items() if k not in ("SSH_ORIGINAL_COMMAND", "PYTHONPATH")}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "scripts" / "improvement_receiver.py"),
+            "--host",
+            "bmbp",
+            "--inbox-dir",
+            str(tmp_path / "in"),
+        ],
+        input=batch_bytes(),
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["persisted"] is True
+
+
+# --- sender -----------------------------------------------------------------
+
+
+def test_incremental_tail_partial_line_and_restart(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    write(cfg, "a.jsonl", raw() + '{"event":"result","at":2,')
+    assert run_sender_once(cfg).new_events == 1
+    assert run_sender_once(cfg).new_events == 0
+    write(cfg, "a.jsonl", '"run":"run-a"}\n')
+    assert run_sender_once(cfg).new_events == 1
+    assert run_sender_once(cfg).new_events == 0
+    events = inbox_events(tmp_path / "inbox")
+    assert [e["event"] for e in events] == ["run_start", "result"]
+    assert [e["seq"] for e in events] == [1, 2]
+    assert events[1]["t_rel_ms"] == 1000.0
+
+
+def test_replacement_truncation_and_pruning(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    path = write(cfg, "a.jsonl", raw() + raw("result", 2))
+    run_sender_once(cfg)
+
+    replacement = tmp_path / "new"
+    replacement.write_text(raw(run="run-b", at=5), encoding="utf-8")
+    os.replace(replacement, path)
+    result = run_sender_once(cfg)
+    assert (result.new_events, result.replaced_files) == (1, 1)
+
+    path.write_text(raw("result", 6), encoding="utf-8")  # same inode, shorter
+    result = run_sender_once(cfg)
+    assert result.new_events == 1 and result.gaps == 1
+
+    path.unlink()
+    result = run_sender_once(cfg)
+    assert result.pruned_files == 1
+    assert sender.sender_status(cfg.state_dir)["tracked_files"] == 0
+
+
+def test_fifty_file_pruning_is_tracked(tmp_path: Path) -> None:
+    cfg = config(tmp_path, backfill_files=100)
+    for index in range(50):
+        write(cfg, f"{index:02d}.jsonl", raw(run=f"r{index}") + raw("result", 2, f"r{index}"))
+    assert run_sender_once(cfg).new_events == 100
+    for index in range(10):
+        (cfg.runs_dir / f"{index:02d}.jsonl").unlink()
+    result = run_sender_once(cfg)
+    assert (result.pruned_files, result.gaps, result.new_events) == (10, 0, 0)
+
+
+def test_concurrent_worker_files(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    write(cfg, "w1.jsonl", raw(worker="one"))
+    write(cfg, "w2.jsonl", raw(worker="two"))
+    run_sender_once(cfg)
+    write(cfg, "w2.jsonl", raw("result", 3, worker="two"))
+    write(cfg, "w1.jsonl", raw("result", 2, worker="one"))
+    run_sender_once(cfg)
+    events = inbox_events(tmp_path / "inbox")
+    assert len({e["event_key"] for e in events}) == 4
+    assert len({e["worker"] for e in events}) == 2
+    assert len({e["run"] for e in events}) == 1
+
+
+def test_bounded_initial_line_backfill(tmp_path: Path) -> None:
+    cfg = config(tmp_path, backfill_lines=2)
+    write(cfg, "a.jsonl", raw() + raw("engine_ready", 2) + raw("scene_ready", 3) + raw("result", 4))
+    result = run_sender_once(cfg)
+    assert (result.new_events, result.backfill_truncated) == (2, 2)
+    # run_start fell outside the window but still anchors relative time.
+    assert inbox_events(tmp_path / "inbox")[-1]["t_rel_ms"] == 3000.0
+
+
+def test_bounded_initial_file_backfill_first_cycle(tmp_path: Path) -> None:
+    cfg = config(tmp_path, backfill_files=2)
+    for index in range(5):
+        write(cfg, f"{index}.jsonl", raw(run=f"r{index}"))
+    result = run_sender_once(cfg)
+    assert (result.new_events, result.backfill_truncated) == (2, 3)
+
+
+def test_files_skipped_by_backfill_stay_skipped_until_appended(tmp_path: Path) -> None:
+    cfg = config(tmp_path, backfill_files=2)
+    for index in range(5):
+        os.utime(write(cfg, f"{index}.jsonl", raw(run=f"r{index}")), (index, index))
+    assert [run_sender_once(cfg).new_events for _ in range(3)] == [2, 0, 0]
+    write(cfg, "0.jsonl", raw("result", 2, "r0"))
+    result = run_sender_once(cfg)
+    assert (result.new_events, result.pruned_files) == (1, 0)
+
+
+def test_missing_runs_dir_does_not_consume_the_initial_backfill(tmp_path: Path) -> None:
+    cfg = config(tmp_path, backfill_files=2)
+    cfg.runs_dir.rmdir()
+    first = run_sender_once(cfg)
+    assert (first.new_events, first.gaps) == (0, 1)
+    assert sender.sender_status(cfg.state_dir)["backfill_done"] is False
+    cfg.runs_dir.mkdir()
+    for index in range(5):
+        write(cfg, f"{index}.jsonl", raw(run=f"r{index}"))
+    later = [run_sender_once(cfg).new_events for _ in range(3)]
+    assert [first.new_events, *later] == [0, 2, 0, 0]
+
+
+def test_initial_backfill_is_bounded_by_bytes(tmp_path: Path) -> None:
+    assert sender.INITIAL_BACKFILL_MAX_BYTES == 256 * 1024
+    line = raw("engine_ready", 2)
+    cfg = config(tmp_path, backfill_max_bytes=len(line) * 2 + 5)
+    write(cfg, "a.jsonl", line * 10)
+    result = run_sender_once(cfg)
+    assert (result.new_events, result.malformed) == (2, 0)
+    assert result.backfill_truncated >= 1
+    assert run_sender_once(cfg).new_events == 0
+    write(cfg, "a.jsonl", line)
+    assert run_sender_once(cfg).new_events == 1
+
+
+def test_incremental_reads_are_bounded_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert sender.MAX_INCREMENTAL_READ_BYTES == 4 * 1024 * 1024
+    line = raw("engine_ready", 2)
+    cfg = config(tmp_path)
+    write(cfg, "a.jsonl", line)
+    run_sender_once(cfg)
+    monkeypatch.setattr(sender, "MAX_INCREMENTAL_READ_BYTES", len(line) * 2 + 5)
+    write(cfg, "a.jsonl", line * 5)
+    assert [run_sender_once(cfg).new_events for _ in range(4)] == [2, 2, 1, 0]
+
+
+def test_oversized_line_does_not_stall_tailing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config(tmp_path)
+    write(cfg, "a.jsonl", raw())
+    run_sender_once(cfg)
+    monkeypatch.setattr(sender, "MAX_INCREMENTAL_READ_BYTES", 256)
+    write(cfg, "a.jsonl", "x" * 1000 + "\n" + raw("result", 2))
+    assert sum(run_sender_once(cfg).new_events for _ in range(10)) == 1
+
+
+def test_self_activity_is_excluded(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    write(
+        cfg,
+        "a.jsonl",
+        raw(improvement_self=True) + raw(source="improvement_loop") + raw("result", 2),
+    )
+    assert run_sender_once(cfg).new_events == 1
+
+
+def test_malformed_lines_and_secrets_never_reach_the_inbox(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    write(
+        cfg,
+        "a.jsonl",
+        "garbage\n"
+        + '{"event":"run_start","event":"result","at":1}\n'
+        + '{"event":"run_start","at":NaN}\n'
+        + '{"event":"run_start","at":1e999}\n'
+        + raw(prompt=SECRETS[3], url=SECRETS[0], app=SECRETS[1], tool="evil-tool", attempts=-1),
+    )
+    result = run_sender_once(cfg)
+    assert (result.new_events, result.malformed) == (1, 4)
+    blob = "".join(p.read_text() for p in (tmp_path / "inbox" / "bmbp").iterdir())
+    for secret in ("SYNTHETIC", "alice", "internal.example", "evil-tool"):
+        assert secret not in blob
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"event":"run_start","at":1' + "0" * 400 + "}\n",
+        '{"event":"run_start","at":1,"attempts":1' + "0" * 400 + "}\n",
+        "[" * 30_000 + "]" * 30_000 + "\n",
+    ],
+    ids=["huge-at", "huge-metric", "deep-nesting"],
+)
+def test_hostile_line_is_counted_not_fatal(tmp_path: Path, line: str) -> None:
+    cfg = config(tmp_path)
+    write(cfg, "a.jsonl", line + raw())
+    result = run_sender_once(cfg)
+    assert (result.new_events, result.malformed) == (1, 1)
+
+
+def test_offline_backoff_and_force_retry(tmp_path: Path) -> None:
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini", backoff_base_s=10, backoff_max_s=15)
+    write(cfg, "a.jsonl", raw())
+    attempts: list[int] = []
+
+    def offline(data: bytes, _: SenderConfig) -> dict[str, Any]:
+        attempts.append(1)
+        raise RuntimeError("offline")
+
+    def at(now: float, active: SenderConfig = cfg) -> SenderRunResult:
+        return run_sender_once(active, now_s=lambda: now, ssh_transport=offline)
+
+    assert (at(1000).ok, len(attempts)) == (False, 1)
+    assert at(1009).deferred_backoff and len(attempts) == 1
+    at(1010)
+    assert len(attempts) == 2
+    assert sender.sender_status(cfg.state_dir)["retry"]["next_attempt_at"] == 1025.0  # capped
+    forced = config(tmp_path, mode="ssh", ssh_alias="mini", force_retry=True)
+    assert not at(1011, forced).deferred_backoff and len(attempts) == 3
+
+    result = run_sender_once(
+        forced, now_s=lambda: 1012, ssh_transport=good_transport(tmp_path / "inbox")
+    )
+    assert (result.ok, result.sent_batches, result.pending_outbox) == (True, 1, 0)
+
+
+def test_lost_ack_replay_is_idempotent(tmp_path: Path) -> None:
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini", force_retry=True)
+    write(cfg, "a.jsonl", raw())
+    deliver = good_transport(tmp_path / "inbox")
+
+    def lose_ack(data: bytes, active: SenderConfig) -> dict[str, Any]:
+        deliver(data, active)
+        raise RuntimeError("connection_lost")
+
+    assert run_sender_once(cfg, ssh_transport=lose_ack).pending_outbox == 1
+    result = run_sender_once(cfg, ssh_transport=deliver)
+    assert (result.duplicate_batches, result.pending_outbox) == (1, 0)
+    assert len(inbox_events(tmp_path / "inbox")) == 1
+
+
+def test_mismatched_ack_keeps_batch_queued(tmp_path: Path) -> None:
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini")
+    write(cfg, "a.jsonl", raw())
+    result = run_sender_once(
+        cfg, ssh_transport=lambda d, c: {"ok": True, "persisted": True, "host": "bmbp"}
+    )
+    assert (result.ok, result.pending_outbox, result.last_error) == (
+        False,
+        1,
+        "receiver_ack_mismatch",
+    )
+
+
+def test_bounded_outbox_surfaces_overflow_to_the_store(tmp_path: Path) -> None:
+    cfg = config(
+        tmp_path,
+        mode="ssh",
+        ssh_alias="mini",
+        max_outbox_batches=1,
+        max_events_per_batch=1,
+        force_retry=True,
+    )
+    write(cfg, "a.jsonl", raw() + raw("engine_ready", 2) + raw("result", 3))
+    result = run_sender_once(cfg, ssh_transport=failing_transport)
+    assert (result.pending_outbox, result.dropped_overflow) == (1, 2)
+
+    deliver = good_transport(tmp_path / "inbox")
+    run_sender_once(cfg, ssh_transport=deliver)
+    write(cfg, "a.jsonl", raw("interrupt", 4))
+    run_sender_once(cfg, ssh_transport=deliver)
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        store.ingest_inbox(tmp_path / "inbox")
+        assert store.list_health()[0]["dropped_overflow"] == 2
+
+
+def test_two_hosts_and_late_batches_keep_exact_counts(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    for host in ("bmbp", "mini2"):
+        cfg = config(tmp_path / host, host=host, inbox_dir=inbox)
+        write(cfg, "a.jsonl", raw() + raw("result", 2))
+        assert run_sender_once(cfg).ok
+
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        assert store.ingest_inbox(inbox).events_inserted == 4
+        for batch_id, gaps in (("b" * 32, 5), ("c" * 32, 1)):
+            late = sanitize({"event": "engine_ready", "at": 1.5}, seq=int(gaps) + 10)
+            receive_batch_bytes(
+                batch_bytes(batch_id=batch_id, events=[late], health={"gaps": gaps}),
+                host="bmbp",
+                inbox_dir=inbox,
+            )
+            store.ingest_inbox(inbox)
+        health = {row["host"]: row for row in store.list_health()}
+        assert (health["bmbp"]["gaps"], health["mini2"]["gaps"]) == (5, 0)
+        assert (health["bmbp"]["total_events"], health["mini2"]["total_events"]) == (4, 2)
+        assert store.get_summary_counts()["events"] == 6
+        assert store.ingest_inbox(inbox).batches_seen == 0
+
+
+def test_conflicting_batch_is_quarantined_after_ingest(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    receive_batch_bytes(batch_bytes(), host="bmbp", inbox_dir=inbox)
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        store.ingest_inbox(inbox)
+        receive_batch_bytes(batch_bytes(health={"gaps": 1}), host="bmbp", inbox_dir=inbox)
+        assert store.ingest_inbox(inbox).batches_invalid == 1
+        assert store.ingest_inbox(inbox).batches_invalid == 0
+
+
+def test_oversized_generation_does_not_poison_ingest(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    write(cfg, "a.jsonl", raw(generation=10**30))
+    run_sender_once(cfg)
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        store.ingest_inbox(tmp_path / "inbox")
+
+
+def test_ssh_command_is_hardened(tmp_path: Path) -> None:
+    cfg = config(
+        tmp_path,
+        mode="ssh",
+        ssh_alias="mini",
+        ssh_config=tmp_path / "cfg",
+        known_hosts=tmp_path / "kh",
+        identity_file=tmp_path / "key",
+    )
+    command = sender.build_ssh_command(cfg)
+    for option in (
+        "BatchMode=yes",
+        "StrictHostKeyChecking=yes",
+        "ClearAllForwardings=yes",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "RequestTTY=no",
+        "IdentitiesOnly=yes",
+        f"UserKnownHostsFile={tmp_path / 'kh'}",
+    ):
+        assert command[command.index(option) - 1] == "-o"
+    assert command[command.index("-F") + 1] == str(tmp_path / "cfg")
+    assert command[command.index("-i") + 1] == str(tmp_path / "key")
+    assert command[-2:] == ["--", "mini"]  # no remote command
+
+    bare = sender.build_ssh_command(config(tmp_path, ssh_alias="mini"))
+    assert "-F" not in bare and "-i" not in bare
+    for alias in (None, "-oProxyCommand=x", "a\x00b"):
+        with pytest.raises(ValueError):
+            sender.build_ssh_command(config(tmp_path, ssh_alias=alias))
+
+
+def test_file_mode_end_to_end_into_store(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    write(cfg, "2027-01-01-abc.jsonl", raw() + raw("change_verified", 1.5) + raw("result", 2))
+    argv = ["--host", "bmbp", "--runs-dir", str(cfg.runs_dir), "--state-dir", str(cfg.state_dir)]
+    assert sender.main([*argv, "--mode", "file", "--inbox-dir", str(tmp_path / "inbox")]) == 0
+    with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
+        assert store.ingest_inbox(tmp_path / "inbox").events_inserted == 3
+        assert store.get_summary_counts()["processed_batches"] == 1
+    for path in cfg.state_dir.rglob("*"):
+        assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
