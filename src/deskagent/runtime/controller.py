@@ -1417,6 +1417,26 @@ def _terminal_journal_fields(status: TerminalStatus) -> tuple[str, str]:
     return ("FAILED", ErrorCode.REFUSAL.value)
 
 
+# Action deadlines are rounded down to whole milliseconds, a little before the wall limit.
+_WALL_ROUNDING_NS = 20_000_000
+
+
+def _ended_by_wall_limit(state: _RunState, reason: str) -> bool:
+    """An action can see the wall limit just before the watchdog does.
+
+    It then ends by itself, or trips the same automatic stop. Both are the time
+    limit, not somebody's stop: that one carries its own reason.
+    """
+    if reason not in ("stop_latched", "deadline_elapsed"):
+        return False
+    ended_ns = state.now_ns()
+    if state.controller.stopped:
+        if state.controller.reason is not StopReason.OTHER:
+            return False
+        ended_ns = state.controller.fence_ns or 0
+    return ended_ns >= state.guard.wall_deadline_ns - _WALL_ROUNDING_NS
+
+
 def _report_from_state(
     state: _RunState,
     *,
@@ -1431,7 +1451,8 @@ def _report_from_state(
     issues: Sequence[Issue] = (),
     remaining_goal: RemainingGoal | None = None,
 ) -> RunReport:
-    if state.wall_expired:
+    if state.wall_expired or (not state.budget_expired and _ended_by_wall_limit(state, reason)):
+        state.wall_expired = True
         status = TerminalStatus.CANCELLED
         reason = "wall_limit_exceeded"
     elif state.budget_expired and status != TerminalStatus.VERIFIED:
