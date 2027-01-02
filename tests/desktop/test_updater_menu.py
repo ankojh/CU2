@@ -86,3 +86,17 @@ def test_updater_scripts_parse(name: str) -> None:
         timeout=30,
     )
     assert done.returncode == 0, done.stderr
+
+
+def test_updater_menu_checks_status_file_before_open() -> None:
+    source = (MAC / "UpdaterMenu.swift").read_text(encoding="utf-8")
+    load_fn = source[source.index("static func loadStatus") :]
+    lstat_pos = load_fn.index("lstat(statusURL.path, &preInfo)")
+    open_pos = load_fn.index("Darwin.open(statusURL.path")
+    assert lstat_pos < open_pos
+    precheck = load_fn[lstat_pos:open_pos]
+    assert "(preInfo.st_mode & S_IFMT) == S_IFREG" in precheck
+    assert "preInfo.st_size <= maxStatusBytes" in precheck
+    assert "O_NONBLOCK" in load_fn[open_pos : open_pos + 120]
+    for code in ("requirement_mismatch", "release_not_on_main", "install_interrupted"):
+        assert f'case "{code}":' in source

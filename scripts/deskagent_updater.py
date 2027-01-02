@@ -34,6 +34,7 @@ from typing import Any, Literal
 
 REPO_URL = "https://github.com/ankojh/CU2.git"
 RELEASE_BRANCH = "release"
+MAIN_BRANCH = "main"
 STATUS_VERSION = 1
 
 DEFAULT_COOLDOWN_SECONDS = 300.0
@@ -55,10 +56,13 @@ STATE_FILENAME = "state.json"
 SETTINGS_FILENAME = "settings.json"
 LOCK_FILENAME = "updater.lock"
 INSTALL_NOW_FILENAME = "install-now"
+PENDING_INSTALL_FILENAME = "pending-install.json"
 
 HEX_REV_RE = re.compile(r"^[0-9a-f]{7,40}$")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HID_IDLE_TIME_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
+PROMPT_STATE_RE = re.compile(r"^prompt-state-([1-9][0-9]*)(?:-(.+))?\.json$")
+DESIGNATED_REQ_RE = re.compile(r"^designated\s*=>\s*(.+)$", re.MULTILINE)
 
 BuildKind = Literal["none", "native", "complete"]
 UpdaterState = Literal[
@@ -123,6 +127,7 @@ _COMMIT_BLOCK_CODES = frozenset(
         "source_revision_mismatch",
         "dev_harness_build",
         "signature_cdhash",
+        "requirement_mismatch",
         "incomplete_bundle",
         "retry_limit_reached",
     }
@@ -494,6 +499,22 @@ def _ensure_clone_and_fetch(config: UpdaterConfig, run: CommandRunner) -> str:
             raise UpdaterRetryableError(
                 "fetch_failed", _brief_error(cloned, "Could not clone release branch.")
             )
+        fetched_main = run(
+            _git_cmd(
+                repo_dir,
+                "fetch",
+                "--prune",
+                "origin",
+                f"+refs/heads/{MAIN_BRANCH}:refs/remotes/origin/{MAIN_BRANCH}",
+            ),
+            None,
+            env,
+            FETCH_TIMEOUT_SECONDS,
+        )
+        if fetched_main.returncode != 0:
+            raise UpdaterRetryableError(
+                "fetch_failed", _brief_error(fetched_main, "Could not fetch main branch.")
+            )
     else:
         _check_not_symlink(repo_dir)
         remote = run(
@@ -511,6 +532,7 @@ def _ensure_clone_and_fetch(config: UpdaterConfig, run: CommandRunner) -> str:
                 "--prune",
                 "origin",
                 f"+refs/heads/{RELEASE_BRANCH}:refs/remotes/origin/{RELEASE_BRANCH}",
+                f"+refs/heads/{MAIN_BRANCH}:refs/remotes/origin/{MAIN_BRANCH}",
             ),
             None,
             env,
@@ -518,7 +540,7 @@ def _ensure_clone_and_fetch(config: UpdaterConfig, run: CommandRunner) -> str:
         )
         if fetched.returncode != 0:
             raise UpdaterRetryableError(
-                "fetch_failed", _brief_error(fetched, "Could not fetch release branch.")
+                "fetch_failed", _brief_error(fetched, "Could not fetch release and main branches.")
             )
     resolved = run(
         _git_cmd(
@@ -531,6 +553,27 @@ def _ensure_clone_and_fetch(config: UpdaterConfig, run: CommandRunner) -> str:
     sha = resolved.stdout.strip().lower()
     if resolved.returncode != 0 or not FULL_SHA_RE.match(sha):
         raise UpdaterRetryableError("fetch_failed", "Could not resolve origin/release commit SHA.")
+    resolved_main = run(
+        _git_cmd(
+            repo_dir, "rev-parse", "--verify", f"refs/remotes/origin/{MAIN_BRANCH}^{{commit}}"
+        ),
+        None,
+        env,
+        CMD_TIMEOUT_SECONDS,
+    )
+    main_sha = resolved_main.stdout.strip().lower()
+    if resolved_main.returncode != 0 or not FULL_SHA_RE.match(main_sha):
+        raise UpdaterRetryableError("fetch_failed", "Could not resolve origin/main commit SHA.")
+    on_main = _is_ancestor(config, sha, main_sha, run)
+    if on_main is False:
+        raise UpdaterBlocked(
+            "release_not_on_main",
+            "Release commit is not in origin/main history; leaving installed app untouched.",
+        )
+    if on_main is None:
+        raise UpdaterRetryableError(
+            "fetch_failed", "Could not verify release commit against origin/main."
+        )
     return sha
 
 
@@ -576,7 +619,7 @@ def _diff_changed_paths(
 ) -> list[str]:
     repo_dir = config.state_dir / "repo"
     res = run(
-        _git_cmd(repo_dir, "diff", "--name-only", base_sha, target_sha),
+        _git_cmd(repo_dir, "diff", "--name-only", "--no-renames", "-z", base_sha, target_sha),
         None,
         _git_env(config),
         CMD_TIMEOUT_SECONDS,
@@ -585,7 +628,7 @@ def _diff_changed_paths(
         raise UpdaterRetryableError(
             "diff_failed", _brief_error(res, "Could not compare installed and release commits.")
         )
-    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    return [entry for entry in res.stdout.split("\0") if entry]
 
 
 def _is_valid_python_root(path: Path) -> bool:
@@ -715,74 +758,18 @@ def _build_and_verify(
             raise UpdaterBlocked("build_blocked", msg)
         raise UpdaterRetryableError("build_failed", msg)
 
-    executable = built_app / "Contents" / "MacOS" / "DeskAgent"
-    if not built_app.is_dir() or not executable.is_file() or not os.access(executable, os.X_OK):
-        _remove_tree(build_dir)
-        raise UpdaterRetryableError(
-            "build_missing_app", "Build completed without a runnable DeskAgent.app."
+    try:
+        _verify_app_bundle(
+            config,
+            built_app,
+            target_sha,
+            build_kind,
+            run,
+            installed_has_local_speech=installed_has_local_speech,
         )
-
-    if _has_dev_harness_marker(built_app):
+    except (UpdaterBlocked, UpdaterRetryableError):
         _remove_tree(build_dir)
-        raise UpdaterBlocked("dev_harness_build", "Refusing a dev-harness build.")
-
-    built_rev = read_bundle_revision(built_app)
-    if built_rev is None:
-        _remove_tree(build_dir)
-        raise UpdaterBlocked(
-            "missing_source_revision",
-            "Built app is missing DeskAgentSourceRevision in Info.plist.",
-        )
-    if not target_sha.startswith(built_rev):
-        _remove_tree(build_dir)
-        raise UpdaterBlocked(
-            "source_revision_mismatch",
-            f"Built revision {built_rev[:12]} does not match release {target_sha[:12]}.",
-        )
-
-    if installed_has_local_speech and not _has_local_speech(built_app):
-        _remove_tree(build_dir)
-        raise UpdaterBlocked(
-            "local_speech_lost",
-            "Built app lost LocalSpeech; Xcode is required to build updates.",
-        )
-
-    if build_kind == "complete":
-        res_dir = built_app / "Contents" / "Resources"
-        if not (
-            _is_valid_python_root(res_dir / "python")
-            and (res_dir / "browser").is_dir()
-            and (res_dir / "site-packages").is_dir()
-        ):
-            _remove_tree(build_dir)
-            raise UpdaterBlocked(
-                "incomplete_bundle",
-                "Complete bundle is missing Python, site-packages, or browser resources.",
-            )
-    else:
-        verify = run(
-            ["codesign", "--verify", "--deep", "--strict", str(built_app)],
-            None,
-            _base_env(),
-            CMD_TIMEOUT_SECONDS,
-        )
-        if verify.returncode != 0:
-            _remove_tree(build_dir)
-            raise UpdaterRetryableError(
-                "signature_invalid", "Built app failed codesign verification."
-            )
-        req = run(["codesign", "-d", "-r-", str(built_app)], None, _base_env(), CMD_TIMEOUT_SECONDS)
-        if req.returncode != 0:
-            _remove_tree(build_dir)
-            raise UpdaterRetryableError(
-                "signature_invalid", "Could not inspect designated requirement of built app."
-            )
-        if "cdhash" in (req.stdout + "\n" + req.stderr).lower():
-            _remove_tree(build_dir)
-            raise UpdaterBlocked(
-                "signature_cdhash",
-                "Built app has a cdhash-based requirement; refusing to preserve permissions.",
-            )
+        raise
 
     _remove_tree(ready_dir)
     _ensure_owner_dir(ready_dir)
@@ -791,18 +778,146 @@ def _build_and_verify(
     return ready_app
 
 
+def _extract_designated_requirement(output: str) -> str | None:
+    match = DESIGNATED_REQ_RE.search(output)
+    if match is None:
+        return None
+    expr = match.group(1).strip()
+    return expr or None
+
+
+def _verify_designated_requirement(
+    installed_app: Path, candidate_app: Path, run: CommandRunner
+) -> None:
+    if not installed_app.is_dir():
+        return
+    env = _base_env()
+    installed_req = run(
+        ["codesign", "-d", "-r-", str(installed_app)], None, env, CMD_TIMEOUT_SECONDS
+    )
+    if installed_req.returncode != 0:
+        raise UpdaterBlocked(
+            "requirement_mismatch",
+            "Could not read designated requirement of installed app.",
+        )
+    req_expr = _extract_designated_requirement(installed_req.stdout + "\n" + installed_req.stderr)
+    if req_expr is None:
+        raise UpdaterBlocked(
+            "requirement_mismatch",
+            "Installed app has no designated requirement.",
+        )
+    check = run(
+        ["codesign", "--verify", "--deep", "--strict", f"-R={req_expr}", str(candidate_app)],
+        None,
+        env,
+        CMD_TIMEOUT_SECONDS,
+    )
+    if check.returncode != 0:
+        raise UpdaterBlocked(
+            "requirement_mismatch",
+            "Built app does not satisfy the installed app's designated requirement.",
+        )
+
+
+def _verify_app_bundle(
+    config: UpdaterConfig,
+    app_path: Path,
+    target_sha: str,
+    build_kind: Literal["native", "complete"],
+    run: CommandRunner,
+    *,
+    installed_has_local_speech: bool,
+) -> None:
+    executable = app_path / "Contents" / "MacOS" / "DeskAgent"
+    if not app_path.is_dir() or not executable.is_file() or not os.access(executable, os.X_OK):
+        raise UpdaterRetryableError(
+            "build_missing_app", "Build completed without a runnable DeskAgent.app."
+        )
+
+    if _has_dev_harness_marker(app_path):
+        raise UpdaterBlocked("dev_harness_build", "Refusing a dev-harness build.")
+
+    built_rev = read_bundle_revision(app_path)
+    if built_rev is None:
+        raise UpdaterBlocked(
+            "missing_source_revision",
+            "Built app is missing DeskAgentSourceRevision in Info.plist.",
+        )
+    if not target_sha.startswith(built_rev):
+        raise UpdaterBlocked(
+            "source_revision_mismatch",
+            f"Built revision {built_rev[:12]} does not match release {target_sha[:12]}.",
+        )
+
+    if installed_has_local_speech and not _has_local_speech(app_path):
+        raise UpdaterBlocked(
+            "local_speech_lost",
+            "Built app lost LocalSpeech; Xcode is required to build updates.",
+        )
+
+    if build_kind == "complete":
+        res_dir = app_path / "Contents" / "Resources"
+        if not (
+            _is_valid_python_root(res_dir / "python")
+            and (res_dir / "browser").is_dir()
+            and (res_dir / "site-packages").is_dir()
+        ):
+            raise UpdaterBlocked(
+                "incomplete_bundle",
+                "Complete bundle is missing Python, site-packages, or browser resources.",
+            )
+    else:
+        env = _base_env()
+        verify = run(
+            ["codesign", "--verify", "--deep", "--strict", str(app_path)],
+            None,
+            env,
+            CMD_TIMEOUT_SECONDS,
+        )
+        if verify.returncode != 0:
+            raise UpdaterRetryableError(
+                "signature_invalid", "Built app failed codesign verification."
+            )
+        req = run(["codesign", "-d", "-r-", str(app_path)], None, env, CMD_TIMEOUT_SECONDS)
+        if req.returncode != 0:
+            raise UpdaterRetryableError(
+                "signature_invalid", "Could not inspect designated requirement of built app."
+            )
+        if "cdhash" in (req.stdout + "\n" + req.stderr).lower():
+            raise UpdaterBlocked(
+                "signature_cdhash",
+                "Built app has a cdhash-based requirement; refusing to preserve permissions.",
+            )
+        _verify_designated_requirement(config.app_path, app_path, run)
+
+
+def _verify_clean_checkout(
+    config: UpdaterConfig, checkout_dir: Path, target_sha: str, run: CommandRunner
+) -> None:
+    _check_not_symlink(checkout_dir)
+    if not (checkout_dir / ".git").exists():
+        raise UpdaterRetryableError("checkout_failed", "Checkout is missing before install.")
+    env = _git_env(config)
+    head = run(_git_cmd(checkout_dir, "rev-parse", "HEAD"), None, env, CMD_TIMEOUT_SECONDS)
+    if head.returncode != 0 or head.stdout.strip().lower() != target_sha:
+        raise UpdaterRetryableError(
+            "checkout_failed", "Checkout HEAD does not match release commit."
+        )
+    dirty = run(_git_cmd(checkout_dir, "status", "--porcelain"), None, env, CMD_TIMEOUT_SECONDS)
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        raise UpdaterRetryableError("checkout_failed", "Checkout is not clean before install.")
+
+
 def _is_prompt_or_worker_running(config: UpdaterConfig, run: CommandRunner) -> str | None:
     env = _base_env()
     app_exec = str(config.app_path / "Contents" / "MacOS" / "DeskAgent")
     run_dir = config.support_dir / "run"
     if run_dir.is_dir() and not run_dir.is_symlink():
         for entry in sorted(run_dir.glob("prompt-state-*.json")):
-            name = entry.name
-            pid_str = name.removeprefix("prompt-state-").removesuffix(".json")
-            pid_part = pid_str.split("-", 1)[0]
-            if not pid_part.isdigit():
+            match = PROMPT_STATE_RE.match(entry.name)
+            if match is None:
                 continue
-            pid = int(pid_part)
+            pid = int(match.group(1))
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
@@ -908,10 +1023,286 @@ def _consume_install_request(state_dir: Path) -> bool:
     return True
 
 
+def _is_within_dir(child: Path, parent: Path) -> bool:
+    try:
+        parent_resolved = parent.resolve(strict=False)
+        child_resolved = child.resolve(strict=False)
+        if not child_resolved.is_relative_to(parent_resolved) or child_resolved == parent_resolved:
+            return False
+        cur = child
+        while cur != parent and cur != cur.parent:
+            if cur.is_symlink():
+                return False
+            cur = cur.parent
+        return True
+    except OSError:
+        return False
+
+
+def _app_is_running(config: UpdaterConfig, run: CommandRunner) -> bool:
+    app_exec = str(config.app_path / "Contents" / "MacOS" / "DeskAgent")
+    pgrep = run(["pgrep", "-f", f"^{app_exec}$"], None, _base_env(), CMD_TIMEOUT_SECONDS)
+    if pgrep.returncode != 0:
+        return False
+    return any(ln.strip().isdigit() for ln in pgrep.stdout.splitlines())
+
+
+def _launch_and_confirm_app(config: UpdaterConfig, run: CommandRunner) -> bool:
+    env = _base_env()
+    opened = run(["open", str(config.app_path)], None, env, CMD_TIMEOUT_SECONDS)
+    if opened.returncode != 0:
+        return False
+    app_exec = str(config.app_path / "Contents" / "MacOS" / "DeskAgent")
+    attempts = 20 if config.runner is None else 2
+    started_pid: int | None = None
+    for idx in range(attempts):
+        pgrep = run(["pgrep", "-f", f"^{app_exec}$"], None, env, CMD_TIMEOUT_SECONDS)
+        if pgrep.returncode == 0:
+            pid_str = next(
+                (ln.strip() for ln in pgrep.stdout.splitlines() if ln.strip().isdigit()), ""
+            )
+            if pid_str:
+                started_pid = int(pid_str)
+                break
+        if config.runner is None and idx + 1 < attempts:
+            time.sleep(0.25)
+    if started_pid is None:
+        return False
+    if config.runner is None:
+        time.sleep(1.5)
+        try:
+            os.kill(started_pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    return True
+
+
+def _restore_backup_app(
+    config: UpdaterConfig, backup_app: Path, backup_dir: Path | None, run: CommandRunner
+) -> None:
+    if config.app_path.exists() or config.app_path.is_symlink():
+        _remove_tree(config.app_path)
+    config.app_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(backup_app), str(config.app_path))
+    if backup_dir is not None:
+        with contextlib.suppress(OSError):
+            backup_dir.rmdir()
+    run(["open", str(config.app_path)], None, _base_env(), CMD_TIMEOUT_SECONDS)
+
+
+def _recover_pending_install(
+    config: UpdaterConfig,
+    pending_file: Path,
+    internal: dict[str, Any],
+    run: CommandRunner,
+    *,
+    now: float,
+    checked_at: str,
+    requested_now: bool,
+) -> dict[str, Any] | None:
+    _check_not_symlink(pending_file)
+    try:
+        os.lstat(pending_file)
+    except FileNotFoundError:
+        return None
+
+    pending = _read_json_dict(pending_file)
+    raw_target = pending.get("target_rev") if pending else None
+    target_rev = (
+        raw_target.strip().lower()
+        if isinstance(raw_target, str) and HEX_REV_RE.match(raw_target.strip().lower())
+        else internal.get("target_sha")
+    )
+
+    if _is_prompt_or_worker_running(config, run) is not None:
+        err_code = "prompt_running" if requested_now else None
+        reason = "Waiting for the current task to finish."
+        installed_rev = read_bundle_revision(config.app_path)
+        return _write_status(
+            config,
+            state="ready",
+            installed=installed_rev,
+            available=target_rev,
+            build_kind=internal.get("ready_build_kind"),
+            last_error=err_code,
+            reason=reason,
+            attempts=int(internal.get("attempts") or 0),
+            next_retry_at=None,
+            last_checked_at=checked_at,
+            last_installed_at=internal.get("last_installed_at"),
+            now=now,
+        )
+
+    backup_root = config.support_dir / "install-backups"
+    stage_root = config.state_dir / "stage"
+
+    def invalid_pending(msg: str) -> dict[str, Any]:
+        installed_rev = read_bundle_revision(config.app_path)
+        internal.update(last_error="install_interrupted", reason=msg)
+        _save_state(config, internal)
+        return _write_status(
+            config,
+            state="blocked",
+            installed=installed_rev,
+            available=target_rev,
+            build_kind=internal.get("ready_build_kind"),
+            last_error="install_interrupted",
+            reason=msg,
+            attempts=int(internal.get("attempts") or 0),
+            next_retry_at=None,
+            last_checked_at=checked_at,
+            last_installed_at=internal.get("last_installed_at"),
+            now=now,
+        )
+
+    if pending is None:
+        return invalid_pending("Pending install record is unreadable; leaving files untouched.")
+
+    dest_raw = pending.get("dest")
+    if not isinstance(dest_raw, str) or Path(dest_raw) != config.app_path:
+        return invalid_pending("Pending install record does not match the installed app path.")
+
+    backup_app: Path | None = None
+    backup_app_raw = pending.get("backup_app")
+    if isinstance(backup_app_raw, str) and backup_app_raw:
+        candidate = Path(backup_app_raw)
+        if not _is_within_dir(candidate, backup_root):
+            return invalid_pending("Pending install backup path is outside install-backups.")
+        backup_app = candidate
+
+    backup_dir: Path | None = None
+    backup_dir_raw = pending.get("backup_dir")
+    if isinstance(backup_dir_raw, str) and backup_dir_raw:
+        candidate_dir = Path(backup_dir_raw)
+        if not _is_within_dir(candidate_dir, backup_root):
+            return invalid_pending("Pending install backup directory is outside install-backups.")
+        backup_dir = candidate_dir
+
+    stage_app_raw = pending.get("stage_app")
+    if (
+        isinstance(stage_app_raw, str)
+        and stage_app_raw
+        and not _is_within_dir(Path(stage_app_raw), stage_root)
+    ):
+        return invalid_pending("Pending install stage path is outside updater stage folder.")
+
+    def clear_pending_and_temp() -> None:
+        with contextlib.suppress(OSError):
+            pending_file.unlink()
+        _remove_tree(config.state_dir / "build")
+        _remove_tree(config.state_dir / "stage")
+
+    def fail_recovered(code: str, reason: str) -> dict[str, Any]:
+        installed_rev = read_bundle_revision(config.app_path)
+        if isinstance(target_rev, str) and FULL_SHA_RE.match(target_rev):
+            return _record_retryable_failure(
+                config,
+                internal,
+                installed=installed_rev,
+                target_sha=target_rev,
+                build_kind=internal.get("ready_build_kind"),
+                code=code,
+                reason=reason,
+                now=now,
+                checked_at=checked_at,
+            )
+        internal.update(last_error=code, reason=reason)
+        _save_state(config, internal)
+        return _write_status(
+            config,
+            state="failed",
+            installed=installed_rev,
+            available=target_rev,
+            build_kind=internal.get("ready_build_kind"),
+            last_error=code,
+            reason=reason,
+            attempts=int(internal.get("attempts") or 0),
+            next_retry_at=None,
+            last_checked_at=checked_at,
+            last_installed_at=internal.get("last_installed_at"),
+            now=now,
+        )
+
+    if not config.app_path.exists() and not config.app_path.is_symlink():
+        if backup_app is not None and backup_app.is_dir():
+            _restore_backup_app(config, backup_app, backup_dir, run)
+            clear_pending_and_temp()
+            return fail_recovered(
+                "install_interrupted",
+                "Previous install was interrupted; restored previous app.",
+            )
+        clear_pending_and_temp()
+        return fail_recovered(
+            "install_interrupted",
+            "Previous install was interrupted and no backup was found.",
+        )
+
+    # Destination exists: ensure the app is actually running (if killed after swap).
+    running = _app_is_running(config, run)
+    if not running:
+        running = _launch_and_confirm_app(config, run)
+    if not running:
+        if backup_app is not None and backup_app.is_dir():
+            _restore_backup_app(config, backup_app, backup_dir, run)
+            clear_pending_and_temp()
+            return fail_recovered(
+                "install_failed",
+                "Interrupted install failed to start; restored previous app.",
+            )
+        clear_pending_and_temp()
+        return fail_recovered(
+            "install_interrupted",
+            "Interrupted install did not start and no backup was found.",
+        )
+
+    clear_pending_and_temp()
+    installed_now = read_bundle_revision(config.app_path)
+    target_matched = (
+        isinstance(target_rev, str)
+        and installed_now is not None
+        and (target_rev.startswith(installed_now) or installed_now.startswith(target_rev))
+    )
+    if target_matched:
+        _remove_tree(config.state_dir / "ready")
+        internal.update(
+            ready_sha=None,
+            ready_base_sha=None,
+            ready_build_kind=None,
+            blocked_sha=None,
+            blocked_error=None,
+            blocked_reason=None,
+            install_requested_sha=None,
+            attempts=0,
+            next_retry_at=None,
+            last_error=None,
+            reason=None,
+            last_installed_at=_iso_utc(now),
+        )
+        _save_state(config, internal)
+        return _write_status(
+            config,
+            state="up_to_date",
+            installed=installed_now,
+            available=None,
+            build_kind=None,
+            last_error=None,
+            reason="Finished starting app after interrupted install.",
+            attempts=0,
+            next_retry_at=None,
+            last_checked_at=checked_at,
+            last_installed_at=internal.get("last_installed_at"),
+            now=now,
+        )
+    return None
+
+
 def _install_ready_app(
     config: UpdaterConfig,
     checkout_dir: Path,
     ready_app: Path,
+    target_sha: str,
     run: CommandRunner,
     *,
     manual_request: bool,
@@ -944,6 +1335,8 @@ def _install_ready_app(
     env["DESKAGENT_SUPPORT_DIR"] = str(config.support_dir)
     env["DESKAGENT_STAGE_DIR"] = str(stage_dir)
     env["DESKAGENT_BACKUP_DIR"] = str(backup_dir)
+    env["DESKAGENT_PENDING_INSTALL_FILE"] = str(config.state_dir / PENDING_INSTALL_FILENAME)
+    env["DESKAGENT_TARGET_REV"] = target_sha
     env["DESKAGENT_DEV_SIGN"] = "identity"
 
     res = run(["bash", str(install_script)], checkout_dir, env, INSTALL_TIMEOUT_SECONDS)
@@ -957,6 +1350,13 @@ def _install_ready_app(
         return "deferred_busy"
 
     _remove_tree(config.state_dir / "ready")
+    if "requirement_mismatch" in combined:
+        raise UpdaterBlocked(
+            "requirement_mismatch",
+            _brief_error(
+                res, "Staged app does not satisfy the installed app's designated requirement."
+            ),
+        )
     raise UpdaterRetryableError(
         "install_failed", _brief_error(res, "dev_install.sh failed; backup retained.")
     )
@@ -1030,7 +1430,9 @@ def _record_retryable_failure(
     attempts = int(internal.get("attempts") or 0) + 1
     internal["target_sha"] = target_sha
     internal["attempts"] = attempts
+    _remove_tree(config.state_dir / "ready")
     internal["ready_sha"] = None
+    internal["ready_base_sha"] = None
     internal["ready_build_kind"] = None
     internal["last_error"] = code
     internal["reason"] = reason
@@ -1091,9 +1493,30 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
     requested_now = _consume_install_request(config.state_dir)
     settings = _load_settings(config.state_dir)
     internal: dict[str, Any] = _read_json_dict(config.state_dir / STATE_FILENAME) or {}
+    pending_file = config.state_dir / PENDING_INSTALL_FILENAME
+
+    try:
+        # Finish or undo any interrupted swap before cleaning staging or trusting
+        # the installed revision stamp.
+        recovered = _recover_pending_install(
+            config,
+            pending_file,
+            internal,
+            run,
+            now=now,
+            checked_at=checked_at,
+            requested_now=requested_now,
+        )
+    except Exception:
+        os.close(lock_fd)
+        raise
+    if recovered is not None:
+        os.close(lock_fd)
+        return recovered
+
     installed = read_bundle_revision(config.app_path)
 
-    # Recover cleanly from any interrupted previous run (SIGKILL / crash).
+    # Recover cleanly from any interrupted previous build/stage run.
     _remove_tree(config.state_dir / "build")
     _remove_tree(config.state_dir / "stage")
 
@@ -1130,6 +1553,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
     def reset_ready(reason: str | None = None, *, clear_block: bool = False) -> None:
         _remove_tree(config.state_dir / "ready")
         internal["ready_sha"] = None
+        internal["ready_base_sha"] = None
         internal["ready_build_kind"] = None
         internal["last_error"] = None
         internal["reason"] = reason
@@ -1165,16 +1589,17 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         try:
             target_sha = _ensure_clone_and_fetch(config, run)
         except (UpdaterBlocked, UpdaterRetryableError) as exc:
-            if requested_now and internal.get("target_sha"):
-                internal["install_requested_sha"] = internal.get("target_sha")
+            if requested_now and internal.get("ready_sha"):
+                internal["install_requested_sha"] = internal.get("ready_sha")
             internal.update(last_error=exc.code, reason=exc.reason, last_checked_at=checked_at)
             state: UpdaterState = "blocked" if isinstance(exc, UpdaterBlocked) else "failed"
             return emit(
                 state, available=internal.get("target_sha"), last_error=exc.code, reason=exc.reason
             )
 
+        previous_ready_sha = internal.get("ready_sha")
         if internal.get("target_sha") != target_sha:
-            if internal.get("ready_sha") != target_sha:
+            if previous_ready_sha != target_sha:
                 _remove_tree(config.state_dir / "ready")
             internal.update(
                 target_sha=target_sha,
@@ -1186,15 +1611,50 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 last_error=None,
                 reason=None,
                 ready_sha=None,
+                ready_base_sha=None,
                 ready_build_kind=None,
                 install_requested_sha=None,
             )
         if requested_now:
-            internal["install_requested_sha"] = target_sha
+            # Tie Install Now to the SHA that was ready when clicked; drop it
+            # if the release target changed before this check ran.
+            if previous_ready_sha == target_sha:
+                internal["install_requested_sha"] = target_sha
+            else:
+                internal["install_requested_sha"] = None
         manual_request = internal.get("install_requested_sha") == target_sha
         internal["last_checked_at"] = checked_at
 
+        if installed is not None and target_sha.startswith(installed):
+            reset_ready(clear_block=True)
+            return emit("up_to_date", attempts=0)
+
+        # Apply commit-block and retry-backoff gates before revision and diff work.
+        blocked_error = internal.get("blocked_error") or internal.get("last_error")
+        if internal.get("blocked_sha") == target_sha and blocked_error in _COMMIT_BLOCK_CODES:
+            blocked_reason = internal.get("blocked_reason") or internal.get("reason")
+            return emit(
+                "blocked",
+                available=target_sha,
+                build_kind=internal.get("ready_build_kind"),
+                last_error=str(blocked_error),
+                reason=blocked_reason,
+                save=False,
+            )
+        next_retry_at = internal.get("next_retry_at")
+        if isinstance(next_retry_at, (int, float)) and now < float(next_retry_at):
+            return emit(
+                "failed",
+                available=target_sha,
+                build_kind=internal.get("ready_build_kind"),
+                last_error=internal.get("last_error"),
+                reason=internal.get("reason"),
+                next_retry_at=float(next_retry_at),
+                save=False,
+            )
+
         build_kind: BuildKind
+        installed_full: str | None = None
         if installed is not None:
             installed_full = _resolve_commit_in_repo(config, installed, run)
             if installed_full is None:
@@ -1249,35 +1709,17 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             # Unknown installed revision: build a complete bundle to stay consistent.
             build_kind = "complete"
 
+        base_key = installed_full if installed_full is not None else "unknown"
         ready_app = config.state_dir / "ready" / "DeskAgent.app"
         have_ready = (
             internal.get("ready_sha") == target_sha
+            and internal.get("ready_base_sha") == base_key
+            and internal.get("ready_build_kind") == build_kind
             and ready_app.is_dir()
             and (ready_app / "Contents" / "MacOS" / "DeskAgent").is_file()
         )
         if not have_ready:
-            blocked_error = internal.get("blocked_error") or internal.get("last_error")
-            if internal.get("blocked_sha") == target_sha and blocked_error in _COMMIT_BLOCK_CODES:
-                blocked_reason = internal.get("blocked_reason") or internal.get("reason")
-                return emit(
-                    "blocked",
-                    available=target_sha,
-                    build_kind=build_kind,
-                    last_error=str(blocked_error),
-                    reason=blocked_reason,
-                    save=False,
-                )
-            next_retry_at = internal.get("next_retry_at")
-            if isinstance(next_retry_at, (int, float)) and now < float(next_retry_at):
-                return emit(
-                    "failed",
-                    available=target_sha,
-                    build_kind=build_kind,
-                    last_error=internal.get("last_error"),
-                    reason=internal.get("reason"),
-                    next_retry_at=float(next_retry_at),
-                    save=False,
-                )
+            _remove_tree(config.state_dir / "ready")
             emit("building", available=target_sha, build_kind=build_kind, save=False)
             try:
                 checkout_dir = _prepare_clean_checkout(config, target_sha, run)
@@ -1300,7 +1742,11 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             except UpdaterRetryableError as exc:
                 return retry_fail(exc, target_sha, build_kind)
             internal.update(
-                ready_sha=target_sha, ready_build_kind=build_kind, last_error=None, reason=None
+                ready_sha=target_sha,
+                ready_base_sha=base_key,
+                ready_build_kind=build_kind,
+                last_error=None,
+                reason=None,
             )
             _save_state(config, internal)
 
@@ -1326,13 +1772,44 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                     defer_outcome = "deferred_input"
 
         if defer_outcome is None:
+            try:
+                _verify_clean_checkout(config, checkout_dir, target_sha, run)
+                _verify_app_bundle(
+                    config,
+                    ready_app,
+                    target_sha,
+                    build_kind,
+                    run,
+                    installed_has_local_speech=_has_local_speech(config.app_path),
+                )
+            except UpdaterBlocked as exc:
+                reset_ready(exc.reason)
+                if exc.code in _COMMIT_BLOCK_CODES:
+                    internal.update(
+                        blocked_sha=target_sha, blocked_error=exc.code, blocked_reason=exc.reason
+                    )
+                internal.update(last_error=exc.code, reason=exc.reason, next_retry_at=None)
+                return emit(
+                    "blocked",
+                    available=target_sha,
+                    build_kind=build_kind,
+                    last_error=exc.code,
+                    reason=exc.reason,
+                )
+            except UpdaterRetryableError as exc:
+                return retry_fail(exc, target_sha, build_kind)
+
             emit("installing", available=target_sha, build_kind=build_kind, save=False)
             try:
                 outcome = _install_ready_app(
-                    config, checkout_dir, ready_app, run, manual_request=manual_request
+                    config, checkout_dir, ready_app, target_sha, run, manual_request=manual_request
                 )
             except UpdaterBlocked as exc:
-                internal.update(last_error=exc.code, reason=exc.reason)
+                if exc.code in _COMMIT_BLOCK_CODES:
+                    internal.update(
+                        blocked_sha=target_sha, blocked_error=exc.code, blocked_reason=exc.reason
+                    )
+                internal.update(last_error=exc.code, reason=exc.reason, next_retry_at=None)
                 return emit(
                     "blocked",
                     available=target_sha,
@@ -1347,6 +1824,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 done_now = config.clock()
                 internal.update(
                     ready_sha=None,
+                    ready_base_sha=None,
                     ready_build_kind=None,
                     blocked_sha=None,
                     blocked_error=None,
