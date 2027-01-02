@@ -99,7 +99,7 @@ class Harness:
         self.install_stderr = ""
         self.codesign_verify_returncode = 0
         self.codesign_req_verify_returncode = 0
-        self.requirement = 'designated => identifier "local.deskagent.host"'
+        self.requirement = '# designated => identifier "local.deskagent.host"'
         self.installed_requirement: str | None = None
         self.open_returncode = 0
         self.open_starts_app = True
@@ -1204,7 +1204,7 @@ trap 'rm -rf "$stage_root"' EXIT
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 codesign() {
   if [ "$1" = "-d" ]; then
-    printf 'Executable=/old/DeskAgent\ndesignated => identifier "local.deskagent.host" and leaf = H"aaa"\n'
+    printf 'Executable=/old/DeskAgent\n# designated => identifier "local.deskagent.host" and leaf = H"aaa"\n'
     return 0
   fi
   if [ "$1" = "--verify" ] && [ "$4" = '-R=identifier "local.deskagent.host" and leaf = H"aaa"' ]; then

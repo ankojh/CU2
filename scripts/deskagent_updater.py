@@ -62,7 +62,7 @@ HEX_REV_RE = re.compile(r"^[0-9a-f]{7,40}$")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HID_IDLE_TIME_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
 PROMPT_STATE_RE = re.compile(r"^prompt-state-([1-9][0-9]*)(?:-(.+))?\.json$")
-DESIGNATED_REQ_RE = re.compile(r"^designated\s*=>\s*(.+)$", re.MULTILINE)
+DESIGNATED_REQ_RE = re.compile(r"^(?:# )?designated\s*=>\s*(.+)$", re.MULTILINE)
 
 BuildKind = Literal["none", "native", "complete"]
 UpdaterState = Literal[

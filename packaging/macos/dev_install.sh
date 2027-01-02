@@ -92,9 +92,11 @@ extract_designated_requirement() {
   if ! raw="$(codesign -d -r- "$app" 2>&1)"; then
     return 1
   fi
-  line="$(printf '%s\n' "$raw" | grep -m1 '^designated =>' || true)"
+  # codesign prints "# designated =>" when the requirement is implicit, which is
+  # the usual case for a local signing certificate.
+  line="$(printf '%s\n' "$raw" | grep -m1 -E '^(# )?designated =>' || true)"
   [ -n "$line" ] || return 1
-  printf '%s' "${line#designated =>}" | sed 's/^[[:space:]]*//'
+  printf '%s' "${line#*designated =>}" | sed 's/^[[:space:]]*//'
 }
 
 verify_designated_requirement() {
