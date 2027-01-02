@@ -262,7 +262,8 @@ class Harness:
         if self.install_returncode != 0:
             return updater.CommandResult(self.install_returncode, "", self.install_stderr)
         destination = Path(env["DESKAGENT_APP_DEST"])
-        shutil.rmtree(destination)
+        if destination.exists():
+            shutil.rmtree(destination)
         shutil.copytree(env["DESKAGENT_BUILD_APP"], destination)
         return updater.CommandResult(0, "", "")
 
@@ -1674,3 +1675,211 @@ def test_install_now_rejects_wrong_revision(mac: Harness) -> None:
     # Exact displayed revision succeeds.
     mac.request_install_now(first[:12] + "\n")
     assert mac.update()["installed"] == first[:12]
+
+
+# -- third review regression tests ----------------------------------------
+
+
+def test_recovery_runs_survival_check_on_already_running_new_app(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head[:12], b"flaky " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    # New app is visible on the first pgrep hit, then exits before the survival check.
+    mac.app_pid = "5555"
+    mac.open_dies_on_confirm = True
+    status = mac.update()
+    assert status["state"] != "up_to_date"
+    assert (status["state"], status["last_error"]) == ("failed", "install_failed")
+    assert mac.installed_revision() == mac.base[:12]
+    assert not backup_dir.exists()
+    # Restored old app died on its confirm check too (open_dies_on_confirm still True),
+    # so pending record stays until the restored app actually survives launch.
+    assert pending.exists()
+
+    # Once the restored old app survives launch, recovery clears pending without
+    # falsely claiming the new update is up_to_date.
+    mac.open_dies_on_confirm = False
+    mac.now += 900
+    status2 = mac.update()
+    assert status2["state"] == "failed"
+    assert mac.installed_revision() == mac.base[:12]
+    assert not pending.exists()
+
+
+def test_interrupted_first_install_with_no_app_or_backup_proceeds_normally(mac: Harness) -> None:
+    # Save valid complete inputs outside app_path so a complete build can succeed.
+    py_root = mac.root / "py_inputs"
+    browsers = mac.root / "browser_inputs"
+    _make_python_root(py_root)
+    _make_browsers(browsers)
+    mac.state.mkdir(parents=True, exist_ok=True)
+    (mac.state / "settings.json").write_text(
+        json.dumps({"python_root": str(py_root), "playwright_browsers": str(browsers)}),
+        encoding="utf-8",
+    )
+    shutil.rmtree(mac.app)
+    head = mac.publish()
+    pending = _write_pending(mac, phase="swapping", target_rev=head)
+    status = mac.update()
+    assert status["state"] == "up_to_date"
+    assert status["installed"] == head[:12]
+    assert not pending.exists()
+    assert [name for name, _ in mac.builds()] == ["build_app.sh"]
+    assert len(mac.installs()) == 1
+
+
+def test_restored_app_relaunch_uses_own_backoff_and_ignores_blocked_update(mac: Harness) -> None:
+    head = mac.publish()
+    # Mark the update itself as permanently blocked with attempts=3.
+    _write(
+        mac.state / "state.json",
+        json.dumps(
+            {
+                "target_sha": head,
+                "attempts": 3,
+                "blocked_sha": head,
+                "blocked_error": "retry_limit_reached",
+                "blocked_reason": "Stopped after 3 attempts",
+            }
+        ).encode("utf-8"),
+    )
+    pending = _write_pending(mac, phase="rolling_back", target_rev=mac.base)
+    mac.app_pid = None
+    mac.open_returncode = 1
+    start = mac.now
+    for i in range(1, 6):
+        status = mac.update()
+        assert status["state"] == "failed", f"iteration {i} blocked: {status}"
+        assert status["next_retry_at"] is not None
+        assert pending.exists()
+        saved = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+        # Update attempts and blocked state are untouched.
+        assert saved["attempts"] == 3
+        assert saved["blocked_sha"] == head
+        assert saved["recovery_attempts"] == i
+        mac.now += 7200
+    assert mac.now > start
+    # When open recovers, the restored app launches and clears pending.
+    mac.open_returncode = 0
+    recovered = mac.update()
+    assert recovered["state"] == "failed"
+    assert not pending.exists()
+    saved_after = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved_after["recovery_attempts"] == 0
+    assert saved_after["recovery_next_retry_at"] is None
+
+
+@pytest.mark.parametrize("phase", ["stopping", "swapping", "launching", "rolling_back"])
+@pytest.mark.parametrize("app_state", ["missing", "old", "new"])
+@pytest.mark.parametrize("has_backup", [False, True])
+def test_recovery_phase_matrix_never_blocks_forever(
+    tmp_path: Path, phase: str, app_state: str, has_backup: bool
+) -> None:
+    mac = Harness(tmp_path)
+    head = mac.publish()
+    backup_dir: Path | None = None
+    backup_app: Path | None = None
+    if has_backup:
+        backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+        backup_app = backup_dir / "DeskAgent.app"
+        _make_app(backup_app, mac.base[:12], b"backup " + SPEECH)
+    if app_state == "missing":
+        shutil.rmtree(mac.app)
+    elif app_state == "new":
+        _make_app(mac.app, head[:12], b"new " + SPEECH)
+    target_rev = mac.base if phase == "rolling_back" else head
+    pending = _write_pending(
+        mac,
+        phase=phase,
+        target_rev=target_rev,
+        backup_dir=backup_dir,
+        backup_app=backup_app,
+    )
+    mac.app_pid = None
+
+    if app_state == "missing" and not has_backup:
+        py_root = mac.root / "py_inputs"
+        browsers = mac.root / "browser_inputs"
+        _make_python_root(py_root)
+        _make_browsers(browsers)
+        mac.state.mkdir(parents=True, exist_ok=True)
+        (mac.state / "settings.json").write_text(
+            json.dumps({"python_root": str(py_root), "playwright_browsers": str(browsers)}),
+            encoding="utf-8",
+        )
+
+    # First run with launch failing temporarily: never ends in blocked, and either
+    # clears pending (nothing to recover) or sets a clear next_retry_at.
+    mac.open_returncode = 1
+    if not (app_state == "missing" and not has_backup):
+        for _ in range(4):
+            status = mac.update()
+            assert status["state"] != "blocked", (phase, app_state, has_backup, status)
+            if not pending.exists():
+                break
+            assert status["next_retry_at"] is not None
+            mac.now += 7200
+
+    # Now launch works: ends with a running app and pending cleared.
+    mac.open_returncode = 0
+    mac.now += 7200
+    final = mac.update()
+    assert final["state"] != "blocked", (phase, app_state, has_backup, final)
+    assert not pending.exists()
+    assert mac.app.is_dir()
+
+
+def test_unreadable_pending_record_explains_no_backup_safety(mac: Harness) -> None:
+    pending = mac.state / "pending-install.json"
+    _write(pending, b"{not json")
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "install_interrupted")
+    assert "without a backup" in status["reason"]
+    assert pending.exists()
+
+
+def test_cached_build_exec_bit_change_rebuilds(mac: Harness) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    head = mac.publish("src/deskagent/cli.py")
+    mac.screen_locked = True
+    assert mac.update()["state"] == "ready"
+    ready_app = mac.state / "ready" / "DeskAgent.app"
+    helper = ready_app / "Contents" / "Resources" / "site-packages" / "tool.sh"
+    _write(helper, b"#!/bin/sh\n", 0o755)
+    updater._write_bundle_manifest(
+        mac.state / updater.READY_MANIFEST_FILENAME,
+        ready_app,
+        target_sha=head,
+        build_kind="complete",
+    )
+    # Strip executable bit without changing size, content, or symlink targets.
+    helper.chmod(0o644)
+    mac.screen_locked = False
+    status = mac.update()
+    assert status["installed"] == head[:12]
+    assert [name for name, _ in mac.builds()] == ["build_app.sh", "build_app.sh"]
+
+
+def test_old_v1_manifest_without_exec_bits_rebuilds(mac: Harness) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    head = mac.publish("src/deskagent/cli.py")
+    mac.screen_locked = True
+    assert mac.update()["state"] == "ready"
+    manifest_path = mac.state / updater.READY_MANIFEST_FILENAME
+    saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+    saved["v"] = 1
+    manifest_path.write_text(json.dumps(saved), encoding="utf-8")
+    mac.screen_locked = False
+    status = mac.update()
+    assert status["installed"] == head[:12]
+    assert [name for name, _ in mac.builds()] == ["build_app.sh", "build_app.sh"]

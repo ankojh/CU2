@@ -110,3 +110,13 @@ def test_updater_menu_writes_displayed_revision_to_install_now() -> None:
     app = (MAC / "App.swift").read_text(encoding="utf-8")
     assert "readyUpdateRevision = view.readyRevision" in app
     assert "guard let revision = readyUpdateRevision else { return }" in app
+
+
+def test_updater_menu_writes_install_now_atomically() -> None:
+    source = (MAC / "UpdaterMenu.swift").read_text(encoding="utf-8")
+    fn = source[source.index("static func requestInstallNow") :]
+    assert "Darwin.mkstemp(" in fn
+    assert "Darwin.fsync(fd)" in fn
+    assert "Darwin.rename(tmpPath, requestURL.path)" in fn
+    assert "Darwin.unlink(tmpPath)" in fn
+    assert "O_TRUNC" not in fn
