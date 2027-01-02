@@ -246,9 +246,10 @@ enum UpdaterMenu {
         }
     }
 
-    /// Write the revision shown in the menu into the trigger file watched by
-    /// the updater LaunchAgent. Refuses invalid revisions, symlinks, and does
-    /// not create the updater folder if absent.
+    /// Atomically write the revision shown in the menu into the trigger file
+    /// watched by the updater LaunchAgent via a temp file + rename in the same
+    /// directory. Refuses invalid revisions, symlinks, and does not create the
+    /// updater folder if absent.
     @discardableResult
     static func requestInstallNow(in directory: URL, revision: String) -> Bool {
         guard let validated = validatedRevision(revision) else { return false }
@@ -267,23 +268,37 @@ enum UpdaterMenu {
             else { return false }
         }
 
-        let fd = Darwin.open(
-            requestURL.path,
-            O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
-            0o600
-        )
+        let template = directory.appendingPathComponent(".\(requestFilename).XXXXXX").path
+        var templateBytes = Array(template.utf8CString)
+        let fd = templateBytes.withUnsafeMutableBufferPointer { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return -1 }
+            return Darwin.mkstemp(base)
+        }
         guard fd >= 0 else { return false }
-        defer { _ = Darwin.close(fd) }
+        let tmpPath = templateBytes.withUnsafeBufferPointer { buffer -> String in
+            guard let base = buffer.baseAddress else { return "" }
+            return String(cString: base)
+        }
+        var renamed = false
+        var fdClosed = false
+        defer {
+            if !fdClosed {
+                _ = Darwin.close(fd)
+            }
+            if !renamed, !tmpPath.isEmpty {
+                _ = Darwin.unlink(tmpPath)
+            }
+        }
 
-        var openInfo = stat()
-        guard fstat(fd, &openInfo) == 0,
-              (openInfo.st_mode & S_IFMT) == S_IFREG,
-              openInfo.st_uid == getuid(),
+        var tmpInfo = stat()
+        guard fstat(fd, &tmpInfo) == 0,
+              (tmpInfo.st_mode & S_IFMT) == S_IFREG,
+              tmpInfo.st_uid == getuid(),
               fchmod(fd, 0o600) == 0
         else { return false }
 
         let bytes = Array("\(validated)\n".utf8)
-        return bytes.withUnsafeBufferPointer { buffer in
+        let wroteAll = bytes.withUnsafeBufferPointer { buffer -> Bool in
             guard let base = buffer.baseAddress else { return false }
             var offset = 0
             while offset < buffer.count {
@@ -296,5 +311,18 @@ enum UpdaterMenu {
             }
             return true
         }
+        guard wroteAll, Darwin.fsync(fd) == 0 else { return false }
+        fdClosed = true
+        guard Darwin.close(fd) == 0 else { return false }
+
+        var destInfo = stat()
+        if lstat(requestURL.path, &destInfo) == 0 {
+            guard (destInfo.st_mode & S_IFMT) == S_IFREG,
+                  destInfo.st_uid == getuid()
+            else { return false }
+        }
+        guard Darwin.rename(tmpPath, requestURL.path) == 0 else { return false }
+        renamed = true
+        return true
     }
 }
