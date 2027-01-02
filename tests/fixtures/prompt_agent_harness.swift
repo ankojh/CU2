@@ -4198,10 +4198,10 @@ enum Harness {
                     return ["ok": false, "code": "busy", "message": "a draw is already running"]
                 }
                 let recorder = runtime.recorderPath
-                if let cancelAfter = fixtureDouble(command["cancelAfterDownMs"]) {
+                if let cancelAfter = fixtureDouble(command["cancelAfterDragMs"]) {
                     DispatchQueue.global(qos: .userInitiated).async {
                         if let recorder {
-                            _ = fixtureWaitRecorderKind(recorder, kind: "down", timeout: 3.0)
+                            _ = fixtureWaitRecorderKind(recorder, kind: "drag", timeout: 3.0)
                         }
                         if cancelAfter > 0 {
                             usleep(useconds_t(min(cancelAfter, 5_000) * 1_000))
