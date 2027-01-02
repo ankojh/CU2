@@ -23245,9 +23245,9 @@ def test_split_children_inherit_the_parent_origin(
         lambda s: not (s["splitActive"] or s["parentRunning"] or s["secondRunning"]),
         "the split to finish",
     )
+    # The override ends with the child (and a new worker never inherits it permanently).
+    assert state["secondOrigin"] == "user"
     if idle:
-        # The override ends with the child: the idle worker is a user worker again.
-        assert state["secondOrigin"] == "user"
         agent.send("runSecond", text="nothing more")
         _wait(
             lambda: (

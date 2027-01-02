@@ -1750,7 +1750,7 @@ final class TaskCoordinator {
                 }) {
                     return PromptAgentSplitChild(existing, context: context, origin: parentOrigin)
                 }
-                guard let created = try? self.createWorker(origin: parentOrigin) else { return nil }
+                guard let created = try? self.createWorker() else { return nil }
                 return PromptAgentSplitChild(created, context: context, origin: parentOrigin)
             },
             budgetProvider: { [weak self] in
@@ -1897,8 +1897,7 @@ final class TaskCoordinator {
 
     private func selectIdleWorker(
         actionMode: WorkerActionMode,
-        preferring focusedWorker: PromptAgent,
-        origin: RunLog.Origin = .user
+        preferring focusedWorker: PromptAgent
     ) -> PromptAgent? {
         if focusedWorker.actionMode == actionMode,
            focusedWorker.phase != .running,
@@ -1914,7 +1913,7 @@ final class TaskCoordinator {
         }) {
             return existing
         }
-        return try? createWorker(actionMode: actionMode, origin: origin)
+        return try? createWorker(actionMode: actionMode)
     }
 
     /// Builds an execution plan when `browserSplitChildFactory` is installed and
@@ -1972,7 +1971,7 @@ final class TaskCoordinator {
            let support = backgroundActionSupport,
            let bundleID = resolveNativeBundleID(for: appLabel),
            support.hasProvenActions(forBundleID: bundleID) {
-            backgroundWorker = selectIdleWorker(actionMode: .background, preferring: focusedWorker, origin: parentOrigin)
+            backgroundWorker = selectIdleWorker(actionMode: .background, preferring: focusedWorker)
         }
 
         let queued = isIndependent && backgroundWorker == nil
@@ -2078,7 +2077,7 @@ final class TaskCoordinator {
         // missing, OR dependent where native waits for verified browser facts).
         let nativeFirst = !isIndependent && goalA.id == nativeGoal.id
         if nativeFirst {
-            guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker, origin: parentOrigin) else {
+            guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
                 clearActiveBrowserSplit()
                 return nil
             }
@@ -2097,7 +2096,7 @@ final class TaskCoordinator {
             )
         }
 
-        guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker, origin: parentOrigin) else {
+        guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
             clearActiveBrowserSplit()
             return nil
         }

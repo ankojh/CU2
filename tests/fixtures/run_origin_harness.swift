@@ -105,7 +105,7 @@ enum Harness {
                 "splitActive": coordinator?.activeSplitRunner?.isActive ?? false,
                 "parentRunning": parent?.phase == .running,
                 "secondRunning": second?.phase == .running,
-                "secondOrigin": second?.resolveRunOrigin().rawValue as Any? ?? NSNull(),
+                "secondOrigin": (second ?? coordinator?.activeWorkers().first(where: { $0 !== parent }))?.resolveRunOrigin().rawValue as Any? ?? NSNull(),
             ]
         }
 

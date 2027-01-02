@@ -370,11 +370,19 @@ def test_bounded_initial_file_backfill_first_cycle(tmp_path: Path) -> None:
 def test_files_skipped_by_backfill_stay_skipped_until_appended(tmp_path: Path) -> None:
     cfg = config(tmp_path, backfill_files=2)
     for index in range(5):
-        os.utime(write(cfg, f"{index}.jsonl", raw(run=f"r{index}")), (index, index))
+        origin = "test" if index == 1 else "user"
+        os.utime(write(cfg, f"{index}.jsonl", raw(run=f"r{index}", origin=origin)), (index, index))
     assert [run_sender_once(cfg).new_events for _ in range(3)] == [2, 0, 0]
-    write(cfg, "0.jsonl", raw(run="r0", at=2))
+    write(cfg, "0.jsonl", raw("result", run="r0", at=2, outcome="done"))
+    write(cfg, "1.jsonl", raw("result", run="r1", at=2, outcome="done"))
     result = run_sender_once(cfg)
     assert (result.new_events, result.pruned_files) == (1, 0)
+    assert result.skipped_by_origin["test"] == 1
+    assert result.skipped_by_origin["missing"] == 0
+    events = inbox_events(tmp_path / "inbox")
+    assert [(e["event"], e["origin"], e["t_rel_ms"]) for e in events if e["event"] == "result"] == [
+        ("result", "user", 1000.0)
+    ]
 
 
 def test_missing_runs_dir_does_not_consume_the_initial_backfill(tmp_path: Path) -> None:

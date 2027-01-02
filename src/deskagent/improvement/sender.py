@@ -380,6 +380,23 @@ def _read_header_run_start(path: Path) -> tuple[str, str | None, float | None]:
     return origin, rev, t0
 
 
+def _apply_header_metadata(
+    path: Path, meta: dict[str, Any], config: SenderConfig, state: dict[str, Any]
+) -> None:
+    header_origin, header_rev, header_t0 = _read_header_run_start(path)
+    meta["origin"] = header_origin
+    if header_origin == "user":
+        meta["source_rev"] = (
+            header_rev
+            if header_rev and header_rev != "unknown"
+            else validate_source_rev(config.source_rev)
+        )
+        if header_t0 is not None:
+            meta["run_t0_s"] = header_t0
+    else:
+        _record_skipped_origin(meta, state, header_origin)
+
+
 def _scan_single_file(
     path: Path,
     *,
@@ -427,18 +444,7 @@ def _scan_single_file(
             raw_tail = fh.read(max_bytes)
         base_offset = tail_start
         if tail_start > 0:
-            header_origin, header_rev, header_t0 = _read_header_run_start(path)
-            meta["origin"] = header_origin
-            if header_origin == "user":
-                meta["source_rev"] = (
-                    header_rev
-                    if header_rev and header_rev != "unknown"
-                    else validate_source_rev(config.source_rev)
-                )
-                if header_t0 is not None:
-                    meta["run_t0_s"] = header_t0
-            else:
-                _record_skipped_origin(meta, state, header_origin)
+            _apply_header_metadata(path, meta, config, state)
             first_nl = raw_tail.find(b"\n")
             if first_nl < 0:
                 # Entire trailing window is one incomplete line; advance to EOF on complete later.
@@ -517,6 +523,8 @@ def _scan_single_file(
             lines_with_offsets.append((pos, line))
             pos += len(line)
         new_offset = start_offset + last_nl + 1
+        if prev_offset > 0 and "origin" not in meta:
+            _apply_header_metadata(path, meta, config, state)
 
     day_hint, run_hint = _extract_filename_hints(path.name)
     file_hash = _file_name_hash(path.name, salt)
