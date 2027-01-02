@@ -23,6 +23,7 @@ Safety guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -649,6 +650,42 @@ def _unique_local_branch(repo: Path, base_branch: str, start_num: int = 1) -> st
         num += 1
 
 
+_TRANSIENT_WORKTREE_ERRORS: frozenset[str] = frozenset(
+    {"worktree_failed", "rebase_error", "revert_error"}
+)
+
+
+def _clear_leftover_worktree(repo_clone: Path, wt: Path) -> bool:
+    """Remove a leftover pipeline worktree directory or symlink and prune metadata."""
+    if wt.is_symlink():
+        try:
+            wt.unlink()
+        except OSError:
+            return False
+    elif wt.exists():
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            _git(repo_clone, "worktree", "remove", "--force", str(wt))
+        if wt.exists():
+            shutil.rmtree(wt, ignore_errors=True)
+        if wt.exists():
+            return False
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        _git(repo_clone, "worktree", "prune")
+    return True
+
+
+def _prepare_worktree(repo_clone: Path, wt: Path, ref: str) -> bool:
+    """Clear any leftover pipeline worktree at *wt*, prune, and add a detached checkout."""
+    if (wt.exists() or wt.is_symlink()) and not _clear_leftover_worktree(repo_clone, wt):
+        return False
+    try:
+        _git(repo_clone, "worktree", "prune")
+        add = _git(repo_clone, "worktree", "add", "--detach", str(wt), ref)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return add.returncode == 0
+
+
 def _rebase_onto_main(
     repo_clone: Path,
     worktrees_dir: Path,
@@ -661,10 +698,7 @@ def _rebase_onto_main(
     """Rebase *candidate_sha* onto *main_sha* in a detached worktree."""
     wt_root = ensure_private_dir(worktrees_dir)
     wt = wt_root / f"wt-pub-{candidate_sha[:8]}-r{next_rebase_num}"
-    if wt.exists() or wt.is_symlink():
-        return False, None, None, "worktree_exists"
-    add = _git(repo_clone, "worktree", "add", "--detach", str(wt), candidate_sha)
-    if add.returncode != 0:
+    if not _prepare_worktree(repo_clone, wt, candidate_sha):
         return False, None, None, "worktree_failed"
     try:
         rebase = _git(wt, "rebase", main_sha, timeout=60.0, identity=True)
@@ -687,9 +721,7 @@ def _rebase_onto_main(
     except (subprocess.TimeoutExpired, OSError):
         return False, None, None, "rebase_error"
     finally:
-        _git(repo_clone, "worktree", "remove", "--force", str(wt))
-        if wt.exists():
-            shutil.rmtree(wt, ignore_errors=True)
+        _clear_leftover_worktree(repo_clone, wt)
 
 
 def _create_revert_commit(
@@ -703,10 +735,7 @@ def _create_revert_commit(
     """Create a public-safe revert commit of *target_sha* on top of *main_sha*."""
     wt_root = ensure_private_dir(worktrees_dir)
     wt = wt_root / f"wt-rev-{short_id}"
-    if wt.exists() or wt.is_symlink():
-        return False, None, None, "worktree_exists"
-    add = _git(repo_clone, "worktree", "add", "--detach", str(wt), main_sha)
-    if add.returncode != 0:
+    if not _prepare_worktree(repo_clone, wt, main_sha):
         return False, None, None, "worktree_failed"
     try:
         rev = _git(wt, "revert", "--no-commit", target_sha, timeout=60.0, identity=True)
@@ -738,9 +767,7 @@ def _create_revert_commit(
     except (subprocess.TimeoutExpired, OSError):
         return False, None, None, "revert_error"
     finally:
-        _git(repo_clone, "worktree", "remove", "--force", str(wt))
-        if wt.exists():
-            shutil.rmtree(wt, ignore_errors=True)
+        _clear_leftover_worktree(repo_clone, wt)
 
 
 def _ensure_commit_present(
@@ -1034,6 +1061,8 @@ def _start_revert_if_needed(
         short_id=short_id,
     )
     if not ok or revert_sha is None or revert_branch is None:
+        if reason in _TRANSIENT_WORKTREE_ERRORS:
+            return None, f"deferred_{reason}"
         _update_candidate(store, orig_id, state="held", hold_reason=_sanitize_reason(reason))
         return None, reason
 
@@ -1197,6 +1226,15 @@ def _advance_one(
             next_rebase_num=next_num,
         )
         if not ok_rb or new_sha is None or new_branch is None:
+            if rb_reason in _TRANSIENT_WORKTREE_ERRORS:
+                return PublishResult(
+                    f"deferred_{rb_reason}",
+                    cand_id,
+                    state,
+                    branch_name,
+                    cand_sha,
+                    detail=rb_reason,
+                )
             _hold_candidate(store, row, rb_reason)
             return PublishResult("held", cand_id, "held", branch_name, cand_sha, detail=rb_reason)
         gate_ok, gate_reason = check_merge_gate(

@@ -148,6 +148,12 @@ PROHIBITED_PATH_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,180}$")
+_ALLOWED_IMPROVEMENT_FILES: frozenset[str] = frozenset(
+    {
+        "src/deskagent/improvement/cache.py",
+        "src/deskagent/improvement/cache_config.json",
+    }
+)
 
 
 class ProposalValidationError(ValueError):
@@ -319,6 +325,11 @@ def check_candidate_paths(
     for banned in PROHIBITED_PATH_SUBSTRINGS:
         if banned in lowered:
             raise ProposalValidationError(f"prohibited path blocked ({banned}): {rel_path}")
+    if (
+        lowered.startswith("src/deskagent/improvement/")
+        and rel_path not in _ALLOWED_IMPROVEMENT_FILES
+    ):
+        raise ProposalValidationError(f"prohibited improvement module blocked: {rel_path}")
     if not any(
         rel_path == prefix or (prefix.endswith("/") and rel_path.startswith(prefix))
         for prefix in allowed_prefixes

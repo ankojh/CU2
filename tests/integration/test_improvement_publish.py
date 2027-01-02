@@ -1143,3 +1143,146 @@ def test_mark_merged_and_hold_candidate_update_both_rows_atomically(world: World
             "held",
             "revert_ci_failed:ci_boom",
         )
+
+
+# --- leftover worktrees, transient errors and improvement/ self-edit guard -----------
+
+
+def test_leftover_rebase_worktree_is_cleared_and_rebased(world: World) -> None:
+    """A leftover wt-pub-* directory/worktree from a killed cycle must not block rebasing."""
+    ci = FakeCi()
+    cand_id, sha = enqueue(world, write(LEARNED, LEARNED_TEXT))
+    assert step(world, ci).status == "pushed"
+    push_main(world)
+
+    wt_dir = world.config.state_dir / "worktrees"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    leftover = wt_dir / f"wt-pub-{sha[:8]}-r1"
+    git(world.clone, "worktree", "add", "--detach", str(leftover), sha)
+    assert leftover.is_dir()
+
+    res = step(world, ci)
+    assert res.status == "rebased_and_pushed"
+    assert row(world, cand_id)["state"] == "pushed"
+    assert not leftover.exists()
+
+
+def test_leftover_revert_worktree_is_cleared_and_reverted(world: World) -> None:
+    """A leftover wt-rev-* directory/worktree from a killed cycle must not block reverting."""
+    ci = FakeCi()
+    orig_id, sha = enqueue(world, write(CONFIG_REL, ENABLED_CONFIG), feature_flag="profile_cache")
+    assert step(world, ci).status == "pushed"
+    ci.states[sha] = "success"
+    assert step(world, ci).status == "merged"
+
+    with world.store() as store:
+        store.conn.execute("UPDATE candidates SET state = 'regressed' WHERE id = ?", (orig_id,))
+
+    wt_dir = world.config.state_dir / "worktrees"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    leftover = wt_dir / f"wt-rev-{orig_id}-{sha[:8]}"
+    git(world.clone, "worktree", "add", "--detach", str(leftover), sha)
+    assert leftover.is_dir()
+
+    res = step(world, ci)
+    assert res.status == "pushed"
+    assert row(world, orig_id)["state"] == "reverting"
+    assert not leftover.exists()
+
+
+def test_transient_rebase_and_revert_errors_defer_instead_of_holding(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """worktree_failed / rebase_error / revert_error retry next cycle instead of holding."""
+    ci = FakeCi()
+    cand_id, _ = enqueue(world, write(LEARNED, LEARNED_TEXT))
+    assert step(world, ci).status == "pushed"
+    push_main(world)
+
+    real_git = publish._git
+
+    def fail_rebase_timeout(repo: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "rebase":
+            raise subprocess.TimeoutExpired(cmd=["git", "rebase"], timeout=60)
+        return real_git(repo, *args, **kw)
+
+    monkeypatch.setattr(publish, "_git", fail_rebase_timeout)
+    res = step(world, ci)
+    assert res.status == "deferred_rebase_error"
+    assert row(world, cand_id)["state"] == "pushed"
+
+    def fail_wt_add(repo: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "add"):
+            return subprocess.CompletedProcess(["git"], 128, "", "locked")
+        return real_git(repo, *args, **kw)
+
+    monkeypatch.setattr(publish, "_git", fail_wt_add)
+    res = step(world, ci)
+    assert res.status == "deferred_worktree_failed"
+    assert row(world, cand_id)["state"] == "pushed"
+
+    # Once transient failure clears, rebase proceeds normally.
+    monkeypatch.setattr(publish, "_git", real_git)
+    res = step(world, ci)
+    assert res.status == "rebased_and_pushed"
+    rebased_sha = str(res.candidate_sha)
+    ci.states[rebased_sha] = "success"
+    assert step(world, ci).status == "merged"
+
+    # Now test transient revert error leaves candidate in 'regressed'.
+    with world.store() as store:
+        store.conn.execute("UPDATE candidates SET state = 'regressed' WHERE id = ?", (cand_id,))
+
+    def fail_revert_timeout(repo: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "revert":
+            raise subprocess.TimeoutExpired(cmd=["git", "revert"], timeout=60)
+        return real_git(repo, *args, **kw)
+
+    monkeypatch.setattr(publish, "_git", fail_revert_timeout)
+    res = step(world, ci)
+    assert res.status == "deferred_revert_error"
+    assert row(world, cand_id)["state"] == "regressed"
+
+    monkeypatch.setattr(publish, "_git", real_git)
+    res = step(world, ci)
+    assert res.status == "pushed"
+    assert row(world, cand_id)["state"] == "reverting"
+
+
+@pytest.mark.parametrize(
+    "blocked",
+    [
+        "src/deskagent/improvement/publish.py",
+        "src/deskagent/improvement/handoff.py",
+        "src/deskagent/improvement/cli.py",
+        "src/deskagent/improvement/analyzer.py",
+        "src/deskagent/improvement/digest.py",
+        "src/deskagent/improvement/research.py",
+        "src/deskagent/improvement/__init__.py",
+        "src/deskagent/improvement/future_module.py",
+        "src/deskagent/improvement/sub/helper.py",
+        "src/deskagent/improvement/CACHE.PY",
+    ],
+)
+def test_improvement_modules_always_blocked_even_with_wider_allowlist(blocked: str) -> None:
+    """Only cache.py and cache_config.json may be edited under src/deskagent/improvement/."""
+    from deskagent.improvement.loop import ProposalValidationError, check_candidate_paths
+
+    for wide in (("src/deskagent/improvement/",), ("src/",), (blocked,)):
+        with pytest.raises(ProposalValidationError):
+            check_candidate_paths(blocked, allowed_prefixes=wide)
+
+    assert (
+        check_candidate_paths(
+            "src/deskagent/improvement/cache.py",
+            allowed_prefixes=("src/deskagent/improvement/",),
+        )
+        == "src/deskagent/improvement/cache.py"
+    )
+    assert (
+        check_candidate_paths(
+            "src/deskagent/improvement/cache_config.json",
+            allowed_prefixes=("src/deskagent/improvement/",),
+        )
+        == "src/deskagent/improvement/cache_config.json"
+    )
