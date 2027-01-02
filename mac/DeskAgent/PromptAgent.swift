@@ -328,6 +328,12 @@ final class PromptAgent: ObservableObject {
         documents.isDocument = speakingGate.isDocumentTarget
         gate.onPause = { [weak self] in self?.pause() }
         gate.isPaused = { [weak self] in self?.paused ?? false }
+        gate.isOtherTaskTarget = { [weak self] pid in
+            guard let self, !self.coordinator.isSingleWorker else { return false }
+            return self.coordinator.activeWorkers().contains {
+                $0 !== self && $0.phase == .running && $0.bringsForward(pid)
+            }
+        }
         gate.onInterruptBatch = { [weak self] in self?.batchWasInterrupted() }
         gate.onFocusChange = { [weak self] in self?.sceneReader.invalidate(reason: .focusChange) }
         gate.panel = { [weak self] in self?.panelKeyboard }
@@ -748,6 +754,11 @@ final class PromptAgent: ObservableObject {
 
     private var windowGates: [FrontWindowGate] {
         gates.compactMap { $0 as? FrontWindowGate }
+    }
+
+    /// True while this task works in the app `pid` or is bringing it forward.
+    func bringsForward(_ pid: pid_t) -> Bool {
+        windowGates.contains { $0.isBringingForward(pid) }
     }
 
     private var actionEndGates: [ActionEndObserving] {

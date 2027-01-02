@@ -537,6 +537,9 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
     var panel: () -> PanelKeyboardState? = { nil }
     var isPaused: () -> Bool = { false }
     var onPause: () -> Void = {}
+    /// True while another running task works in this app. Its own window check brings
+    /// that app forward, so the change of app is not the owner's.
+    var isOtherTaskTarget: (pid_t) -> Bool = { _ in false }
     /// Called when an in-flight run_steps batch was stopped because an existing
     /// non-target window of the same app came to the front. The app stops the
     /// driver and tells the model it must look again.
@@ -631,6 +634,7 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
             return
         }
         if let bundleID, Self.systemBundlePrefixes.contains(where: { bundleID.hasPrefix($0) }) { return }
+        if isOtherTaskTarget(pid) { return }
         // Foreground delivery briefly fronts the target and restores the owner's
         // app after each step; do not count that restore as a second switch.
         if lastOwnerApp == pid, lastTargetActivationAt > lastOwnerSwitchAt,
@@ -651,6 +655,12 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
         let now = clock()
         expectedActivations.removeAll { $0.until < now }
         expectedActivations.append((pid, now + seconds))
+    }
+
+    /// True when this task works in the app or is bringing it forward now.
+    func isBringingForward(_ pid: pid_t) -> Bool {
+        let now = clock()
+        return targetPid == pid || expectedActivations.contains { $0.pid == pid && $0.until >= now }
     }
 
     private func setTarget(_ pid: pid_t) {
@@ -1624,7 +1634,10 @@ final class FrontWindowGate: ActionGate, FrontWindowObserving {
     }
 
     private func observeWindowState(input: [String: Any], response: Any?) {
-        if let object = Self.jsonObject(response) {
+        // The CLI sends the driver's fields as JSON text, and as one text block beside
+        // the image when the read had a screenshot.
+        let blocks = (response as? [[String: Any]])?.map { $0["text"] } ?? [response]
+        for object in blocks.compactMap({ Self.jsonObject($0) }) {
             if let snapshot = object["snapshot_id"] as? String,
                let pid = int(object["pid"]) ?? int(input["pid"]),
                let wid = int(object["window_id"]) ?? int(input["window_id"]) {

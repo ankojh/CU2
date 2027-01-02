@@ -54,6 +54,29 @@ Limits: one run, native AppKit controls only, no web or Electron fields, keys, s
 
 The fixtures report the click count and field text themselves, so the driver's reply is never the proof. A wrong, partial or repeated input stops the run. So does a change of front app, focus or pointer.
 
+## Two tasks inside the app
+
+Prepared, not yet run with the real driver. `tests/desktop/test_two_tasks.py` runs two tasks through the app's own coordinator, window checks, leases and driver connections. Claude is a script, so nothing is sent to a model. The product still allows one task: `driverSessionsProven` stays `false`.
+
+| Part | What happens | What must hold |
+| --- | --- | --- |
+| `together` | Both tasks click and type twice, each in its own window | Every planned step lands once in the right window and neither task is paused |
+| `foreign` | B uses A's button token for A's window, then for its own | The app denies both calls, so nothing reaches the driver |
+| `stop` | A is stopped while it acts | The driver restarts once, B finishes, and nothing is repeated |
+| `after` | A gets a new task | It works again |
+
+`test_two_tasks_rehearsal` runs on any Mac with a simulated driver and opens no windows. It found two faults, both fixed in the app:
+
+- Each time one task brought its window forward, the other task counted that as the owner switching apps. Two such switches within 10 s paused it, unless they came within 0.4 s of its own.
+- After a read with a screenshot, the app refused that read's own tokens and asked for a new read. Claude Code 2.1.358 passes such a reply on as a list (image, then text), which the window check did not read. This affected single tasks too.
+
+`test_two_tasks_live` uses the real driver and two fixture windows. It needs the owner's separate approval. The windows come to the front in turn and take the focus, the pointer may move, and the app's own mouse and key watcher runs. The report counts the events the watcher saw by kind and origin (hardware, driver, other), never keys, characters or positions. No screenshots are requested.
+
+```sh
+DESKAGENT_MAC_LIVE=1 DESKAGENT_TWO_TASKS_LIVE=1 .venv/bin/python -m pytest -q -s \
+  tests/desktop/test_two_tasks.py::test_two_tasks_live
+```
+
 ## Observed `0.55.0` schema mismatch on BMBP
 
 The pinned column below is the Linux build's definition. The macOS build of the same release differs in five tools (first seen on 2026-12-31).

@@ -2515,6 +2515,40 @@ enum Harness {
             return coord
         }
 
+        /// The app's own mouse and key watcher, with a count of what it saw and where from.
+        /// It keeps no keys, characters or positions.
+        final class CountingTakeoverSource: OwnerTakeoverEventSource {
+            private let live = LiveOwnerTakeoverEventSource()
+            private let lock = NSLock()
+            private var seen: [String: Int] = [:]
+            var onEvent: ((OwnerTakeoverEvent) -> Void)?
+            var onFault: ((OwnerTakeoverSourceFault) -> Void)?
+            var isRunning: Bool { live.isRunning }
+            var counts: [String: Int] { lock.withLock { seen } }
+
+            init() {
+                live.onEvent = { [weak self] event in
+                    let origin = event.sourcePID == 0 ? "hardware"
+                        : OwnerTakeoverSystem.isPinnedDriverPID(event.sourcePID) ? "driver" : "other"
+                    self?.count("\(event.kind.rawValue)_\(origin)")
+                    self?.onEvent?(event)
+                }
+                live.onFault = { [weak self] fault in
+                    self?.count("fault_\(fault.rawValue)")
+                    self?.onFault?(fault)
+                }
+            }
+
+            private func count(_ key: String) { lock.withLock { seen[key, default: 0] += 1 } }
+            func start() -> Bool { live.start() }
+            func stop() { live.stop() }
+            func retryEnableOnce() -> Bool { live.retryEnableOnce() }
+            func hasListenAccess() -> Bool { live.hasListenAccess() }
+            func isSecureEventInputEnabled() -> Bool { live.isSecureEventInputEnabled() }
+        }
+        var twoTaskSources: [CountingTakeoverSource] = []
+        var twoTaskFrontTimer: Timer?
+
         var cu26Source: CU26FakeEventSource?
         var cu26SourceCreated = 0
         var cu26WindowListReads = 0
@@ -8016,6 +8050,74 @@ enum Harness {
                 }
                 cu20Coordinator = coord
                 return ["ok": true, "A": cu20WorkerState("A"), "B": cu20WorkerState("B")]
+            case "twoTaskSetup":
+                // Two workers wired as in the app. Only `live` uses the real screen; the
+                // rehearsal takes the window in front from a file the fake driver writes.
+                let live = (command["live"] as? Bool) ?? false
+                let baseURL = URL(fileURLWithPath: command["dir"] as! String, isDirectory: true)
+                let coord = live
+                    ? TaskCoordinator(maxWorkers: 2, driverSessionsProven: true)
+                    : twoWorkerCoordinator()
+                if live {
+                    coord.makeOwnerTakeoverSource = {
+                        let source = CountingTakeoverSource()
+                        twoTaskSources.append(source)
+                        return source
+                    }
+                }
+                let frontFile = NSHomeDirectory() + "/front"
+                let frontPid: () -> pid_t? = {
+                    (try? String(contentsOfFile: frontFile, encoding: .utf8)).flatMap { pid_t($0) }
+                }
+                let windows = (command["windows"] as? [[Int]]) ?? []
+                let list: () -> [FrontWindowInfo] = {
+                    let front = frontPid()
+                    return windows.sorted { a, _ in pid_t(a[0]) == front }.enumerated().map { index, w in
+                        FrontWindowInfo(windowID: w[1], pid: pid_t(w[0]), layer: 0,
+                                        bounds: CGRect(x: w[1] * 10, y: 0, width: 600, height: 400),
+                                        isOnScreen: true, ownerName: nil, title: nil, zIndex: index)
+                    }
+                }
+                for key in ["A", "B"] {
+                    let logs = baseURL.appendingPathComponent("runs-\(key)", isDirectory: true)
+                    let suffix = key == "A" ? nil : "worker-\(key)"
+                    let w = try! coord.createWorker(
+                        runLog: RunLog(directory: logs, stateFileSuffix: suffix, workerID: suffix))
+                    w.changeSignalSource = nil
+                    w.instantReceiptStoreFactory = {
+                        try FastPathReceiptStore(directoryURL: baseURL.appendingPathComponent("receipts"),
+                                                 keyStore: InMemoryReceiptKeyStore())
+                    }
+                    if !live, let gate = w.gates.compactMap({ $0 as? FrontWindowGate }).first,
+                       let clicks = w.gates.compactMap({ $0 as? PanelClickGate }).first {
+                        gate.frontmostPid = frontPid
+                        gate.windows = list
+                        gate.allWindows = list
+                        clicks.windows = list
+                        clicks.allWindows = list
+                        cu20FrontGates[key] = gate
+                    }
+                    cu20LogDirs[key] = logs
+                    cu20Phases[key] = []
+                    w.onPhaseChanged = { p in cu20Phases[key]?.append("\(p)") }
+                    cu20Workers[key] = w
+                }
+                if !live {
+                    var last = frontPid()
+                    twoTaskFrontTimer = Timer.scheduledTimer(withTimeInterval: 0.005, repeats: true) { _ in
+                        let now = frontPid()
+                        guard now != last, let now else { return }
+                        last = now
+                        for gate in cu20FrontGates.values { gate.noteActivation(pid: now, bundleID: nil) }
+                    }
+                }
+                cu20Coordinator = coord
+                return ["ok": true, "listen_access": CGPreflightListenEventAccess()]
+            case "twoTaskState":
+                var seen: [String: Int] = [:]
+                for source in twoTaskSources { seen.merge(source.counts) { $0 + $1 } }
+                return ["ok": true, "A": cu26WorkerState("A"), "B": cu26WorkerState("B"), "input_seen": seen,
+                        "watching": twoTaskSources.last?.isRunning ?? false]
             case "cu20Prepare":
                 let keys = (command["keys"] as? [String]) ?? ["A", "B"]
                 for key in keys { cu20Workers[key]?.prepare() }

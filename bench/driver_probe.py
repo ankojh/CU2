@@ -80,7 +80,10 @@ def require(ok: bool, reason: str) -> None:
         raise Blocked(reason)
 
 
-def fixture(stack: ExitStack, root: Path, number: int, report: Report) -> Target:
+def fixture(
+    stack: ExitStack, root: Path, number: int, report: Report, steady: bool = True
+) -> Target:
+    """One disposable window. `steady` requires an unchanged front app and pointer."""
     path = root / str(number)
     (path / "home").mkdir(parents=True, mode=0o700)
     secret = secrets.token_hex(32)
@@ -127,7 +130,7 @@ def fixture(stack: ExitStack, root: Path, number: int, report: Report) -> Target
             raise Blocked("fixture window changed")
         require(state["pid"] == proc.pid and proc.poll() is None, "fixture process changed")
         for sample in ("focus", "pointer"):
-            if state[sample] is not True:
+            if steady and state[sample] is not True:
                 report[sample] = "CHANGED"
                 raise Blocked(sample)
         return Challenge(proc.pid, window, state["label"], state["clicks"], state["note"])

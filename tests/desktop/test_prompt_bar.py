@@ -2314,9 +2314,14 @@ def _alive(pid: int) -> bool:
 
 
 class Agent:
-    """One harness process with its own home directory, fake CLI and fake driver."""
+    """One harness process with its own home directory, fake CLI and fake driver.
 
-    def __init__(self, binary: Path, root: Path, **extra_env: str) -> None:
+    Only an approved live check passes `driver_app`, the installed driver.
+    """
+
+    def __init__(
+        self, binary: Path, root: Path, driver_app: Path | None = None, **extra_env: str
+    ) -> None:
         self.home = root / "home"
         self.support = root / "support"
         self.support.mkdir(parents=True)
@@ -2344,7 +2349,7 @@ class Agent:
         except OSError:
             shutil.copy2(binary, exe)
         self.process = subprocess.Popen(
-            [str(exe), str(root / "Fake.app")],
+            [str(exe), str(driver_app or root / "Fake.app")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             env=env,
