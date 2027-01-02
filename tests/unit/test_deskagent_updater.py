@@ -265,6 +265,11 @@ class Harness:
         if destination.exists():
             shutil.rmtree(destination)
         shutil.copytree(env["DESKAGENT_BUILD_APP"], destination)
+        pending_env = env.get("DESKAGENT_PENDING_INSTALL_FILE")
+        if pending_env:
+            pending_path = Path(pending_env)
+            if pending_path.exists():
+                pending_path.unlink()
         return updater.CommandResult(0, "", "")
 
     # -- inspection ------------------------------------------------------
@@ -1883,3 +1888,138 @@ def test_old_v1_manifest_without_exec_bits_rebuilds(mac: Harness) -> None:
     status = mac.update()
     assert status["installed"] == head[:12]
     assert [name for name, _ in mac.builds()] == ["build_app.sh", "build_app.sh"]
+
+
+# -- fourth review regression tests ---------------------------------------
+
+
+def test_unlaunchable_current_install_without_backup_installs_newer_release(mac: Harness) -> None:
+    head1 = mac.publish()
+    _make_app(mac.app, head1[:12], b"broken " + SPEECH)
+    pending = _write_pending(mac, phase="launching", target_rev=head1)
+    # Seed build/ and stage/ markers to verify an open recovery does not wipe them early.
+    build_marker = mac.state / "build" / "keep.txt"
+    stage_marker = mac.state / "stage" / "keep.txt"
+    _write(build_marker, b"build")
+    _write(stage_marker, b"stage")
+    mac.app_pid = None
+
+    def failing_open_for_head1(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        if cmd[0] == "open" and mac.installed_revision() == head1[:12]:
+            return updater.CommandResult(1, "", "")
+        return mac.run(cmd, cwd, env, timeout)
+
+    # While release is still head1, recovery status with next_retry_at is returned
+    # and pending-install.json, build/, and stage/ stay untouched.
+    first = updater.run_update(mac.config(runner=failing_open_for_head1))
+    assert (first["state"], first["last_error"]) == ("failed", "install_interrupted")
+    assert first["next_retry_at"] is not None
+    assert pending.exists()
+    assert build_marker.exists()
+    assert stage_marker.exists()
+    assert mac.builds() == [] and mac.installs() == []
+
+    # Advance past recovery backoff and publish head2 (which starts fine).
+    # In the same cycle: head1 fails to launch again, then head2 is fetched,
+    # built, and installed with the normal backup dir and pending replaced/cleared.
+    mac.now += 900
+    head2 = mac.publish()
+    second = updater.run_update(mac.config(runner=failing_open_for_head1))
+    assert second["state"] == "up_to_date"
+    assert second["installed"] == head2[:12]
+    assert mac.installed_revision() == head2[:12]
+    assert not pending.exists()
+    assert [name for name, _ in mac.builds()] == ["dev_build.sh"]
+    [install_env] = mac.installs()
+    assert install_env["DESKAGENT_BACKUP_DIR"] == str(mac.support / "install-backups")
+    assert install_env["DESKAGENT_PENDING_INSTALL_FILE"] == str(pending)
+    saved = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved["recovery_attempts"] == 0
+    assert saved["recovery_next_retry_at"] is None
+
+
+def test_unlaunchable_restored_old_app_installs_newer_release(mac: Harness) -> None:
+    pending = _write_pending(mac, phase="rolling_back", target_rev=mac.base)
+    build_marker = mac.state / "build" / "keep.txt"
+    stage_marker = mac.state / "stage" / "keep.txt"
+    _write(build_marker, b"build")
+    _write(stage_marker, b"stage")
+    mac.app_pid = None
+
+    def failing_open_for_base(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        if cmd[0] == "open" and mac.installed_revision() == mac.base[:12]:
+            return updater.CommandResult(1, "", "")
+        return mac.run(cmd, cwd, env, timeout)
+
+    # While release matches the unlaunchable restored base, stay on recovery status.
+    first = updater.run_update(mac.config(runner=failing_open_for_base))
+    assert (first["state"], first["last_error"]) == ("failed", "install_interrupted")
+    assert first["next_retry_at"] is not None
+    assert pending.exists()
+    assert build_marker.exists()
+    assert stage_marker.exists()
+    assert mac.builds() == [] and mac.installs() == []
+
+    # Even while inside recovery backoff, a newer release head2 is fetched, built,
+    # and installed instead of leaving the restored old app broken indefinitely.
+    head2 = mac.publish()
+    mac.now += 60
+    second = updater.run_update(mac.config(runner=failing_open_for_base))
+    assert second["state"] == "up_to_date"
+    assert second["installed"] == head2[:12]
+    assert mac.installed_revision() == head2[:12]
+    assert not pending.exists()
+    assert [name for name, _ in mac.builds()] == ["dev_build.sh"]
+    [install_env] = mac.installs()
+    assert install_env["DESKAGENT_BACKUP_DIR"] == str(mac.support / "install-backups")
+    assert install_env["DESKAGENT_PENDING_INSTALL_FILE"] == str(pending)
+    saved = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved["recovery_attempts"] == 0
+    assert saved["recovery_next_retry_at"] is None
+
+
+@pytest.mark.parametrize("phase", ["launching", "rolling_back"])
+def test_partly_deleted_new_bundle_without_stamp_restores_backup(mac: Harness, phase: str) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    # Leave a partly deleted bundle with no Info.plist (no readable revision stamp).
+    _write(mac.app / "Contents" / "MacOS" / "DeskAgent", b"partial", 0o755)
+    target_rev = mac.base if phase == "rolling_back" else head
+    pending = _write_pending(
+        mac,
+        phase=phase,
+        target_rev=target_rev,
+        backup_dir=backup_dir,
+        backup_app=backup_app,
+    )
+    mac.app_pid = None
+
+    def failing_open_for_partial(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        if cmd[0] == "open" and mac.installed_revision() is None:
+            return updater.CommandResult(1, "", "")
+        return mac.run(cmd, cwd, env, timeout)
+
+    status = updater.run_update(mac.config(runner=failing_open_for_partial))
+    assert (status["state"], status["last_error"]) == ("failed", "install_failed")
+    assert mac.installed_revision() == mac.base[:12]
+    assert not pending.exists()
+    assert not backup_dir.exists()
+    assert mac.app_pid == "9999"

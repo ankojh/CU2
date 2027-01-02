@@ -1296,6 +1296,19 @@ def _restore_backup_app(
     return _launch_and_confirm_app(config, run)
 
 
+@dataclasses.dataclass(frozen=True)
+class _RecoveryResult:
+    status: dict[str, Any]
+    allow_newer_release: bool = False
+    interrupted_target: str | None = None
+
+
+def _revs_match(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    return a.startswith(b) or b.startswith(a)
+
+
 def _recover_pending_install(
     config: UpdaterConfig,
     pending_file: Path,
@@ -1305,7 +1318,7 @@ def _recover_pending_install(
     now: float,
     checked_at: str,
     clicked_rev: str | None,
-) -> dict[str, Any] | None:
+) -> _RecoveryResult | None:
     _check_not_symlink(pending_file)
     try:
         os.lstat(pending_file)
@@ -1324,41 +1337,45 @@ def _recover_pending_install(
         err_code = "prompt_running" if _matches_ready_rev(clicked_rev, target_rev) else None
         reason = "Waiting for the current task to finish."
         installed_rev = read_bundle_revision(config.app_path)
-        return _write_status(
-            config,
-            state="ready",
-            installed=installed_rev,
-            available=target_rev,
-            build_kind=internal.get("ready_build_kind"),
-            last_error=err_code,
-            reason=reason,
-            attempts=int(internal.get("attempts") or 0),
-            next_retry_at=None,
-            last_checked_at=checked_at,
-            last_installed_at=internal.get("last_installed_at"),
-            now=now,
+        return _RecoveryResult(
+            status=_write_status(
+                config,
+                state="ready",
+                installed=installed_rev,
+                available=target_rev,
+                build_kind=internal.get("ready_build_kind"),
+                last_error=err_code,
+                reason=reason,
+                attempts=int(internal.get("attempts") or 0),
+                next_retry_at=None,
+                last_checked_at=checked_at,
+                last_installed_at=internal.get("last_installed_at"),
+                now=now,
+            )
         )
 
     backup_root = config.support_dir / "install-backups"
     stage_root = config.state_dir / "stage"
 
-    def invalid_pending(msg: str) -> dict[str, Any]:
+    def invalid_pending(msg: str) -> _RecoveryResult:
         installed_rev = read_bundle_revision(config.app_path)
         internal.update(last_error="install_interrupted", reason=msg)
         _save_state(config, internal)
-        return _write_status(
-            config,
-            state="blocked",
-            installed=installed_rev,
-            available=target_rev,
-            build_kind=internal.get("ready_build_kind"),
-            last_error="install_interrupted",
-            reason=msg,
-            attempts=int(internal.get("attempts") or 0),
-            next_retry_at=None,
-            last_checked_at=checked_at,
-            last_installed_at=internal.get("last_installed_at"),
-            now=now,
+        return _RecoveryResult(
+            status=_write_status(
+                config,
+                state="blocked",
+                installed=installed_rev,
+                available=target_rev,
+                build_kind=internal.get("ready_build_kind"),
+                last_error="install_interrupted",
+                reason=msg,
+                attempts=int(internal.get("attempts") or 0),
+                next_retry_at=None,
+                last_checked_at=checked_at,
+                last_installed_at=internal.get("last_installed_at"),
+                now=now,
+            )
         )
 
     if pending is None:
@@ -1404,6 +1421,11 @@ def _recover_pending_install(
 
     phase = str(pending.get("phase") or "")
     old_rev = str(pending.get("old_rev") or "")
+    interrupted_target = (
+        raw_target.strip().lower()
+        if isinstance(raw_target, str) and HEX_REV_RE.match(raw_target.strip().lower())
+        else None
+    )
     has_app = config.app_path.exists() or config.app_path.is_symlink()
     has_backup = backup_app is not None and backup_app.is_dir()
 
@@ -1422,9 +1444,11 @@ def _recover_pending_install(
         _save_state(config, internal)
         return None
 
-    def recovery_backoff_fail(code: str, reason: str) -> dict[str, Any]:
+    def recovery_backoff_fail(code: str, reason: str) -> _RecoveryResult:
         # Dedicated recovery backoff: never uses up update attempts, is not
         # stopped by a blocked update, and never ends in a permanent block.
+        # Allow run_update to fetch release in the same cycle so a newer build
+        # can repair an app that cannot start.
         attempts = int(internal.get("recovery_attempts") or 0) + 1
         idx = min(attempts - 1, len(config.retry_backoff_seconds) - 1)
         backoff = config.retry_backoff_seconds[idx] if config.retry_backoff_seconds else 900.0
@@ -1432,54 +1456,64 @@ def _recover_pending_install(
         internal["recovery_attempts"] = attempts
         internal["recovery_next_retry_at"] = next_retry
         _save_state(config, internal)
-        return _write_status(
-            config,
-            state="failed",
-            installed=read_bundle_revision(config.app_path),
-            available=target_rev,
-            build_kind=internal.get("ready_build_kind"),
-            last_error=code,
-            reason=reason,
-            attempts=attempts,
-            next_retry_at=next_retry,
-            last_checked_at=checked_at,
-            last_installed_at=internal.get("last_installed_at"),
-            now=now,
+        return _RecoveryResult(
+            status=_write_status(
+                config,
+                state="failed",
+                installed=read_bundle_revision(config.app_path),
+                available=target_rev,
+                build_kind=internal.get("ready_build_kind"),
+                last_error=code,
+                reason=reason,
+                attempts=attempts,
+                next_retry_at=next_retry,
+                last_checked_at=checked_at,
+                last_installed_at=internal.get("last_installed_at"),
+                now=now,
+            ),
+            allow_newer_release=True,
+            interrupted_target=interrupted_target,
         )
 
-    def clear_and_report_restored(code: str, reason: str) -> dict[str, Any]:
+    def clear_and_report_restored(code: str, reason: str) -> _RecoveryResult:
         clear_pending_and_temp()
         _save_state(config, internal)
-        return _write_status(
-            config,
-            state="failed",
-            installed=read_bundle_revision(config.app_path),
-            available=target_rev,
-            build_kind=internal.get("ready_build_kind"),
-            last_error=code,
-            reason=reason,
-            attempts=int(internal.get("attempts") or 0),
-            next_retry_at=None,
-            last_checked_at=checked_at,
-            last_installed_at=internal.get("last_installed_at"),
-            now=now,
+        return _RecoveryResult(
+            status=_write_status(
+                config,
+                state="failed",
+                installed=read_bundle_revision(config.app_path),
+                available=target_rev,
+                build_kind=internal.get("ready_build_kind"),
+                last_error=code,
+                reason=reason,
+                attempts=int(internal.get("attempts") or 0),
+                next_retry_at=None,
+                last_checked_at=checked_at,
+                last_installed_at=internal.get("last_installed_at"),
+                now=now,
+            )
         )
 
     recovery_next_retry = internal.get("recovery_next_retry_at")
     if isinstance(recovery_next_retry, (int, float)) and now < float(recovery_next_retry):
-        return _write_status(
-            config,
-            state="failed",
-            installed=read_bundle_revision(config.app_path),
-            available=target_rev,
-            build_kind=internal.get("ready_build_kind"),
-            last_error=internal.get("last_error") or "install_interrupted",
-            reason=internal.get("reason") or "Waiting to retry interrupted install recovery.",
-            attempts=int(internal.get("recovery_attempts") or 0),
-            next_retry_at=float(recovery_next_retry),
-            last_checked_at=checked_at,
-            last_installed_at=internal.get("last_installed_at"),
-            now=now,
+        return _RecoveryResult(
+            status=_write_status(
+                config,
+                state="failed",
+                installed=read_bundle_revision(config.app_path),
+                available=target_rev,
+                build_kind=internal.get("ready_build_kind"),
+                last_error=internal.get("last_error") or "install_interrupted",
+                reason=internal.get("reason") or "Waiting to retry interrupted install recovery.",
+                attempts=int(internal.get("recovery_attempts") or 0),
+                next_retry_at=float(recovery_next_retry),
+                last_checked_at=checked_at,
+                last_installed_at=internal.get("last_installed_at"),
+                now=now,
+            ),
+            allow_newer_release=True,
+            interrupted_target=interrupted_target,
         )
 
     if not has_app:
@@ -1514,7 +1548,7 @@ def _recover_pending_install(
     is_new_app = phase != "rolling_back" and target_matched
 
     if not running:
-        if has_backup and is_new_app:
+        if has_backup:
             assert backup_app is not None
             restored_ok = _restore_backup_app(
                 config, pending_file, backup_app, backup_dir, old_rev, run
@@ -1529,17 +1563,19 @@ def _recover_pending_install(
                 else internal.get("target_sha")
             )
             clear_pending_and_temp()
-            if isinstance(retry_target, str) and FULL_SHA_RE.match(retry_target):
-                return _record_retryable_failure(
-                    config,
-                    internal,
-                    installed=read_bundle_revision(config.app_path),
-                    target_sha=retry_target,
-                    build_kind=internal.get("ready_build_kind"),
-                    code="install_failed",
-                    reason="Interrupted install failed to start; restored previous app.",
-                    now=now,
-                    checked_at=checked_at,
+            if is_new_app and isinstance(retry_target, str) and FULL_SHA_RE.match(retry_target):
+                return _RecoveryResult(
+                    status=_record_retryable_failure(
+                        config,
+                        internal,
+                        installed=read_bundle_revision(config.app_path),
+                        target_sha=retry_target,
+                        build_kind=internal.get("ready_build_kind"),
+                        code="install_failed",
+                        reason="Interrupted install failed to start; restored previous app.",
+                        now=now,
+                        checked_at=checked_at,
+                    )
                 )
             return clear_and_report_restored(
                 "install_failed",
@@ -1572,19 +1608,21 @@ def _recover_pending_install(
             last_installed_at=_iso_utc(now),
         )
         _save_state(config, internal)
-        return _write_status(
-            config,
-            state="up_to_date",
-            installed=installed_now,
-            available=None,
-            build_kind=None,
-            last_error=None,
-            reason="Finished starting app after interrupted install.",
-            attempts=0,
-            next_retry_at=None,
-            last_checked_at=checked_at,
-            last_installed_at=internal.get("last_installed_at"),
-            now=now,
+        return _RecoveryResult(
+            status=_write_status(
+                config,
+                state="up_to_date",
+                installed=installed_now,
+                available=None,
+                build_kind=None,
+                last_error=None,
+                reason="Finished starting app after interrupted install.",
+                attempts=0,
+                next_retry_at=None,
+                last_checked_at=checked_at,
+                last_installed_at=internal.get("last_installed_at"),
+                now=now,
+            )
         )
     if phase == "stopping":
         return clear_and_report_restored(
@@ -1809,15 +1847,20 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
     except Exception:
         os.close(lock_fd)
         raise
+    open_recovery: _RecoveryResult | None = None
     if recovered is not None:
-        os.close(lock_fd)
-        return recovered
+        if not recovered.allow_newer_release:
+            os.close(lock_fd)
+            return recovered.status
+        open_recovery = recovered
 
     installed = read_bundle_revision(config.app_path)
 
-    # Recover cleanly from any interrupted previous build/stage run.
-    _remove_tree(config.state_dir / "build")
-    _remove_tree(config.state_dir / "stage")
+    # Recover cleanly from any interrupted previous build/stage run, unless an
+    # open install recovery is still active (keep its state until replaced).
+    if open_recovery is None:
+        _remove_tree(config.state_dir / "build")
+        _remove_tree(config.state_dir / "stage")
 
     def emit(
         state: UpdaterState,
@@ -1888,6 +1931,9 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         try:
             target_sha = _ensure_clone_and_fetch(config, run)
         except (UpdaterBlocked, UpdaterRetryableError) as exc:
+            if open_recovery is not None:
+                _atomic_write_json(config.state_dir / STATUS_FILENAME, open_recovery.status)
+                return open_recovery.status
             if _matches_ready_rev(clicked_rev, internal.get("ready_sha")):
                 internal["install_requested_sha"] = internal.get("ready_sha")
             internal.update(last_error=exc.code, reason=exc.reason, last_checked_at=checked_at)
@@ -1926,6 +1972,13 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         manual_request = internal.get("install_requested_sha") == target_sha
         internal["last_checked_at"] = checked_at
 
+        if open_recovery is not None:
+            same_as_interrupted = _revs_match(target_sha, open_recovery.interrupted_target)
+            same_as_installed = _revs_match(target_sha, installed)
+            if same_as_interrupted or same_as_installed:
+                _atomic_write_json(config.state_dir / STATUS_FILENAME, open_recovery.status)
+                return open_recovery.status
+
         if installed is not None and target_sha.startswith(installed):
             reset_ready(clear_block=True)
             return emit("up_to_date", attempts=0)
@@ -1933,6 +1986,9 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         # Apply commit-block and retry-backoff gates before revision and diff work.
         blocked_error = internal.get("blocked_error") or internal.get("last_error")
         if internal.get("blocked_sha") == target_sha and blocked_error in _COMMIT_BLOCK_CODES:
+            if open_recovery is not None:
+                _atomic_write_json(config.state_dir / STATUS_FILENAME, open_recovery.status)
+                return open_recovery.status
             blocked_reason = internal.get("blocked_reason") or internal.get("reason")
             return emit(
                 "blocked",
@@ -1944,6 +2000,9 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             )
         next_retry_at = internal.get("next_retry_at")
         if isinstance(next_retry_at, (int, float)) and now < float(next_retry_at):
+            if open_recovery is not None:
+                _atomic_write_json(config.state_dir / STATUS_FILENAME, open_recovery.status)
+                return open_recovery.status
             return emit(
                 "failed",
                 available=target_sha,
@@ -1975,9 +2034,15 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                     attempts=0,
                 )
             if installed_full == target_sha:
+                if open_recovery is not None:
+                    _atomic_write_json(config.state_dir / STATUS_FILENAME, open_recovery.status)
+                    return open_recovery.status
                 reset_ready(clear_block=True)
                 return emit("up_to_date", attempts=0)
             if _is_ancestor(config, target_sha, installed_full, run) is True:
+                if open_recovery is not None:
+                    _atomic_write_json(config.state_dir / STATUS_FILENAME, open_recovery.status)
+                    return open_recovery.status
                 msg = "Installed build already includes the latest release."
                 reset_ready(msg)
                 return emit("up_to_date", reason=msg, attempts=0)
@@ -2003,6 +2068,9 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 return retry_fail(exc, target_sha, None)
             build_kind = classify_changed_paths(changed)
             if build_kind == "none":
+                if open_recovery is not None:
+                    _atomic_write_json(config.state_dir / STATUS_FILENAME, open_recovery.status)
+                    return open_recovery.status
                 msg = "No app files changed in release."
                 reset_ready(msg)
                 return emit("up_to_date", build_kind="none", reason=msg, attempts=0)
@@ -2161,6 +2229,8 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                     blocked_error=None,
                     blocked_reason=None,
                     install_requested_sha=None,
+                    recovery_attempts=0,
+                    recovery_next_retry_at=None,
                     attempts=0,
                     next_retry_at=None,
                     last_error=None,
