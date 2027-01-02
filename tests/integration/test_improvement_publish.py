@@ -1605,3 +1605,110 @@ def test_release_scan_resumes_across_cycles_beyond_lookback(world: World) -> Non
     ci.calls.clear()
     assert release(world, ci) == ("advanced", newest_green)
     assert remote_ref(world, "release") == newest_green
+
+
+def test_candidate_landed_on_main_outside_loop_is_held_not_credited(world: World) -> None:
+    # Candidate is still 'tested' (never passed CI or path gate) when someone pushes it to main.
+    _, sha = enqueue(world)
+    git(world.clone, "push", "-q", "origin", f"{sha}:refs/heads/main")
+    ci = FakeCi()
+    res = step(world, ci, advance_release=False)
+    assert res.status == "held"
+    assert res.detail == "landed_outside_loop"
+    cand = row(world)
+    assert cand["state"] == "held"
+    assert cand["hold_reason"] == "landed_outside_loop"
+    assert cand["ci_status"] is None
+    assert cand["merged_sha"] is None
+    assert ci.calls == []
+
+    # Same rule for a 'pushed' candidate with no merge intent.
+    _, sha2 = enqueue(
+        world,
+        write("src/deskagent/learning/ext.py", "E = 1\n"),
+        branch="improvement/ext",
+        finding="fnd_ext",
+    )
+    ci2 = FakeCi(default="pending")
+    assert step(world, ci2, advance_release=False).status == "pushed"
+    git(world.clone, "push", "-q", "origin", f"{sha2}:refs/heads/main")
+    res2 = step(world, ci2, advance_release=False)
+    assert res2.status == "held"
+    assert res2.detail == "landed_outside_loop"
+    cand2 = row(world, 2)
+    assert (cand2["state"], cand2["hold_reason"]) == ("held", "landed_outside_loop")
+    assert cand2["ci_status"] != "success"
+
+
+def test_non_utf8_output_is_held_and_does_not_block_next_candidate(world: World) -> None:
+    # Commit a requested candidate containing invalid UTF-8 bytes (no NUL so git treats it as text).
+    def bad_utf8(tree: Path) -> None:
+        target = tree / "src/deskagent/learning/bad_utf8.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"VAL = '\xff\xfe'\n")
+
+    enqueue(
+        world,
+        bad_utf8,
+        branch="improvement/bad-utf8",
+        finding="fnd_bad_utf8",
+        requested_code=True,
+    )
+    _, good_sha = enqueue(
+        world,
+        write("src/deskagent/learning/good.py", "GOOD = 1\n"),
+        branch="improvement/good",
+        finding="fnd_good",
+    )
+
+    ci = FakeCi()
+    res1 = step(world, ci, advance_release=False)
+    assert res1.status == "held"
+    assert res1.detail == "non_utf8_output"
+    assert row(world, 1)["state"] == "held"
+    assert row(world, 1)["hold_reason"] == "merge_gate_failed:non_utf8_output"
+
+    # The candidate behind it is no longer blocked.
+    res2 = step(world, ci, advance_release=False)
+    assert res2.status == "pushed"
+    assert res2.candidate_sha == good_sha
+    assert step(world, ci, advance_release=False).status == "merged"
+    assert main_sha(world) == good_sha
+
+
+def test_unexpected_exception_in_ci_reader_holds_candidate_and_unblocks_next(world: World) -> None:
+    _, bad_sha = enqueue(world, branch="improvement/boom", finding="fnd_boom")
+    _, good_sha = enqueue(
+        world,
+        write("src/deskagent/learning/after_boom.py", "OK = 1\n"),
+        branch="improvement/after-boom",
+        finding="fnd_after_boom",
+    )
+    ci = FakeCi()
+    assert step(world, ci, advance_release=False).status == "pushed"
+
+    def exploding_ci(sha: str) -> CiCheckResult:
+        if sha == bad_sha:
+            raise RuntimeError("boom")
+        return CiCheckResult("success", "ok")
+
+    with world.store() as store:
+        res1 = step_publish_pipeline(
+            store,
+            repo_clone=world.clone,
+            worktrees_dir=world.config.state_dir / "worktrees",
+            state_dir=world.config.state_dir,
+            ci_reader=exploding_ci,
+            advance_release=False,
+            now_utc=world.clock[0],
+        )
+    assert res1.status == "held"
+    assert res1.detail == "unexpected_pipeline_error"
+    assert (row(world, 1)["state"], row(world, 1)["hold_reason"]) == (
+        "held",
+        "unexpected_pipeline_error",
+    )
+
+    assert step(world, ci, advance_release=False).status == "pushed"
+    assert step(world, ci, advance_release=False).status == "merged"
+    assert main_sha(world) == good_sha
