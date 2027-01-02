@@ -14,6 +14,7 @@ from typing import Any
 
 from .analyzer import detect_recurring_patterns, rank_issues, recompute_affected_runs
 from .digest import build_evidence_payload, render_digest_markdown, write_digest_artifacts
+from .handoff import reject_request, requests_summary, submit_result
 from .loop import (
     DEFAULT_MAX_CANDIDATES_PER_DAY,
     CycleConfig,
@@ -155,6 +156,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("terms", nargs="?", default="")
     p_res.add_argument("--offline", action="store_true")
 
+    p_sub_res = sub.add_parser(
+        "submit-result", help="Submit a pushed branch for an open code request."
+    )
+    p_sub_res.add_argument("--request-id", required=True)
+    p_sub_res.add_argument("--branch", required=True)
+    p_sub_res.add_argument("--sha", required=True)
+    p_sub_res.add_argument("--summary", required=True)
+    p_sub_res.add_argument("--repo-clone", type=Path, default=None)
+    p_sub_res.add_argument("--remote-name", default="origin")
+    p_sub_res.add_argument("--remote-branch", default="main")
+
+    p_rej = sub.add_parser("reject-request", help="Reject an open code request with a reason.")
+    p_rej.add_argument("--request-id", required=True)
+    p_rej.add_argument("--reason", required=True)
+
     p_bench = sub.add_parser("bench-cache", help="Benchmark normalize.py bounded profile cache.")
     p_bench.add_argument("--iterations", type=int, default=200)
 
@@ -245,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
                     "counts": store.get_summary_counts(),
                     "health": store.list_health(),
                     "pipeline": pipeline_summary(store, state_dir=state_dir),
+                    "requests": requests_summary(state_dir, include_notes=True),
                 },
                 compact=args.json,
             )
@@ -280,6 +297,30 @@ def main(argv: list[str] | None = None) -> int:
                 compact=args.json,
             )
             return 0 if updated else 2
+
+        if args.command == "submit-result":
+            res_sub = submit_result(
+                state_dir,
+                store,
+                request_id=args.request_id,
+                branch=args.branch,
+                sha=args.sha,
+                summary=args.summary,
+                repo_clone=args.repo_clone,
+                remote_name=str(args.remote_name),
+                remote_branch=str(args.remote_branch),
+            )
+            _emit(res_sub, compact=args.json)
+            return 0 if res_sub.get("ok") else 2
+
+        if args.command == "reject-request":
+            res_rej = reject_request(
+                state_dir,
+                request_id=args.request_id,
+                reason=args.reason,
+            )
+            _emit(res_rej, compact=args.json)
+            return 0 if res_rej.get("ok") else 2
 
         if args.command == "rollback":
             result_rb = rollback_candidate(

@@ -23,6 +23,7 @@ Safety guarantees:
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import json
 import os
@@ -35,7 +36,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .schema import ensure_private_dir, utc_now_iso
+from .schema import ensure_private_dir, is_sensitive_string, utc_now_iso
 from .store import ImprovementStore
 
 __all__ = [
@@ -87,6 +88,352 @@ _GITHUB_URL_RE = re.compile(
 _REBASE_SUFFIX_RE = re.compile(r"-r[0-9]+$")
 _ALLOWED_MODES = frozenset({"100644", "100755"})
 _SAFE_REASON_RE = re.compile(r"[^A-Za-z0-9_.:,/>=\- ]+")
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? \+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@(?P<ctx>.*)$"
+)
+_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+_SAFETY_CONTEXT_WINDOW = 10
+# Applied after camelCase splitting and replacing '_' with ' '.
+_SAFETY_DIFF_RE = re.compile(
+    r"\b(?:"
+    r"approv(?:e|ed|es|ing|al|als|er|ers)|"
+    r"permit(?:s|ted|ting)?|"
+    r"gate(?:d|s|keeper)?|"
+    r"stop(?:ped|ping|s)?|"
+    r"takeover|takeovers|"
+    r"permission(?:s|ed)?|"
+    r"lease(?:s|d)?|"
+    r"keychain|keystore|credential(?:s)?|secret(?:s)?|"
+    r"api key|auth token|bearer|"
+    r"entitlement(?:s)?|codesign|signing key|"
+    r"spend (?:cap|limit|ledger)|budget (?:cap|limit)|"
+    r"updater|auto update|allow unverified|"
+    r"bypass(?:ed|es|ing)?|"
+    r"skip (?:check|gate|verify|auth|permission|approval)|"
+    r"taint(?:ed)?|policy surface|deny by default|allow all|"
+    r"document guard|input watch|hook deny|hook wait|hook allow|"
+    r"owner takeover|fast path auth|fast path verify"
+    r")\b",
+    re.IGNORECASE,
+)
+_TEST_WEAKENING_RE = re.compile(
+    r"(?:pytest\.mark\.(?:skip|skipif|xfail)|"
+    r"pytest\.(?:skip|xfail)\s*\(|"
+    r"unittest\.skip|"
+    r"@skip\b|@skipif\b|"
+    r"\.skipTest\s*\(|"
+    r"\bXCTSkip\b|"
+    r"\bpytestmark\b|"
+    r"^\s*(?:async\s+)?def\s+pytest_)",
+    re.MULTILINE,
+)
+_TEST_CONFIG_HOOK_RE = re.compile(
+    r"(?:\bpytestmark\b|^\s*(?:async\s+)?def\s+pytest_)",
+    re.MULTILINE,
+)
+_PY_SCOPE_HEADER_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+")
+_SWIFT_SCOPE_DECL_RE = re.compile(
+    r"\b(?:func|init|subscript|class|struct|enum|extension|actor|protocol)\b"
+)
+_PY_TEST_DEF_RE = re.compile(
+    r"^\s*(?:async\s+)?(?:def\s+(test_[A-Za-z0-9_]*)|class\s+(Test[A-Za-z0-9_]*))"
+)
+_SWIFT_TEST_DEF_RE = re.compile(r"^\s*(?:func\s+(test[A-Za-z0-9_]*))\b")
+
+
+def _normalize_for_safety_scan(text: str) -> str:
+    spaced = _CAMEL_SPLIT_RE.sub(r"\1 \2", text).replace("_", " ")
+    return spaced
+
+
+def _safety_hit(text: str) -> str | None:
+    match = _SAFETY_DIFF_RE.search(_normalize_for_safety_scan(text))
+    return match.group(0).lower().replace(" ", "_") if match else None
+
+
+def _strip_line_comment_swift(line: str) -> str:
+    idx = line.find("//")
+    if idx >= 0:
+        return line[:idx]
+    return line
+
+
+def _read_blob_lines(repo: Path, rev: str, rel_path: str) -> list[str] | None:
+    if not _HEX_SHA_RE.fullmatch(rev):
+        return None
+    try:
+        proc = _git(repo, "show", f"{rev}:{rel_path}")
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.splitlines()
+
+
+def _check_scope_and_window(
+    lines: list[str],
+    start_line_1based: int,
+    count: int,
+    rel_path: str,
+) -> tuple[bool, str]:
+    if not lines:
+        return True, "ok"
+    n = len(lines)
+    idx_lo = max(0, min(n - 1, start_line_1based - 1))
+    idx_hi = max(idx_lo, min(n - 1, start_line_1based - 1 + max(0, count - 1)))
+
+    # Conservative surrounding line window.
+    win_lo = max(0, idx_lo - _SAFETY_CONTEXT_WINDOW)
+    win_hi = min(n - 1, idx_hi + _SAFETY_CONTEXT_WINDOW)
+    for i in range(win_lo, win_hi + 1):
+        hit = _safety_hit(lines[i])
+        if hit:
+            return False, _sanitize_reason(f"safety_context:{hit}:{rel_path}")
+
+    # Enclosing function/method/class signature(s).
+    lowered = rel_path.lower()
+    if lowered.endswith(".py"):
+        ast_checked = False
+        try:
+            tree = ast.parse("\n".join(lines))
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            ast_checked = True
+            target_lo = idx_lo + 1
+            target_hi = idx_hi + 1
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    end_lineno = getattr(node, "end_lineno", node.lineno) or node.lineno
+                    if node.lineno <= target_hi and end_lineno >= target_lo:
+                        hit = _safety_hit(node.name)
+                        if hit:
+                            return False, _sanitize_reason(f"safety_scope:{hit}:{rel_path}")
+                        # Also scan the full signature header (for wrapped signatures).
+                        sig_end = node.body[0].lineno - 1 if node.body else node.lineno
+                        for sig_line_idx in range(
+                            node.lineno - 1, min(n, max(node.lineno, sig_end))
+                        ):
+                            hit = _safety_hit(lines[sig_line_idx])
+                            if hit:
+                                return False, _sanitize_reason(f"safety_scope:{hit}:{rel_path}")
+        if not ast_checked:
+            cur_indent: int | None = None
+            for i in range(idx_lo, -1, -1):
+                raw = lines[i]
+                stripped = raw.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                indent = len(raw) - len(raw.lstrip(" \t"))
+                if _PY_SCOPE_HEADER_RE.match(raw):
+                    if cur_indent is None or indent <= cur_indent:
+                        cur_indent = indent
+                        hit = _safety_hit(raw)
+                        if hit:
+                            return False, _sanitize_reason(f"safety_scope:{hit}:{rel_path}")
+                        if indent == 0:
+                            break
+                elif cur_indent is None:
+                    cur_indent = indent
+    elif lowered.endswith(".swift"):
+        depth = 0
+        min_depth = 0
+        for i in range(idx_lo, -1, -1):
+            code = _strip_line_comment_swift(lines[i])
+            opens = code.count("{")
+            closes = code.count("}")
+            depth += closes - opens
+            if depth < min_depth:
+                min_depth = depth
+                # Walk back up to 20 lines to capture wrapped multi-line signatures.
+                header_lines = [lines[i]]
+                found_decl = bool(_SWIFT_SCOPE_DECL_RE.search(code))
+                if not found_decl:
+                    for j in range(i - 1, max(-1, i - 21), -1):
+                        prev_code = _strip_line_comment_swift(lines[j])
+                        header_lines.append(lines[j])
+                        if _SWIFT_SCOPE_DECL_RE.search(prev_code):
+                            break
+                        if "}" in prev_code or ";" in prev_code:
+                            break
+                for hl in header_lines:
+                    hit = _safety_hit(hl)
+                    if hit:
+                        return False, _sanitize_reason(f"safety_scope:{hit}:{rel_path}")
+    return True, "ok"
+
+
+def _check_commit_messages_sanitized(
+    repo: Path,
+    base_sha: str,
+    candidate_sha: str,
+) -> tuple[bool, str]:
+    try:
+        proc = _git(repo, "log", "--format=%B%x00", f"{base_sha}..{candidate_sha}")
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "commit_log_failed"
+    if proc.returncode != 0:
+        return False, "commit_log_failed"
+    for msg in proc.stdout.split("\x00"):
+        for line in msg.splitlines():
+            if not line.strip():
+                continue
+            if is_sensitive_string(line):
+                return False, "sensitive_commit_message"
+    return True, "ok"
+
+
+def _collect_test_names(lines: list[str], rel_path: str) -> set[str]:
+    names: set[str] = set()
+    lowered = rel_path.lower()
+    if lowered.endswith(".py"):
+        for raw in lines:
+            m = _PY_TEST_DEF_RE.match(raw)
+            if m:
+                names.add(m.group(1) or m.group(2))
+    elif lowered.endswith(".swift"):
+        for raw in lines:
+            m = _SWIFT_TEST_DEF_RE.match(raw)
+            if m:
+                names.add(m.group(1))
+    return names
+
+
+def _check_test_diff_additions(
+    repo: Path,
+    base_sha: str,
+    candidate_sha: str,
+    rel_path: str,
+    status: str,
+) -> tuple[bool, str]:
+    if status == "D":
+        return False, _sanitize_reason(f"test_file_deleted:{rel_path}")
+    try:
+        diff_proc = _git(
+            repo,
+            "diff",
+            "--no-renames",
+            "--no-color",
+            "-U0",
+            base_sha,
+            candidate_sha,
+            "--",
+            rel_path,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "test_diff_failed"
+    if diff_proc.returncode != 0:
+        return False, "test_diff_failed"
+    old_lines: list[str] | None = None
+    existing_names: set[str] = set()
+    if status == "M":
+        old_lines = _read_blob_lines(repo, base_sha, rel_path)
+        if old_lines is None:
+            return False, _sanitize_reason(f"test_blob_unreadable:{rel_path}")
+        existing_names = _collect_test_names(old_lines, rel_path)
+    added_lines: list[str] = []
+    hunk_headers: list[str] = []
+    for line in diff_proc.stdout.splitlines():
+        if line.startswith("+++ ") or line.startswith("--- "):
+            continue
+        if line.startswith("@@"):
+            hunk_headers.append(line)
+            continue
+        if line.startswith("\\"):
+            # "\ No newline at end of file" indicates the previous line was altered.
+            if status == "M":
+                return False, _sanitize_reason(f"existing_test_modified:{rel_path}")
+            continue
+        if line.startswith("-"):
+            return False, _sanitize_reason(f"existing_test_modified:{rel_path}")
+        if line.startswith("+"):
+            added_lines.append(line[1:])
+    if status == "M" and old_lines is not None:
+        for header in hunk_headers:
+            m = _HUNK_HEADER_RE.match(header)
+            if not m:
+                return False, _sanitize_reason(f"existing_test_modified:{rel_path}")
+            old_start = int(m.group("old_start"))
+            old_count = int(m.group("old_count")) if m.group("old_count") is not None else 1
+            # Pure additions to an existing test file must strictly append at EOF.
+            if old_count != 0 or old_start < len(old_lines):
+                return False, _sanitize_reason(f"existing_test_mid_file_edit:{rel_path}")
+    added_blob = "\n".join(added_lines)
+    if status == "M":
+        if _TEST_WEAKENING_RE.search(added_blob):
+            return False, _sanitize_reason(f"test_weakening_mark:{rel_path}")
+        redefined = existing_names & _collect_test_names(added_lines, rel_path)
+        if redefined:
+            return False, _sanitize_reason(f"existing_test_redefined:{rel_path}")
+    if _TEST_CONFIG_HOOK_RE.search(added_blob):
+        return False, _sanitize_reason(f"test_config_hook:{rel_path}")
+    return True, "ok"
+
+
+def _check_requested_diff_safety(
+    repo: Path,
+    base_sha: str,
+    candidate_sha: str,
+    rel_path: str,
+) -> tuple[bool, str]:
+    try:
+        diff_proc = _git(
+            repo,
+            "diff",
+            "--no-renames",
+            "--no-color",
+            "-U0",
+            base_sha,
+            candidate_sha,
+            "--",
+            rel_path,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "safety_diff_failed"
+    if diff_proc.returncode != 0:
+        return False, "safety_diff_failed"
+
+    old_lines: list[str] | None = None
+    new_lines: list[str] | None = None
+    old_loaded = False
+    new_loaded = False
+
+    for line in diff_proc.stdout.splitlines():
+        if line.startswith("+++ ") or line.startswith("--- "):
+            continue
+        if line.startswith("@@"):
+            m = _HUNK_HEADER_RE.match(line)
+            if not m:
+                continue
+            ctx = m.group("ctx")
+            if ctx:
+                hit = _safety_hit(ctx)
+                if hit:
+                    return False, _sanitize_reason(f"safety_hunk:{hit}:{rel_path}")
+            old_start = int(m.group("old_start"))
+            old_count = int(m.group("old_count")) if m.group("old_count") is not None else 1
+            new_start = int(m.group("new_start"))
+            new_count = int(m.group("new_count")) if m.group("new_count") is not None else 1
+            if not old_loaded:
+                old_lines = _read_blob_lines(repo, base_sha, rel_path)
+                old_loaded = True
+            if not new_loaded:
+                new_lines = _read_blob_lines(repo, candidate_sha, rel_path)
+                new_loaded = True
+            if old_lines is not None:
+                ok, reason = _check_scope_and_window(old_lines, old_start, old_count, rel_path)
+                if not ok:
+                    return False, reason
+            if new_lines is not None:
+                ok, reason = _check_scope_and_window(new_lines, new_start, new_count, rel_path)
+                if not ok:
+                    return False, reason
+            continue
+        if line.startswith(("+", "-")):
+            hit = _safety_hit(line[1:])
+            if hit:
+                return False, _sanitize_reason(f"safety_diff:{hit}:{rel_path}")
+    return True, "ok"
 
 
 @dataclass(frozen=True)
@@ -462,7 +809,7 @@ def _effective_limits(
     default_prefixes: Sequence[str],
     default_max_files: int,
     default_max_diff_lines: int,
-) -> tuple[tuple[str, ...], int, int]:
+) -> tuple[tuple[str, ...], int, int, bool]:
     keys = set(row.keys())
     prefixes = tuple(default_prefixes)
     if "allowed_prefixes_json" in keys and row["allowed_prefixes_json"]:
@@ -478,7 +825,18 @@ def _effective_limits(
     max_diff_lines = default_max_diff_lines
     if "max_diff_lines" in keys and row["max_diff_lines"] is not None:
         max_diff_lines = int(row["max_diff_lines"])
-    return prefixes, max_files, max_diff_lines
+    requested_code = bool(row["requested_code"]) if "requested_code" in keys else False
+    return prefixes, max_files, max_diff_lines, requested_code
+
+
+def _is_revert_of_requested(store: ImprovementStore, row: Any) -> bool:
+    if str(row["kind"] or "change") != "revert" or row["revert_of_id"] is None:
+        return False
+    orig = store.conn.execute(
+        "SELECT requested_code FROM candidates WHERE id = ?",
+        (int(row["revert_of_id"]),),
+    ).fetchone()
+    return bool(orig and orig["requested_code"])
 
 
 def check_merge_gate(
@@ -489,6 +847,8 @@ def check_merge_gate(
     allowed_prefixes: Sequence[str] | None = None,
     max_files: int | None = None,
     max_diff_lines: int | None = None,
+    requested_code: bool = False,
+    allow_test_deletions: bool = False,
 ) -> tuple[bool, str]:
     """Validate the real ``base_sha..candidate_sha`` diff before merging.
 
@@ -551,6 +911,7 @@ def check_merge_gate(
 
     parts = raw_proc.stdout.split(b"\x00")
     touched: list[str] = []
+    file_statuses: dict[str, str] = {}
     idx = 0
     while idx < len(parts):
         entry = parts[idx]
@@ -585,9 +946,14 @@ def check_merge_gate(
         if old_mode != "000000" and new_mode != "000000" and old_mode != new_mode:
             return False, _sanitize_reason(f"mode_change:{old_mode}->{new_mode}:{rel_path}")
         try:
-            safe_path = check_candidate_paths(rel_path, allowed_prefixes=prefixes)
+            safe_path = check_candidate_paths(
+                rel_path,
+                allowed_prefixes=prefixes,
+                allow_test_additions=requested_code or allow_test_deletions,
+            )
         except ProposalValidationError as exc:
             return False, _sanitize_reason(f"disallowed_path:{exc}")
+        file_statuses[safe_path] = status
         if safe_path not in touched:
             touched.append(safe_path)
 
@@ -629,6 +995,24 @@ def check_merge_gate(
 
     if total_lines > line_limit:
         return False, f"too_many_lines:{total_lines}>{line_limit}"
+
+    if requested_code:
+        msg_ok, msg_reason = _check_commit_messages_sanitized(repo, base_sha, candidate_sha)
+        if not msg_ok:
+            return False, msg_reason
+        for rel_path in touched:
+            if rel_path.lower().startswith("tests/"):
+                t_ok, t_reason = _check_test_diff_additions(
+                    repo, base_sha, candidate_sha, rel_path, file_statuses[rel_path]
+                )
+                if not t_ok:
+                    return False, t_reason
+            else:
+                s_ok, s_reason = _check_requested_diff_safety(
+                    repo, base_sha, candidate_sha, rel_path
+                )
+                if not s_ok:
+                    return False, s_reason
 
     return True, "ok"
 
@@ -895,6 +1279,7 @@ def enqueue_candidate(
     delta_pct: float | None = None,
     sample_count: int = 0,
     notes: str | None = None,
+    requested_code: bool = False,
 ) -> int:
     """Add an existing branch and commit SHA to the publish pipeline (for SI-4).
 
@@ -948,9 +1333,9 @@ def enqueue_candidate(
                 changed_files_json, revert_cmd, evidence_kind,
                 baseline_host, baseline_stage, baseline_flow, baseline_warm_class,
                 baseline_live_p50_ms, notes, feature_flag, kind,
-                allowed_prefixes_json, max_files, max_diff_lines,
+                allowed_prefixes_json, max_files, max_diff_lines, requested_code,
                 created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 dedupe_key,
@@ -978,6 +1363,7 @@ def enqueue_candidate(
                 prefixes_json,
                 max_files,
                 max_diff_lines,
+                1 if requested_code else 0,
                 now_iso,
                 now_iso,
             ),
@@ -1066,7 +1452,7 @@ def _start_revert_if_needed(
         _update_candidate(store, orig_id, state="held", hold_reason=_sanitize_reason(reason))
         return None, reason
 
-    prefixes, max_files, max_diff_lines = _effective_limits(
+    prefixes, max_files, max_diff_lines, orig_requested = _effective_limits(
         regressed,
         default_prefixes=ALLOWED_EDIT_PREFIXES,
         default_max_files=DEFAULT_MAX_FILES,
@@ -1079,6 +1465,8 @@ def _start_revert_if_needed(
         allowed_prefixes=prefixes,
         max_files=max_files,
         max_diff_lines=max_diff_lines,
+        requested_code=False,
+        allow_test_deletions=orig_requested,
     )
     if not gate_ok:
         _update_candidate(
@@ -1170,12 +1558,14 @@ def _advance_one(
     now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     cooldown_iso = (now_utc + timedelta(hours=cooldown_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    prefixes, max_files, max_diff_lines = _effective_limits(
+    prefixes, max_files, max_diff_lines, requested_code = _effective_limits(
         row,
         default_prefixes=ALLOWED_EDIT_PREFIXES,
         default_max_files=DEFAULT_MAX_FILES,
         default_max_diff_lines=DEFAULT_MAX_DIFF_LINES,
     )
+    revert_of_requested = _is_revert_of_requested(store, row)
+    effective_requested = requested_code and kind != "revert"
 
     if kind == "change":
         flag = _row_feature_flag(row)
@@ -1244,6 +1634,8 @@ def _advance_one(
             allowed_prefixes=prefixes,
             max_files=max_files,
             max_diff_lines=max_diff_lines,
+            requested_code=effective_requested,
+            allow_test_deletions=revert_of_requested,
         )
         if not gate_ok:
             _hold_candidate(store, row, f"merge_gate_failed:{gate_reason}")
@@ -1287,6 +1679,8 @@ def _advance_one(
             allowed_prefixes=prefixes,
             max_files=max_files,
             max_diff_lines=max_diff_lines,
+            requested_code=effective_requested,
+            allow_test_deletions=revert_of_requested,
         )
         if not gate_ok:
             _hold_candidate(store, row, f"merge_gate_failed:{gate_reason}")
@@ -1361,6 +1755,8 @@ def _advance_one(
         allowed_prefixes=prefixes,
         max_files=max_files,
         max_diff_lines=max_diff_lines,
+        requested_code=effective_requested,
+        allow_test_deletions=revert_of_requested,
     )
     if not gate_ok:
         _hold_candidate(store, row, f"merge_gate_failed:{gate_reason}")
