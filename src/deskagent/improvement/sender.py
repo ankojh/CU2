@@ -257,55 +257,44 @@ def _enqueue_events(
     current_bytes = sum(p.stat().st_size for p in existing)
     enqueued = 0
 
+    if config.max_events_per_batch < 1:
+        raise ValueError("max_events_per_batch must be positive")
     idx = 0
     while idx < len(events):
         chunk: list[dict[str, Any]] = []
-        while idx < len(events) and len(chunk) < config.max_events_per_batch:
-            chunk.append(events[idx])
-            idx += 1
-            pending_total = current_count + enqueued
-            health_snapshot = dict(state["health"])
-            health_snapshot["pending_outbox"] = pending_total
-            batch_id = _make_batch_id(config.host, int(chunk[0]["seq"]), chunk)
-            candidate = {
-                "v": SCHEMA_VERSION,
-                "format": BATCH_FORMAT_V1,
-                "batch_id": batch_id,
-                "host": config.host,
-                "source_rev": validate_source_rev(config.source_rev),
-                "created_at": utc_now_iso(),
-                "events": chunk,
-                "health": health_snapshot,
-            }
-            encoded = (
-                json.dumps(candidate, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
-            ).encode("utf-8")
-            if len(encoded) > config.max_batch_bytes:
-                if len(chunk) == 1:
-                    # Single event cannot fit cap; surface as malformed/dropped.
-                    state["health"]["malformed"] += 1
-                    chunk.pop()
-                    break
-                # Put back last event and finalize current chunk.
-                chunk.pop()
-                idx -= 1
-                break
-        if not chunk:
-            continue
-
         health_snapshot = dict(state["health"])
         health_snapshot["pending_outbox"] = current_count + enqueued
-        batch_id = _make_batch_id(config.host, int(chunk[0]["seq"]), chunk)
+        rev = events[idx]["source_rev"]
         batch = {
             "v": SCHEMA_VERSION,
             "format": BATCH_FORMAT_V1,
-            "batch_id": batch_id,
+            "batch_id": "0" * 32,
             "host": config.host,
-            "source_rev": validate_source_rev(config.source_rev),
+            "source_rev": rev,
             "created_at": utc_now_iso(),
             "events": chunk,
             "health": health_snapshot,
         }
+        # A fixed-width ID and empty [] give the exact overhead. Measure each
+        # additional item once instead of serializing every prefix of the batch.
+        size = len(json.dumps(batch, separators=(",", ":"), allow_nan=False)) + 1
+        while idx < len(events) and len(chunk) < config.max_events_per_batch:
+            item = events[idx]
+            if item["source_rev"] != rev:
+                break
+            extra = len(json.dumps(item, separators=(",", ":"), allow_nan=False)) + bool(chunk)
+            if size + extra > config.max_batch_bytes:
+                if not chunk:
+                    state["health"]["malformed"] += 1
+                    idx += 1
+                break
+            chunk.append(item)
+            size += extra
+            idx += 1
+        if not chunk:
+            continue
+        batch_id = _make_batch_id(config.host, int(chunk[0]["seq"]), chunk)
+        batch["batch_id"] = batch_id
         validate_v1_batch(batch, expected_host=config.host, max_events=config.max_events_per_batch)
         data = (
             json.dumps(batch, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
@@ -325,6 +314,11 @@ def _enqueue_events(
         current_bytes += len(data)
 
     return enqueued
+
+
+def _run_revision(raw: dict[str, Any], config: SenderConfig) -> str:
+    revision = validate_source_rev(raw.get("source_rev"))
+    return revision if revision != "unknown" else validate_source_rev(config.source_rev)
 
 
 def _scan_single_file(
@@ -355,6 +349,9 @@ def _scan_single_file(
         meta["run_t0_s"] = None
         meta["ended"] = False
 
+    if prev_offset == 0:
+        meta.pop("source_rev", None)
+        meta.pop("skip_partial", None)
     meta["dev"] = dev
     meta["ino"] = ino
 
@@ -373,6 +370,7 @@ def _scan_single_file(
             if first_nl < 0:
                 # Entire trailing window is one incomplete line; advance to EOF on complete later.
                 meta["offset"] = size
+                meta["skip_partial"] = True
                 state["health"]["backfill_truncated"] += 1
                 return []
             raw_tail = raw_tail[first_nl + 1 :]
@@ -399,6 +397,7 @@ def _scan_single_file(
                         early_line.rstrip(b"\r\n"), max_bytes=MAX_EVENT_LINE_BYTES
                     )
                     if isinstance(parsed, dict) and parsed.get("event") == "run_start":
+                        meta["source_rev"] = _run_revision(parsed, config)
                         at_val = parsed.get("at")
                         if isinstance(at_val, (int, float)) and not isinstance(at_val, bool):
                             meta["run_t0_s"] = float(at_val)
@@ -419,6 +418,7 @@ def _scan_single_file(
                 start_offset += first_nl + 1
                 chunk = chunk[first_nl + 1 :]
                 meta["skip_partial"] = False
+                meta["offset"] = start_offset
             last_nl = chunk.rfind(b"\n")
             if last_nl < 0:
                 if len(chunk) >= MAX_INCREMENTAL_READ_BYTES:
@@ -462,6 +462,7 @@ def _scan_single_file(
         if _is_self_event(parsed):
             continue
         if parsed.get("event") == "run_start":
+            meta["source_rev"] = _run_revision(parsed, config)
             at_val = parsed.get("at")
             if isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and at_val >= 0:
                 try:
@@ -479,7 +480,7 @@ def _scan_single_file(
                 parsed,
                 host_id=config.host,
                 id_salt=salt,
-                source_rev=config.source_rev,
+                source_rev=meta.get("source_rev", config.source_rev),
                 seq=seq,
                 file_hash=file_hash,
                 line_offset=line_offset,
@@ -711,7 +712,14 @@ def run_sender_once(
                 delay = min(config.backoff_max_s, config.backoff_base_s * (2 ** (failures - 1)))
                 state["retry"]["consecutive_failures"] = failures
                 state["retry"]["next_attempt_at"] = now + delay
-                error_code = str(exc)[:64] or "send_failed"
+                error_code = "send_failed"
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    error_code = "send_timeout"
+                elif re.fullmatch(
+                    r"ssh_exit_-?[0-9]{1,3}|invalid_receiver_ack|receiver_ack_mismatch|offline",
+                    str(exc),
+                ):
+                    error_code = str(exc)
                 state["retry"]["last_error"] = error_code
                 last_error = error_code
                 break
