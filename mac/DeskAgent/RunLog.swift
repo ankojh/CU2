@@ -13,6 +13,20 @@ final class RunLog {
     typealias Clock = () -> Double
 
     static let retentionLimit = 50
+    static let testSessionMarkerName = "test-session"
+    static let maxTestSessionWindow: TimeInterval = 4 * 3600
+
+    enum Origin: String {
+        case user
+        case command
+        case test
+    }
+
+    #if DESKAGENT_DEV_HARNESS
+    static let isDevHarnessBuild = true
+    #else
+    static let isDevHarnessBuild = false
+    #endif
 
     struct Step: Equatable {
         let index: Int
@@ -44,6 +58,7 @@ final class RunLog {
     private struct ActiveRun {
         let id: String
         let workerID: String?
+        let origin: Origin
         let file: URL
         let startAt: Double
         var model: String
@@ -161,6 +176,48 @@ final class RunLog {
         return trimmed
     }()
 
+    /// True when `<supportDir>/test-session` holds a finite epoch expiry in `(now, now + 4h]`.
+    static func activeTestSession(supportDir: URL, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        let marker = supportDir.appendingPathComponent(testSessionMarkerName)
+        guard let data = try? Data(contentsOf: marker),
+              let raw = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let expiry = Double(trimmed), expiry.isFinite else { return false }
+        return expiry > now && expiry <= now + maxTestSessionWindow
+    }
+
+    /// Resolve the effective run origin. Dev-harness builds always record `test`.
+    /// Environment (`DESKAGENT_RUN_ORIGIN=test`) and the `test-session` marker can
+    /// only downgrade `user` to `test`, never the reverse.
+    static func resolveOrigin(
+        base: Origin,
+        isDevHarness: Bool = isDevHarnessBuild,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        supportDir: URL? = nil,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> Origin {
+        if isDevHarness { return .test }
+        if base != .user { return base }
+        if environment["DESKAGENT_RUN_ORIGIN"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "test" {
+            return .test
+        }
+        let dir = supportDir ?? defaultDirectory.deletingLastPathComponent()
+        if activeTestSession(supportDir: dir, now: now) {
+            return .test
+        }
+        return .user
+    }
+
+    func resolveOrigin(base: Origin) -> Origin {
+        lock.lock()
+        let current = active?.origin
+        lock.unlock()
+        if let current { return current }
+        return Self.resolveOrigin(base: base, supportDir: directory.deletingLastPathComponent())
+    }
+
     /// Monotonic now, for callers that must stamp an event before acting.
     func now() -> Double { clock() }
 
@@ -168,20 +225,25 @@ final class RunLog {
 
     func startRun(input: String, chars: Int, model: String, text: String? = nil,
                   generation: Int = 0, acceptedAt: Double? = nil,
-                  path: String? = nil, driverWarm: Bool? = nil) {
+                  path: String? = nil, driverWarm: Bool? = nil,
+                  origin: Origin = .user) {
         let at = acceptedAt ?? clock()
         let id = UUID().uuidString.lowercased()
         let day = Self.dayString()
         let url = directory.appendingPathComponent("\(day)-\(id).jsonl")
+        let resolvedOrigin = Self.resolveOrigin(
+            base: origin,
+            supportDir: directory.deletingLastPathComponent()
+        )
         lock.lock()
         if active != nil { lock.unlock(); return }
-        let run = ActiveRun(id: id, workerID: workerID, file: url, startAt: at, model: model, generation: generation)
+        let run = ActiveRun(id: id, workerID: workerID, origin: resolvedOrigin, file: url, startAt: at, model: model, generation: generation)
         active = run
         lock.unlock()
 
         var start: [String: Any] = [
             "event": "run_start", "at": at, "run": id, "input": input,
-            "chars": chars, "model": model,
+            "chars": chars, "model": model, "origin": resolvedOrigin.rawValue,
         ]
         if let path { start["path"] = path }
         if let driverWarm { start["driver_warm"] = driverWarm }

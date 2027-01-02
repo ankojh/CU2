@@ -257,12 +257,18 @@ final class PromptAgent: ObservableObject {
     /// still had can be revoked.
     private(set) var drawOwner: String
     private let log: RunLog
+    let defaultOrigin: RunLog.Origin
+    private var activeRunOriginOverride: RunLog.Origin?
     private var runLogged = false
 
-    convenience init(runLog: RunLog? = nil, gates: [ActionGate]? = nil) {
+    func resolveRunOrigin() -> RunLog.Origin {
+        log.resolveOrigin(base: activeRunOriginOverride ?? defaultOrigin)
+    }
+
+    convenience init(runLog: RunLog? = nil, gates: [ActionGate]? = nil, origin: RunLog.Origin = .user) {
         let coordinator = TaskCoordinator()
         let identity = coordinator.allocateIdentity()
-        self.init(coordinator: coordinator, identity: identity, runLog: runLog, gates: gates)
+        self.init(coordinator: coordinator, identity: identity, runLog: runLog, gates: gates, origin: origin)
         coordinator.attachInitializedWorker(self)
     }
 
@@ -270,8 +276,10 @@ final class PromptAgent: ObservableObject {
         coordinator: TaskCoordinator,
         identity: TaskWorkerIdentity,
         runLog: RunLog? = nil,
-        gates: [ActionGate]? = nil
+        gates: [ActionGate]? = nil,
+        origin: RunLog.Origin = .user
     ) {
+        self.defaultOrigin = origin
         self.coordinator = coordinator
         self.workerID = identity.workerID
         self.usesDefaultDriverSession = identity.usesDefaultDriverSession
@@ -2984,7 +2992,8 @@ final class PromptAgent: ObservableObject {
         log.startRun(input: input, chars: text.count, model: desiredModel,
                      text: CloudPrivacy.logSafeText(text),
                      generation: speechGeneration, acceptedAt: acceptedAt,
-                     path: path, driverWarm: driverWarm)
+                     path: path, driverWarm: driverWarm,
+                     origin: activeRunOriginOverride ?? defaultOrigin)
         loggedModelResolution = false
         runLogged = true
         coordinator.logBlockedParallelSwitchesIfNeeded(on: self)
@@ -5478,12 +5487,14 @@ final class PromptAgent: ObservableObject {
         requestText: String,
         context: String,
         budget: TaskSplitChildBudget?,
+        origin: RunLog.Origin? = nil,
         onFinished: @escaping (TaskSplitChildOutcome) -> Void
     ) {
         guard coordinator.mayStartWork(self) else {
             onFinished(TaskSplitChildOutcome(state: .notStarted(reason: "concurrency disabled")))
             return
         }
+        activeRunOriginOverride = origin
         activeSplitGoal = goal
         activeSplitEffect = goal.effect
         activeSplitChildBudget = budget
@@ -5569,6 +5580,7 @@ final class PromptAgent: ObservableObject {
     private func finishSplitChild(_ outcome: TaskSplitChildOutcome) {
         guard let completion = splitChildCompletion else { return }
         splitChildCompletion = nil
+        activeRunOriginOverride = nil
         activeSplitGoal = nil
         activeSplitEffect = nil
         activeSplitChildBudget = nil

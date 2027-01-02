@@ -484,7 +484,8 @@ final class TaskCoordinator {
     func createWorker(
         runLog: RunLog? = nil,
         gates: [ActionGate]? = nil,
-        actionMode: WorkerActionMode = .foreground
+        actionMode: WorkerActionMode = .foreground,
+        origin: RunLog.Origin = .user
     ) throws -> PromptAgent {
         pruneDeadWorkers()
         guard !shuttingDown else {
@@ -505,7 +506,8 @@ final class TaskCoordinator {
             coordinator: self,
             identity: identity,
             runLog: log,
-            gates: gates
+            gates: gates,
+            origin: origin
         )
         attachInitializedWorker(worker)
         return worker
@@ -1609,10 +1611,12 @@ final class TaskCoordinator {
         let childID: String
         /// What the owner had in front when asking; both parts get it, like one task would.
         let context: String
+        let origin: RunLog.Origin
 
-        init(_ agent: PromptAgent, context: String) {
+        init(_ agent: PromptAgent, context: String, origin: RunLog.Origin? = nil) {
             self.agent = agent
             self.context = context
+            self.origin = origin ?? agent.resolveRunOrigin()
             self.childID = agent.workerID
         }
 
@@ -1640,6 +1644,7 @@ final class TaskCoordinator {
                 requestText: requestText,
                 context: context,
                 budget: budget,
+                origin: origin,
                 onFinished: onFinished
             )
         }
@@ -1722,8 +1727,9 @@ final class TaskCoordinator {
         activeSplitParentRunID = parentRunID
         activeSplitFocusedWorker = focusedWorker
 
+        let parentOrigin = focusedWorker.resolveRunOrigin()
         let observed = splitObservedTextsProvider()
-        let focusedChild = PromptAgentSplitChild(focusedWorker, context: context)
+        let focusedChild = PromptAgentSplitChild(focusedWorker, context: context, origin: parentOrigin)
         let resolver: (TaskSplitTarget) -> TaskSplitTargetResolution = splitTargetResolver ?? { [weak self] target in
             self?.defaultResolveSplitTarget(target) ?? TaskSplitTargetResolution(processKey: nil, isKnown: false)
         }
@@ -1737,15 +1743,15 @@ final class TaskCoordinator {
                 guard let self, !self.shuttingDown, !self.isSingleWorker else { return nil }
                 if let override = self.makeSplitSecondWorker {
                     guard let second = override(), second !== focusedWorker else { return nil }
-                    return PromptAgentSplitChild(second, context: context)
+                    return PromptAgentSplitChild(second, context: context, origin: parentOrigin)
                 }
                 if let existing = self.activeWorkers().first(where: {
                     $0 !== focusedWorker && $0.phase != .running && !$0.paused && !$0.isShuttingDown
                 }) {
-                    return PromptAgentSplitChild(existing, context: context)
+                    return PromptAgentSplitChild(existing, context: context, origin: parentOrigin)
                 }
-                guard let created = try? self.createWorker() else { return nil }
-                return PromptAgentSplitChild(created, context: context)
+                guard let created = try? self.createWorker(origin: parentOrigin) else { return nil }
+                return PromptAgentSplitChild(created, context: context, origin: parentOrigin)
             },
             budgetProvider: { [weak self] in
                 guard let self else { return nil }
@@ -1891,7 +1897,8 @@ final class TaskCoordinator {
 
     private func selectIdleWorker(
         actionMode: WorkerActionMode,
-        preferring focusedWorker: PromptAgent
+        preferring focusedWorker: PromptAgent,
+        origin: RunLog.Origin = .user
     ) -> PromptAgent? {
         if focusedWorker.actionMode == actionMode,
            focusedWorker.phase != .running,
@@ -1907,7 +1914,7 @@ final class TaskCoordinator {
         }) {
             return existing
         }
-        return try? createWorker(actionMode: actionMode)
+        return try? createWorker(actionMode: actionMode, origin: origin)
     }
 
     /// Builds an execution plan when `browserSplitChildFactory` is installed and
@@ -1942,6 +1949,7 @@ final class TaskCoordinator {
             return nil
         }
 
+        let parentOrigin = focusedWorker.resolveRunOrigin()
         guard let browserChild = browserFactory(browserGoal) else { return nil }
         let appLabel = nativeGoal.targets.compactMap(\.app).first ?? "that app"
         let nativeSlot = slot(for: focusedWorker) ?? .a
@@ -1964,7 +1972,7 @@ final class TaskCoordinator {
            let support = backgroundActionSupport,
            let bundleID = resolveNativeBundleID(for: appLabel),
            support.hasProvenActions(forBundleID: bundleID) {
-            backgroundWorker = selectIdleWorker(actionMode: .background, preferring: focusedWorker)
+            backgroundWorker = selectIdleWorker(actionMode: .background, preferring: focusedWorker, origin: parentOrigin)
         }
 
         let queued = isIndependent && backgroundWorker == nil
@@ -2049,7 +2057,7 @@ final class TaskCoordinator {
 
         // Case 1: Independent + proven background -> overlap both simultaneously.
         if let bgWorker = backgroundWorker {
-            let nativeChild = PromptAgentSplitChild(bgWorker, context: context)
+            let nativeChild = PromptAgentSplitChild(bgWorker, context: context, origin: parentOrigin)
             let togetherFirst: TaskSplitChild = goalA.id == browserGoal.id ? browserChild : nativeChild
             let togetherSecond: TaskSplitChild = goalA.id == browserGoal.id ? nativeChild : browserChild
             notifyTaskControlsChanged()
@@ -2070,11 +2078,11 @@ final class TaskCoordinator {
         // missing, OR dependent where native waits for verified browser facts).
         let nativeFirst = !isIndependent && goalA.id == nativeGoal.id
         if nativeFirst {
-            guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
+            guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker, origin: parentOrigin) else {
                 clearActiveBrowserSplit()
                 return nil
             }
-            let nativeChild = PromptAgentSplitChild(fgWorker, context: context)
+            let nativeChild = PromptAgentSplitChild(fgWorker, context: context, origin: parentOrigin)
             notifyTaskControlsChanged()
             return TaskSplitRunnerPlan(
                 decision: decision,
@@ -2089,11 +2097,11 @@ final class TaskCoordinator {
             )
         }
 
-        guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker) else {
+        guard let fgWorker = selectIdleWorker(actionMode: .foreground, preferring: focusedWorker, origin: parentOrigin) else {
             clearActiveBrowserSplit()
             return nil
         }
-        let nativeChild = PromptAgentSplitChild(fgWorker, context: context)
+        let nativeChild = PromptAgentSplitChild(fgWorker, context: context, origin: parentOrigin)
         let waitReason = isIndependent
             ? "Waiting for the browser lookup to finish before bringing \(appLabel) forward."
             : "Waiting for the browser lookup to verify its result before drafting in \(appLabel)."
