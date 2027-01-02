@@ -2918,7 +2918,7 @@ def test_backup_locked_in_finder_is_unlocked_and_restored(
     ) -> updater.CommandResult:
         nonlocal is_locked
         if cmd[0] == "chflags":
-            assert list(cmd) == ["chflags", "nouchg", str(backup_app), str(backup_dir)]
+            assert list(cmd) == ["chflags", "-h", "nouchg", str(backup_app), str(backup_dir)]
             is_locked = False
             return updater.CommandResult(0, "", "")
         return mac.run(cmd, cwd, env, timeout)
@@ -2928,6 +2928,24 @@ def test_backup_locked_in_finder_is_unlocked_and_restored(
     assert mac.installed_revision() == mac.base[:12]
     assert _app_can_start(mac.app)
     assert not pending.exists()
+
+
+def test_unlock_never_follows_a_linked_backup_folder(
+    mac: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elsewhere = mac.root / "elsewhere"
+    _make_app(elsewhere / "DeskAgent-1" / "DeskAgent.app", mac.base[:12], b"old " + SPEECH)
+    mac.support.mkdir(parents=True, exist_ok=True)
+    (mac.support / "install-backups").symlink_to(elsewhere)
+    backup_app = mac.support / "install-backups" / "DeskAgent-1" / "DeskAgent.app"
+
+    def immovable(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "rename", immovable)
+    with pytest.raises(PermissionError):
+        updater._rename_unlocked(backup_app, mac.app, mac.run)
+    assert not any(args[0] == "chflags" for args, _ in mac.calls)
 
 
 def test_bundle_that_failed_verification_is_never_started_again(

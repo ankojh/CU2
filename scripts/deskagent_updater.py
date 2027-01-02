@@ -1464,8 +1464,12 @@ def _rename_unlocked(source: Path, target: Path, run: CommandRunner) -> None:
     try:
         os.rename(source, target)
     except PermissionError:
+        # Never follow a link out of the backup folder: refuse links in the
+        # bundle, its folder and the backup folder, and pass -h as well.
+        if any(path.is_symlink() for path in (source, source.parent, source.parent.parent)):
+            raise
         run(
-            ["chflags", "nouchg", str(source), str(source.parent)],
+            ["chflags", "-h", "nouchg", str(source), str(source.parent)],
             None,
             _base_env(),
             CMD_TIMEOUT_SECONDS,
