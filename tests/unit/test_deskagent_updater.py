@@ -105,6 +105,7 @@ class Harness:
         self.open_starts_app = True
         self.open_fail_count = 0
         self.open_dies_on_confirm = False
+        self.kill_refuses = False
         self._pgrep_hits_after_open = 0
         self.diff_returncode: int | None = None
         self.diff_stderr = "fatal: diff failed"
@@ -208,6 +209,10 @@ class Harness:
                     0, 'designated => identifier "local.deskagent.host"', ""
                 )
             return updater.CommandResult(0, self.requirement, "")
+        if args[:2] == ["kill", "-TERM"]:
+            if not self.kill_refuses:
+                self.app_pid = None
+            return updater.CommandResult(0, "", "")
         if args[:2] == ["ps", "-p"]:
             return updater.CommandResult(0, f"{self.app}/Contents/MacOS/DeskAgent\n", "")
         if args[:2] == ["ps", "-axo"]:
@@ -1780,11 +1785,41 @@ def test_restored_app_relaunch_uses_own_backoff_and_ignores_blocked_update(mac: 
     assert saved_after["recovery_next_retry_at"] is None
 
 
+def _app_can_start(app: Path) -> bool:
+    if app.is_symlink() or not app.is_dir():
+        return False
+    executable = app / "Contents" / "MacOS" / "DeskAgent"
+    try:
+        st = os.lstat(executable)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o111) == 0:
+        return False
+    plist = app / "Contents" / "Info.plist"
+    try:
+        data = plistlib.loads(plist.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError, TypeError):
+        return False
+    return isinstance(data, dict)
+
+
+def _pending_has_usable_backup(pending_path: Path) -> bool:
+    if not pending_path.is_file():
+        return False
+    try:
+        data = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    backup = data.get("backup_app") if isinstance(data, dict) else None
+    return isinstance(backup, str) and bool(backup) and _app_can_start(Path(backup))
+
+
 @pytest.mark.parametrize("phase", ["stopping", "swapping", "launching", "rolling_back"])
-@pytest.mark.parametrize("app_state", ["missing", "old", "new"])
+@pytest.mark.parametrize("app_state", ["missing", "old", "new", "exec_missing_alive"])
 @pytest.mark.parametrize("has_backup", [False, True])
+@pytest.mark.parametrize("backoff_pending", [False, True])
 def test_recovery_phase_matrix_never_blocks_forever(
-    tmp_path: Path, phase: str, app_state: str, has_backup: bool
+    tmp_path: Path, phase: str, app_state: str, has_backup: bool, backoff_pending: bool
 ) -> None:
     mac = Harness(tmp_path)
     head = mac.publish()
@@ -1798,6 +1833,9 @@ def test_recovery_phase_matrix_never_blocks_forever(
         shutil.rmtree(mac.app)
     elif app_state == "new":
         _make_app(mac.app, head[:12], b"new " + SPEECH)
+    elif app_state == "exec_missing_alive":
+        _make_app(mac.app, head[:12], b"new " + SPEECH)
+        (mac.app / "Contents" / "MacOS" / "DeskAgent").unlink()
     target_rev = mac.base if phase == "rolling_back" else head
     pending = _write_pending(
         mac,
@@ -1806,9 +1844,29 @@ def test_recovery_phase_matrix_never_blocks_forever(
         backup_dir=backup_dir,
         backup_app=backup_app,
     )
-    mac.app_pid = None
+    mac.app_pid = "5555" if app_state == "exec_missing_alive" else None
+    if backoff_pending:
+        mac.state.mkdir(parents=True, exist_ok=True)
+        (mac.state / "state.json").write_text(
+            json.dumps(
+                {
+                    "recovery_attempts": 1,
+                    "recovery_next_retry_at": mac.now + 3600,
+                    "last_error": "install_interrupted",
+                    "reason": "Waiting to retry launch.",
+                }
+            ),
+            encoding="utf-8",
+        )
 
-    if app_state == "missing" and not has_backup:
+    had_startable_app = (app_state in ("old", "new")) or has_backup
+
+    def assert_invariant() -> None:
+        assert (
+            not had_startable_app or _app_can_start(mac.app) or _pending_has_usable_backup(pending)
+        ), (phase, app_state, has_backup, backoff_pending)
+
+    if app_state in ("missing", "exec_missing_alive") and not has_backup:
         py_root = mac.root / "py_inputs"
         browsers = mac.root / "browser_inputs"
         _make_python_root(py_root)
@@ -1825,19 +1883,24 @@ def test_recovery_phase_matrix_never_blocks_forever(
     if not (app_state == "missing" and not has_backup):
         for _ in range(4):
             status = mac.update()
+            assert_invariant()
             assert status["state"] != "blocked", (phase, app_state, has_backup, status)
             if not pending.exists():
                 break
             assert status["next_retry_at"] is not None
             mac.now += 7200
 
-    # Now launch works: ends with a running app and pending cleared.
+    # Now launch works: ends with a runnable app and pending cleared.
     mac.open_returncode = 0
+    if app_state == "exec_missing_alive" and not has_backup:
+        # Without a backup and with a broken bundle, a newer release repairs the app.
+        mac.publish()
     mac.now += 7200
     final = mac.update()
+    assert_invariant()
     assert final["state"] != "blocked", (phase, app_state, has_backup, final)
     assert not pending.exists()
-    assert mac.app.is_dir()
+    assert _app_can_start(mac.app)
 
 
 def test_unreadable_pending_record_explains_no_backup_safety(mac: Harness) -> None:
@@ -2023,3 +2086,361 @@ def test_partly_deleted_new_bundle_without_stamp_restores_backup(mac: Harness, p
     assert not pending.exists()
     assert not backup_dir.exists()
     assert mac.app_pid == "9999"
+
+
+# -- fifth review regression tests ----------------------------------------
+
+
+def test_living_process_with_missing_executable_stops_and_restores_backup(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head[:12], b"new " + SPEECH)
+    (mac.app / "Contents" / "MacOS" / "DeskAgent").unlink()
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = "5555"
+
+    status = mac.update()
+    assert status["state"] != "up_to_date"
+    assert (status["state"], status["last_error"]) == ("failed", "install_failed")
+    assert mac.installed_revision() == mac.base[:12]
+    assert _app_can_start(mac.app)
+    assert not pending.exists()
+    assert not backup_dir.exists()
+    kill_idx = next(i for i, (args, _) in enumerate(mac.calls) if args == ["kill", "-TERM", "5555"])
+    open_idx = next(
+        i for i, (args, _) in enumerate(mac.calls) if args[:2] == ["open", str(mac.app)]
+    )
+    assert kill_idx < open_idx
+
+
+def test_living_process_with_invalid_signature_stops_and_restores_backup(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head[:12], b"bad-sig " + SPEECH)
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = "5555"
+    timeouts: list[float] = []
+
+    def bad_sig_for_dest(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        if list(cmd) == ["codesign", "--verify", "--deep", "--strict", str(mac.app)]:
+            timeouts.append(timeout)
+            return updater.CommandResult(1, "", "invalid signature")
+        return mac.run(cmd, cwd, env, timeout)
+
+    status = updater.run_update(mac.config(runner=bad_sig_for_dest))
+    assert (status["state"], status["last_error"]) == ("failed", "install_failed")
+    assert timeouts and all(t > 0 for t in timeouts)
+    assert mac.installed_revision() == mac.base[:12]
+    assert not pending.exists()
+    assert not backup_dir.exists()
+    assert any(args == ["kill", "-TERM", "5555"] for args, _ in mac.calls)
+
+
+def test_living_process_with_broken_bundle_never_stopped_while_task_running(mac: Harness) -> None:
+    head = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head[:12], b"new " + SPEECH)
+    (mac.app / "Contents" / "MacOS" / "DeskAgent").unlink()
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = "5555"
+    pmset_calls = 0
+
+    def becomes_busy_before_kill(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        nonlocal pmset_calls
+        if list(cmd[:3]) == ["pmset", "-g", "assertions"]:
+            pmset_calls += 1
+            if pmset_calls >= 2:
+                return updater.CommandResult(0, "   pid 5555(DeskAgent): Running a prompt\n", "")
+        return mac.run(cmd, cwd, env, timeout)
+
+    status = updater.run_update(mac.config(runner=becomes_busy_before_kill))
+    assert status["state"] == "ready"
+    assert status["reason"] == "Waiting for the current task to finish."
+    assert not any(args[0] == "kill" for args, _ in mac.calls)
+    assert pending.exists()
+    assert backup_app.is_dir()
+
+
+def test_living_process_with_broken_bundle_kill_refuses_keeps_backup_and_blocks_newer_release(
+    mac: Harness,
+) -> None:
+    head1 = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    _make_app(mac.app, head1[:12], b"new " + SPEECH)
+    (mac.app / "Contents" / "MacOS" / "DeskAgent").unlink()
+    pending = _write_pending(
+        mac, phase="launching", target_rev=head1, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.app_pid = "5555"
+    mac.kill_refuses = True
+    mac.publish()  # head2 is available
+
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("failed", "install_failed")
+    assert status["next_retry_at"] is not None
+    assert pending.exists()
+    assert _pending_has_usable_backup(pending)
+    assert mac.builds() == [] and mac.installs() == []
+
+
+def test_living_process_with_broken_bundle_without_backup_allows_newer_release(
+    mac: Harness,
+) -> None:
+    head1 = mac.publish()
+    _make_app(mac.app, head1[:12], b"new " + SPEECH)
+    (mac.app / "Contents" / "MacOS" / "DeskAgent").unlink()
+    pending = _write_pending(mac, phase="launching", target_rev=head1)
+    mac.app_pid = "5555"
+
+    first = mac.update()
+    assert (first["state"], first["last_error"]) == ("failed", "install_interrupted")
+    assert first["next_retry_at"] is not None
+    assert pending.exists()
+    assert not any(args[0] == "kill" for args, _ in mac.calls)
+
+    head2 = mac.publish()
+    mac.app_pid = None
+    second = mac.update()
+    assert second["state"] == "up_to_date"
+    assert second["installed"] == head2[:12]
+    assert _app_can_start(mac.app)
+    assert not pending.exists()
+
+
+def test_relaunch_backoff_does_not_skip_usable_backup_with_real_dev_install(mac: Harness) -> None:
+    # Build stub macOS commands so the real dev_install.sh can run on Linux.
+    stub_bin = mac.root / "stub-bin"
+    stub_bin.mkdir()
+    pid_file = mac.root / "fake-app.pid"
+    _write(
+        stub_bin / "security",
+        b"""#!/bin/sh
+if [ "$1" = "find-identity" ]; then
+  echo '  1) DEADBEEF "DeskAgent Local Signing"'
+fi
+exit 0
+""",
+        0o755,
+    )
+    _write(stub_bin / "codesign", b"#!/bin/sh\nexit 0\n", 0o755)
+    _write(stub_bin / "pmset", b"#!/bin/sh\nexit 0\n", 0o755)
+    _write(stub_bin / "ps", b"#!/bin/sh\nexit 0\n", 0o755)
+    _write(stub_bin / "sleep", b"#!/bin/sh\nexit 0\n", 0o755)
+    _write(
+        stub_bin / "open",
+        f"""#!/bin/sh
+if [ "${{STUB_OPEN_RC:-0}}" -ne 0 ]; then
+  exit "$STUB_OPEN_RC"
+fi
+echo "$$" > "{pid_file}"
+exit 0
+""".encode(),
+        0o755,
+    )
+    _write(
+        stub_bin / "pgrep",
+        f"""#!/bin/sh
+if [ -f "{pid_file}" ]; then
+  cat "{pid_file}"
+  exit 0
+fi
+exit 1
+""".encode(),
+        0o755,
+    )
+    signing_dir = mac.support / "signing"
+    _write(signing_dir / "deskagent-local-signing.keychain-db", b"dummy")
+    _write(signing_dir / "password", b"dummy")
+
+    # Simulate active relaunch backoff while a newer swap moved the old app to backup.
+    head1 = mac.publish()
+    backup_dir = mac.support / "install-backups" / "DeskAgent-1"
+    backup_app = backup_dir / "DeskAgent.app"
+    backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(backup_app))
+    pending = _write_pending(
+        mac, phase="swapping", target_rev=head1, backup_dir=backup_dir, backup_app=backup_app
+    )
+    mac.state.mkdir(parents=True, exist_ok=True)
+    (mac.state / "state.json").write_text(
+        json.dumps(
+            {
+                "recovery_attempts": 1,
+                "recovery_next_retry_at": mac.now + 3600,
+                "last_error": "install_interrupted",
+                "reason": "Waiting to retry launch.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Provide complete build inputs so a broken updater that skips the backup
+    # actually builds head2 and invokes real dev_install.sh as a first install.
+    py_root = mac.root / "py_inputs"
+    browsers = mac.root / "browser_inputs"
+    _make_python_root(py_root)
+    _make_browsers(browsers)
+    (mac.state / "settings.json").write_text(
+        json.dumps({"python_root": str(py_root), "playwright_browsers": str(browsers)}),
+        encoding="utf-8",
+    )
+    head2 = mac.publish()
+    mac.app_pid = None
+
+    def runner_with_real_dev_install(
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        if cmd[0] == "bash":
+            run_env = dict(env or {})
+            run_env["PATH"] = f"{stub_bin}:{run_env.get('PATH', '/usr/bin:/bin')}"
+            run_env["STUB_OPEN_RC"] = "1"
+            done = subprocess.run(
+                [cmd[0], str(REPO_ROOT / "packaging" / "macos" / "dev_install.sh")],
+                cwd=REPO_ROOT,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            return updater.CommandResult(done.returncode, done.stdout, done.stderr)
+        return mac.run(cmd, cwd, env, timeout)
+
+    status = updater.run_update(mac.config(runner=runner_with_real_dev_install))
+    assert (status["state"], status["last_error"]) == ("failed", "install_interrupted")
+    assert mac.installed_revision() == mac.base[:12]
+    assert _app_can_start(mac.app)
+    assert not pending.exists()
+    assert not backup_dir.exists()
+    assert mac.builds() == [] and mac.installs() == []
+
+    # Defense-in-depth: real dev_install.sh directly refuses a first install when
+    # pending_file still points to a backup, leaving pending_file intact.
+    direct_backup_dir = mac.support / "install-backups" / "DeskAgent-direct"
+    direct_backup_app = direct_backup_dir / "DeskAgent.app"
+    direct_backup_dir.mkdir(parents=True)
+    shutil.move(str(mac.app), str(direct_backup_app))
+    direct_pending = _write_pending(
+        mac,
+        phase="swapping",
+        target_rev=head2,
+        backup_dir=direct_backup_dir,
+        backup_app=direct_backup_app,
+    )
+    built_app = mac.root / "built-head2" / "DeskAgent.app"
+    _make_app(built_app, head2[:12], b"head2 " + SPEECH)
+    direct_env = {
+        "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(mac.root),
+        "DESKAGENT_APP_DEST": str(mac.app),
+        "DESKAGENT_BUILD_APP": str(built_app),
+        "DESKAGENT_SUPPORT_DIR": str(mac.support),
+        "DESKAGENT_STAGE_DIR": str(mac.state / "stage"),
+        "DESKAGENT_BACKUP_DIR": str(mac.support / "install-backups"),
+        "DESKAGENT_PENDING_INSTALL_FILE": str(direct_pending),
+        "DESKAGENT_TARGET_REV": head2,
+        "DESKAGENT_DEV_SIGN": "identity",
+        "STUB_OPEN_RC": "1",
+    }
+    direct = subprocess.run(
+        ["bash", str(REPO_ROOT / "packaging" / "macos" / "dev_install.sh")],
+        cwd=REPO_ROOT,
+        env=direct_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert direct.returncode != 0
+    assert "backup" in direct.stderr
+    assert direct_pending.exists()
+    assert direct_backup_app.is_dir()
+
+
+def test_consume_install_request_atomic_claim_preserves_concurrent_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    req_path = state_dir / updater.INSTALL_NOW_FILENAME
+    first = "a" * 40
+    second = "b" * 40
+    req_path.write_text(first + "\n", encoding="utf-8")
+
+    real_rename = os.rename
+    injected = False
+
+    def race_rename(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        nonlocal injected
+        real_rename(src, dst)
+        if not injected and Path(src) == req_path:
+            injected = True
+            # A second click lands right after the claim rename and before read/unlink.
+            req_path.write_text(second + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(os, "rename", race_rename)
+    assert updater._consume_install_request(state_dir) == first
+    assert req_path.is_file()
+    assert updater._consume_install_request(state_dir) == second
+    assert not req_path.exists()
+    assert not any(
+        p.name.startswith(updater.INSTALL_NOW_CLAIMED_PREFIX) for p in state_dir.iterdir()
+    )
+
+
+def test_consume_install_request_recovers_stale_claimed_file(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_text("keep", encoding="utf-8")
+
+    stale = state_dir / f"{updater.INSTALL_NOW_CLAIMED_PREFIX}12345.1"
+    stale.write_text("c" * 40 + "\n", encoding="utf-8")
+    os.utime(stale, (1000, 1000))
+    assert updater._consume_install_request(state_dir) == "c" * 40
+    assert not stale.exists()
+
+    # Older stale claimed file yields to newer live request, and both are cleaned up.
+    older = state_dir / f"{updater.INSTALL_NOW_CLAIMED_PREFIX}12345.2"
+    older.write_text("d" * 40 + "\n", encoding="utf-8")
+    os.utime(older, (1000, 1000))
+    live = state_dir / updater.INSTALL_NOW_FILENAME
+    live.write_text("e" * 40 + "\n", encoding="utf-8")
+    assert updater._consume_install_request(state_dir) == "e" * 40
+    assert not older.exists()
+    assert not live.exists()
+
+    # Symlinked claimed file is removed without touching its target.
+    sym = state_dir / f"{updater.INSTALL_NOW_CLAIMED_PREFIX}12345.3"
+    sym.symlink_to(victim)
+    assert updater._consume_install_request(state_dir) is None
+    assert not sym.exists() and not sym.is_symlink()
+    assert victim.read_text(encoding="utf-8") == "keep"
