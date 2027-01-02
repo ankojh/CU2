@@ -489,9 +489,7 @@ def _has_raise_for_launch_fast_path(src: str) -> tuple[bool, int, int]:
     return (has_complete and has_return), expect_pos, bring_pos
 
 
-_LAUNCH_CALL_OLD = (
-    "            self.raiseForLaunch(app: appLabel, pid: pid, windowID: windowID, startedAt: startedAt, finish: finish)"
-)
+_LAUNCH_CALL_OLD = "            self.raiseForLaunch(app: appLabel, pid: pid, windowID: windowID, startedAt: startedAt, finish: finish)"
 _LAUNCH_CALL_NEW = (
     "            let visibleID = Self.windowID(fromList: windowEntries, pid: pid, requireOnScreen: true)\n"
     "            self.raiseForLaunch(app: appLabel, pid: pid, windowID: windowID, startedAt: startedAt,\n"
@@ -670,7 +668,11 @@ def _check_cache_config_gate(worktree: Path) -> tuple[bool, str]:
     ttl_s = raw.get("profile_cache_ttl_s")
     if not isinstance(enabled, bool):
         return False, "invalid_enabled_flag"
-    if not isinstance(max_entries, int) or isinstance(max_entries, bool) or not (1 <= max_entries <= 1024):
+    if (
+        not isinstance(max_entries, int)
+        or isinstance(max_entries, bool)
+        or not (1 <= max_entries <= 1024)
+    ):
         return False, "unsafe_max_entries"
     if not isinstance(ttl_s, int) or isinstance(ttl_s, bool) or not (1 <= ttl_s <= 3600):
         return False, "unsafe_ttl_s"
@@ -1601,7 +1603,9 @@ def run_cycle(
                 detect_installed_releases(store, repo_clone=config.repo_clone)
             regressed = evaluate_released_candidates(
                 store,
-                min_samples=config.eval_min_samples if config.enable_publish else config.min_samples,
+                min_samples=config.eval_min_samples
+                if config.enable_publish
+                else config.min_samples,
                 regression_pct=config.regression_pct,
                 repo_clone=config.repo_clone,
                 mark_kept=config.enable_publish,
@@ -1613,7 +1617,9 @@ def run_cycle(
                     publish_status = "paused"
                     release_status = "paused"
                     candidate_status = "paused"
-                    notes.append("PAUSE_EDITS present; pushes, merges, reverts and releases skipped.")
+                    notes.append(
+                        "PAUSE_EDITS present; pushes, merges, reverts and releases skipped."
+                    )
                 else:
                     active_ci = ci_reader or make_gh_ci_reader(
                         gh_bin=config.gh_bin,

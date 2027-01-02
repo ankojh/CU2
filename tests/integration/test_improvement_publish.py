@@ -1010,7 +1010,7 @@ def slow_actions(tools: Sequence[str]) -> list[list[dict[str, Any]]]:
     """Two runs in which each unfixable tool call takes 60 seconds."""
     runs = []
     for _ in range(2):
-        events: list[dict[str, Any]] = [{"event": "run_start", "at": 1.0}]
+        events: list[dict[str, Any]] = [{"event": "run_start", "at": 1.0, "origin": "user"}]
         at = 2.0
         for n, tool in enumerate(tools):
             events.append({"event": "action_start", "at": at, "id": str(n), "tool": tool})

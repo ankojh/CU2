@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -833,10 +834,11 @@ def test_incomplete_complete_bundle_is_refused(mac: Harness) -> None:
     assert mac.installs() == []
 
 
-@pytest.mark.xfail(strict=False, reason="SI-1 adds DeskAgentSourceRevision to dev_build.sh (out of scope for SI-3)")
 def test_native_build_script_stamps_the_source_revision() -> None:
     script = (REPO_ROOT / "packaging/macos/dev_build.sh").read_text(encoding="utf-8")
-    assert "DeskAgentSourceRevision" in script
+    assert re.search(r"^stamp_source_revision ", script, re.MULTILINE)
+    library = (REPO_ROOT / "packaging/macos/dev_sign_lib.sh").read_text(encoding="utf-8")
+    assert "DeskAgentSourceRevision" in library
 
 
 # -- security -------------------------------------------------------------
@@ -1002,7 +1004,14 @@ def test_remove_updater_leaves_the_app_and_owner_data(tmp_path: Path, keep_cache
     assert dry.returncode == 0, dry.stderr
     assert plist.exists() and (state / "state.json").exists()
     done = subprocess.run(
-        ["bash", str(REMOVE_UPDATER), "--home", str(home), "--skip-launchctl", *(["--keep-cache"] if keep_cache else [])],
+        [
+            "bash",
+            str(REMOVE_UPDATER),
+            "--home",
+            str(home),
+            "--skip-launchctl",
+            *(["--keep-cache"] if keep_cache else []),
+        ],
         capture_output=True,
         text=True,
         timeout=30,

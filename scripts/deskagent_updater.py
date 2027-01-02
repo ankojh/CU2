@@ -491,12 +491,19 @@ def _ensure_clone_and_fetch(config: UpdaterConfig, run: CommandRunner) -> str:
         ]
         cloned = run(clone_cmd, None, env, FETCH_TIMEOUT_SECONDS)
         if cloned.returncode != 0:
-            raise UpdaterRetryableError("fetch_failed", _brief_error(cloned, "Could not clone release branch."))
+            raise UpdaterRetryableError(
+                "fetch_failed", _brief_error(cloned, "Could not clone release branch.")
+            )
     else:
         _check_not_symlink(repo_dir)
-        remote = run(_git_cmd(repo_dir, "remote", "get-url", "origin"), None, env, CMD_TIMEOUT_SECONDS)
+        remote = run(
+            _git_cmd(repo_dir, "remote", "get-url", "origin"), None, env, CMD_TIMEOUT_SECONDS
+        )
         if remote.returncode != 0 or remote.stdout.strip() != config.repo_url:
-            raise UpdaterBlocked("unexpected_remote_url", "Updater clone origin does not match the official repository.")
+            raise UpdaterBlocked(
+                "unexpected_remote_url",
+                "Updater clone origin does not match the official repository.",
+            )
         fetched = run(
             _git_cmd(
                 repo_dir,
@@ -510,9 +517,13 @@ def _ensure_clone_and_fetch(config: UpdaterConfig, run: CommandRunner) -> str:
             FETCH_TIMEOUT_SECONDS,
         )
         if fetched.returncode != 0:
-            raise UpdaterRetryableError("fetch_failed", _brief_error(fetched, "Could not fetch release branch."))
+            raise UpdaterRetryableError(
+                "fetch_failed", _brief_error(fetched, "Could not fetch release branch.")
+            )
     resolved = run(
-        _git_cmd(repo_dir, "rev-parse", "--verify", f"refs/remotes/origin/{RELEASE_BRANCH}^{{commit}}"),
+        _git_cmd(
+            repo_dir, "rev-parse", "--verify", f"refs/remotes/origin/{RELEASE_BRANCH}^{{commit}}"
+        ),
         None,
         env,
         CMD_TIMEOUT_SECONDS,
@@ -533,7 +544,12 @@ def _brief_error(res: CommandResult, fallback: str) -> str:
 
 def _resolve_commit_in_repo(config: UpdaterConfig, rev: str, run: CommandRunner) -> str | None:
     repo_dir = config.state_dir / "repo"
-    res = run(_git_cmd(repo_dir, "rev-parse", "--verify", f"{rev}^{{commit}}"), None, _git_env(config), CMD_TIMEOUT_SECONDS)
+    res = run(
+        _git_cmd(repo_dir, "rev-parse", "--verify", f"{rev}^{{commit}}"),
+        None,
+        _git_env(config),
+        CMD_TIMEOUT_SECONDS,
+    )
     sha = res.stdout.strip().lower()
     if res.returncode == 0 and FULL_SHA_RE.match(sha):
         return sha
@@ -555,7 +571,9 @@ def _is_ancestor(config: UpdaterConfig, older: str, newer: str, run: CommandRunn
     return None
 
 
-def _diff_changed_paths(config: UpdaterConfig, base_sha: str, target_sha: str, run: CommandRunner) -> list[str]:
+def _diff_changed_paths(
+    config: UpdaterConfig, base_sha: str, target_sha: str, run: CommandRunner
+) -> list[str]:
     repo_dir = config.state_dir / "repo"
     res = run(
         _git_cmd(repo_dir, "diff", "--name-only", base_sha, target_sha),
@@ -564,7 +582,9 @@ def _diff_changed_paths(config: UpdaterConfig, base_sha: str, target_sha: str, r
         CMD_TIMEOUT_SECONDS,
     )
     if res.returncode != 0:
-        raise UpdaterRetryableError("diff_failed", _brief_error(res, "Could not compare installed and release commits."))
+        raise UpdaterRetryableError(
+            "diff_failed", _brief_error(res, "Could not compare installed and release commits.")
+        )
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
@@ -612,11 +632,18 @@ def _prepare_clean_checkout(config: UpdaterConfig, target_sha: str, run: Command
     env = _git_env(config)
     _check_not_symlink(checkout_dir)
     if (checkout_dir / ".git").exists():
-        co = run(_git_cmd(checkout_dir, "checkout", "--detach", "--force", target_sha), None, env, FETCH_TIMEOUT_SECONDS)
+        co = run(
+            _git_cmd(checkout_dir, "checkout", "--detach", "--force", target_sha),
+            None,
+            env,
+            FETCH_TIMEOUT_SECONDS,
+        )
         if co.returncode == 0:
             clean = run(_git_cmd(checkout_dir, "clean", "-fdx"), None, env, CMD_TIMEOUT_SECONDS)
             head = run(_git_cmd(checkout_dir, "rev-parse", "HEAD"), None, env, CMD_TIMEOUT_SECONDS)
-            dirty = run(_git_cmd(checkout_dir, "status", "--porcelain"), None, env, CMD_TIMEOUT_SECONDS)
+            dirty = run(
+                _git_cmd(checkout_dir, "status", "--porcelain"), None, env, CMD_TIMEOUT_SECONDS
+            )
             if (
                 clean.returncode == 0
                 and head.returncode == 0
@@ -634,10 +661,14 @@ def _prepare_clean_checkout(config: UpdaterConfig, target_sha: str, run: Command
         FETCH_TIMEOUT_SECONDS,
     )
     if add.returncode != 0:
-        raise UpdaterRetryableError("checkout_failed", _brief_error(add, "Could not prepare clean checkout."))
+        raise UpdaterRetryableError(
+            "checkout_failed", _brief_error(add, "Could not prepare clean checkout.")
+        )
     head = run(_git_cmd(checkout_dir, "rev-parse", "HEAD"), None, env, CMD_TIMEOUT_SECONDS)
     if head.returncode != 0 or head.stdout.strip().lower() != target_sha:
-        raise UpdaterRetryableError("checkout_failed", "Checkout HEAD does not match release commit.")
+        raise UpdaterRetryableError(
+            "checkout_failed", "Checkout HEAD does not match release commit."
+        )
     return checkout_dir
 
 
@@ -687,7 +718,9 @@ def _build_and_verify(
     executable = built_app / "Contents" / "MacOS" / "DeskAgent"
     if not built_app.is_dir() or not executable.is_file() or not os.access(executable, os.X_OK):
         _remove_tree(build_dir)
-        raise UpdaterRetryableError("build_missing_app", "Build completed without a runnable DeskAgent.app.")
+        raise UpdaterRetryableError(
+            "build_missing_app", "Build completed without a runnable DeskAgent.app."
+        )
 
     if _has_dev_harness_marker(built_app):
         _remove_tree(build_dir)
@@ -722,19 +755,34 @@ def _build_and_verify(
             and (res_dir / "site-packages").is_dir()
         ):
             _remove_tree(build_dir)
-            raise UpdaterBlocked("incomplete_bundle", "Complete bundle is missing Python, site-packages, or browser resources.")
+            raise UpdaterBlocked(
+                "incomplete_bundle",
+                "Complete bundle is missing Python, site-packages, or browser resources.",
+            )
     else:
-        verify = run(["codesign", "--verify", "--deep", "--strict", str(built_app)], None, _base_env(), CMD_TIMEOUT_SECONDS)
+        verify = run(
+            ["codesign", "--verify", "--deep", "--strict", str(built_app)],
+            None,
+            _base_env(),
+            CMD_TIMEOUT_SECONDS,
+        )
         if verify.returncode != 0:
             _remove_tree(build_dir)
-            raise UpdaterRetryableError("signature_invalid", "Built app failed codesign verification.")
+            raise UpdaterRetryableError(
+                "signature_invalid", "Built app failed codesign verification."
+            )
         req = run(["codesign", "-d", "-r-", str(built_app)], None, _base_env(), CMD_TIMEOUT_SECONDS)
         if req.returncode != 0:
             _remove_tree(build_dir)
-            raise UpdaterRetryableError("signature_invalid", "Could not inspect designated requirement of built app.")
+            raise UpdaterRetryableError(
+                "signature_invalid", "Could not inspect designated requirement of built app."
+            )
         if "cdhash" in (req.stdout + "\n" + req.stderr).lower():
             _remove_tree(build_dir)
-            raise UpdaterBlocked("signature_cdhash", "Built app has a cdhash-based requirement; refusing to preserve permissions.")
+            raise UpdaterBlocked(
+                "signature_cdhash",
+                "Built app has a cdhash-based requirement; refusing to preserve permissions.",
+            )
 
     _remove_tree(ready_dir)
     _ensure_owner_dir(ready_dir)
@@ -867,7 +915,9 @@ def _install_ready_app(
     run: CommandRunner,
     *,
     manual_request: bool,
-) -> Literal["installed", "deferred_busy", "deferred_cooldown", "deferred_locked", "deferred_input"]:
+) -> Literal[
+    "installed", "deferred_busy", "deferred_cooldown", "deferred_locked", "deferred_input"
+]:
     busy_reason = _is_prompt_or_worker_running(config, run)
     if busy_reason is not None:
         return "deferred_busy"
@@ -907,7 +957,9 @@ def _install_ready_app(
         return "deferred_busy"
 
     _remove_tree(config.state_dir / "ready")
-    raise UpdaterRetryableError("install_failed", _brief_error(res, "dev_install.sh failed; backup retained."))
+    raise UpdaterRetryableError(
+        "install_failed", _brief_error(res, "dev_install.sh failed; backup retained.")
+    )
 
 
 def _write_status(
@@ -1087,10 +1139,19 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             internal["blocked_error"] = None
             internal["blocked_reason"] = None
 
-    def retry_fail(exc: _UpdaterError, target_sha: str, build_kind: BuildKind | None) -> dict[str, Any]:
+    def retry_fail(
+        exc: _UpdaterError, target_sha: str, build_kind: BuildKind | None
+    ) -> dict[str, Any]:
         return _record_retryable_failure(
-            config, internal, installed=installed, target_sha=target_sha,
-            build_kind=build_kind, code=exc.code, reason=exc.reason, now=now, checked_at=checked_at,
+            config,
+            internal,
+            installed=installed,
+            target_sha=target_sha,
+            build_kind=build_kind,
+            code=exc.code,
+            reason=exc.reason,
+            now=now,
+            checked_at=checked_at,
         )
 
     reason_map = {
@@ -1108,15 +1169,24 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 internal["install_requested_sha"] = internal.get("target_sha")
             internal.update(last_error=exc.code, reason=exc.reason, last_checked_at=checked_at)
             state: UpdaterState = "blocked" if isinstance(exc, UpdaterBlocked) else "failed"
-            return emit(state, available=internal.get("target_sha"), last_error=exc.code, reason=exc.reason)
+            return emit(
+                state, available=internal.get("target_sha"), last_error=exc.code, reason=exc.reason
+            )
 
         if internal.get("target_sha") != target_sha:
             if internal.get("ready_sha") != target_sha:
                 _remove_tree(config.state_dir / "ready")
             internal.update(
-                target_sha=target_sha, attempts=0, next_retry_at=None,
-                blocked_sha=None, blocked_error=None, blocked_reason=None,
-                last_error=None, reason=None, ready_sha=None, ready_build_kind=None,
+                target_sha=target_sha,
+                attempts=0,
+                next_retry_at=None,
+                blocked_sha=None,
+                blocked_error=None,
+                blocked_reason=None,
+                last_error=None,
+                reason=None,
+                ready_sha=None,
+                ready_build_kind=None,
                 install_requested_sha=None,
             )
         if requested_now:
@@ -1136,7 +1206,13 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                     blocked_reason=msg,
                     last_error="installed_revision_missing_in_repo",
                 )
-                return emit("blocked", available=target_sha, last_error="installed_revision_missing_in_repo", reason=msg, attempts=0)
+                return emit(
+                    "blocked",
+                    available=target_sha,
+                    last_error="installed_revision_missing_in_repo",
+                    reason=msg,
+                    attempts=0,
+                )
             if installed_full == target_sha:
                 reset_ready(clear_block=True)
                 return emit("up_to_date", attempts=0)
@@ -1153,7 +1229,13 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                     blocked_reason=msg,
                     last_error="unrelated_history",
                 )
-                return emit("blocked", available=target_sha, last_error="unrelated_history", reason=msg, attempts=0)
+                return emit(
+                    "blocked",
+                    available=target_sha,
+                    last_error="unrelated_history",
+                    reason=msg,
+                    attempts=0,
+                )
             try:
                 changed = _diff_changed_paths(config, installed_full, target_sha, run)
             except UpdaterRetryableError as exc:
@@ -1178,28 +1260,48 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             if internal.get("blocked_sha") == target_sha and blocked_error in _COMMIT_BLOCK_CODES:
                 blocked_reason = internal.get("blocked_reason") or internal.get("reason")
                 return emit(
-                    "blocked", available=target_sha, build_kind=build_kind,
-                    last_error=str(blocked_error), reason=blocked_reason, save=False,
+                    "blocked",
+                    available=target_sha,
+                    build_kind=build_kind,
+                    last_error=str(blocked_error),
+                    reason=blocked_reason,
+                    save=False,
                 )
             next_retry_at = internal.get("next_retry_at")
             if isinstance(next_retry_at, (int, float)) and now < float(next_retry_at):
                 return emit(
-                    "failed", available=target_sha, build_kind=build_kind,
-                    last_error=internal.get("last_error"), reason=internal.get("reason"),
-                    next_retry_at=float(next_retry_at), save=False,
+                    "failed",
+                    available=target_sha,
+                    build_kind=build_kind,
+                    last_error=internal.get("last_error"),
+                    reason=internal.get("reason"),
+                    next_retry_at=float(next_retry_at),
+                    save=False,
                 )
             emit("building", available=target_sha, build_kind=build_kind, save=False)
             try:
                 checkout_dir = _prepare_clean_checkout(config, target_sha, run)
-                ready_app = _build_and_verify(config, checkout_dir, target_sha, build_kind, settings, run)
+                ready_app = _build_and_verify(
+                    config, checkout_dir, target_sha, build_kind, settings, run
+                )
             except UpdaterBlocked as exc:
                 if exc.code in _COMMIT_BLOCK_CODES:
-                    internal.update(blocked_sha=target_sha, blocked_error=exc.code, blocked_reason=exc.reason)
+                    internal.update(
+                        blocked_sha=target_sha, blocked_error=exc.code, blocked_reason=exc.reason
+                    )
                 internal.update(last_error=exc.code, reason=exc.reason, next_retry_at=None)
-                return emit("blocked", available=target_sha, build_kind=build_kind, last_error=exc.code, reason=exc.reason)
+                return emit(
+                    "blocked",
+                    available=target_sha,
+                    build_kind=build_kind,
+                    last_error=exc.code,
+                    reason=exc.reason,
+                )
             except UpdaterRetryableError as exc:
                 return retry_fail(exc, target_sha, build_kind)
-            internal.update(ready_sha=target_sha, ready_build_kind=build_kind, last_error=None, reason=None)
+            internal.update(
+                ready_sha=target_sha, ready_build_kind=build_kind, last_error=None, reason=None
+            )
             _save_state(config, internal)
 
         checkout_dir = config.state_dir / "checkout"
@@ -1226,28 +1328,50 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         if defer_outcome is None:
             emit("installing", available=target_sha, build_kind=build_kind, save=False)
             try:
-                outcome = _install_ready_app(config, checkout_dir, ready_app, run, manual_request=manual_request)
+                outcome = _install_ready_app(
+                    config, checkout_dir, ready_app, run, manual_request=manual_request
+                )
             except UpdaterBlocked as exc:
                 internal.update(last_error=exc.code, reason=exc.reason)
-                return emit("blocked", available=target_sha, build_kind=build_kind, last_error=exc.code, reason=exc.reason)
+                return emit(
+                    "blocked",
+                    available=target_sha,
+                    build_kind=build_kind,
+                    last_error=exc.code,
+                    reason=exc.reason,
+                )
             except UpdaterRetryableError as exc:
                 return retry_fail(exc, target_sha, build_kind)
             if outcome == "installed":
                 installed_now = read_bundle_revision(config.app_path) or target_sha
                 done_now = config.clock()
                 internal.update(
-                    ready_sha=None, ready_build_kind=None,
-                    blocked_sha=None, blocked_error=None, blocked_reason=None,
+                    ready_sha=None,
+                    ready_build_kind=None,
+                    blocked_sha=None,
+                    blocked_error=None,
+                    blocked_reason=None,
                     install_requested_sha=None,
-                    attempts=0, next_retry_at=None, last_error=None, reason=None,
+                    attempts=0,
+                    next_retry_at=None,
+                    last_error=None,
+                    reason=None,
                     last_installed_at=_iso_utc(done_now),
                 )
                 return emit("up_to_date", installed_rev=installed_now, attempts=0, ts=done_now)
             defer_outcome = outcome
 
-        err_code = "prompt_running" if (manual_request and defer_outcome == "deferred_busy") else None
+        err_code = (
+            "prompt_running" if (manual_request and defer_outcome == "deferred_busy") else None
+        )
         internal.update(last_error=err_code, reason=reason_map[defer_outcome])
-        return emit("ready", available=target_sha, build_kind=build_kind, last_error=err_code, reason=reason_map[defer_outcome])
+        return emit(
+            "ready",
+            available=target_sha,
+            build_kind=build_kind,
+            last_error=err_code,
+            reason=reason_map[defer_outcome],
+        )
     finally:
         os.close(lock_fd)
 

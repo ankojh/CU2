@@ -433,7 +433,11 @@ def _summarize_single_run(
             measured = "duration_ms" in m
             if not measured and "request_start_ms" in m:
                 end_mark = next(
-                    (m[k] for k in ("first_valid_tool_ms", "first_byte_ms", "first_dispatch_ms") if k in m),
+                    (
+                        m[k]
+                        for k in ("first_valid_tool_ms", "first_byte_ms", "first_dispatch_ms")
+                        if k in m
+                    ),
                     None,
                 )
                 if end_mark is not None and float(end_mark) >= float(m["request_start_ms"]):
@@ -616,8 +620,11 @@ def _rebuild_time_buckets_for_days(
                     if not ev_rows:
                         continue
                     obs = next(
-                        (stages for meta, stages in _summarize_generations([dict(e) for e in ev_rows])
-                         if meta["generation"] == rr["generation"]),
+                        (
+                            stages
+                            for meta, stages in _summarize_generations([dict(e) for e in ev_rows])
+                            if meta["generation"] == rr["generation"]
+                        ),
                         [],
                     )
                     conn.execute(
