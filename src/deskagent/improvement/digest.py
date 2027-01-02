@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .analyzer import RankedIssue, rank_issues
+from .handoff import requests_summary
 from .publish import pipeline_summary
 from .research import sanitize_generic_terms
 from .schema import atomic_write_private, is_sensitive_string, utc_now_iso
@@ -167,6 +168,7 @@ def build_evidence_payload(
             for c in candidates
         ],
         "pipeline": pipeline_summary(store, state_dir=store.db_path.parent),
+        "requests": requests_summary(store.db_path.parent, include_notes=False),
         "disabled_features": store.get_flag("disabled_features", []),
         "unverified_live": [
             "Each Swift candidate needs its own macOS build and test before release.",
@@ -353,6 +355,29 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
                 f"branch=`{c['branch_name'] or '-'}`, {result}"
                 + (f", ci=`{c['ci_status']}`" if c.get("ci_status") else "")
                 + (f", reason=`{c['hold_reason']}`" if c.get("hold_reason") else "")
+            )
+        lines.append("")
+
+    requests = evidence.get("requests")
+    if isinstance(requests, dict) and (requests.get("open") or requests.get("finished")):
+        counts_r = requests.get("counts") or {}
+        lines.append("## Code Requests")
+        lines.append("")
+        lines.append(
+            f"- **Open**: `{counts_r.get('open', 0)}/{requests.get('max_open', 1)}`"
+            f" | **Created today**: `{requests.get('created_today', 0)}/{requests.get('max_per_day', 3)}`"
+            f" | **Submitted**: `{counts_r.get('submitted', 0)}`"
+            f" | **Rejected**: `{counts_r.get('rejected', 0)}`"
+            f" | **Expired**: `{counts_r.get('expired', 0)}`"
+        )
+        for req in list(requests.get("open") or []) + list(requests.get("finished") or []):
+            sha_part = (
+                f", sha=`{str(req['submitted_sha'])[:8]}`" if req.get("submitted_sha") else ""
+            )
+            lines.append(
+                f"- `{req['request_id']}` **{req['status']}** "
+                f"(`{req.get('stage') or '-'}` / `{req.get('flow') or '-'}`, "
+                f"branch=`{req.get('branch_name') or '-'}`{sha_part})"
             )
         lines.append("")
 

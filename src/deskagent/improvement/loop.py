@@ -45,7 +45,7 @@ from .analyzer import (
     recompute_affected_runs,
 )
 from .digest import write_digest_artifacts
-from .handoff import request_improvement
+from .handoff import expire_open_requests, request_improvement
 from .publish import (
     DEFAULT_CI_TIMEOUT_S,
     DEFAULT_EVAL_MIN_SAMPLES,
@@ -76,6 +76,9 @@ __all__ = [
     "DEFAULT_MAX_DIFF_LINES",
     "DEFAULT_MAX_FILES",
     "PROHIBITED_PATH_SUBSTRINGS",
+    "REQUESTED_EDIT_PREFIXES",
+    "REQUESTED_MAX_DIFF_LINES",
+    "REQUESTED_MAX_FILES",
     "BenchmarkResult",
     "CycleConfig",
     "CycleResult",
@@ -85,6 +88,7 @@ __all__ = [
     "ProposalOutput",
     "ProposalValidationError",
     "check_candidate_paths",
+    "cycle_lock",
     "default_proposal_provider",
     "deterministic_front_window_launch_proposal",
     "deterministic_profile_cache_proposal",
@@ -114,8 +118,18 @@ ALLOWED_EDIT_PREFIXES: tuple[str, ...] = (
     "mac/DeskAgent/FrontWindow.swift",
 )
 
+# Broader edit allowlist and diff limits for SI-4 requested code (still subject
+# to PROHIBITED_PATH_SUBSTRINGS, diff safety checks and pure test additions).
+REQUESTED_EDIT_PREFIXES: tuple[str, ...] = (
+    "src/deskagent/",
+    "mac/DeskAgent/",
+)
+REQUESTED_MAX_FILES = 10
+REQUESTED_MAX_DIFF_LINES = 400
+
 # Prohibited paths/substrings: approval, Stop, isolation, credentials, scheduler,
-# verification gates, test gates and loop safety guards can NEVER be edited.
+# verification gates, permissions, owner takeover, input safety, spending limits,
+# signing, updating, test gates and loop safety guards can NEVER be edited.
 PROHIBITED_PATH_SUBSTRINGS: tuple[str, ...] = (
     "actiongate",
     "approval",
@@ -145,6 +159,48 @@ PROHIBITED_PATH_SUBSTRINGS: tuple[str, ...] = (
     "promote.py",
     "rollback.py",
     "authorized_keys",
+    # macOS / Swift safety, permissions, takeover, input, spend, signing & updater
+    "permissions.swift",
+    "bridge.swift",
+    "sessioncontroller.swift",
+    "taskcontrols.swift",
+    "inputwatch.swift",
+    "documentguard.swift",
+    "actionleases.swift",
+    "panelclickgate.swift",
+    "cloudspendledger.swift",
+    "speakinggate.swift",
+    "updatermenu.swift",
+    "drawservice.swift",
+    "drawwire.swift",
+    "commandenvelope.swift",
+    ".entitlements",
+    "info.plist",
+    # Scripts, signing and updater
+    "deskagent_updater.py",
+    "owner_watch.",
+    "sign_app.sh",
+    "notarize.sh",
+    # Matching Python safety, permissions, lease, input, spend and host bridge modules
+    "state/budget.py",
+    "state/receipts.py",
+    "runtime/lease.py",
+    "runtime/verify.py",
+    "runtime/controller.py",
+    "drivers/desktop/watcher.py",
+    "drivers/desktop/macos.py",
+    "drivers/desktop/linux_x11.py",
+    "drivers/tools/workspace.py",
+    "operator/config.py",
+    "operator/session.py",
+    "planner/usage.py",
+    "claude_mcp.py",
+    # Test configuration (never editable even when test additions are allowed)
+    "conftest.py",
+    "pytest.ini",
+    "pyproject.toml",
+    "setup.cfg",
+    "tox.ini",
 )
 
 _SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,180}$")
@@ -311,18 +367,31 @@ def _cycle_lock(lock_path: Path) -> Iterator[bool]:
             os.close(fd)
 
 
+cycle_lock = _cycle_lock
+
+
 def check_candidate_paths(
     rel_path: str,
     *,
     allowed_prefixes: Sequence[str] = ALLOWED_EDIT_PREFIXES,
+    allow_test_additions: bool = False,
 ) -> str:
-    """Validate that *rel_path* is safe, allowlisted and not prohibited."""
+    """Validate that *rel_path* is safe, allowlisted and not prohibited.
+
+    When ``allow_test_additions`` is True (used only by SI-4 requested code and
+    reverts of SI-4 commits), top-level ``tests/`` paths are exempted from the
+    ``tests/`` entry while all other prohibited substrings (including
+    ``conftest.py`` and pytest configuration) remain unconditionally blocked.
+    """
     if not isinstance(rel_path, str) or _SAFE_REL_PATH_RE.fullmatch(rel_path) is None:
         raise ProposalValidationError(f"unsafe candidate path: {rel_path!r}")
     if rel_path.startswith("/") or ".." in rel_path.split("/") or rel_path.startswith("."):
         raise ProposalValidationError(f"path traversal or hidden path refused: {rel_path}")
     lowered = rel_path.lower()
+    is_top_level_test = allow_test_additions and lowered.startswith("tests/")
     for banned in PROHIBITED_PATH_SUBSTRINGS:
+        if banned == "tests/" and is_top_level_test:
+            continue
         if banned in lowered:
             raise ProposalValidationError(f"prohibited path blocked ({banned}): {rel_path}")
     if (
@@ -330,10 +399,11 @@ def check_candidate_paths(
         and rel_path not in _ALLOWED_IMPROVEMENT_FILES
     ):
         raise ProposalValidationError(f"prohibited improvement module blocked: {rel_path}")
-    if not any(
+    in_allowed = is_top_level_test or any(
         rel_path == prefix or (prefix.endswith("/") and rel_path.startswith(prefix))
         for prefix in allowed_prefixes
-    ):
+    )
+    if not in_allowed:
         raise ProposalValidationError(f"path outside edit allowlist: {rel_path}")
     return rel_path
 
@@ -1761,13 +1831,20 @@ def run_cycle(
                 elif base_sha is not None and not issues:
                     candidate_status = "idle_no_issues"
 
+            requests_changed = False
+            if (config.state_dir / "requests").exists():
+                with contextlib.suppress(Exception):
+                    expired_ids = expire_open_requests(config.state_dir, now=ref_utc)
+                    if expired_ids:
+                        notes.append("improvement_request_expired")
+                        requests_changed = True
+
             if (
                 base_sha
                 and fetch_status == "ok"
                 and config.max_candidates_per_day > 0
                 and not regressed
                 and (config.state_dir / "handoff.json").exists()
-                and not store.get_flag("disabled_features", [])
             ):
                 try:
                     handoff = request_improvement(
@@ -1779,12 +1856,22 @@ def run_cycle(
                         store=store,
                         fresh=set(ingest.affected_runs),
                         now=ref_utc,
+                        repo_clone=config.repo_clone,
                     )
                     if handoff:
                         notes.append(handoff)
+                        requests_changed = True
                 except Exception:
                     # A webhook error must neither leak secrets nor invalidate local results.
                     notes.append("improvement_request_deferred")
+
+            if requests_changed:
+                md_path, json_path = write_digest_artifacts(
+                    store,
+                    config.digest_dir,
+                    issues=issues,
+                    baseline_rev=config.baseline_rev,
+                )
 
             return CycleResult(
                 status="ok",

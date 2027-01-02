@@ -271,6 +271,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     allowed_prefixes_json TEXT,
     max_files INTEGER,
     max_diff_lines INTEGER,
+    requested_code INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -378,6 +379,7 @@ class ImprovementStore:
             ("allowed_prefixes_json", "TEXT"),
             ("max_files", "INTEGER"),
             ("max_diff_lines", "INTEGER"),
+            ("requested_code", "INTEGER NOT NULL DEFAULT 0"),
         )
         for col_name, col_type in additions:
             if col_name not in cols:
