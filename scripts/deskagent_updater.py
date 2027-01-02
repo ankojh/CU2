@@ -24,8 +24,10 @@ import os
 import plistlib
 import re
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -59,6 +61,7 @@ STATE_FILENAME = "state.json"
 SETTINGS_FILENAME = "settings.json"
 LOCK_FILENAME = "updater.lock"
 INSTALL_NOW_FILENAME = "install-now"
+INSTALL_NOW_CLAIMED_PREFIX = ".install-now.claimed."
 PENDING_INSTALL_FILENAME = "pending-install.json"
 READY_MANIFEST_FILENAME = "ready-manifest.json"
 
@@ -1132,17 +1135,20 @@ def _hid_idle_seconds(run: CommandRunner) -> float | None:
     return int(match.group(1)) / 1e9
 
 
-def _consume_install_request(state_dir: Path) -> str | None:
-    req_path = state_dir / INSTALL_NOW_FILENAME
+def _read_and_unlink_install_request(path: Path) -> str | None:
+    raw: bytes | None = None
     try:
-        st = os.lstat(req_path)
+        st = os.lstat(path)
     except FileNotFoundError:
         return None
-    raw: bytes | None = None
+    except OSError:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        return None
     if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MAX_INSTALL_NOW_BYTES:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(req_path, flags)
+            fd = os.open(path, flags)
         except OSError:
             fd = -1
         if fd >= 0:
@@ -1157,7 +1163,7 @@ def _consume_install_request(state_dir: Path) -> str | None:
             finally:
                 os.close(fd)
     with contextlib.suppress(OSError):
-        req_path.unlink()
+        path.unlink()
     if raw is None:
         return None
     try:
@@ -1167,6 +1173,39 @@ def _consume_install_request(state_dir: Path) -> str | None:
     if not text or not HEX_REV_RE.match(text):
         return None
     return text
+
+
+def _consume_install_request(state_dir: Path) -> str | None:
+    req_path = state_dir / INSTALL_NOW_FILENAME
+    result: str | None = None
+
+    # Recover any claimed request left behind by an earlier crash (oldest first
+    # so a newer claimed or live request wins).
+    stale_claimed: list[tuple[float, str, Path]] = []
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(state_dir):
+            if entry.name.startswith(INSTALL_NOW_CLAIMED_PREFIX):
+                try:
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    mtime = 0.0
+                stale_claimed.append((mtime, entry.name, Path(entry.path)))
+    for _, _, claimed_path in sorted(stale_claimed):
+        rev = _read_and_unlink_install_request(claimed_path)
+        if rev is not None:
+            result = rev
+
+    # Atomically claim the live install-now file before reading so a second
+    # replacement arriving concurrently stays in place for the next cycle.
+    claimed_live = state_dir / f"{INSTALL_NOW_CLAIMED_PREFIX}{os.getpid()}.{time.time_ns()}"
+    try:
+        os.rename(req_path, claimed_live)
+    except FileNotFoundError:
+        return result
+    except OSError:
+        return result
+    live_rev = _read_and_unlink_install_request(claimed_live)
+    return live_rev if live_rev is not None else result
 
 
 def _matches_ready_rev(clicked: str | None, ready_sha: Any) -> bool:
@@ -1268,6 +1307,69 @@ def _launch_and_confirm_app(config: UpdaterConfig, run: CommandRunner) -> bool:
     return _confirm_pid_survives(config, run, started_pid)
 
 
+def _is_bundle_runnable(config: UpdaterConfig, app_path: Path, run: CommandRunner) -> bool:
+    """Return True if ``app_path`` has a regular executable, readable Info.plist, and valid signature."""
+    if app_path.is_symlink() or not app_path.is_dir():
+        return False
+    executable = app_path / "Contents" / "MacOS" / "DeskAgent"
+    try:
+        exe_st = os.lstat(executable)
+    except OSError:
+        return False
+    if (
+        not stat.S_ISREG(exe_st.st_mode)
+        or (stat.S_IMODE(exe_st.st_mode) & 0o111) == 0
+        or not os.access(executable, os.X_OK)
+    ):
+        return False
+    plist_path = app_path / "Contents" / "Info.plist"
+    raw_plist = _read_regular_bytes(plist_path, max_bytes=256 * 1024)
+    if raw_plist is None:
+        return False
+    try:
+        parsed_plist = plistlib.loads(raw_plist)
+    except (plistlib.InvalidFileException, ValueError, TypeError):
+        return False
+    if not isinstance(parsed_plist, dict):
+        return False
+    if sys.platform == "darwin" or config.runner is not None:
+        verify = run(
+            ["codesign", "--verify", "--deep", "--strict", str(app_path)],
+            None,
+            _base_env(),
+            CMD_TIMEOUT_SECONDS,
+        )
+        if verify.returncode != 0:
+            return False
+    return True
+
+
+def _stop_app_process(config: UpdaterConfig, pid: int, run: CommandRunner) -> bool:
+    """Send SIGTERM to ``pid`` and wait briefly for the app process to exit."""
+    if config.runner is None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        for idx in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            if idx + 1 < 20:
+                time.sleep(0.25)
+        return False
+
+    term = run(["kill", "-TERM", str(pid)], None, _base_env(), CMD_TIMEOUT_SECONDS)
+    if term.returncode != 0:
+        return _find_app_pid(config, run) is None
+    return any(_find_app_pid(config, run) is None for _ in range(2))
+
+
 def _restore_backup_app(
     config: UpdaterConfig,
     pending_file: Path,
@@ -1333,7 +1435,7 @@ def _recover_pending_install(
         else internal.get("target_sha")
     )
 
-    if _is_prompt_or_worker_running(config, run) is not None:
+    def busy_result() -> _RecoveryResult:
         err_code = "prompt_running" if _matches_ready_rev(clicked_rev, target_rev) else None
         reason = "Waiting for the current task to finish."
         installed_rev = read_bundle_revision(config.app_path)
@@ -1353,6 +1455,9 @@ def _recover_pending_install(
                 now=now,
             )
         )
+
+    if _is_prompt_or_worker_running(config, run) is not None:
+        return busy_result()
 
     backup_root = config.support_dir / "install-backups"
     stage_root = config.state_dir / "stage"
@@ -1427,7 +1532,7 @@ def _recover_pending_install(
         else None
     )
     has_app = config.app_path.exists() or config.app_path.is_symlink()
-    has_backup = backup_app is not None and backup_app.is_dir()
+    has_backup = backup_app is not None and _is_bundle_runnable(config, backup_app, run)
 
     def clear_pending_and_temp() -> None:
         with contextlib.suppress(OSError):
@@ -1444,11 +1549,12 @@ def _recover_pending_install(
         _save_state(config, internal)
         return None
 
-    def recovery_backoff_fail(code: str, reason: str) -> _RecoveryResult:
+    def recovery_backoff_fail(
+        code: str, reason: str, *, allow_newer_release: bool
+    ) -> _RecoveryResult:
         # Dedicated recovery backoff: never uses up update attempts, is not
         # stopped by a blocked update, and never ends in a permanent block.
-        # Allow run_update to fetch release in the same cycle so a newer build
-        # can repair an app that cannot start.
+        # Only allow fetching a newer release when no usable backup remains.
         attempts = int(internal.get("recovery_attempts") or 0) + 1
         idx = min(attempts - 1, len(config.retry_backoff_seconds) - 1)
         backoff = config.retry_backoff_seconds[idx] if config.retry_backoff_seconds else 900.0
@@ -1471,7 +1577,7 @@ def _recover_pending_install(
                 last_installed_at=internal.get("last_installed_at"),
                 now=now,
             ),
-            allow_newer_release=True,
+            allow_newer_release=allow_newer_release,
             interrupted_target=interrupted_target,
         )
 
@@ -1495,8 +1601,14 @@ def _recover_pending_install(
             )
         )
 
+    # Relaunch backoff applies only when there is no usable backup. If a usable
+    # backup exists, recover it first before waiting or allowing a newer release.
     recovery_next_retry = internal.get("recovery_next_retry_at")
-    if isinstance(recovery_next_retry, (int, float)) and now < float(recovery_next_retry):
+    if (
+        not has_backup
+        and isinstance(recovery_next_retry, (int, float))
+        and now < float(recovery_next_retry)
+    ):
         return _RecoveryResult(
             status=_write_status(
                 config,
@@ -1524,20 +1636,23 @@ def _recover_pending_install(
         if not restored_ok:
             msg = "Previous install was interrupted; restored previous app but it did not stay running; will retry launching."
             internal.update(last_error="install_failed", reason=msg)
-            return recovery_backoff_fail("install_failed", msg)
+            return recovery_backoff_fail("install_failed", msg, allow_newer_release=True)
         return clear_and_report_restored(
             "install_interrupted",
             "Previous install was interrupted; restored previous app.",
         )
 
-    # Destination exists: if a PID is already running, require that same PID
-    # to survive the full startup window (matching dev_install.sh); otherwise
-    # launch the app and run the same survival check.
+    # Destination exists: require both a live surviving PID AND a complete,
+    # runnable bundle on disk before trusting the installed app or clearing the
+    # pending record.
     existing_pid = _find_app_pid(config, run)
     if existing_pid is not None:
-        running = _confirm_pid_survives(config, run, existing_pid)
+        pid_alive = _confirm_pid_survives(config, run, existing_pid)
+        bundle_ok = _is_bundle_runnable(config, config.app_path, run)
+        running = pid_alive and bundle_ok
     else:
-        running = _launch_and_confirm_app(config, run)
+        bundle_ok = _is_bundle_runnable(config, config.app_path, run)
+        running = _launch_and_confirm_app(config, run) if bundle_ok else False
 
     installed_now = read_bundle_revision(config.app_path)
     target_matched = (
@@ -1550,13 +1665,21 @@ def _recover_pending_install(
     if not running:
         if has_backup:
             assert backup_app is not None
+            live_pid = _find_app_pid(config, run)
+            if live_pid is not None:
+                if _is_prompt_or_worker_running(config, run) is not None:
+                    return busy_result()
+                if not _stop_app_process(config, live_pid, run):
+                    msg = "Interrupted install bundle is invalid and its running process did not exit; keeping backup to retry."
+                    internal.update(last_error="install_failed", reason=msg)
+                    return recovery_backoff_fail("install_failed", msg, allow_newer_release=False)
             restored_ok = _restore_backup_app(
                 config, pending_file, backup_app, backup_dir, old_rev, run
             )
             if not restored_ok:
                 msg = "Interrupted install failed to start; restored previous app but it did not stay running; will retry launching."
                 internal.update(last_error="install_failed", reason=msg)
-                return recovery_backoff_fail("install_failed", msg)
+                return recovery_backoff_fail("install_failed", msg, allow_newer_release=True)
             retry_target = (
                 target_rev
                 if isinstance(target_rev, str) and FULL_SHA_RE.match(target_rev)
@@ -1588,7 +1711,7 @@ def _recover_pending_install(
             else "Previous app did not stay running after interrupted install; will retry launching."
         )
         internal.update(last_error="install_interrupted", reason=msg)
-        return recovery_backoff_fail("install_interrupted", msg)
+        return recovery_backoff_fail("install_interrupted", msg, allow_newer_release=True)
 
     clear_pending_and_temp()
     if is_new_app:

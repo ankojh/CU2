@@ -47,6 +47,10 @@ if [ ! -d "$dest" ]; then
   [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "$dest exists but is not an app"
   first_install=1
 fi
+if [ "$first_install" -eq 1 ] && [ -f "$pending_file" ] \
+    && LC_ALL=C grep -qE '"backup_app"[[:space:]]*:[[:space:]]*"[^"]' "$pending_file"; then
+  fail "pending install record points to a backup; recover it before installing"
+fi
 
 json_escape() {
   local s="${1-}"
