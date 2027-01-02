@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -25,6 +26,8 @@ from deskagent.improvement.loop import (
     ProposalEdit,
     ProposalInput,
     ProposalOutput,
+    ProposalValidationError,
+    check_candidate_paths,
     deterministic_front_window_launch_proposal,
     deterministic_profile_cache_proposal,
     evaluate_released_candidates,
@@ -1017,3 +1020,114 @@ def test_scene_cache_events_are_aggregated(world: World) -> None:
             "invalidations": 1,
             "work_avoided": 2,
         }
+
+
+# --- release, rollback, worktree and path safeguards --------------------------------
+
+
+def tested_candidate(world: World) -> int:
+    world.telemetry()
+    assert world.cycle().candidate_status == "tested"
+    with world.store() as store:
+        (row,) = store.list_candidates()
+    return int(row["id"])
+
+
+@pytest.mark.parametrize(
+    "release_rev", ["unknown", "", "abcdef1-dirty", "zzzzzzz", "main", "abc123", "a" * 41]
+)
+def test_unidentified_release_revisions_are_refused(world: World, release_rev: str) -> None:
+    candidate_id = tested_candidate(world)
+    with world.store() as store:
+        assert not mark_candidate_released(
+            store, candidate_id=candidate_id, release_rev=release_rev
+        )
+        (row,) = store.list_candidates()
+    assert (row["state"], row["evidence_kind"], row["release_rev"]) == (
+        "tested",
+        "branch_test",
+        None,
+    )
+
+
+def test_release_replaces_synthetic_numbers_with_the_live_baseline(world: World) -> None:
+    candidate_id = tested_candidate(world)
+    with world.store() as store:
+        assert mark_candidate_released(store, candidate_id=candidate_id, release_rev="abcdef1")
+        (row,) = store.list_candidates()
+    assert row["metric_name"] == f"{row['baseline_stage']}.p50_ms"
+    assert row["baseline_value"] == row["baseline_live_p50_ms"] == 500.0
+    assert (row["candidate_value"], row["delta_pct"]) == (None, None)
+
+    # Still empty until a matching deployed observation arrives.
+    world.cycle(enable_edits=False)
+    with world.store() as store:
+        (row,) = store.list_candidates()
+    assert (row["candidate_value"], row["delta_pct"]) == (None, None)
+    world.telemetry(source_rev="abcdef1", duration_ms=400)
+    world.cycle(enable_edits=False)
+    with world.store() as store:
+        (row,) = store.list_candidates()
+    assert (row["candidate_value"], row["delta_pct"]) == (400.0, -20.0)
+
+
+@pytest.mark.parametrize("via", ["rollback", "regression"])
+def test_disabled_feature_stays_disabled_on_a_new_base(world: World, via: str) -> None:
+    candidate_id = tested_candidate(world)
+    with world.store() as store:
+        if via == "rollback":
+            assert rollback_candidate(store, candidate_id=candidate_id)["ok"]
+        else:
+            assert mark_candidate_released(store, candidate_id=candidate_id, release_rev="abcdef1")
+    if via == "regression":
+        world.telemetry(source_rev="abcdef1", duration_ms=900)
+        assert world.cycle(enable_edits=False).regressed_candidates == 1
+    branches = world.branches()
+
+    world.clock[0] += timedelta(days=2)
+    world.advance_remote()
+    result = world.cycle()
+    assert result.candidate_status != "tested" and result.candidate_sha is None
+    assert world.branches() == branches
+    with world.store() as store:
+        assert store.get_flag("disabled_features") == ["profile_cache"]
+        assert len(store.list_candidates()) == 1
+
+
+def test_existing_worktree_directory_is_left_alone(world: World) -> None:
+    world.telemetry()
+    evidence = world.cycle(enable_edits=False).evidence_path
+    finding = json.loads(Path(str(evidence)).read_text())["issues"][0]["finding_id"]
+    base = git(world.clone, "rev-parse", "main")
+    key = hashlib.sha256(f"{finding}|{base}".encode()).hexdigest()[:8]
+    marker = world.config.state_dir / "worktrees" / f"wt-{key}" / "marker"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("keep")
+
+    result = world.cycle()
+    assert result.candidate_status == "worktree_exists"
+    assert result.candidate_sha is None
+    assert marker.read_text() == "keep"
+    assert [p.name for p in marker.parent.iterdir()] == ["marker"]
+    assert world.branches() == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "mac/DeskAgent/FrontWindow.swift.bak",
+        "mac/DeskAgent/FrontWindow.swiftx",
+        "mac/DeskAgent/FrontWindow.swift/extra.py",
+        "mac/DeskAgent/SceneReader.swift.orig",
+        "src/deskagent/improvement/cache.pyc",
+        "src/deskagent/improvement/cache_config.json.bak",
+    ],
+)
+def test_allowlisted_files_do_not_admit_suffixes(path: str) -> None:
+    with pytest.raises(ProposalValidationError):
+        check_candidate_paths(path)
+
+
+def test_allowlisted_files_and_directory_are_still_accepted() -> None:
+    for path in (FRONT_REL, CONFIG_REL, "src/deskagent/learning/normalize.py"):
+        assert check_candidate_paths(path) == path
