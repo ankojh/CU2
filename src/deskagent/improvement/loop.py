@@ -868,9 +868,8 @@ def _run_candidate_attempt(
     branch_name = f"improvement/{ref_utc.strftime('%Y%m%d')}-{short_id}"
     wt_root = ensure_private_dir(config.worktrees_dir or (config.state_dir / "worktrees"))
     worktree = wt_root / f"wt-{short_id}"
-    if worktree.exists():
-        _git(config.repo_clone, "worktree", "remove", "--force", str(worktree))
-        shutil.rmtree(worktree, ignore_errors=True)
+    if worktree.exists() or worktree.is_symlink():
+        return "worktree_exists", None, None
 
     add_wt = _git(config.repo_clone, "worktree", "add", "-b", branch_name, str(worktree), base_sha)
     if add_wt.returncode != 0:
@@ -1135,6 +1134,9 @@ def _run_candidate_attempt(
             _git(config.repo_clone, "branch", "-D", branch_name)
 
 
+_HEX_REV_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
 def mark_candidate_released(
     store: ImprovementStore,
     *,
@@ -1143,6 +1145,9 @@ def mark_candidate_released(
     released_at: str | None = None,
 ) -> bool:
     """Promote a ``tested`` candidate to ``released`` so future cycles compare deployed data."""
+    rev = release_rev.strip().lower()
+    if not rev or rev == "unknown" or _HEX_REV_RE.fullmatch(rev) is None:
+        return False
     now_iso = released_at or utc_now_iso()
     with store.transaction() as conn:
         cur = conn.execute(
@@ -1152,7 +1157,7 @@ def mark_candidate_released(
                 release_rev = ?, released_at = ?, updated_at = ?
             WHERE id = ? AND state = 'tested'
             """,
-            (release_rev, now_iso, now_iso, candidate_id),
+            (rev, now_iso, now_iso, candidate_id),
         )
         return (cur.rowcount or 0) > 0
 
@@ -1219,6 +1224,8 @@ def evaluate_released_candidates(
         baseline_live = cand["baseline_live_p50_ms"]
         if (
             not release_rev
+            or release_rev.lower() == "unknown"
+            or _HEX_REV_RE.fullmatch(release_rev.lower()) is None
             or not baseline_host
             or not baseline_stage
             or not baseline_flow
