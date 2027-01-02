@@ -191,6 +191,14 @@ enum UpdaterMenu {
                 buildTitle: buildTitle
             )
         case "failed":
+            if status.lastError == "fetch_failed" {
+                return UpdaterMenuPresentation(
+                    isVisible: true,
+                    actionTitle: nil,
+                    actionEnabled: false,
+                    buildTitle: buildTitle
+                )
+            }
             return UpdaterMenuPresentation(
                 isVisible: true,
                 actionTitle: "Update failed: \(shortErrorText(for: status.lastError))",

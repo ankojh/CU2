@@ -49,6 +49,11 @@ def test_updater_menu_runs_no_processes() -> None:
     assert re.search(r"dev_build|build_app|dev_install|xcodebuild", code) is None
 
 
+def test_updater_menu_hides_fetch_failed() -> None:
+    source = (MAC / "UpdaterMenu.swift").read_text(encoding="utf-8")
+    assert 'status.lastError == "fetch_failed"' in source
+
+
 def test_project_compiles_the_updater_menu() -> None:
     project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
     assert project.count("UpdaterMenu.swift in Sources") == 2

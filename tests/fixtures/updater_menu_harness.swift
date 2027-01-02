@@ -83,8 +83,15 @@ private struct UpdaterMenuHarness {
         let blocked = status("blocked", ", \"last_error\": \"local_speech_lost\"")
         precondition(blocked.actionTitle == "Update blocked: Xcode needed for local speech")
         precondition(!blocked.actionEnabled)
+        let offline = status("failed", ", \"last_error\": \"fetch_failed\"")
+        precondition(offline.isVisible && offline.actionTitle == nil && !offline.actionEnabled)
+        precondition(offline.buildTitle == "Build: abcdef012345")
+        let offlineWithAvail = status("failed", ", \"available\": \"abcdef012345\", \"last_error\": \"fetch_failed\"")
+        precondition(offlineWithAvail.isVisible && offlineWithAvail.actionTitle == nil && !offlineWithAvail.actionEnabled)
         let failed = status("failed", ", \"last_error\": \"build_failed\"")
         precondition(failed.actionTitle == "Update failed: build failed" && !failed.actionEnabled)
+        let installFailed = status("failed", ", \"last_error\": \"install_failed\"")
+        precondition(installFailed.actionTitle == "Update failed: install failed; previous app kept" && !installFailed.actionEnabled)
         for state in ["blocked", "failed"] {
             let shown = status(state, ", \"last_error\": \"<script>evil\", \"reason\": \"secret reason\"")
             let prefix = state == "blocked" ? "Update blocked" : "Update failed"

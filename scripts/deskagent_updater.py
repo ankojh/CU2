@@ -37,6 +37,7 @@ RELEASE_BRANCH = "release"
 STATUS_VERSION = 1
 
 DEFAULT_COOLDOWN_SECONDS = 300.0
+DEFAULT_HID_IDLE_SECONDS = 180.0
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (900.0, 3600.0)
 
@@ -57,6 +58,7 @@ INSTALL_NOW_FILENAME = "install-now"
 
 HEX_REV_RE = re.compile(r"^[0-9a-f]{7,40}$")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+HID_IDLE_TIME_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
 
 BuildKind = Literal["none", "native", "complete"]
 UpdaterState = Literal[
@@ -163,6 +165,7 @@ class UpdaterConfig:
     repo_url: str = REPO_URL
     allow_local_repo_url: bool = False
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS
+    hid_idle_seconds: float = DEFAULT_HID_IDLE_SECONDS
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
     retry_backoff_seconds: tuple[float, ...] = DEFAULT_RETRY_BACKOFF_SECONDS
     runner: CommandRunner | None = None
@@ -830,6 +833,16 @@ def _is_screen_unlocked(run: CommandRunner) -> bool:
     return not any(bool(entry.get("CGSSessionScreenIsLocked")) for entry in on_console)
 
 
+def _hid_idle_seconds(run: CommandRunner) -> float | None:
+    res = run(["/usr/sbin/ioreg", "-c", "IOHIDSystem"], None, _base_env(), CMD_TIMEOUT_SECONDS)
+    if res.returncode != 0:
+        return None
+    match = HID_IDLE_TIME_RE.search(res.stdout)
+    if not match:
+        return None
+    return int(match.group(1)) / 1e9
+
+
 def _consume_install_request(state_dir: Path) -> bool:
     req_path = state_dir / INSTALL_NOW_FILENAME
     try:
@@ -854,7 +867,7 @@ def _install_ready_app(
     run: CommandRunner,
     *,
     manual_request: bool,
-) -> Literal["installed", "deferred_busy", "deferred_cooldown", "deferred_locked"]:
+) -> Literal["installed", "deferred_busy", "deferred_cooldown", "deferred_locked", "deferred_input"]:
     busy_reason = _is_prompt_or_worker_running(config, run)
     if busy_reason is not None:
         return "deferred_busy"
@@ -865,6 +878,9 @@ def _install_ready_app(
             return "deferred_cooldown"
         if not _is_screen_unlocked(run):
             return "deferred_locked"
+        idle_s = _hid_idle_seconds(run)
+        if idle_s is None or idle_s < config.hid_idle_seconds:
+            return "deferred_input"
 
     stage_dir = config.state_dir / "stage"
     backup_dir = config.support_dir / "install-backups"
@@ -1020,7 +1036,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
     run = config.runner or _default_runner
     now = config.clock()
     checked_at = _iso_utc(now)
-    manual_request = _consume_install_request(config.state_dir)
+    requested_now = _consume_install_request(config.state_dir)
     settings = _load_settings(config.state_dir)
     internal: dict[str, Any] = _read_json_dict(config.state_dir / STATE_FILENAME) or {}
     installed = read_bundle_revision(config.app_path)
@@ -1065,6 +1081,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         internal["ready_build_kind"] = None
         internal["last_error"] = None
         internal["reason"] = reason
+        internal["install_requested_sha"] = None
         if clear_block:
             internal["blocked_sha"] = None
             internal["blocked_error"] = None
@@ -1080,12 +1097,15 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         "deferred_busy": "Waiting for the current task to finish.",
         "deferred_cooldown": "Waiting 5 minutes after the last task.",
         "deferred_locked": "Waiting for the screen to unlock.",
+        "deferred_input": "Waiting for 3 minutes without keyboard or mouse input.",
     }
 
     try:
         try:
             target_sha = _ensure_clone_and_fetch(config, run)
         except (UpdaterBlocked, UpdaterRetryableError) as exc:
+            if requested_now and internal.get("target_sha"):
+                internal["install_requested_sha"] = internal.get("target_sha")
             internal.update(last_error=exc.code, reason=exc.reason, last_checked_at=checked_at)
             state: UpdaterState = "blocked" if isinstance(exc, UpdaterBlocked) else "failed"
             return emit(state, available=internal.get("target_sha"), last_error=exc.code, reason=exc.reason)
@@ -1097,7 +1117,11 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 target_sha=target_sha, attempts=0, next_retry_at=None,
                 blocked_sha=None, blocked_error=None, blocked_reason=None,
                 last_error=None, reason=None, ready_sha=None, ready_build_kind=None,
+                install_requested_sha=None,
             )
+        if requested_now:
+            internal["install_requested_sha"] = target_sha
+        manual_request = internal.get("install_requested_sha") == target_sha
         internal["last_checked_at"] = checked_at
 
         build_kind: BuildKind
@@ -1194,6 +1218,10 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 defer_outcome = "deferred_cooldown"
             elif not _is_screen_unlocked(run):
                 defer_outcome = "deferred_locked"
+            else:
+                idle_s = _hid_idle_seconds(run)
+                if idle_s is None or idle_s < config.hid_idle_seconds:
+                    defer_outcome = "deferred_input"
 
         if defer_outcome is None:
             emit("installing", available=target_sha, build_kind=build_kind, save=False)
@@ -1210,6 +1238,7 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                 internal.update(
                     ready_sha=None, ready_build_kind=None,
                     blocked_sha=None, blocked_error=None, blocked_reason=None,
+                    install_requested_sha=None,
                     attempts=0, next_retry_at=None, last_error=None, reason=None,
                     last_installed_at=_iso_utc(done_now),
                 )

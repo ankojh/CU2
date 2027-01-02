@@ -103,6 +103,9 @@ class Harness:
         self.process_table = ""
         self.ioreg_returncode = 0
         self.screen_locked = False
+        self.hid_idle_ns: int | None = 600_000_000_000
+        self.hid_ioreg_returncode = 0
+        self.hid_ioreg_output: str | None = None
 
         self.work.mkdir(parents=True)
         _git(root, "init", "--bare", "--initial-branch=release", str(self.bare))
@@ -185,7 +188,16 @@ class Harness:
             if self.app_pid is None:
                 return updater.CommandResult(1, "", "")
             return updater.CommandResult(0, self.app_pid + "\n", "")
-        if args[0] == "ioreg":
+        if args[0] in ("ioreg", "/usr/sbin/ioreg"):
+            if "IOHIDSystem" in args:
+                if self.hid_ioreg_output is not None:
+                    return updater.CommandResult(
+                        self.hid_ioreg_returncode, self.hid_ioreg_output, ""
+                    )
+                body = (
+                    "" if self.hid_idle_ns is None else f'    "HIDIdleTime" = {self.hid_idle_ns}\n'
+                )
+                return updater.CommandResult(self.hid_ioreg_returncode, body, "")
             return updater.CommandResult(
                 self.ioreg_returncode, _locked_plist(self.screen_locked), ""
             )
@@ -530,14 +542,97 @@ def test_locked_or_unknown_screen_defers(mac: Harness, failed_ioreg: bool) -> No
     assert (mac.state / "ready" / "DeskAgent.app").is_dir()
 
 
-def test_install_now_bypasses_cooldown_and_lock(mac: Harness) -> None:
+def test_install_now_bypasses_cooldown_lock_and_input(mac: Harness) -> None:
     head = mac.publish()
     mac.record_run(age_seconds=1)
     mac.screen_locked = True
+    mac.hid_idle_ns = 1_000_000_000
     mac.request_install_now()
     status = mac.update()
     assert status["installed"] == head[:12]
     assert not (mac.state / "install-now").exists()
+
+
+def test_recent_hid_input_defers_auto_install_then_installs(mac: Harness) -> None:
+    head = mac.publish()
+    mac.hid_idle_ns = 179_000_000_000
+    status = mac.update()
+    assert status["state"] == "ready"
+    assert status["reason"] == "Waiting for 3 minutes without keyboard or mouse input."
+    assert mac.installs() == []
+    mac.hid_idle_ns = 180_000_000_000
+    assert mac.update()["installed"] == head[:12]
+    assert len(mac.builds()) == 1 and len(mac.installs()) == 1
+
+
+@pytest.mark.parametrize(
+    "returncode,output",
+    [(1, '"HIDIdleTime" = 999999999999\n'), (0, "no idle key here\n")],
+)
+def test_unreadable_hid_idle_defers_auto_install_and_manual_skips_it(
+    mac: Harness, returncode: int, output: str
+) -> None:
+    head = mac.publish()
+    mac.hid_ioreg_returncode = returncode
+    mac.hid_ioreg_output = output
+    status = mac.update()
+    assert status["state"] == "ready"
+    assert status["reason"] == "Waiting for 3 minutes without keyboard or mouse input."
+    assert mac.installs() == []
+    mac.request_install_now()
+    assert mac.update()["installed"] == head[:12]
+
+
+def test_install_now_during_task_is_remembered_until_task_ends(mac: Harness) -> None:
+    head = mac.publish()
+    mac.start_prompt()
+    mac.request_install_now()
+    first = mac.update()
+    assert (first["state"], first["last_error"]) == ("ready", "prompt_running")
+    assert not (mac.state / "install-now").exists()
+    saved = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved["install_requested_sha"] == head
+    # Task ends; cooldown, lock, and active input would block an automatic install.
+    for state_file in (mac.support / "run").glob("prompt-state-*.json"):
+        state_file.unlink()
+    mac.record_run(age_seconds=5)
+    mac.screen_locked = True
+    mac.hid_idle_ns = 1_000_000_000
+    second = mac.update()
+    assert second["installed"] == head[:12]
+    saved_after = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved_after["install_requested_sha"] is None
+
+
+def test_install_now_request_is_cleared_when_target_commit_changes(mac: Harness) -> None:
+    first_head = mac.publish()
+    mac.start_prompt()
+    mac.request_install_now()
+    mac.update()
+    saved = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved["install_requested_sha"] == first_head
+    second_head = mac.publish()
+    for state_file in (mac.support / "run").glob("prompt-state-*.json"):
+        state_file.unlink()
+    mac.hid_idle_ns = 1_000_000_000
+    status = mac.update()
+    assert (status["state"], status["available"]) == ("ready", second_head[:12])
+    assert status["reason"] == "Waiting for 3 minutes without keyboard or mouse input."
+    assert mac.installs() == []
+    saved_after = json.loads((mac.state / "state.json").read_text(encoding="utf-8"))
+    assert saved_after["install_requested_sha"] is None
+
+
+def test_offline_fetch_failure_is_recorded_in_status_json(mac: Harness, tmp_path: Path) -> None:
+    offline = tmp_path / "offline.git"
+    mac.bare.rename(offline)
+    try:
+        status = mac.update()
+        assert (status["state"], status["last_error"]) == ("failed", "fetch_failed")
+        on_disk = mac.status_file()
+        assert (on_disk["state"], on_disk["last_error"]) == ("failed", "fetch_failed")
+    finally:
+        offline.rename(mac.bare)
 
 
 def test_install_now_request_contents_are_ignored(mac: Harness, tmp_path: Path) -> None:
