@@ -2349,3 +2349,335 @@ def test_cleanup_removes_only_empty_unowned_loop_worktree_dirs(world: World) -> 
     assert symlink_wt.is_symlink()
     assert outside.is_dir()
     assert nested.is_dir()
+
+
+# --- CI re-run stale attempt grace and timeout restart ----------------------------
+
+
+def test_stale_failed_attempt_waits_up_to_30m_then_fails(world: World) -> None:
+    _, cand_sha = enqueue(world, branch="improvement/stale-grace", finding="fnd_stale_grace")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    reruns: list[tuple[str, int]] = []
+
+    def record_rerun(sha: str, rid: int) -> bool:
+        reruns.append((sha, rid))
+        return True
+
+    stale_fail = CiCheckResult(
+        "failed",
+        "workflow_failed:failure",
+        run_id=401,
+        run_attempt=1,
+        conclusion="failure",
+    )
+
+    def run_step() -> PublishResult:
+        with world.store() as store:
+            return step_publish_pipeline(
+                store,
+                repo_clone=world.clone,
+                worktrees_dir=world.config.state_dir / "worktrees",
+                state_dir=world.config.state_dir,
+                ci_reader=lambda _sha: stale_fail,
+                ci_rerunner=record_rerun,
+                advance_release=False,
+                now_utc=world.clock[0],
+            )
+
+    res1 = run_step()
+    assert (res1.status, res1.candidate_state, res1.detail) == (
+        "ci_waiting",
+        "pushed",
+        "ci_rerun_requested",
+    )
+    assert reruns == [(cand_sha, 401)]
+
+    # Five minutes later GitHub still shows attempt 1 failed -> stay pending, no second rerun.
+    world.clock[0] += timedelta(minutes=5)
+    res2 = run_step()
+    assert (res2.status, res2.candidate_state, res2.detail) == (
+        "ci_waiting",
+        "pushed",
+        "ci_rerun_pending",
+    )
+    assert row(world, 1)["state"] == "pushed"
+    assert row(world, 1)["ci_status"] == "pending"
+    assert reruns == [(cand_sha, 401)]
+
+    # At 29 minutes it is still within the 30-minute grace period.
+    world.clock[0] += timedelta(minutes=24)
+    res3 = run_step()
+    assert (res3.status, res3.candidate_state, res3.detail) == (
+        "ci_waiting",
+        "pushed",
+        "ci_rerun_pending",
+    )
+    assert reruns == [(cand_sha, 401)]
+
+    # At 30 minutes the grace period expires and the failure becomes final.
+    world.clock[0] += timedelta(minutes=1)
+    res4 = run_step()
+    assert (res4.status, res4.candidate_state) == ("ci_failed", "ci_failed")
+    assert reruns == [(cand_sha, 401)]
+
+
+def test_stale_failed_attempt_recovers_when_new_attempt_succeeds(world: World) -> None:
+    _, cand_sha = enqueue(world, branch="improvement/stale-recover", finding="fnd_stale_recover")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    reruns: list[tuple[str, int]] = []
+    mode = {"state": "fail1"}
+
+    def ci_reader(_sha: str) -> CiCheckResult:
+        if mode["state"] == "fail1":
+            return CiCheckResult(
+                "failed",
+                "workflow_failed:failure",
+                run_id=402,
+                run_attempt=1,
+                conclusion="failure",
+            )
+        return CiCheckResult("success", "ok")
+
+    def record_rerun(sha: str, rid: int) -> bool:
+        reruns.append((sha, rid))
+        return True
+
+    def run_step() -> PublishResult:
+        with world.store() as store:
+            return step_publish_pipeline(
+                store,
+                repo_clone=world.clone,
+                worktrees_dir=world.config.state_dir / "worktrees",
+                state_dir=world.config.state_dir,
+                ci_reader=ci_reader,
+                ci_rerunner=record_rerun,
+                advance_release=False,
+                now_utc=world.clock[0],
+            )
+
+    assert run_step().detail == "ci_rerun_requested"
+    world.clock[0] += timedelta(minutes=2)
+    assert run_step().detail == "ci_rerun_pending"
+    mode["state"] = "pass2"
+    world.clock[0] += timedelta(minutes=3)
+    res = run_step()
+    assert res.status == "merged"
+    assert main_sha(world) == cand_sha
+    assert reruns == [(cand_sha, 402)]
+
+
+@pytest.mark.parametrize("new_run_id,new_attempt", [(403, 2), (999, 1)], ids=["attempt2", "newrun"])
+def test_newer_attempt_or_run_fails_immediately_inside_grace(
+    world: World, new_run_id: int, new_attempt: int
+) -> None:
+    enqueue(
+        world,
+        branch=f"improvement/new-{new_run_id}-{new_attempt}",
+        finding=f"fnd_new_{new_run_id}_{new_attempt}",
+    )
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    current = {
+        "ci": CiCheckResult(
+            "failed",
+            "workflow_failed:failure",
+            run_id=403,
+            run_attempt=1,
+            conclusion="failure",
+        )
+    }
+
+    def run_step() -> PublishResult:
+        with world.store() as store:
+            return step_publish_pipeline(
+                store,
+                repo_clone=world.clone,
+                worktrees_dir=world.config.state_dir / "worktrees",
+                state_dir=world.config.state_dir,
+                ci_reader=lambda _sha: current["ci"],
+                ci_rerunner=lambda _sha, _rid: True,
+                advance_release=False,
+                now_utc=world.clock[0],
+            )
+
+    assert run_step().detail == "ci_rerun_requested"
+    world.clock[0] += timedelta(minutes=5)
+    current["ci"] = CiCheckResult(
+        "failed",
+        "workflow_failed:failure",
+        run_id=new_run_id,
+        run_attempt=new_attempt,
+        conclusion="failure",
+    )
+    res = run_step()
+    assert (res.status, res.candidate_state) == ("ci_failed", "ci_failed")
+
+
+def test_ci_timeout_restarts_at_rerun_request(world: World) -> None:
+    _, cand_sha = enqueue(world, branch="improvement/timeout-reset", finding="fnd_timeout_reset")
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    # Attempt 1 fails 2h50m after push; rerun is requested at t=2h50m.
+    world.clock[0] += timedelta(hours=2, minutes=50)
+    current = {
+        "ci": CiCheckResult(
+            "failed",
+            "workflow_failed:failure",
+            run_id=404,
+            run_attempt=1,
+            conclusion="failure",
+        )
+    }
+    reruns: list[tuple[str, int]] = []
+
+    def record_rerun(sha: str, rid: int) -> bool:
+        reruns.append((sha, rid))
+        return True
+
+    def run_step() -> PublishResult:
+        with world.store() as store:
+            return step_publish_pipeline(
+                store,
+                repo_clone=world.clone,
+                worktrees_dir=world.config.state_dir / "worktrees",
+                state_dir=world.config.state_dir,
+                ci_reader=lambda _sha: current["ci"],
+                ci_rerunner=record_rerun,
+                advance_release=False,
+                now_utc=world.clock[0],
+            )
+
+    assert run_step().detail == "ci_rerun_requested"
+    assert reruns == [(cand_sha, 404)]
+
+    # At 3h15m after push (25m after rerun request), still waiting on stale attempt 1.
+    world.clock[0] += timedelta(minutes=25)
+    assert run_step().detail == "ci_rerun_pending"
+
+    # Attempt 2 starts and runs past the original 3h push deadline (2h59m after rerun request).
+    current["ci"] = CiCheckResult("pending", "workflow_pending")
+    world.clock[0] += timedelta(hours=2, minutes=34)
+    res_still = run_step()
+    assert (res_still.status, res_still.candidate_state) == ("ci_waiting", "pushed")
+
+    # At 3h after the rerun request, CI times out.
+    world.clock[0] += timedelta(minutes=1)
+    res_to = run_step()
+    assert (res_to.status, res_to.candidate_state) == ("ci_failed", "ci_failed")
+    assert row(world, 1)["ci_status"] == "timeout"
+
+
+def test_failed_rerun_request_stays_final_immediately(world: World) -> None:
+    _, cand_sha = enqueue(world, branch="improvement/req-fail-now", finding="fnd_req_fail_now")
+    pushed_at = world.clock[0]
+    assert step(world, FakeCi("pending"), advance_release=False).status == "pushed"
+
+    stale_fail = CiCheckResult(
+        "failed",
+        "workflow_failed:failure",
+        run_id=405,
+        run_attempt=1,
+        conclusion="failure",
+    )
+
+    def run_step() -> PublishResult:
+        with world.store() as store:
+            return step_publish_pipeline(
+                store,
+                repo_clone=world.clone,
+                worktrees_dir=world.config.state_dir / "worktrees",
+                state_dir=world.config.state_dir,
+                ci_reader=lambda _sha: stale_fail,
+                ci_rerunner=lambda _sha, _rid: False,
+                advance_release=False,
+                now_utc=world.clock[0],
+            )
+
+    res1 = run_step()
+    assert res1.status == "ci_failed"
+
+    # Even 5 minutes later (and if re-queued to pushed), failed request does not wait or reset timeout.
+    world.clock[0] += timedelta(minutes=5)
+    with world.store() as store:
+        with store.transaction() as conn:
+            conn.execute("UPDATE candidates SET state = 'pushed' WHERE id = 1")
+        assert publish._ci_timeout_anchor(store, cand_sha, pushed_at=pushed_at) == pushed_at
+    assert run_step().status == "ci_failed"
+
+
+def test_release_scan_treats_stale_failed_attempt_as_pending_for_30m(world: World) -> None:
+    first_sha = push_main(world, LEARNED, "FIRST = 1\n")
+    reruns: list[tuple[str, int]] = []
+    stale_fail = CiCheckResult(
+        "failed",
+        "workflow_failed:failure",
+        run_id=406,
+        run_attempt=1,
+        conclusion="failure",
+    )
+
+    def rerunner(sha: str, rid: int) -> bool:
+        reruns.append((sha, rid))
+        return True
+
+    def ci_reader(sha: str) -> CiCheckResult:
+        return stale_fail if sha == first_sha else CiCheckResult("failed", "workflow_failed")
+
+    with world.store() as store:
+        assert advance_release_branch(
+            store,
+            repo_clone=world.clone,
+            ci_reader=ci_reader,
+            ci_rerunner=rerunner,
+            state_dir=world.config.state_dir,
+            now_utc=world.clock[0],
+        ) == ("no_green_commit", None)
+    assert reruns == [(first_sha, 406)]
+
+    world.clock[0] += timedelta(minutes=10)
+    with world.store() as store:
+        assert (
+            publish._maybe_rerun_failed_ci(
+                store,
+                sha=first_sha,
+                ci=stale_fail,
+                state_dir=world.config.state_dir,
+                ci_rerunner=rerunner,
+                now_utc=world.clock[0],
+            )
+            == "pending"
+        )
+        assert advance_release_branch(
+            store,
+            repo_clone=world.clone,
+            ci_reader=ci_reader,
+            ci_rerunner=rerunner,
+            state_dir=world.config.state_dir,
+            now_utc=world.clock[0],
+        ) == ("no_green_commit", None)
+    assert reruns == [(first_sha, 406)]
+
+    world.clock[0] += timedelta(minutes=20)
+    with world.store() as store:
+        assert (
+            publish._maybe_rerun_failed_ci(
+                store,
+                sha=first_sha,
+                ci=stale_fail,
+                state_dir=world.config.state_dir,
+                ci_rerunner=rerunner,
+                now_utc=world.clock[0],
+            )
+            == "final"
+        )
+        assert advance_release_branch(
+            store,
+            repo_clone=world.clone,
+            ci_reader=ci_reader,
+            ci_rerunner=rerunner,
+            state_dir=world.config.state_dir,
+            now_utc=world.clock[0],
+        ) == ("no_green_commit", None)
+    assert reruns == [(first_sha, 406)]

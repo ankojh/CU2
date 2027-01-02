@@ -44,6 +44,7 @@ from .schema import ensure_private_dir, is_sensitive_string, utc_now_iso
 from .store import ImprovementStore
 
 __all__ = [
+    "DEFAULT_CI_RERUN_GRACE_S",
     "DEFAULT_CI_TIMEOUT_S",
     "DEFAULT_EVAL_MIN_SAMPLES",
     "DEFAULT_GH_BIN",
@@ -77,6 +78,7 @@ REQUIRED_CI_CHECKS: tuple[str, ...] = (
     "macOS 14+ arm64",
 )
 DEFAULT_CI_TIMEOUT_S = 3 * 3600.0
+DEFAULT_CI_RERUN_GRACE_S = 30 * 60.0
 DEFAULT_MAX_REBASES = 5
 DEFAULT_RELEASE_BRANCH = "release"
 DEFAULT_RELEASE_LOOKBACK = 30
@@ -1237,6 +1239,63 @@ def make_gh_ci_rerunner(
     return _rerun
 
 
+def _read_ci_rerun_record(store: ImprovementStore, sha: str) -> dict[str, Any] | None:
+    raw = store.get_flag(_ci_rerun_flag_key(sha), None)
+    return raw if isinstance(raw, dict) else None
+
+
+def _update_ci_rerun_status(
+    store: ImprovementStore,
+    *,
+    sha: str,
+    record: dict[str, Any],
+    status: str,
+) -> None:
+    updated = dict(record)
+    updated["status"] = status
+    store.set_flag(_ci_rerun_flag_key(sha), updated)
+
+
+def _is_waiting_for_rerun_attempt(
+    record: dict[str, Any],
+    ci: CiCheckResult,
+    *,
+    now_utc: datetime,
+    grace_s: float = DEFAULT_CI_RERUN_GRACE_S,
+) -> bool:
+    """Return True if *ci* is still showing the pre-rerun attempt within *grace_s*."""
+    if record.get("status") == "failed":
+        return False
+    recorded_run_id = record.get("run_id")
+    recorded_attempt = record.get("run_attempt")
+    if not _is_pos_int(recorded_attempt) or not _is_pos_int(ci.run_attempt):
+        return False
+    if ci.run_attempt > recorded_attempt:
+        return False
+    if _is_pos_int(recorded_run_id) and _is_pos_int(ci.run_id) and ci.run_id != recorded_run_id:
+        return False
+    raw_requested = record.get("requested_at")
+    requested_at = _parse_iso_utc(raw_requested if isinstance(raw_requested, str) else None)
+    if requested_at is None:
+        return False
+    return (now_utc - requested_at).total_seconds() < grace_s
+
+
+def _ci_timeout_anchor(
+    store: ImprovementStore,
+    sha: str,
+    *,
+    pushed_at: datetime,
+) -> datetime:
+    """Anchor CI timeout at the re-run request when one was accepted/requested."""
+    record = _read_ci_rerun_record(store, sha)
+    if record is None or record.get("status") == "failed":
+        return pushed_at
+    raw_requested = record.get("requested_at")
+    requested_at = _parse_iso_utc(raw_requested if isinstance(raw_requested, str) else None)
+    return requested_at if requested_at is not None else pushed_at
+
+
 def _maybe_rerun_failed_ci(
     store: ImprovementStore,
     *,
@@ -1244,41 +1303,70 @@ def _maybe_rerun_failed_ci(
     ci: CiCheckResult,
     state_dir: Path | None,
     ci_rerunner: CiRerunner | None,
-) -> bool:
-    """Request at most one failed-jobs re-run per SHA on a completed test failure.
+    now_utc: datetime | None = None,
+    grace_s: float = DEFAULT_CI_RERUN_GRACE_S,
+) -> str:
+    """Request at most one failed-jobs re-run per SHA and wait for a newer attempt.
 
     Records the per-SHA flag in ``control_flags`` before invoking
     ``ci_rerunner`` so crashes or repeated cycles cannot request twice.
+
+    Returns ``"requested"`` when a new request was accepted, ``"pending"`` when
+    GitHub is still showing the recorded (or older) attempt within *grace_s*,
+    or ``"final"`` when the failure should count as final immediately.
     """
-    if ci_rerunner is None or ci.state != "failed" or ci.conclusion != "failure":
-        return False
+    if ci.state != "failed":
+        return "final"
     target_sha = sha.lower()
-    if not _HEX_SHA_RE.fullmatch(target_sha) or not _is_pos_int(ci.run_id):
-        return False
+    if not _HEX_SHA_RE.fullmatch(target_sha):
+        return "final"
+    ref_utc = now_utc or datetime.now(UTC)
+
+    existing = _read_ci_rerun_record(store, target_sha)
+    if existing is not None:
+        if _is_waiting_for_rerun_attempt(existing, ci, now_utc=ref_utc, grace_s=grace_s):
+            return "pending"
+        return "final"
+
+    if ci_rerunner is None or ci.conclusion != "failure" or not _is_pos_int(ci.run_id):
+        return "final"
     if _halt_status(store, state_dir) is not None:
-        return False
+        return "final"
+
     key = _ci_rerun_flag_key(target_sha)
-    now_iso = utc_now_iso()
-    payload = json.dumps(
-        {
-            "sha": target_sha,
-            "run_id": ci.run_id,
-            "run_attempt": ci.run_attempt,
-            "requested_at": now_iso,
-        },
-        separators=(",", ":"),
-    )
+    now_iso = ref_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    record: dict[str, Any] = {
+        "sha": target_sha,
+        "run_id": ci.run_id,
+        "run_attempt": ci.run_attempt,
+        "requested_at": now_iso,
+        "status": "requested",
+    }
+    payload = json.dumps(record, separators=(",", ":"))
     with store.transaction() as conn:
         cur = conn.execute(
             "INSERT OR IGNORE INTO control_flags(key, value_json, updated_at) VALUES (?, ?, ?)",
             (key, payload, now_iso),
         )
         if cur.rowcount != 1:
-            return False
+            existing = _read_ci_rerun_record(store, target_sha)
+            if existing is not None and _is_waiting_for_rerun_attempt(
+                existing, ci, now_utc=ref_utc, grace_s=grace_s
+            ):
+                return "pending"
+            return "final"
     try:
-        return bool(ci_rerunner(target_sha, ci.run_id))
+        accepted = bool(ci_rerunner(target_sha, ci.run_id))
     except Exception:
-        return False
+        _update_ci_rerun_status(store, sha=target_sha, record=record, status="failed")
+        return "final"
+    _update_ci_rerun_status(
+        store,
+        sha=target_sha,
+        record=record,
+        status="accepted" if accepted else "failed",
+    )
+    return "requested" if accepted else "final"
 
 
 def _narrow_requested_prefixes(
@@ -2400,13 +2488,15 @@ def _advance_one(
     except Exception as exc:
         return _hold_on_error(exc)
     if ci.state == "failed":
-        if _maybe_rerun_failed_ci(
+        rerun_state = _maybe_rerun_failed_ci(
             store,
             sha=cand_sha,
             ci=ci,
             state_dir=state_dir,
             ci_rerunner=ci_rerunner,
-        ):
+            now_utc=now_utc,
+        )
+        if rerun_state == "requested":
             _update_candidate(store, cand_id, ci_status="pending")
             return PublishResult(
                 "ci_waiting",
@@ -2416,21 +2506,25 @@ def _advance_one(
                 cand_sha,
                 detail="ci_rerun_requested",
             )
-        _hold_candidate(
-            store,
-            row,
-            ci.detail,
-            state="ci_failed",
-            cooldown_until=cooldown_iso,
-            ci_status="failure",
-        )
-        return PublishResult(
-            "ci_failed", cand_id, "ci_failed", branch_name, cand_sha, detail=ci.detail
-        )
+        if rerun_state == "pending":
+            ci = CiCheckResult("pending", "ci_rerun_pending")
+        else:
+            _hold_candidate(
+                store,
+                row,
+                ci.detail,
+                state="ci_failed",
+                cooldown_until=cooldown_iso,
+                ci_status="failure",
+            )
+            return PublishResult(
+                "ci_failed", cand_id, "ci_failed", branch_name, cand_sha, detail=ci.detail
+            )
 
     if ci.state != "success":
         pushed_at = _parse_iso_utc(str(row["pushed_at"] or "")) or now_utc
-        elapsed_s = (now_utc - pushed_at).total_seconds()
+        timeout_start = _ci_timeout_anchor(store, cand_sha, pushed_at=pushed_at)
+        elapsed_s = (now_utc - timeout_start).total_seconds()
         if elapsed_s >= ci_timeout_s:
             reason = f"ci_timeout:{ci.state}:{ci.detail}"
             _hold_candidate(
@@ -2514,8 +2608,10 @@ def advance_release_branch(
     release_branch: str = DEFAULT_RELEASE_BRANCH,
     lookback: int = DEFAULT_RELEASE_LOOKBACK,
     state_dir: Path | None = None,
+    now_utc: datetime | None = None,
 ) -> tuple[str, str | None]:
     """Advance ``release_branch`` fast-forward only to newest green ``origin/main`` commit."""
+    ref_utc = now_utc or datetime.now(UTC)
     halt = _halt_status(store, state_dir)
     if halt is not None:
         return halt, None
@@ -2590,14 +2686,21 @@ def advance_release_branch(
             store.set_flag("last_release_status", halt)
             return halt, current_release_sha
         ci = ci_reader(sha)
-        if ci.state == "failed" and _maybe_rerun_failed_ci(
-            store,
-            sha=sha,
-            ci=ci,
-            state_dir=state_dir,
-            ci_rerunner=ci_rerunner,
-        ):
-            continue
+        if ci.state == "failed":
+            rerun_state = _maybe_rerun_failed_ci(
+                store,
+                sha=sha,
+                ci=ci,
+                state_dir=state_dir,
+                ci_rerunner=ci_rerunner,
+                now_utc=ref_utc,
+            )
+            if rerun_state in ("requested", "pending"):
+                ci = CiCheckResult(
+                    "pending",
+                    "ci_rerun_requested" if rerun_state == "requested" else "ci_rerun_pending",
+                )
+                continue
         if ci.state == "success":
             halt = _halt_status(store, state_dir)
             if halt is not None:
@@ -2724,6 +2827,7 @@ def step_publish_pipeline(
             remote_branch=remote_branch,
             release_branch=release_branch,
             state_dir=state_dir,
+            now_utc=ref_utc,
         )
 
     store.set_flag("last_publish_status", result.status)

@@ -1999,6 +1999,7 @@ def run_cycle(
                         remote_branch=config.remote_branch,
                         release_branch=config.release_branch,
                         state_dir=config.state_dir,
+                        now_utc=ref_utc,
                     )
                     issues = rank_issues(
                         store,
