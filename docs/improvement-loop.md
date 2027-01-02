@@ -242,15 +242,15 @@ Seeded in `deskagent.improvement.research` with `evidence_only=True` and `truste
 ## Deterministic Source Target & Swift Telemetry Notes
 
 - **Candidate optimization target (`mac/DeskAgent/FrontWindow.swift` `raiseForLaunch`):**
-  - `deterministic_front_window_launch_proposal` targets `stage="action"`, `flow` in
-    `("launch_app", "bring_to_front")` (matching real BMBP `launch_app` / `bring_to_front`
-    telemetry) and inserts an `if isInFront(target) { complete(true); return }` fast-path
-    immediately before `expectActivation(pid: pid, seconds: bringLimit + 3.0)` while
-    keeping the full raise/poll fallback and `isInFront` safety invariants intact.
+  - The launch proposal only targets `stage="action"` and `flow="launch_app"`.
+    It skips a raise only if the launch response listed the chosen window as visible
+    and a fresh `isInFront(target)` check succeeds. If the window appeared later,
+    changed identity or is occluded, the existing raise and polling path runs.
+    Standalone `bring_to_front` failures stay in the digest for investigation.
   - Verified offline via `run_trusted_functional_gate` (brace-balanced, comment/string-aware
     invariant check; zero execution of fetched code) and `run_trusted_offline_benchmark`
     (`action.launch_app.bring_calls_per_launch` static 8-case trace simulation:
-    `1.0 -> 0.375`, `-62.5%`, `evidence_kind="branch_test"` — **not** a live macOS timing claim).
+    `1.0 -> 0.5`, `-50%`, `evidence_kind="branch_test"`. This measures modeled calls only).
 - **Content-free scene cache telemetry (`mac/DeskAgent/{RunLog,SceneReader,PromptAgent}.swift`):**
   - `RunLog.sceneCache(outcome:reason:durationMs:workAvoided:)` emits content-free
     `event: "cache_event"`, `tool: "scene_cache"` records.
@@ -291,8 +291,7 @@ space during a long interruption.
 
 ### What a candidate means
 
-The default scheduler can add an early front-window check for a slow launch or
-focus action, or tune the profile cache when a compatible configuration exists.
+The default scheduler can add an early front-window check for a slow launch, or tune the profile cache when a compatible configuration exists.
 Other findings stay in the digest for investigation. The scheduler checks
 structure and compares a fixed set of modeled operations locally. It never
 executes fetched code or public research. A passing candidate stays on a local

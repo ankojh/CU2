@@ -422,7 +422,7 @@ def test_crash_after_ingest_is_recovered_next_cycle(world: World) -> None:
 REPO = Path(__file__).resolve().parents[2]
 BASE = "e09e272"
 FRONT_REL = "mac/DeskAgent/FrontWindow.swift"
-GUARD = "if isInFront(target) {"
+GUARD = "if visibleAtLaunch, isInFront(target) {"
 
 
 def base_sha() -> str:
@@ -476,24 +476,23 @@ def patched_front_window(root: Path) -> str:
     tree(root, FRONT_REL, original)
     proposal = deterministic_front_window_launch_proposal(request("action", "launch_app"), root)
     assert proposal is not None
-    (edit,) = proposal.edits
-    assert original.count(edit.old) == 1
-    return original.replace(edit.old, edit.new)
+    for edit in proposal.edits:
+        assert original.count(edit.old) == 1
+        original = original.replace(edit.old, edit.new)
+    return original
 
 
-@pytest.mark.parametrize("flow", ["launch_app", "bring_to_front"])
-def test_front_window_proposal_inserts_the_fast_path_once(tmp_path: Path, flow: str) -> None:
+def test_front_window_proposal_inserts_the_fast_path_once(tmp_path: Path) -> None:
+    flow = "launch_app"
     original = base_front_window()
     tree(tmp_path, FRONT_REL, original)
     proposal = deterministic_front_window_launch_proposal(request("action", flow), tmp_path)
     assert proposal is not None and proposal.feature_flag == "launch_front_check"
-    (edit,) = proposal.edits
-    patched = original.replace(edit.old, edit.new)
+    patched = patched_front_window(tmp_path)
     block = f"        {GUARD}\n            complete(true)\n            return\n        }}\n"
     anchor = "        expectActivation(pid: pid, seconds: bringLimit + 3.0)\n"
-    assert patched == original.replace(
-        edit.old, edit.old.replace(anchor.rstrip("\n"), block + anchor.rstrip("\n"))
-    )
+    assert "Self.windowID(fromList: windowEntries, pid: pid, requireOnScreen: true)" in patched
+    assert "visibleAtLaunch: visibleID == windowID" in patched
     assert patched.count(block + anchor) == 1
 
     tree(tmp_path, FRONT_REL, patched)
@@ -502,7 +501,12 @@ def test_front_window_proposal_inserts_the_fast_path_once(tmp_path: Path, flow: 
 
 @pytest.mark.parametrize(
     ("stage", "flow"),
-    [("scene_ready", "launch_app"), ("scene_cache", "bring_to_front"), ("action", "click")],
+    [
+        ("scene_ready", "launch_app"),
+        ("scene_cache", "bring_to_front"),
+        ("action", "click"),
+        ("action", "bring_to_front"),
+    ],
 )
 def test_unrelated_issues_get_no_front_window_proposal(
     tmp_path: Path, stage: str, flow: str
@@ -569,9 +573,9 @@ def test_gate_rejects_a_missing_safety_check(tmp_path: Path, token: str) -> None
 @pytest.mark.parametrize(
     "decoy",
     [
-        "// if isInFront(target) { complete(true); return }",
-        "/* if isInFront(target) { complete(true); return } */",
-        'log("if isInFront(target) { complete(true); return }")',
+        "// if visibleAtLaunch, isInFront(target) { complete(true); return }",
+        "/* if visibleAtLaunch, isInFront(target) { complete(true); return } */",
+        'log("if visibleAtLaunch, isInFront(target) { complete(true); return }")',
     ],
     ids=["line-comment", "block-comment", "string"],
 )
@@ -631,7 +635,7 @@ def test_offline_benchmark_values(tmp_path: Path) -> None:
     after = run_trusted_offline_benchmark(tmp_path, launch)
     assert before.metric_name == after.metric_name == "action.launch_app.bring_calls_per_launch"
     assert (before.value, before.sample_count, before.ok) == (1.0, 8, True)
-    assert (after.value, after.sample_count, after.ok) == (0.375, 8, True)
+    assert (after.value, after.sample_count, after.ok) == (0.5, 8, True)
 
     lookup = issue("profile_lookup", "miss")
     tree(tmp_path, CONFIG_REL, DISABLED_CONFIG)
@@ -772,8 +776,8 @@ def test_cli_cycle_tests_a_front_window_candidate(cli_world: tuple[Path, Path, s
         "baseline_flow": "launch_app",
         "baseline_live_p50_ms": 3900.0,
         "baseline_value": 1.0,
-        "candidate_value": 0.375,
-        "delta_pct": -62.5,
+        "candidate_value": 0.5,
+        "delta_pct": -50.0,
         "evidence_kind": "branch_test",
         "notes": "launch_front_check",
     }
@@ -782,8 +786,10 @@ def test_cli_cycle_tests_a_front_window_candidate(cli_world: tuple[Path, Path, s
     diff = git(clone, "diff", "-U1", sha, result["candidate_sha"]).splitlines()
     added = [line[1:] for line in diff if line.startswith("+") and not line.startswith("+++")]
     removed = [line for line in diff if line.startswith("-") and not line.startswith("---")]
-    assert [line.strip() for line in added] == [GUARD, "complete(true)", "return", "}"]
-    assert removed == []
+    assert [line.strip() for line in added[-4:]] == [GUARD, "complete(true)", "return", "}"]
+    assert len(added) == 8 and len(removed) == 2
+    assert "requireOnScreen: true" in added[0]
+    assert "visibleAtLaunch: visibleID == windowID" in added[2]
     after = diff[max(i for i, line in enumerate(diff) if line.startswith("+")) + 1]
     assert after.strip() == "expectActivation(pid: pid, seconds: bringLimit + 3.0)"
     assert git(clone, "rev-parse", "HEAD") == sha
@@ -1194,3 +1200,15 @@ def test_cache_config_symlink_is_ineligible(tmp_path: Path) -> None:
     link.symlink_to(actual)
     assert deterministic_profile_cache_proposal(request("profile_lookup", "miss"), tmp_path) is None
     assert not run_trusted_functional_gate(tmp_path, proposal_for(CONFIG_REL))[0]
+
+
+@pytest.mark.parametrize(
+    "old", ["requireOnScreen: true", "visibleID == windowID", "visibleAtLaunch, isInFront(target)"]
+)
+def test_delayed_window_must_keep_the_raise_fallback(tmp_path: Path, old: str) -> None:
+    patched = patched_front_window(tmp_path)
+    start = patched.index("let visibleID = Self.windowID")
+    assert old in patched[start:]
+    broken = patched[:start] + patched[start:].replace(old, "true", 1)
+    tree(tmp_path, FRONT_REL, broken)
+    assert not run_trusted_functional_gate(tmp_path, proposal_for(FRONT_REL))[0]

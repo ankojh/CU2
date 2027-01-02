@@ -427,7 +427,9 @@ def _has_raise_for_launch_fast_path(src: str) -> tuple[bool, int, int]:
     bring_pos = masked_body.find("raiser.bringToFront(")
     if expect_pos < 0 or bring_pos < 0:
         return False, -1, -1
-    guard_match = re.search(r"\bif\s+isInFront\s*\(\s*target\s*\)\s*\{", masked_body)
+    guard_match = re.search(
+        r"\bif\s+visibleAtLaunch\s*,\s*isInFront\s*\(\s*target\s*\)\s*\{", masked_body
+    )
     if guard_match is None or guard_match.start() >= expect_pos or guard_match.start() >= bring_pos:
         return False, expect_pos, bring_pos
     brace_open = guard_match.end() - 1
@@ -449,6 +451,19 @@ def _has_raise_for_launch_fast_path(src: str) -> tuple[bool, int, int]:
     return (has_complete and has_return), expect_pos, bring_pos
 
 
+_LAUNCH_CALL_OLD = (
+    "            self.raiseForLaunch(app: appLabel, pid: pid, windowID: windowID, startedAt: startedAt, finish: finish)"
+)
+_LAUNCH_CALL_NEW = (
+    "            let visibleID = Self.windowID(fromList: windowEntries, pid: pid, requireOnScreen: true)\n"
+    "            self.raiseForLaunch(app: appLabel, pid: pid, windowID: windowID, startedAt: startedAt,\n"
+    "                                visibleAtLaunch: visibleID == windowID, finish: finish)"
+)
+_LAUNCH_SIGNATURE_OLD = (
+    "    private func raiseForLaunch(app: String, pid: pid_t, windowID: Int, startedAt: TimeInterval,\n"
+    "                                finish: @escaping (String?) -> Void) {"
+)
+_LAUNCH_SIGNATURE_NEW = _LAUNCH_SIGNATURE_OLD.replace("finish:", "visibleAtLaunch: Bool, finish:")
 _LAUNCH_GUARD_OLD = (
     "            finish(Self.launchGuidance(app: app, pid: pid, windowID: windowID, inFront: inFront))\n"
     "        }\n"
@@ -457,7 +472,7 @@ _LAUNCH_GUARD_OLD = (
 _LAUNCH_GUARD_NEW = (
     "            finish(Self.launchGuidance(app: app, pid: pid, windowID: windowID, inFront: inFront))\n"
     "        }\n"
-    "        if isInFront(target) {\n"
+    "        if visibleAtLaunch, isInFront(target) {\n"
     "            complete(true)\n"
     "            return\n"
     "        }\n"
@@ -470,10 +485,7 @@ def deterministic_front_window_launch_proposal(
     repo_root: Path,
 ) -> ProposalOutput | None:
     """Skip redundant ``bringToFront`` after ``launch_app`` when ``isInFront(target)`` is already true."""
-    if proposal_input.stage != "action" or proposal_input.flow not in (
-        "launch_app",
-        "bring_to_front",
-    ):
+    if proposal_input.stage != "action" or proposal_input.flow != "launch_app":
         return None
     rel_path = "mac/DeskAgent/FrontWindow.swift"
     target = repo_root / rel_path
@@ -486,18 +498,23 @@ def deterministic_front_window_launch_proposal(
     has_fast_path, _, _ = _has_raise_for_launch_fast_path(src)
     if has_fast_path:
         return None
-    if src.count(_LAUNCH_GUARD_OLD) != 1:
+    replacements = (
+        (_LAUNCH_CALL_OLD, _LAUNCH_CALL_NEW),
+        (_LAUNCH_SIGNATURE_OLD, _LAUNCH_SIGNATURE_NEW),
+        (_LAUNCH_GUARD_OLD, _LAUNCH_GUARD_NEW),
+    )
+    if any(src.count(old) != 1 for old, _ in replacements):
         return None
     return ProposalOutput(
         finding_id=proposal_input.finding_id,
         summary="Skip redundant bringToFront in raiseForLaunch when target is already in front",
         rationale=(
-            "Observed launch_app/bring_to_front latency or failures; check fresh "
+            "Require the same visible launch window ID and a fresh "
             "isInFront(target) before expectActivation/bringToFront while preserving "
             "the full raise and poll fallback for non-front windows."
         ),
         feature_flag="launch_front_check",
-        edits=(ProposalEdit(path=rel_path, old=_LAUNCH_GUARD_OLD, new=_LAUNCH_GUARD_NEW),),
+        edits=tuple(ProposalEdit(path=rel_path, old=old, new=new) for old, new in replacements),
     )
 
 
@@ -572,6 +589,13 @@ def _check_front_window_swift_gate(worktree: Path) -> tuple[bool, str]:
     has_fast_path, _, _ = _has_raise_for_launch_fast_path(src)
     if not has_fast_path:
         return False, "missing_is_in_front_fast_path"
+    caller = _extract_brace_block(src, "private func raiseLaunchedApp(")
+    if (
+        caller is None
+        or _LAUNCH_CALL_NEW not in caller[1]
+        or _LAUNCH_SIGNATURE_NEW not in _strip_swift_comments_and_strings(src)
+    ):
+        return False, "missing_visible_launch_window_check"
     raw_raise, masked_raise = raise_block
     no_comment_raise = _strip_swift_comments_and_strings(raw_raise, keep_strings=True)
     required_raise = (
@@ -643,17 +667,16 @@ def run_trusted_functional_gate(
     return True, "ok"
 
 
-# Fixed deterministic offline launch scenarios: (label, is_in_front_after_poll).
-# Static control-flow evaluation only — NOT a live macOS runtime timing claim.
-_LAUNCH_TRACE_CASES: tuple[tuple[str, bool], ...] = (
-    ("already_front_cold_1", True),
-    ("already_front_cold_2", True),
-    ("already_front_warm_1", True),
-    ("already_front_warm_2", True),
-    ("already_front_single_window", True),
-    ("background_app_launch", False),
-    ("occluded_same_display", False),
-    ("offscreen_timeout", False),
+# (scenario, same visible window in launch response, fresh isInFront result)
+_LAUNCH_TRACE_CASES: tuple[tuple[str, bool, bool], ...] = (
+    ("already_front_cold", True, True),
+    ("already_front_warm", True, True),
+    ("already_front_multiple_windows", True, True),
+    ("already_front_single_window", True, True),
+    ("zero_then_sized", False, True),
+    ("background_app_launch", True, False),
+    ("occluded_same_display", True, False),
+    ("offscreen_timeout", False, False),
 )
 
 _PROFILE_LOOKUP_SEQUENCE: tuple[str, ...] = (
@@ -666,7 +689,7 @@ _PROFILE_LOOKUP_SEQUENCE: tuple[str, ...] = (
 
 def run_trusted_offline_benchmark(worktree: Path, issue: RankedIssue) -> BenchmarkResult:
     """Evaluate matched deterministic offline trace metrics without executing fetched code."""
-    if issue.stage == "action" and issue.flow in ("launch_app", "bring_to_front"):
+    if issue.stage == "action" and issue.flow == "launch_app":
         target = worktree / "mac/DeskAgent/FrontWindow.swift"
         if not target.is_file():
             return BenchmarkResult("action.launch_app.bring_calls_per_launch", 0.0, 0, False)
@@ -679,7 +702,10 @@ def run_trusted_offline_benchmark(worktree: Path, issue: RankedIssue) -> Benchma
         has_fast_path, expect_pos, bring_pos = _has_raise_for_launch_fast_path(src)
         if expect_pos < 0 or bring_pos < 0:
             return BenchmarkResult("action.launch_app.bring_calls_per_launch", 0.0, 0, False)
-        bring_calls = sum(0 if (is_front and has_fast_path) else 1 for _, is_front in _LAUNCH_TRACE_CASES)
+        bring_calls = sum(
+            not (visible_at_launch and is_front and has_fast_path)
+            for _, visible_at_launch, is_front in _LAUNCH_TRACE_CASES
+        )
         return BenchmarkResult(
             metric_name="action.launch_app.bring_calls_per_launch",
             value=round(bring_calls / len(_LAUNCH_TRACE_CASES), 4),
@@ -875,7 +901,7 @@ def _run_candidate_attempt(
     if proposal_provider is default_proposal_provider:
         if issue.stage == "profile_lookup":
             flag = "profile_cache"
-        elif issue.stage == "action" and issue.flow in ("launch_app", "bring_to_front"):
+        elif issue.stage == "action" and issue.flow == "launch_app":
             flag = "launch_front_check"
         else:
             return "no_proposal", None, None
