@@ -20,6 +20,37 @@ enum PanelSide: String, Equatable {
     case left, right
 }
 
+/// Tracks click-through when the panel grows during an in-flight pointer action.
+/// `PanelClickGate` checks the frame once at action start, so any growth while an
+/// action runs must let clicks through until all overlapping actions end.
+struct PanelGrowthClickGuard: Equatable {
+    private(set) var ignoresMouse = false
+    private(set) var pointerActionActive = false
+    private(set) var grewDuringAction = false
+
+    var effectiveIgnoresMouse: Bool { ignoresMouse || grewDuringAction }
+
+    mutating func setIgnoresMouse(_ ignores: Bool) -> Bool {
+        ignoresMouse = ignores
+        return effectiveIgnoresMouse
+    }
+
+    mutating func setPointerActionActive(_ active: Bool) -> Bool {
+        pointerActionActive = active
+        if !active {
+            grewDuringAction = false
+        }
+        return effectiveIgnoresMouse
+    }
+
+    mutating func contentWillResize(newHeight: CGFloat, currentHeight: CGFloat) -> Bool {
+        if pointerActionActive, newHeight > currentHeight {
+            grewDuringAction = true
+        }
+        return effectiveIgnoresMouse
+    }
+}
+
 /// Everything the placement decision depends on. Pure value: no screen,
 /// window or pointer APIs are read here.
 struct PanelPlacementInput: Equatable {
@@ -48,6 +79,10 @@ struct PanelPlacementInput: Equatable {
     var dragOverride: Bool = false
     /// The owner opened the panel (shortcut, menu or click): keep it expanded while it has the keyboard.
     var holdExpanded: Bool = false
+    /// True when `holdExpanded` is driven only by speech (not owner-open or an asking card/question).
+    var speechHoldOnly: Bool = false
+    /// Saved top-left origin of a dragged collapsed icon that speech unfolded, so it folds back there.
+    var returnToCollapsedOrigin: CGPoint? = nil
 }
 
 struct PanelPlacementPlan: Equatable {
@@ -96,19 +131,39 @@ enum PanelPlacement {
                                           side: .right, displayIndex: index)
             }
             if let current = input.currentFrame {
+                let dragIndex = bestDisplay(for: current, in: input.displays) ?? index
+                let dragDisplay = input.displays[dragIndex]
+                let dragSide = Self.side(of: current, on: dragDisplay)
                 if input.isCollapsed && (input.isHovered || input.holdExpanded) {
-                    let expandedFrame = CGRect(x: current.minX, y: current.minY,
-                                                width: expanded.width, height: expanded.height)
+                    // Hover and owner-open fold back around the same corner, so only an
+                    // unfold by speech (which returns to its saved spot) may shift the panel.
+                    let inPlace = CGRect(x: current.minX, y: current.minY,
+                                         width: expanded.width, height: expanded.height)
+                    let expandedFrame = input.speechHoldOnly && !input.isHovered
+                        ? clamped(inPlace, to: dragDisplay) : inPlace
                     return PanelPlacementPlan(frame: expandedFrame, collapsed: false,
-                                              side: currentSide, displayIndex: index)
+                                              side: Self.side(of: expandedFrame, on: dragDisplay),
+                                              displayIndex: dragIndex)
                 }
                 if input.isHoverExpanded && !input.isHovered {
                     let collapsedFrame = CGRect(x: current.minX, y: current.minY,
                                                  width: collapsed.width, height: collapsed.height)
                     return PanelPlacementPlan(frame: collapsedFrame, collapsed: true,
-                                              side: currentSide, displayIndex: index)
+                                              side: dragSide, displayIndex: dragIndex)
                 }
-                return .stay(input, side: currentSide ?? .right, index: index)
+                if !input.isCollapsed, !input.holdExpanded, let origin = input.returnToCollapsedOrigin {
+                    let pointerOnPanel = input.pointer.map { current.contains($0) } ?? false
+                    if !pointerOnPanel && !input.ownerTyping {
+                        let parked = CGRect(x: origin.x, y: origin.y,
+                                            width: collapsed.width, height: collapsed.height)
+                        let collapsedFrame = isOnAnyDisplay(parked, displays: input.displays)
+                            ? parked : clamped(parked, to: dragDisplay)
+                        return PanelPlacementPlan(frame: collapsedFrame, collapsed: true,
+                                                  side: Self.side(of: collapsedFrame, on: dragDisplay),
+                                                  displayIndex: dragIndex)
+                    }
+                }
+                return .stay(input, side: dragSide, index: dragIndex)
             }
         }
 
@@ -129,9 +184,16 @@ enum PanelPlacement {
             preferred = .right
         }
 
-        // The owner opened the panel: it stays expanded while it has the keyboard,
-        // whatever window is underneath. It still chooses the side with less overlap.
+        // The owner opened the panel (or speech holds it open): it stays expanded
+        // whatever window is underneath. When speech is the only reason for the hold
+        // and the panel is already open on a display, keep its current side instead
+        // of jumping mid-sentence.
         if input.holdExpanded {
+            if input.speechHoldOnly, let current = input.currentFrame, !input.isCollapsed, !offscreen {
+                let currentDisplayIndex = bestDisplay(for: current, in: input.displays) ?? index
+                let sideNow = Self.side(of: current, on: input.displays[currentDisplayIndex])
+                return .stay(input, side: sideNow, index: currentDisplayIndex)
+            }
             let heldFrame = frame(side: preferred, size: expanded, display: display)
             if let current = input.currentFrame, !input.isCollapsed, framesAreClose(current, heldFrame) {
                 return PanelPlacementPlan(frame: nil, collapsed: false, side: preferred, displayIndex: index)
@@ -199,6 +261,15 @@ enum PanelPlacement {
         return PanelPlacementPlan(frame: desired, collapsed: desiredCollapsed, side: side, displayIndex: index)
     }
 
+    /// Computes the resized AppKit frame (bottom-left origin), keeping the top edge fixed
+    /// while preventing growth past the screen's visible bottom. A panel the owner parked
+    /// lower than that (beside the Dock) is never pushed up.
+    static func resizedAppKitFrame(current: CGRect, width: CGFloat, height: CGFloat, visibleMinY: CGFloat?) -> CGRect {
+        let floorY = min(visibleMinY ?? -.greatestFiniteMagnitude, current.minY)
+        let y = max(floorY, current.maxY - height)
+        return CGRect(x: current.minX, y: y, width: width, height: height)
+    }
+
     /// True when the rect overlaps at least one display still connected.
     static func isOnAnyDisplay(_ rect: CGRect, displays: [PanelDisplay]) -> Bool {
         for display in displays {
@@ -255,6 +326,15 @@ enum PanelPlacement {
         let highestY = max(visible.minY, visible.maxY - size.height)
         let y = min(max(rawY, visible.minY), highestY)
         return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    private static func clamped(_ rect: CGRect, to display: PanelDisplay) -> CGRect {
+        let visible = display.visibleFrame.isEmpty ? display.frame : display.visibleFrame
+        let highestX = max(visible.minX, visible.maxX - rect.width)
+        let highestY = max(visible.minY, visible.maxY - rect.height)
+        let x = min(max(rect.minX, visible.minX), highestX)
+        let y = min(max(rect.minY, visible.minY), highestY)
+        return CGRect(x: x, y: y, width: rect.width, height: rect.height)
     }
 
     private static func side(of rect: CGRect, on display: PanelDisplay) -> PanelSide {

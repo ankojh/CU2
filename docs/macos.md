@@ -18,7 +18,7 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   near the right edge at the top. It floats above normal and full-screen
   windows, never activates DeskAgent, never holds the keyboard while the agent
   acts, and moves or collapses to its mic button when it would cover the
-  target window.
+  target window (unfolding while you speak so the mic and words stay visible).
 - **Speak:** press **⌥⇧Space** (Option-Shift-Space) or click the mic button.
   ⌥⇧Space opens the panel and starts listening; pressing it again (or clicking
   the mic button) stops listening. The same shortcut is **Ask DeskAgent…** in
@@ -28,7 +28,14 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   in On-Device mode. Until it has loaded, Apple's on-device recogniser is used;
   **DA > Speech Mode** shows the download.
   Spoken words appear as they are recognised (settled words and still-changing
-  guesses are styled differently). Listening stops by itself after 2 minutes
+  guesses are styled differently). Long transcripts wrap and the panel grows
+  downward to show them up to 11 lines tall (about 176 pt); past that height
+  the area scrolls while staying on the newest words, and you can scroll back
+  to the start. While listening, recognised words stay visible in every
+  expanded panel state, even while a question, message, or the text field is
+  shown. If the panel is folded to its mic button, recognised words unfold it
+  without taking the keyboard and keep it open until 4 seconds after the last
+  words or until listening ends. Listening stops by itself after 2 minutes
   without speech, and on screen lock, sleep and quit. A changed input device
   is handled; if it cannot continue the panel says
   "Microphone changed. Tap the mic to resume."
@@ -284,7 +291,9 @@ model choices, **Speech Language** (on macOS 26 and later), the older
   approval card, route question (when open), rows **A** then **B**, then the
   text field (macOS moves Tab to buttons only with **Keyboard navigation** on).
   A panel folded to its small form because a window fills the screen unfolds
-  for a card or question; otherwise it stays folded, and **⌥⇧Esc** stops all
+  for a card, a question, or recognised speech while listening (staying open
+  until 4 seconds after the last words or until listening ends); otherwise it
+  stays folded, and **⌥⇧Esc** stops all
   tasks from anywhere. Controls carry labels naming their task (for example,
   "Stop task B, Notes"), roles, and states. New cards and questions are
   announced once. Focus never jumps away from the text field while typing, and

@@ -124,6 +124,7 @@ struct PanelPresentation: Equatable {
     var foregroundPromptLine: String? = nil
     var transcript: SpeechTranscript?
     var transcriptIsSecondary = false
+    var transcriptIsPlaceholder = false
     var message: String?
     var steps: [String] = []
     var showSteps = false
@@ -172,9 +173,12 @@ extension PanelPresentation {
             p.placeholder = "Speak or type"
         case .listening:
             let waiting = voice.providerDisplayName.map { "Listening (\($0)) — speak now…" } ?? "Listening — speak now…"
-            p.transcript = voice.transcript.isEmpty
-                ? SpeechTranscript(guess: waiting)
-                : voice.transcript
+            if voice.transcript.isEmpty {
+                p.transcript = SpeechTranscript(guess: waiting)
+                p.transcriptIsPlaceholder = true
+            } else {
+                p.transcript = voice.transcript
+            }
             p.placeholder = "Speak or type"
         case .working:
             p.step = agent.steps.last?.text ?? "Working…"
@@ -190,9 +194,12 @@ extension PanelPresentation {
             p.showSteps = ui.showSteps
             p.showStop = true
             p.transcriptIsSecondary = true
-            p.transcript = voice.transcript.isEmpty
-                ? SpeechTranscript(guess: "Listening — speak now…")
-                : quoted(voice.transcript)
+            if voice.transcript.isEmpty {
+                p.transcript = SpeechTranscript(guess: "Listening — speak now…")
+                p.transcriptIsPlaceholder = true
+            } else {
+                p.transcript = quoted(voice.transcript)
+            }
             p.placeholder = "Add to this task…"
         case .needsAnswer:
             p.message = agent.message
@@ -227,6 +234,43 @@ extension PanelPresentation {
             break
         }
         return p
+    }
+
+    var hasRealTranscript: Bool {
+        guard let transcript else { return false }
+        return !transcript.isEmpty && !transcriptIsPlaceholder
+    }
+
+    /// True when the top row beside the mic shows the transcript instead of the input or message.
+    var showsMainTranscript: Bool {
+        state == .listening && !inputActive
+    }
+
+    /// The transcript shown below the top row (full card width), or nil when none should appear there.
+    /// Guarantees that whenever `listening` is true, the real transcript is non-empty, and the panel
+    /// is expanded, the transcript is rendered exactly once (either in the top row or here).
+    var secondaryTranscriptDisplay: (transcript: SpeechTranscript, secondary: Bool)? {
+        guard !state.isCollapsed else { return nil }
+        switch state {
+        case .listening:
+            guard inputActive, hasRealTranscript, let transcript else { return nil }
+            return (transcript, false)
+        case .workingWhileListening:
+            if inputActive {
+                guard hasRealTranscript, let transcript else { return nil }
+                return (transcript, transcriptIsSecondary)
+            }
+            guard let transcript, !transcript.isEmpty else { return nil }
+            return (transcript, transcriptIsSecondary)
+        case .ready:
+            guard (inputActive || listening), hasRealTranscript, let transcript else { return nil }
+            return (transcript, false)
+        case .working, .needsAnswer, .done, .problem, .paused:
+            guard listening, hasRealTranscript, let transcript else { return nil }
+            return (transcript, transcriptIsSecondary)
+        case .collapsed:
+            return nil
+        }
     }
 
     private static func quoted(_ transcript: SpeechTranscript) -> SpeechTranscript {
@@ -522,33 +566,35 @@ struct PanelCardView: View {
             || presentation.speechSourceState == .sending
     }
 
+    private var showInputRow: Bool {
+        if state == .workingWhileListening {
+            return presentation.inputActive
+        }
+        return state != .ready && state != .listening && !state.isCollapsed
+            && (presentation.inputActive || alwaysShowInputWhenMulti)
+    }
+
     private var expandedBody: some View {
         VStack(alignment: .leading, spacing: 7) {
             if showRecordingBanner {
                 listeningBanner
             }
-            HStack(alignment: .center, spacing: 9) {
+            HStack(alignment: presentation.showsMainTranscript ? .top : .center, spacing: 9) {
                 MicButton(on: presentation.micOn, action: actions.toggleListening)
                     .hiddenIfUnavailable(presentation.micAvailable)
                 mainArea
                 trailingButton
             }
-            if state == .workingWhileListening {
-                if presentation.inputActive {
-                    inputField(presentation.placeholder)
-                } else if let transcript = presentation.transcript {
-                    TranscriptLine(transcript: transcript,
-                                   secondary: presentation.transcriptIsSecondary)
-                        .contentShape(Rectangle())
-                        .onTapGesture { actions.focusInput() }
-                }
-            } else if state != .ready && state != .listening && !state.isCollapsed
-                        && (presentation.inputActive || alwaysShowInputWhenMulti) {
+            if showInputRow {
                 inputField(presentation.placeholder)
             }
-            if (state == .ready || state == .listening) && presentation.inputActive, let transcript = presentation.transcript,
-               !transcript.isEmpty {
-                TranscriptLine(transcript: transcript, secondary: false)
+            if let row = presentation.secondaryTranscriptDisplay {
+                TranscriptLine(transcript: row.transcript,
+                               secondary: row.secondary,
+                               availableWidth: TranscriptLayout.fullWidth,
+                               snapshot: snapshot)
+                    .contentShape(Rectangle())
+                    .onTapGesture { actions.focusInput() }
             }
             if presentation.heardNotSent {
                 HStack(spacing: 6) {
@@ -654,7 +700,12 @@ struct PanelCardView: View {
                 inputField(presentation.placeholder)
             } else {
                 TranscriptLine(transcript: presentation.transcript ?? SpeechTranscript(guess: "Listening — speak now…"),
-                               secondary: false)
+                               secondary: false,
+                               availableWidth: presentation.micAvailable
+                                   ? TranscriptLayout.besideMicWidth
+                                   : TranscriptLayout.fullWidth,
+                               snapshot: snapshot)
+                    .padding(.top, TranscriptLayout.firstLineTopPadding)
                     .contentShape(Rectangle())
                     .onTapGesture { actions.focusInput() }
             }
@@ -1473,31 +1524,103 @@ struct MicGlyph: View {
     }
 }
 
+/// Pure layout and measurement helpers for the live speech transcript.
+enum TranscriptLayout {
+    static let fontSize: CGFloat = 13
+    static let maxVisibleLines = 11
+    /// Single-line height of the transcript font so the cap lands on a whole number of lines.
+    static let lineHeight: CGFloat = {
+        let regularFont = NSFont.systemFont(ofSize: fontSize)
+        let rect = NSAttributedString(string: "Ag", attributes: [.font: regularFont]).boundingRect(
+            with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+        )
+        return ceil(rect.height)
+    }()
+    static let maxHeight: CGFloat = lineHeight * CGFloat(maxVisibleLines)
+    static let fullWidth: CGFloat = PanelMetrics.width - PanelMetrics.horizontalPadding * 2
+    static let micDiameter: CGFloat = 26
+    static let topRowSpacing: CGFloat = 9
+    static let besideMicWidth: CGFloat = fullWidth - micDiameter - topRowSpacing
+    /// Vertical offset centering a single 13pt line beside the 26pt mic button.
+    static let firstLineTopPadding: CGFloat = 5
+
+    static func attributedString(for transcript: SpeechTranscript) -> NSAttributedString {
+        let regularFont = NSFont.systemFont(ofSize: fontSize)
+        let italicDescriptor = regularFont.fontDescriptor.withSymbolicTraits(.italic)
+        let italicFont = NSFont(descriptor: italicDescriptor, size: fontSize)
+            ?? NSFontManager.shared.convert(regularFont, toHaveTrait: .italicFontMask)
+        let result = NSMutableAttributedString()
+        if !transcript.settled.isEmpty {
+            result.append(NSAttributedString(string: transcript.settled, attributes: [.font: regularFont]))
+        }
+        if !transcript.guess.isEmpty {
+            result.append(NSAttributedString(string: transcript.guess, attributes: [.font: italicFont]))
+        }
+        return result
+    }
+
+    static func height(of transcript: SpeechTranscript, width: CGFloat) -> CGFloat {
+        guard !transcript.isEmpty, width > 0 else { return 0 }
+        let rect = attributedString(for: transcript).boundingRect(
+            with: NSSize(width: width, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+        )
+        return ceil(rect.height)
+    }
+
+    static func needsScroll(for transcript: SpeechTranscript, width: CGFloat, maxHeight: CGFloat = maxHeight) -> Bool {
+        height(of: transcript, width: width) > maxHeight
+    }
+}
+
 struct TranscriptLine: View {
     let transcript: SpeechTranscript
     let secondary: Bool
+    let availableWidth: CGFloat
+    var snapshot: Bool = false
 
     private var attributed: AttributedString {
         var whole = AttributedString()
         var settled = AttributedString(transcript.settled)
         settled.foregroundColor = secondary ? Color.secondary : Color.primary
-        settled.font = .system(size: 13)
+        settled.font = .system(size: TranscriptLayout.fontSize)
         whole.append(settled)
         if !transcript.guess.isEmpty {
             var guess = AttributedString(transcript.guess)
             guess.foregroundColor = Color.secondary
-            guess.font = .system(size: 13).italic()
+            guess.font = .system(size: TranscriptLayout.fontSize).italic()
             whole.append(guess)
         }
         return whole
     }
 
     var body: some View {
-        Text(attributed)
-            .lineLimit(1)
-            .truncationMode(.head)
+        let needsScroll = TranscriptLayout.needsScroll(for: transcript, width: availableWidth)
+        let content = Text(attributed)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel(transcript.text)
+        if needsScroll {
+            if snapshot {
+                content
+                    .frame(height: TranscriptLayout.maxHeight, alignment: .bottom)
+                    .clipped()
+                    .accessibilityLabel(transcript.text)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    content
+                }
+                .defaultScrollAnchor(.bottom)
+                .frame(height: TranscriptLayout.maxHeight)
+                .accessibilityLabel(transcript.text)
+            }
+        } else {
+            content
+                .accessibilityLabel(transcript.text)
+        }
     }
 }
 
@@ -1524,12 +1647,34 @@ enum PanelSamples {
             state: .listening,
             transcript: SpeechTranscript(settled: "Open TextEdit ", guess: "and write three"),
             micOn: true)),
+        PanelSample(id: "listening-wrapped", presentation: PanelPresentation(
+            state: .listening,
+            transcript: SpeechTranscript(
+                settled: "Open Notes, create a new note titled Weekend Plan, and add a short checklist for Saturday morning ",
+                guess: "starting with coffee and groceries"),
+            micOn: true,
+            listening: true)),
+        PanelSample(id: "listening-long", presentation: PanelPresentation(
+            state: .listening,
+            transcript: SpeechTranscript(
+                settled: "Open Notes and draft a message to Sam about the move next Friday. Let him know the movers arrive at eight in the morning, the elevator reservation is confirmed from eight until noon, and we still need two extra rolls of packing tape plus a marker for the kitchen boxes. Also ask if he can bring the folding table we borrowed last summer and confirm whether parking near the back gate will be open before ten, because the truck is a little too tall for the garage entrance on Elm Street. We should double-check the lease addendum for the deposit walkthrough too, and remind him to forward the utility transfer email if he sees it before Thursday afternoon ",
+                guess: "so everything is ready before they arrive"),
+            micOn: true,
+            listening: true)),
         PanelSample(id: "working-while-listening", presentation: PanelPresentation(
             state: .workingWhileListening,
             step: "Opening TextEdit",
             transcript: SpeechTranscript(settled: "“…write three startup ideas”"),
             transcriptIsSecondary: true,
             micOn: true, showStop: true)),
+        PanelSample(id: "working-while-listening-long", presentation: PanelPresentation(
+            state: .workingWhileListening,
+            step: "Drafting email in Mail",
+            transcript: SpeechTranscript(
+                settled: "“Also make sure to mention that we can meet on Tuesday afternoon instead of Monday morning, since the design review was moved to eleven, and attach the updated budget sheet from last week with the travel numbers corrected for the conference trip ",
+                guess: "before sending the draft”"),
+            transcriptIsSecondary: true,
+            micOn: true, listening: true, showStop: true)),
         PanelSample(id: "working", presentation: PanelPresentation(
             state: .working,
             step: "Typing “A tool shed…”",
@@ -1538,6 +1683,14 @@ enum PanelSamples {
             state: .needsAnswer,
             message: "What is your landlord’s email address?",
             micOn: true)),
+        PanelSample(id: "needs-an-answer-while-listening", presentation: PanelPresentation(
+            state: .needsAnswer,
+            transcript: SpeechTranscript(
+                settled: "Use landlord at oakstreet dot example and keep the subject line short ",
+                guess: "about the leaky sink"),
+            message: "What is your landlord’s email address?",
+            micOn: true,
+            listening: true)),
         PanelSample(id: "done", presentation: PanelPresentation(
             state: .done,
             message: "Wrote five ideas in TextEdit.",

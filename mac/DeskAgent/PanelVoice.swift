@@ -35,6 +35,106 @@ struct SpeechTranscriptAssembler {
     }
 }
 
+/// Holds the panel expanded while recognised words arrive during listening,
+/// and for a short tail after the last words so the transcript stays readable.
+struct SpeechTranscriptHold {
+    static let defaultDuration: TimeInterval = 4.0
+
+    let duration: TimeInterval
+    private let clock: () -> TimeInterval
+    private(set) var expiresAt: TimeInterval?
+
+    init(duration: TimeInterval = Self.defaultDuration,
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.duration = duration
+        self.clock = clock
+    }
+
+    func isActive(now: TimeInterval? = nil) -> Bool {
+        guard let expiresAt else { return false }
+        return (now ?? clock()) < expiresAt
+    }
+
+    func remaining(now: TimeInterval? = nil) -> TimeInterval? {
+        guard let expiresAt else { return nil }
+        let left = expiresAt - (now ?? clock())
+        return left > 0 ? left : nil
+    }
+
+    /// Consumes a speech event. Only `.partial` and `.final` events carrying
+    /// non-blank text (after trimming) while listening and leaving a non-empty
+    /// transcript start or extend the hold.
+    /// Returns true only when the hold transitions from inactive to active.
+    @discardableResult
+    mutating func consume(_ event: SpeechEvent, isListening: Bool, transcriptHasText: Bool) -> Bool {
+        let now = clock()
+        switch event {
+        case let .partial(text, _, _), let .final(text, _, _):
+            let eventHasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard isListening, transcriptHasText, eventHasText else { return false }
+            let wasActive = isActive(now: now)
+            expiresAt = now + duration
+            return !wasActive
+        case .ended:
+            expiresAt = nil
+            return false
+        case .started, .level:
+            return false
+        }
+    }
+
+    mutating func reset() {
+        expiresAt = nil
+    }
+}
+
+/// Pure timer decision for speech-triggered unfolding so an idle expanded panel
+/// never keeps a timer, while a panel unfolded by speech keeps re-checking at a
+/// modest interval until it folds, a new hold starts, the owner takes over, or it hides.
+enum SpeechHoldFollowUp {
+    static let retryInterval: TimeInterval = 0.25
+
+    static func nextUnfoldedBySpeech(
+        current: Bool,
+        planCollapsed: Bool,
+        holding: Bool,
+        hoverExpanded: Bool,
+        ownerOrAsking: Bool,
+        dragOverride: Bool,
+        hasDraggedReturnOrigin: Bool
+    ) -> Bool {
+        if planCollapsed || ownerOrAsking || (dragOverride && !hasDraggedReturnOrigin) {
+            return false
+        }
+        if holding && !hoverExpanded {
+            return true
+        }
+        return current
+    }
+
+    static func nextCheckDelay(
+        holdRemaining: TimeInterval?,
+        unfoldedBySpeech: Bool,
+        panelVisible: Bool,
+        isCollapsed: Bool,
+        ownerExpanded: Bool,
+        asking: Bool,
+        dragOverride: Bool,
+        canFoldWhenDragged: Bool = false,
+        fastTimerRunning: Bool
+    ) -> TimeInterval? {
+        guard panelVisible else { return nil }
+        if let holdRemaining, holdRemaining > 0 {
+            return holdRemaining
+        }
+        let allowedWhileDragged = !dragOverride || canFoldWhenDragged
+        guard unfoldedBySpeech, !isCollapsed, !ownerExpanded, !asking, allowedWhileDragged, !fastTimerRunning else {
+            return nil
+        }
+        return retryInterval
+    }
+}
+
 // Kept for snapshot fixtures and callers that only mirror panel state.
 protocol PanelSpeechSource: AnyObject {
     var isListening: Bool { get }

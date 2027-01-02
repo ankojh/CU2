@@ -17,6 +17,11 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     private var wasAsking = false
     private let panel: SidePanelWindow
     private var liveSpeechListener: UUID?
+    private var speechHoldListener: UUID?
+    private lazy var speechHold = SpeechTranscriptHold(clock: clock)
+    private var speechHoldWorkItem: DispatchWorkItem?
+    private var unfoldedBySpeech = false
+    private var draggedCollapsedOrigin: CGPoint?
     private var keyMonitor: Any?
     private var lastPanelKeyAt: TimeInterval?
     private let clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -29,8 +34,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     private var expandedHeight: CGFloat = PanelMetrics.collapsedSize.height
     private var hoverExpanded = false
     private var isApplyingPlacement = false
-    private var ignoresMouse = false
-    private var pointerActionActive = false
+    private var clickGuard = PanelGrowthClickGuard()
     /// The work window captured when the panel was opened or during a run; idle
     /// placement never follows whatever app happens to be in front.
     private var placementTarget: CGRect?
@@ -160,6 +164,9 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         liveSpeechListener = voice.addEventListener { [weak agent] event in
             agent?.liveRequestDriver.receive(event)
         }
+        speechHoldListener = voice.addEventListener { [weak self] event in
+            self?.speechEventReceived(event)
+        }
         agent.panelKeyboard = self
         agent.panelShield = self
         ui.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -187,6 +194,8 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         timer?.invalidate()
         controlsTimer?.invalidate()
         doneTimer?.cancel()
+        speechHoldWorkItem?.cancel()
+        if let speechHoldListener { voice.removeEventListener(speechHoldListener) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
 
@@ -218,12 +227,11 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     var isPanelVisible: Bool { panel.isVisible }
 
     func setIgnoresMouseEvents(_ ignores: Bool) {
-        ignoresMouse = ignores
-        panel.ignoresMouseEvents = ignores
+        panel.ignoresMouseEvents = clickGuard.setIgnoresMouse(ignores)
     }
 
     func setPointerActionActive(_ active: Bool) {
-        pointerActionActive = active
+        panel.ignoresMouseEvents = clickGuard.setPointerActionActive(active)
     }
 
     // MARK: - Show, hide, focus
@@ -279,6 +287,8 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
             if agent.hasAccess != true { agent.refreshAccess() }
         }
         placementTarget = currentWorkWindowBounds()
+        unfoldedBySpeech = false
+        draggedCollapsedOrigin = nil
         ui.ownerExpanded = true
         let accessMissing = agent.hasAccess == false
         if !accessMissing { ui.inputOpen = true }
@@ -300,6 +310,10 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     func hide() {
         // A hidden panel must never keep an invisible microphone open.
         if voice.isActive { voice.stopListening() }
+        speechHold.reset()
+        unfoldedBySpeech = false
+        draggedCollapsedOrigin = nil
+        cancelSpeechHoldTimer()
         panel.orderOut(nil)
         ui.panelIsKey = false
         ui.ownerExpanded = false
@@ -439,6 +453,74 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         scheduleTick()
     }
 
+    /// Unfolds a visible panel without taking the keyboard when recognised words arrive,
+    /// and schedules a single wake-up at expiry instead of rescheduling on every partial.
+    private func speechEventReceived(_ event: SpeechEvent) {
+        if case .ended = event {
+            let hadHold = speechHold.isActive()
+            speechHold.reset()
+            cancelSpeechHoldTimer()
+            if hadHold || unfoldedBySpeech {
+                scheduleTick()
+            }
+            return
+        }
+        guard panel.isVisible else { return }
+        let becameActive = speechHold.consume(
+            event,
+            isListening: voice.isListening,
+            transcriptHasText: !voice.transcript.isEmpty
+        )
+        guard speechHold.isActive() else { return }
+        if becameActive {
+            scheduleTick()
+        }
+        syncSpeechHoldTimer()
+    }
+
+    private func syncSpeechHoldTimer() {
+        let delay = SpeechHoldFollowUp.nextCheckDelay(
+            holdRemaining: speechHold.remaining(),
+            unfoldedBySpeech: unfoldedBySpeech,
+            panelVisible: panel.isVisible,
+            isCollapsed: ui.isCollapsed,
+            ownerExpanded: ui.ownerExpanded,
+            asking: controlsUI?.isAsking ?? false,
+            dragOverride: dragOverride,
+            canFoldWhenDragged: draggedCollapsedOrigin != nil,
+            fastTimerRunning: timer != nil
+        )
+        guard let delay else {
+            cancelSpeechHoldTimer()
+            return
+        }
+        if speechHoldWorkItem == nil {
+            scheduleSpeechHoldTimer(after: delay)
+        }
+    }
+
+    private func scheduleSpeechHoldTimer(after delay: TimeInterval) {
+        speechHoldWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.speechHoldWorkItem = nil
+            if let remaining = self.speechHold.remaining() {
+                self.scheduleSpeechHoldTimer(after: remaining)
+            } else {
+                self.tick()
+                self.updateTimer()
+                self.syncSpeechHoldTimer()
+            }
+        }
+        speechHoldWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, delay), execute: item)
+    }
+
+    private func cancelSpeechHoldTimer() {
+        speechHoldWorkItem?.cancel()
+        speechHoldWorkItem = nil
+    }
+
     /// Gives the keyboard back to the user's app; the panel stays visible and may
     /// collapse again now that it no longer has the keyboard.
     private func giveBackKeyboard() {
@@ -469,6 +551,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
             timer?.invalidate()
             timer = nil
         }
+        syncSpeechHoldTimer()
     }
 
     private func scheduleTick() {
@@ -586,7 +669,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
     private func tick() {
         if !panel.isVisible && hasPositioned { return }
         // A pointer action is in flight: never reposition the panel until it ends.
-        if pointerActionActive { return }
+        if clickGuard.pointerActionActive { return }
         let screens = NSScreen.screens
         guard let primary = primaryScreen() else { return }
         let height = primary.frame.height
@@ -619,6 +702,9 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         } else if hoverExpanded {
             hovered = currentFrame.contains(pointer)
         }
+        let holding = speechHold.isActive()
+        let ownerOrAsking = ui.ownerExpanded || (controlsUI?.isAsking ?? false)
+        let speechHoldOnly = holding && !ownerOrAsking
         let input = PanelPlacementInput(
             displays: displays,
             targetWindow: target,
@@ -633,26 +719,56 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
             lastMoveAt: lastAutoMoveAt,
             now: clock(),
             dragOverride: dragOverride,
-            holdExpanded: ui.ownerExpanded || (controlsUI?.isAsking ?? false))
+            holdExpanded: ownerOrAsking || holding,
+            speechHoldOnly: speechHoldOnly,
+            returnToCollapsedOrigin: dragOverride ? draggedCollapsedOrigin : nil)
         let plan = PanelPlacement.plan(input)
         let collapsedBefore = ui.isCollapsed
         let hoverBefore = hoverExpanded
         if let frame = plan.frame {
             let hoverToggle = (collapsed && hovered && !plan.collapsed)
                 || (hoverExpanded && !hovered && plan.collapsed)
+            if dragOverride && collapsedBefore && !plan.collapsed && speechHoldOnly && !hovered {
+                draggedCollapsedOrigin = currentFrame.origin
+            }
             apply(topLeftFrame: frame, collapsed: plan.collapsed)
             hasPositioned = true
             if collapsed && hovered && !plan.collapsed { hoverExpanded = true }
             if plan.collapsed || (hoverExpanded && !hovered && !plan.collapsed) {
                 hoverExpanded = false
             }
+            if plan.collapsed { draggedCollapsedOrigin = nil }
             if !hoverToggle { lastAutoMoveAt = clock() }
         } else if hoverExpanded && !hovered {
             hoverExpanded = false
         }
+        if plan.collapsed || ownerOrAsking || (dragOverride && draggedCollapsedOrigin == nil) {
+            draggedCollapsedOrigin = nil
+        }
+        unfoldedBySpeech = SpeechHoldFollowUp.nextUnfoldedBySpeech(
+            current: unfoldedBySpeech,
+            planCollapsed: plan.collapsed,
+            holding: holding,
+            hoverExpanded: hoverExpanded,
+            ownerOrAsking: ownerOrAsking,
+            dragOverride: dragOverride,
+            hasDraggedReturnOrigin: draggedCollapsedOrigin != nil
+        )
+        if unfoldedBySpeech && !holding && !ui.isCollapsed {
+            var probe = input
+            probe.isCollapsed = ui.isCollapsed
+            probe.ownerTyping = false
+            probe.pointer = nil
+            probe.lastMoveAt = nil
+            probe.isHoverExpanded = false
+            if !PanelPlacement.plan(probe).collapsed {
+                unfoldedBySpeech = false
+            }
+        }
         if ui.isCollapsed != collapsedBefore || hoverExpanded != hoverBefore {
             updateTimer()
         }
+        syncSpeechHoldTimer()
     }
 
     private func apply(topLeftFrame frame: CGRect, collapsed: Bool) {
@@ -669,11 +785,19 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         if ui.isCollapsed { return }
         let height = ceil(size.height)
         guard abs(height - expandedHeight) > 0.5 else { return }
+        let previousHeight = expandedHeight
         expandedHeight = height
         guard hasPositioned, panel.frame.width > 100 else { return }
         let current = panel.frame
-        let newFrame = NSRect(x: current.minX, y: current.maxY - height,
-                              width: PanelMetrics.width, height: height)
+        let newFrame = PanelPlacement.resizedAppKitFrame(
+            current: current,
+            width: PanelMetrics.width,
+            height: height,
+            visibleMinY: panel.screen?.visibleFrame.minY)
+        // The hosting view may already have resized the window, so compare with the last known height too.
+        if clickGuard.contentWillResize(newHeight: height, currentHeight: min(previousHeight, current.height)) {
+            panel.ignoresMouseEvents = true
+        }
         isApplyingPlacement = true
         panel.setFrame(newFrame, display: true)
         isApplyingPlacement = false
@@ -695,11 +819,14 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         // position placement stays out of the way until the app is relaunched.
         if NSEvent.pressedMouseButtons != 0 {
             dragOverride = true
+            draggedCollapsedOrigin = nil
         }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         ui.panelIsKey = true
+        unfoldedBySpeech = false
+        draggedCollapsedOrigin = nil
         if ui.isCollapsed {
             // Clicking the collapsed panel opens it expanded with the field focused.
             ui.ownerExpanded = true
@@ -710,6 +837,7 @@ final class PromptBar: NSObject, NSWindowDelegate, PanelKeyboardState, PanelMous
         } else {
             // Clicking the panel while the owner is in another app starts typing a follow-up.
             ui.ownerExpanded = true
+            syncSpeechHoldTimer()
             focusExistingInput()
         }
     }
