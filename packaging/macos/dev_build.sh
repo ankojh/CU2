@@ -85,6 +85,9 @@ elif LC_ALL=C grep -aq 'DESKAGENT_DEV_HARNESS_BUILD' "$app/Contents/MacOS/DeskAg
   fail "regular build unexpectedly contains the dev-harness marker"
 fi
 
+# Stamp clean hex Git source SHA before signing so the sealed Info.plist carries it.
+stamp_source_revision "$app" "$repo_root"
+
 if [ "${DESKAGENT_DEV_SIGN:-identity}" = "adhoc" ]; then
   codesign --force --sign - --entitlements "$repo_root/mac/DeskAgent/DeskAgent.entitlements" "$app"
 else

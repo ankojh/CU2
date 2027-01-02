@@ -17,17 +17,18 @@ CU2 Improvement Loop — Manual Deployment Commands (dry-run only)
    - Add one unique per-host key line from packaging/improvement/ssh/authorized_keys.example
      to ~/.ssh/authorized_keys (mode 0600), replacing placeholders and fixing --host bmbp.
 
-2. Mac mini scheduler (systemd user timer, Linux mini)
+2. Mac mini scheduler (systemd user timer + path trigger, Linux mini)
    - Copy templates to ~/.config/systemd/user/:
        mkdir -p "$HOME/.config/systemd/user"
        cp packaging/improvement/systemd/deskagent-improvement.service "$HOME/.config/systemd/user/"
        cp packaging/improvement/systemd/deskagent-improvement.timer "$HOME/.config/systemd/user/"
+       cp packaging/improvement/systemd/deskagent-improvement.path "$HOME/.config/systemd/user/"
    - Verify python3.12 path and dedicated repo clone path in the .service file.
-   - Enable timer:
+   - Enable timer and path unit:
        systemctl --user daemon-reload
-       systemctl --user enable --now deskagent-improvement.timer
+       systemctl --user enable --now deskagent-improvement.timer deskagent-improvement.path
    - Inspect status:
-       systemctl --user status deskagent-improvement.timer
+       systemctl --user status deskagent-improvement.timer deskagent-improvement.path
        journalctl --user -u deskagent-improvement.service -n 50
 
 3. BMBP sender (macOS LaunchAgent)
@@ -48,8 +49,8 @@ CU2 Improvement Loop — Manual Deployment Commands (dry-run only)
        PYTHONPATH=src python3.12 -m deskagent.improvement.cli disable
    - Re-enable mini loop:
        PYTHONPATH=src python3.12 -m deskagent.improvement.cli enable
-   - Stop mini timer:
-       systemctl --user disable --now deskagent-improvement.timer
+   - Stop mini timer and path unit:
+       systemctl --user disable --now deskagent-improvement.timer deskagent-improvement.path
    - Stop BMBP sender:
        launchctl bootout "gui/$(id -u)/com.deskagent.improvement.sender"
    - Revoke a host:
