@@ -14,15 +14,18 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .receiver import receive_batch_bytes
 from .schema import (
@@ -55,6 +58,8 @@ __all__ = [
     "DEFAULT_RUNS_DIR",
     "INITIAL_BACKFILL_MAX_BYTES",
     "MAX_INCREMENTAL_READ_BYTES",
+    "MAX_QUARANTINE_BYTES",
+    "MAX_QUARANTINE_FILES",
     "SenderConfig",
     "SenderRunResult",
     "build_ssh_command",
@@ -68,6 +73,8 @@ DEFAULT_BACKOFF_BASE_S = 15.0
 DEFAULT_BACKOFF_MAX_S = 900.0
 INITIAL_BACKFILL_MAX_BYTES = 256 * 1024
 MAX_INCREMENTAL_READ_BYTES = 4 * MAX_BATCH_BYTES
+MAX_QUARANTINE_FILES = 16
+MAX_QUARANTINE_BYTES = 2 * MAX_BATCH_BYTES
 _FILENAME_DAY_RUN_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-([A-Za-z0-9-]+)\.jsonl$")
 _SKIPPED_ORIGIN_BUCKETS = ("command", "test", "missing", "invalid", "unreadable")
 
@@ -117,6 +124,7 @@ class SenderRunResult:
     deferred_backoff: bool
     last_error: str | None = None
     skipped_by_origin: dict[str, int] = field(default_factory=dict)
+    quarantined_batches: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,7 +145,37 @@ class SenderRunResult:
             "deferred_backoff": self.deferred_backoff,
             "last_error": self.last_error,
             "skipped_by_origin": dict(self.skipped_by_origin),
+            "quarantined_batches": self.quarantined_batches,
         }
+
+
+@dataclass(frozen=True)
+class _PendingEvent:
+    event: dict[str, Any]
+    end_offset: int
+    sets_ended: bool = False
+    sets_start_sent: bool = False
+    run_t0_s: float | None = None
+    malformed_delta: int = 0
+
+
+@dataclass(frozen=True)
+class _FileScanResult:
+    items: list[_PendingEvent]
+    base_offset: int
+    end_offset: int
+    trailing_malformed: int
+    run_hint: str | None
+    had_lines: bool
+
+
+@dataclass(frozen=True)
+class _FlushResult:
+    ok: bool
+    sent: int
+    duplicates: int
+    deferred: bool
+    last_error: str | None
 
 
 def _default_state() -> dict[str, Any]:
@@ -156,6 +194,7 @@ def _default_state() -> dict[str, Any]:
             "backfill_truncated": 0,
         },
         "skipped_by_origin": {k: 0 for k in _SKIPPED_ORIGIN_BUCKETS},
+        "quarantined_batches": 0,
         "retry": {
             "consecutive_failures": 0,
             "next_attempt_at": 0.0,
@@ -171,6 +210,10 @@ def _state_path(state_dir: Path) -> Path:
 
 def _outbox_dir(state_dir: Path) -> Path:
     return state_dir / "outbox"
+
+
+def _quarantine_dir(state_dir: Path) -> Path:
+    return state_dir / "quarantine"
 
 
 def _load_state(state_dir: Path) -> dict[str, Any]:
@@ -202,6 +245,9 @@ def _load_state(state_dir: Path) -> dict[str, Any]:
             v = parsed["skipped_by_origin"].get(k, 0)
             if type(v) is int and v >= 0:
                 base["skipped_by_origin"][k] = v
+    q_count = parsed.get("quarantined_batches", 0)
+    if type(q_count) is int and q_count >= 0:
+        base["quarantined_batches"] = q_count
     if isinstance(parsed.get("retry"), dict):
         r = parsed["retry"]
         if type(r.get("consecutive_failures")) is int and r["consecutive_failures"] >= 0:
@@ -248,9 +294,69 @@ def _make_batch_id(host: str, seq_start: int, events: list[dict[str, Any]]) -> s
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
+def _file_size_safe(path: Path) -> int:
+    try:
+        return int(path.lstat().st_size)
+    except OSError:
+        return 0
+
+
 def _outbox_files(outbox: Path) -> list[Path]:
     ensure_private_dir(outbox)
-    return sorted(p for p in outbox.iterdir() if p.is_file() and p.name.endswith(".json"))
+    return sorted(
+        p for p in outbox.iterdir() if p.name.endswith(".json") and (p.is_symlink() or p.is_file())
+    )
+
+
+def _quarantine_outbox_batch(batch_path: Path, config: SenderConfig, state: dict[str, Any]) -> None:
+    """Move an unreadable/invalid outbox file to a private bounded quarantine dir."""
+    state["quarantined_batches"] = int(state.get("quarantined_batches", 0)) + 1
+    try:
+        st = os.lstat(batch_path)
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode) or int(st.st_size) > MAX_QUARANTINE_BYTES:
+        with contextlib.suppress(OSError):
+            batch_path.unlink(missing_ok=True)
+        return
+    incoming_size = int(st.st_size)
+    try:
+        qdir = ensure_private_dir(_quarantine_dir(config.state_dir))
+        existing: list[tuple[int, str, Path, int]] = []
+        total_bytes = 0
+        for entry in qdir.iterdir():
+            try:
+                est = os.lstat(entry)
+            except OSError:
+                continue
+            if not stat.S_ISREG(est.st_mode):
+                with contextlib.suppress(OSError):
+                    entry.unlink(missing_ok=True)
+                continue
+            esize = int(est.st_size)
+            existing.append((int(est.st_mtime_ns), entry.name, entry, esize))
+            total_bytes += esize
+        existing.sort()
+        remaining = len(existing)
+        for _, _, old_path, old_size in existing:
+            if (
+                remaining < MAX_QUARANTINE_FILES
+                and total_bytes + incoming_size <= MAX_QUARANTINE_BYTES
+            ):
+                break
+            with contextlib.suppress(OSError):
+                old_path.unlink(missing_ok=True)
+                remaining -= 1
+                total_bytes -= old_size
+        dest = qdir / batch_path.name
+        if dest.exists() or dest.is_symlink():
+            dest = qdir / f"{time.time_ns()}-{batch_path.name}"
+        os.replace(batch_path, dest)
+        with contextlib.suppress(OSError):
+            os.chmod(dest, 0o600)
+    except OSError:
+        with contextlib.suppress(OSError):
+            batch_path.unlink(missing_ok=True)
 
 
 def _enqueue_events(
@@ -258,19 +364,29 @@ def _enqueue_events(
     *,
     config: SenderConfig,
     state: dict[str, Any],
-) -> int:
+) -> tuple[int, int, int, bool]:
+    """Enqueue events into the durable outbox.
+
+    Returns ``(enqueued_batches, consumed_events, accepted_events, hit_outbox_limit)``.
+    When the outbox cannot accept another batch and is already non-empty, stops
+    without advancing past or dropping the remaining events.
+    """
     if not events:
-        return 0
+        return 0, 0, 0, False
     outbox = ensure_private_dir(_outbox_dir(config.state_dir))
     existing = _outbox_files(outbox)
     current_count = len(existing)
-    current_bytes = sum(p.stat().st_size for p in existing)
+    current_bytes = sum(_file_size_safe(p) for p in existing)
     enqueued = 0
+    accepted = 0
+    hit_limit = False
 
     if config.max_events_per_batch < 1:
         raise ValueError("max_events_per_batch must be positive")
     idx = 0
+    consumed = 0
     while idx < len(events):
+        batch_start = idx
         chunk: list[dict[str, Any]] = []
         health_snapshot = dict(state["health"])
         health_snapshot["pending_outbox"] = current_count + enqueued
@@ -297,6 +413,7 @@ def _enqueue_events(
                 if not chunk:
                     state["health"]["malformed"] += 1
                     idx += 1
+                    consumed = idx
                 break
             chunk.append(item)
             size += extra
@@ -314,16 +431,24 @@ def _enqueue_events(
             current_count + enqueued >= config.max_outbox_batches
             or current_bytes + len(data) > config.max_outbox_bytes
         ):
-            state["health"]["dropped_overflow"] += len(chunk)
-            continue
+            if current_count + enqueued == 0:
+                # Empty outbox still cannot fit this single batch; drop so we don't wedge.
+                state["health"]["dropped_overflow"] += len(chunk)
+                consumed = idx
+                continue
+            consumed = batch_start
+            hit_limit = True
+            break
 
         seq_tag = int(chunk[0]["seq"])
         target = outbox / f"{seq_tag:012d}-{batch_id}.json"
         atomic_write_private(target, data)
         enqueued += 1
+        accepted += len(chunk)
         current_bytes += len(data)
+        consumed = idx
 
-    return enqueued
+    return enqueued, consumed, accepted, hit_limit
 
 
 def _run_revision(raw: dict[str, Any], config: SenderConfig) -> str:
@@ -351,25 +476,43 @@ def _record_skipped_origin(meta: dict[str, Any], state: dict[str, Any], bucket: 
     counts[bucket] = int(counts.get(bucket, 0)) + 1
 
 
-def _read_header_run_start(path: Path) -> tuple[str, str | None, float | None]:
-    """Read the first line of a file truncated by backfill to extract origin, rev and t0."""
+def _open_regular_nofollow(path: Path) -> BinaryIO:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(path, flags)
     try:
-        with path.open("rb") as fh:
-            head = fh.read(MAX_EVENT_LINE_BYTES + 1)
-    except OSError:
-        return "unreadable", None, None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_header_from_fh(
+    fh: BinaryIO,
+) -> tuple[str | None, str, str | None, float | None, dict[str, Any] | None]:
+    """Read line 1 from an open handle; return (header_hash, origin, rev, t0, parsed)."""
+    fh.seek(0)
+    head = fh.read(MAX_EVENT_LINE_BYTES + 1)
     nl = head.find(b"\n")
     if nl < 0 or nl > MAX_EVENT_LINE_BYTES:
-        return "unreadable", None, None
+        return None, "unreadable", None, None, None
     body = head[:nl].rstrip(b"\r")
+    header_hash = hashlib.sha256(body).hexdigest()
     if not body:
-        return "missing", None, None
+        return header_hash, "missing", None, None, None
     try:
         parsed = parse_strict_json_bytes(body, max_bytes=MAX_EVENT_LINE_BYTES)
     except (SchemaValidationError, OverflowError, RecursionError, ValueError):
-        return "unreadable", None, None
+        return header_hash, "unreadable", None, None, None
     if not isinstance(parsed, dict) or parsed.get("event") != "run_start":
-        return "missing", None, None
+        return header_hash, "missing", None, None, None
     origin = _classify_run_origin(parsed)
     rev = validate_source_rev(parsed.get("source_rev"))
     at_val = parsed.get("at")
@@ -377,13 +520,20 @@ def _read_header_run_start(path: Path) -> tuple[str, str | None, float | None]:
     if isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and at_val >= 0:
         with contextlib.suppress(OverflowError):
             t0 = float(at_val)
-    return origin, rev, t0
+    return header_hash, origin, rev, t0, parsed
 
 
-def _apply_header_metadata(
-    path: Path, meta: dict[str, Any], config: SenderConfig, state: dict[str, Any]
+def _apply_header_tuple(
+    header_hash: str | None,
+    header_origin: str,
+    header_rev: str | None,
+    header_t0: float | None,
+    meta: dict[str, Any],
+    config: SenderConfig,
+    state: dict[str, Any],
 ) -> None:
-    header_origin, header_rev, header_t0 = _read_header_run_start(path)
+    if header_hash is not None:
+        meta["header_hash"] = header_hash
     meta["origin"] = header_origin
     if header_origin == "user":
         meta["source_rev"] = (
@@ -397,6 +547,18 @@ def _apply_header_metadata(
         _record_skipped_origin(meta, state, header_origin)
 
 
+def _reset_file_meta(meta: dict[str, Any]) -> None:
+    meta["run_t0_s"] = None
+    meta["ended"] = False
+    meta.pop("source_rev", None)
+    meta.pop("origin", None)
+    meta.pop("origin_counted", None)
+    meta.pop("skip_partial", None)
+    meta.pop("header_hash", None)
+    meta.pop("start_sent", None)
+    meta.pop("run_hint", None)
+
+
 def _scan_single_file(
     path: Path,
     *,
@@ -405,95 +567,136 @@ def _scan_single_file(
     config: SenderConfig,
     state: dict[str, Any],
     is_initial_backfill: bool,
-) -> list[dict[str, Any]]:
-    st = path.stat()
-    dev = int(st.st_dev)
-    ino = int(st.st_ino)
-    size = int(st.st_size)
+) -> _FileScanResult:
+    with _open_regular_nofollow(path) as fh:
+        st = os.fstat(fh.fileno())
+        dev = int(st.st_dev)
+        ino = int(st.st_ino)
+        size = int(st.st_size)
 
-    prev_dev = meta.get("dev")
-    prev_ino = meta.get("ino")
-    prev_offset = int(meta.get("offset", 0))
-    if prev_dev is not None and prev_ino is not None and (prev_dev != dev or prev_ino != ino):
-        state["health"]["replaced_files"] += 1
-        prev_offset = 0
-        meta["run_t0_s"] = None
-        meta["ended"] = False
-    elif size < prev_offset:
-        state["health"]["gaps"] += 1
-        prev_offset = 0
-        meta["run_t0_s"] = None
-        meta["ended"] = False
+        prev_dev = meta.get("dev")
+        prev_ino = meta.get("ino")
+        prev_offset = int(meta.get("offset", 0))
+        if prev_dev is not None and prev_ino is not None and (prev_dev != dev or prev_ino != ino):
+            state["health"]["replaced_files"] += 1
+            prev_offset = 0
+            _reset_file_meta(meta)
+        elif size < prev_offset:
+            state["health"]["gaps"] += 1
+            prev_offset = 0
+            _reset_file_meta(meta)
 
-    if prev_offset == 0:
-        meta.pop("source_rev", None)
-        meta.pop("origin", None)
-        meta.pop("origin_counted", None)
-        meta.pop("skip_partial", None)
-    meta["dev"] = dev
-    meta["ino"] = ino
+        header_info: tuple[str | None, str, str | None, float | None, dict[str, Any] | None] | None
+        header_info = None
+        if prev_offset > 0:
+            header_info = _read_header_from_fh(fh)
+            h_hash, h_origin, h_rev, h_t0, _ = header_info
+            prev_header_hash = meta.get("header_hash")
+            rewritten = False
+            if prev_header_hash is not None:
+                rewritten = h_hash != prev_header_hash
+            elif meta.get("origin") is not None:
+                rewritten = (meta.get("origin") == "user") != (h_origin == "user")
+            if rewritten:
+                state["health"]["gaps"] += 1
+                prev_offset = 0
+                _reset_file_meta(meta)
+            else:
+                if "header_hash" not in meta and "start_sent" not in meta:
+                    # Legacy state saved before header hashing: don't replay run_start
+                    # for already-active user runs, but keep False for skipped files.
+                    meta["start_sent"] = meta.get("origin") == "user"
+                if h_hash is not None:
+                    meta["header_hash"] = h_hash
+                if "origin" not in meta:
+                    _apply_header_tuple(h_hash, h_origin, h_rev, h_t0, meta, config, state)
 
-    # Handle bounded initial backfill (bytes + lines) without skipping future appends.
-    start_offset = prev_offset
-    if is_initial_backfill and prev_offset == 0 and size > 0:
-        max_bytes = max(1, int(config.backfill_max_bytes))
-        tail_start = max(0, size - max_bytes)
-        with path.open("rb") as fh:
-            if tail_start > 0:
-                fh.seek(tail_start)
+        if prev_offset == 0:
+            _reset_file_meta(meta)
+        meta["dev"] = dev
+        meta["ino"] = ino
+
+        start_offset = prev_offset
+        synthetic_start_raw: dict[str, Any] | None = None
+        synthetic_start_offset = 0
+        backfill_skipped_start = False
+
+        if is_initial_backfill and prev_offset == 0 and size > 0:
+            max_bytes = max(1, int(config.backfill_max_bytes))
+            tail_start = max(0, size - max_bytes)
+            fh.seek(tail_start)
             raw_tail = fh.read(max_bytes)
-        base_offset = tail_start
-        if tail_start > 0:
-            _apply_header_metadata(path, meta, config, state)
-            first_nl = raw_tail.find(b"\n")
-            if first_nl < 0:
-                # Entire trailing window is one incomplete line; advance to EOF on complete later.
-                meta["offset"] = size
-                meta["skip_partial"] = True
+            base_offset = tail_start
+            if tail_start > 0:
+                header_info = _read_header_from_fh(fh)
+                h_hash, h_origin, h_rev, h_t0, h_raw = header_info
+                _apply_header_tuple(h_hash, h_origin, h_rev, h_t0, meta, config, state)
+                meta["start_sent"] = False
+                synthetic_start_raw = h_raw if h_origin == "user" else None
+                synthetic_start_offset = 0
+                backfill_skipped_start = True
+                first_nl = raw_tail.find(b"\n")
+                if first_nl < 0:
+                    meta["offset"] = size
+                    meta["skip_partial"] = True
+                    state["health"]["backfill_truncated"] += 1
+                    return _FileScanResult([], size, size, 0, meta.get("run_hint"), False)
+                raw_tail = raw_tail[first_nl + 1 :]
+                base_offset = tail_start + first_nl + 1
                 state["health"]["backfill_truncated"] += 1
-                return []
-            raw_tail = raw_tail[first_nl + 1 :]
-            base_offset = tail_start + first_nl + 1
-            state["health"]["backfill_truncated"] += 1
-        last_nl = raw_tail.rfind(b"\n")
-        if last_nl < 0:
-            meta["offset"] = base_offset
-            return []
-        complete_region = raw_tail[: last_nl + 1]
-        lines_with_offsets: list[tuple[int, bytes]] = []
-        pos = base_offset
-        for line in complete_region.splitlines(keepends=True):
-            lines_with_offsets.append((pos, line))
-            pos += len(line)
-        if len(lines_with_offsets) > config.backfill_lines:
-            state["health"]["backfill_truncated"] += len(lines_with_offsets) - config.backfill_lines
-            # Find run_start metadata if it appeared before truncation window.
-            early_unreadable = False
-            for _, early_line in lines_with_offsets[
-                : len(lines_with_offsets) - config.backfill_lines
-            ]:
-                try:
-                    parsed = parse_strict_json_bytes(
-                        early_line.rstrip(b"\r\n"), max_bytes=MAX_EVENT_LINE_BYTES
-                    )
-                except Exception:
-                    early_unreadable = True
-                    continue
-                if isinstance(parsed, dict) and parsed.get("event") == "run_start":
-                    if "origin" not in meta:
-                        meta["origin"] = _classify_run_origin(parsed)
-                    meta["source_rev"] = _run_revision(parsed, config)
-                    at_val = parsed.get("at")
-                    if isinstance(at_val, (int, float)) and not isinstance(at_val, bool):
-                        meta["run_t0_s"] = float(at_val)
-            if "origin" not in meta and early_unreadable:
-                meta["origin"] = "unreadable"
-            lines_with_offsets = lines_with_offsets[-config.backfill_lines :]
-        new_offset = base_offset + last_nl + 1
-    else:
-        if size == start_offset:
-            return []
-        with path.open("rb") as fh:
+            last_nl = raw_tail.rfind(b"\n")
+            if last_nl < 0:
+                meta["offset"] = base_offset
+                return _FileScanResult([], base_offset, base_offset, 0, meta.get("run_hint"), False)
+            complete_region = raw_tail[: last_nl + 1]
+            lines_with_offsets: list[tuple[int, bytes]] = []
+            pos = base_offset
+            for line in complete_region.splitlines(keepends=True):
+                lines_with_offsets.append((pos, line))
+                pos += len(line)
+            if tail_start == 0 and lines_with_offsets:
+                header_info = _read_header_from_fh(fh)
+                if header_info[0] is not None:
+                    meta["header_hash"] = header_info[0]
+            if len(lines_with_offsets) > config.backfill_lines:
+                cutoff = len(lines_with_offsets) - config.backfill_lines
+                state["health"]["backfill_truncated"] += cutoff
+                early_unreadable = False
+                for early_offset, early_line in lines_with_offsets[:cutoff]:
+                    try:
+                        parsed = parse_strict_json_bytes(
+                            early_line.rstrip(b"\r\n"), max_bytes=MAX_EVENT_LINE_BYTES
+                        )
+                    except Exception:
+                        early_unreadable = True
+                        continue
+                    if isinstance(parsed, dict) and parsed.get("event") == "run_start":
+                        if "origin" not in meta:
+                            meta["origin"] = _classify_run_origin(parsed)
+                        meta["source_rev"] = _run_revision(parsed, config)
+                        at_val = parsed.get("at")
+                        if (
+                            isinstance(at_val, (int, float))
+                            and not isinstance(at_val, bool)
+                            and at_val >= 0
+                        ):
+                            with contextlib.suppress(OverflowError):
+                                meta["run_t0_s"] = float(at_val)
+                        if meta.get("origin") == "user" and synthetic_start_raw is None:
+                            synthetic_start_raw = parsed
+                            synthetic_start_offset = early_offset
+                if "origin" not in meta and early_unreadable:
+                    meta["origin"] = "unreadable"
+                meta["start_sent"] = False
+                backfill_skipped_start = True
+                lines_with_offsets = lines_with_offsets[-config.backfill_lines :]
+            new_offset = base_offset + last_nl + 1
+            cursor_base = lines_with_offsets[0][0] if lines_with_offsets else new_offset
+        else:
+            if size == start_offset:
+                return _FileScanResult(
+                    [], start_offset, start_offset, 0, meta.get("run_hint"), False
+                )
             fh.seek(start_offset)
             chunk = fh.read(MAX_INCREMENTAL_READ_BYTES)
             if meta.get("skip_partial"):
@@ -501,7 +704,14 @@ def _scan_single_file(
                 if first_nl < 0:
                     if len(chunk) == MAX_INCREMENTAL_READ_BYTES:
                         meta["offset"] = start_offset + len(chunk)
-                    return []
+                    return _FileScanResult(
+                        [],
+                        int(meta.get("offset", start_offset)),
+                        int(meta.get("offset", start_offset)),
+                        0,
+                        meta.get("run_hint"),
+                        False,
+                    )
                 start_offset += first_nl + 1
                 chunk = chunk[first_nl + 1 :]
                 meta["skip_partial"] = False
@@ -513,44 +723,66 @@ def _scan_single_file(
                     state["health"]["malformed"] += 1
                     meta["offset"] = start_offset + len(chunk)
                     meta["skip_partial"] = True
-                    return []
+                    return _FileScanResult(
+                        [], int(meta["offset"]), int(meta["offset"]), 0, meta.get("run_hint"), False
+                    )
                 # Only a partial line written so far; wait for trailing newline.
-                return []
-        complete_region = chunk[: last_nl + 1]
-        lines_with_offsets = []
-        pos = start_offset
-        for line in complete_region.splitlines(keepends=True):
-            lines_with_offsets.append((pos, line))
-            pos += len(line)
-        new_offset = start_offset + last_nl + 1
-        if prev_offset > 0 and "origin" not in meta:
-            _apply_header_metadata(path, meta, config, state)
+                return _FileScanResult(
+                    [], start_offset, start_offset, 0, meta.get("run_hint"), False
+                )
+            complete_region = chunk[: last_nl + 1]
+            lines_with_offsets = []
+            pos = start_offset
+            for line in complete_region.splitlines(keepends=True):
+                lines_with_offsets.append((pos, line))
+                pos += len(line)
+            new_offset = start_offset + last_nl + 1
+            cursor_base = start_offset
+            if prev_offset == 0 and lines_with_offsets:
+                header_info = _read_header_from_fh(fh)
+                if header_info[0] is not None:
+                    meta["header_hash"] = header_info[0]
+            if prev_offset > 0 and meta.get("start_sent") is False and header_info is not None:
+                _, h_origin, _, _, h_raw = header_info
+                if h_origin == "user" and h_raw is not None:
+                    synthetic_start_raw = h_raw
+                    synthetic_start_offset = 0
+                    backfill_skipped_start = True
 
     day_hint, run_hint = _extract_filename_hints(path.name)
     file_hash = _file_name_hash(path.name, salt)
     run_t0_s: float | None = (
         float(meta["run_t0_s"]) if type(meta.get("run_t0_s")) in (int, float) else None
     )
-    sanitized_events: list[dict[str, Any]] = []
+    pending: list[_PendingEvent] = []
+    pending_malformed = 0
+    need_synthetic_start = (
+        backfill_skipped_start
+        and not meta.get("start_sent")
+        and synthetic_start_raw is not None
+        and meta.get("origin") == "user"
+    )
+    seq = int(state["seq"])
 
     for line_offset, raw_line in lines_with_offsets:
         body = raw_line.rstrip(b"\r\n")
         if not body:
             continue
         if len(body) > MAX_EVENT_LINE_BYTES:
-            state["health"]["malformed"] += 1
+            pending_malformed += 1
             continue
         try:
             parsed = parse_strict_json_bytes(body, max_bytes=MAX_EVENT_LINE_BYTES)
         except (SchemaValidationError, OverflowError, RecursionError, ValueError):
-            state["health"]["malformed"] += 1
+            pending_malformed += 1
             continue
         if not isinstance(parsed, dict):
-            state["health"]["malformed"] += 1
+            pending_malformed += 1
             continue
         if _is_self_event(parsed):
             continue
-        if parsed.get("event") == "run_start":
+        is_run_start = parsed.get("event") == "run_start"
+        if is_run_start:
             if "origin" not in meta:
                 meta["origin"] = _classify_run_origin(parsed)
             meta["source_rev"] = _run_revision(parsed, config)
@@ -560,17 +792,48 @@ def _scan_single_file(
                     run_t0_s = float(at_val)
                     meta["run_t0_s"] = run_t0_s
                 except OverflowError:
-                    state["health"]["malformed"] += 1
+                    pending_malformed += 1
                     continue
-        if parsed.get("event") == "result":
-            meta["ended"] = True
+        is_result = parsed.get("event") == "result"
 
         run_origin = meta.get("origin")
         if run_origin != "user":
             _record_skipped_origin(meta, state, str(run_origin) if run_origin else "missing")
             continue
 
-        seq = int(state["seq"]) + 1
+        if need_synthetic_start and not is_run_start and synthetic_start_raw is not None:
+            need_synthetic_start = False
+            next_seq = seq + 1
+            try:
+                start_event = sanitize_raw_event(
+                    synthetic_start_raw,
+                    host_id=config.host,
+                    id_salt=salt,
+                    source_rev=meta.get("source_rev", config.source_rev),
+                    origin="user",
+                    seq=next_seq,
+                    file_hash=file_hash,
+                    line_offset=synthetic_start_offset,
+                    run_hint=meta.get("run_hint") or run_hint,
+                    run_t0_s=run_t0_s,
+                    default_day=day_hint,
+                )
+            except (SchemaValidationError, OverflowError, RecursionError, ValueError):
+                start_event = None
+            if start_event is not None:
+                seq = next_seq
+                pending.append(
+                    _PendingEvent(
+                        event=start_event,
+                        end_offset=line_offset,
+                        sets_start_sent=True,
+                        run_t0_s=run_t0_s,
+                        malformed_delta=pending_malformed,
+                    )
+                )
+                pending_malformed = 0
+
+        next_seq = seq + 1
         try:
             event = sanitize_raw_event(
                 parsed,
@@ -578,7 +841,7 @@ def _scan_single_file(
                 id_salt=salt,
                 source_rev=meta.get("source_rev", config.source_rev),
                 origin="user",
-                seq=seq,
+                seq=next_seq,
                 file_hash=file_hash,
                 line_offset=line_offset,
                 run_hint=meta.get("run_hint") or run_hint,
@@ -586,17 +849,70 @@ def _scan_single_file(
                 default_day=day_hint,
             )
         except (SchemaValidationError, OverflowError, RecursionError, ValueError):
-            state["health"]["malformed"] += 1
+            pending_malformed += 1
             continue
-        state["seq"] = seq
-        if event.get("event_bucket") == "unknown":
-            state["health"]["unknown_events"] += 1
-        sanitized_events.append(event)
+        seq = next_seq
+        if is_run_start:
+            need_synthetic_start = False
+        pending.append(
+            _PendingEvent(
+                event=event,
+                end_offset=line_offset + len(raw_line),
+                sets_ended=is_result,
+                sets_start_sent=is_run_start,
+                run_t0_s=run_t0_s,
+                malformed_delta=pending_malformed,
+            )
+        )
+        pending_malformed = 0
 
-    meta["offset"] = new_offset
-    meta["run_hint"] = meta.get("run_hint") or run_hint
+    return _FileScanResult(
+        items=pending,
+        base_offset=cursor_base,
+        end_offset=new_offset,
+        trailing_malformed=pending_malformed,
+        run_hint=meta.get("run_hint") or run_hint,
+        had_lines=True,
+    )
+
+
+def _apply_scan_commit(
+    scan: _FileScanResult,
+    consumed: int,
+    *,
+    meta: dict[str, Any],
+    state: dict[str, Any],
+) -> None:
+    if not scan.had_lines:
+        return
+    if not scan.items:
+        meta["offset"] = scan.end_offset
+        state["health"]["malformed"] += scan.trailing_malformed
+        meta["run_hint"] = scan.run_hint
+        meta["last_seen_at"] = utc_now_iso()
+        return
+    if consumed == 0:
+        meta["offset"] = scan.base_offset
+        meta["run_hint"] = scan.run_hint
+        return
+    accepted = scan.items[:consumed]
+    for item in accepted:
+        state["health"]["malformed"] += item.malformed_delta
+        if item.event.get("event_bucket") == "unknown":
+            state["health"]["unknown_events"] += 1
+        if item.sets_ended:
+            meta["ended"] = True
+        if item.sets_start_sent:
+            meta["start_sent"] = True
+        if item.run_t0_s is not None:
+            meta["run_t0_s"] = item.run_t0_s
+    if consumed >= len(scan.items):
+        meta["offset"] = scan.end_offset
+        state["health"]["malformed"] += scan.trailing_malformed
+    else:
+        meta["offset"] = accepted[-1].end_offset
+    meta["run_hint"] = scan.run_hint
     meta["last_seen_at"] = utc_now_iso()
-    return sanitized_events
 
 
 def build_ssh_command(config: SenderConfig) -> list[str]:
@@ -707,21 +1023,107 @@ def _drop_non_user_batch(
     return True
 
 
+def _flush_outbox(
+    config: SenderConfig,
+    state: dict[str, Any],
+    *,
+    now: float,
+    ssh_transport: Callable[[bytes, SenderConfig], dict[str, Any]] | None,
+) -> _FlushResult:
+    outbox = ensure_private_dir(_outbox_dir(config.state_dir))
+    queued = _outbox_files(outbox)
+    next_attempt = float(state["retry"]["next_attempt_at"])
+    sent = 0
+    duplicates = 0
+    deferred = False
+    last_error: str | None = state["retry"]["last_error"]
+    ok = True
+
+    if queued and not config.force_retry and now < next_attempt:
+        return _FlushResult(ok=True, sent=0, duplicates=0, deferred=True, last_error=last_error)
+
+    for batch_path in queued:
+        try:
+            reject_symlink(batch_path)
+            raw = batch_path.read_bytes()
+        except (OSError, SchemaValidationError):
+            _quarantine_outbox_batch(batch_path, config, state)
+            continue
+        if _drop_non_user_batch(batch_path, raw, config, state):
+            continue
+        try:
+            parsed = parse_strict_json_bytes(raw, max_bytes=config.max_batch_bytes)
+            validated = validate_v1_batch(
+                parsed,
+                expected_host=config.host,
+                max_events=config.max_events_per_batch,
+            )
+        except (SchemaValidationError, OverflowError, RecursionError, ValueError):
+            _quarantine_outbox_batch(batch_path, config, state)
+            continue
+
+        try:
+            batch_id = str(validated["batch_id"])
+            if config.mode == "file":
+                ack = _send_batch_file(raw, config)
+            else:
+                transport = ssh_transport or _send_batch_ssh
+                ack = transport(raw, config)
+            if not _verify_ack(ack, expected_host=config.host, expected_batch_id=batch_id):
+                raise RuntimeError("receiver_ack_mismatch")
+            if ack.get("duplicate") is True:
+                duplicates += 1
+            batch_path.unlink()
+            sent += 1
+            state["retry"]["consecutive_failures"] = 0
+            state["retry"]["next_attempt_at"] = 0.0
+            state["retry"]["last_error"] = None
+            state["retry"]["last_sync_at"] = utc_now_iso()
+            last_error = None
+        except Exception as exc:
+            ok = False
+            failures = int(state["retry"]["consecutive_failures"]) + 1
+            delay = min(config.backoff_max_s, config.backoff_base_s * (2 ** (failures - 1)))
+            state["retry"]["consecutive_failures"] = failures
+            state["retry"]["next_attempt_at"] = now + delay
+            error_code = "send_failed"
+            if isinstance(exc, subprocess.TimeoutExpired):
+                error_code = "send_timeout"
+            elif re.fullmatch(
+                r"ssh_exit_-?[0-9]{1,3}|invalid_receiver_ack|receiver_ack_mismatch|offline",
+                str(exc),
+            ):
+                error_code = str(exc)
+            state["retry"]["last_error"] = error_code
+            last_error = error_code
+            break
+
+    return _FlushResult(
+        ok=ok, sent=sent, duplicates=duplicates, deferred=deferred, last_error=last_error
+    )
+
+
 def run_sender_once(
     config: SenderConfig,
     *,
     now_s: Callable[[], float] = time.time,
     ssh_transport: Callable[[bytes, SenderConfig], dict[str, Any]] | None = None,
 ) -> SenderRunResult:
-    """Scan new complete lines, enqueue sanitized batches and attempt upload."""
+    """Flush queued batches first, then scan new complete lines without dropping on full outbox."""
     validate_host_id(config.host)
     if config.mode not in ("ssh", "file"):
         raise ValueError("mode must be 'ssh' or 'file'")
     ensure_private_dir(config.state_dir)
     salt = load_or_create_salt(config.state_dir)
     state = _load_state(config.state_dir)
+    now = now_s()
 
-    all_events: list[dict[str, Any]] = []
+    # Send queued batches first to free outbox capacity before scanning new lines.
+    first_flush = _flush_outbox(config, state, now=now, ssh_transport=ssh_transport)
+    _save_state(config.state_dir, state)
+
+    new_events = 0
+    enqueued = 0
     scanned_files = 0
     is_initial = not bool(state.get("backfill_done", False))
     files_state: dict[str, dict[str, Any]] = state["files"]
@@ -738,36 +1140,51 @@ def run_sender_once(
             candidates = candidates[cutoff:]
             for s_path in skipped:
                 try:
-                    reject_symlink(s_path)
-                    st_skip = s_path.stat()
+                    with _open_regular_nofollow(s_path) as s_fh:
+                        st_skip = os.fstat(s_fh.fileno())
+                        s_hash_header, _, _, _, _ = _read_header_from_fh(s_fh)
+                        skip_partial = False
+                        if int(st_skip.st_size) > 0:
+                            s_fh.seek(int(st_skip.st_size) - 1)
+                            skip_partial = s_fh.read(1) != b"\n"
                 except (OSError, SchemaValidationError):
                     state["health"]["gaps"] += 1
                     continue
                 s_hash = _file_name_hash(s_path.name, salt)
                 present_hashes.add(s_hash)
-                skip_partial = False
-                if int(st_skip.st_size) > 0:
-                    with s_path.open("rb") as s_fh:
-                        s_fh.seek(int(st_skip.st_size) - 1)
-                        skip_partial = s_fh.read(1) != b"\n"
-                files_state[s_hash] = {
+                meta_skip: dict[str, Any] = {
                     "dev": int(st_skip.st_dev),
                     "ino": int(st_skip.st_ino),
                     "offset": int(st_skip.st_size),
                     "ended": True,
                     "skip_partial": skip_partial,
                     "run_t0_s": None,
+                    "start_sent": False,
                 }
+                if s_hash_header is not None:
+                    meta_skip["header_hash"] = s_hash_header
+                files_state[s_hash] = meta_skip
             state["health"]["backfill_truncated"] += len(skipped)
 
+        # Record all present files before scanning so stopping early on a full
+        # outbox never miscounts untouched files as pruned.
         for path in candidates:
-            reject_symlink(path)
+            present_hashes.add(_file_name_hash(path.name, salt))
+
+        initial_seq = int(state["seq"])
+        all_events: list[dict[str, Any]] = []
+        file_entries: list[tuple[dict[str, Any], _FileScanResult, int, int]] = []
+        for path in candidates:
+            try:
+                reject_symlink(path)
+            except (OSError, SchemaValidationError):
+                state["health"]["gaps"] += 1
+                continue
             f_hash = _file_name_hash(path.name, salt)
-            present_hashes.add(f_hash)
             meta = files_state.setdefault(f_hash, {"offset": 0, "ended": False})
             scanned_files += 1
             try:
-                events = _scan_single_file(
+                scan = _scan_single_file(
                     path,
                     meta=meta,
                     salt=salt,
@@ -778,7 +1195,19 @@ def run_sender_once(
             except OSError:
                 state["health"]["gaps"] += 1
                 continue
-            all_events.extend(events)
+            start_idx = len(all_events)
+            if scan.items:
+                state["seq"] = int(scan.items[-1].event["seq"])
+            all_events.extend(item.event for item in scan.items)
+            end_idx = len(all_events)
+            file_entries.append((meta, scan, start_idx, end_idx))
+
+        enqueued, consumed, accepted, _ = _enqueue_events(all_events, config=config, state=state)
+        new_events = accepted
+        for meta, scan, start_idx, end_idx in file_entries:
+            file_consumed = max(0, min(consumed, end_idx) - start_idx)
+            _apply_scan_commit(scan, file_consumed, meta=meta, state=state)
+        state["seq"] = int(all_events[consumed - 1]["seq"]) if consumed > 0 else initial_seq
 
         # Track pruned files (DeskAgent prunes at 50 files).
         disappeared = [h for h in list(files_state.keys()) if h not in present_hashes]
@@ -790,76 +1219,30 @@ def run_sender_once(
         state["backfill_done"] = True
     else:
         state["health"]["gaps"] += 1
-    enqueued = _enqueue_events(all_events, config=config, state=state)
     _save_state(config.state_dir, state)
 
-    # Flush durable outbox respecting retry backoff.
+    sent = first_flush.sent
+    duplicates = first_flush.duplicates
+    deferred = first_flush.deferred
+    last_error = first_flush.last_error
+    ok = first_flush.ok
+
+    if enqueued > 0 and first_flush.ok and not first_flush.deferred:
+        second_flush = _flush_outbox(config, state, now=now, ssh_transport=ssh_transport)
+        sent += second_flush.sent
+        duplicates += second_flush.duplicates
+        deferred = second_flush.deferred
+        last_error = second_flush.last_error
+        ok = second_flush.ok
+        _save_state(config.state_dir, state)
+
     outbox = ensure_private_dir(_outbox_dir(config.state_dir))
-    queued = _outbox_files(outbox)
-    now = now_s()
-    next_attempt = float(state["retry"]["next_attempt_at"])
-    sent = 0
-    duplicates = 0
-    deferred = False
-    last_error: str | None = state["retry"]["last_error"]
-    ok = True
-
-    if queued and not config.force_retry and now < next_attempt:
-        deferred = True
-    else:
-        for batch_path in queued:
-            raw = batch_path.read_bytes()
-            if _drop_non_user_batch(batch_path, raw, config, state):
-                continue
-            try:
-                parsed = parse_strict_json_bytes(raw, max_bytes=config.max_batch_bytes)
-                validated = validate_v1_batch(
-                    parsed,
-                    expected_host=config.host,
-                    max_events=config.max_events_per_batch,
-                )
-                batch_id = str(validated["batch_id"])
-                if config.mode == "file":
-                    ack = _send_batch_file(raw, config)
-                else:
-                    transport = ssh_transport or _send_batch_ssh
-                    ack = transport(raw, config)
-                if not _verify_ack(ack, expected_host=config.host, expected_batch_id=batch_id):
-                    raise RuntimeError("receiver_ack_mismatch")
-                if ack.get("duplicate") is True:
-                    duplicates += 1
-                batch_path.unlink()
-                sent += 1
-                state["retry"]["consecutive_failures"] = 0
-                state["retry"]["next_attempt_at"] = 0.0
-                state["retry"]["last_error"] = None
-                state["retry"]["last_sync_at"] = utc_now_iso()
-                last_error = None
-            except Exception as exc:
-                ok = False
-                failures = int(state["retry"]["consecutive_failures"]) + 1
-                delay = min(config.backoff_max_s, config.backoff_base_s * (2 ** (failures - 1)))
-                state["retry"]["consecutive_failures"] = failures
-                state["retry"]["next_attempt_at"] = now + delay
-                error_code = "send_failed"
-                if isinstance(exc, subprocess.TimeoutExpired):
-                    error_code = "send_timeout"
-                elif re.fullmatch(
-                    r"ssh_exit_-?[0-9]{1,3}|invalid_receiver_ack|receiver_ack_mismatch|offline",
-                    str(exc),
-                ):
-                    error_code = str(exc)
-                state["retry"]["last_error"] = error_code
-                last_error = error_code
-                break
-
-    _save_state(config.state_dir, state)
     pending_after = len(_outbox_files(outbox))
     health = state["health"]
     return SenderRunResult(
         ok=ok,
         scanned_files=scanned_files,
-        new_events=len(all_events),
+        new_events=new_events,
         enqueued_batches=enqueued,
         sent_batches=sent,
         duplicate_batches=duplicates,
@@ -874,6 +1257,7 @@ def run_sender_once(
         deferred_backoff=deferred,
         last_error=last_error,
         skipped_by_origin=dict(state["skipped_by_origin"]),
+        quarantined_batches=int(state["quarantined_batches"]),
     )
 
 
@@ -882,7 +1266,7 @@ def sender_status(state_dir: Path) -> dict[str, Any]:
     state = _load_state(state_dir)
     outbox = _outbox_dir(state_dir)
     queued = _outbox_files(outbox) if outbox.exists() else []
-    total_bytes = sum(p.stat().st_size for p in queued)
+    total_bytes = sum(_file_size_safe(p) for p in queued)
     return {
         "ok": True,
         "backfill_done": bool(state["backfill_done"]),
@@ -892,6 +1276,7 @@ def sender_status(state_dir: Path) -> dict[str, Any]:
         "pending_outbox_bytes": total_bytes,
         "health": dict(state["health"]),
         "skipped_by_origin": dict(state["skipped_by_origin"]),
+        "quarantined_batches": int(state["quarantined_batches"]),
         "retry": dict(state["retry"]),
     }
 

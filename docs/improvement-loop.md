@@ -154,7 +154,8 @@ All directories are created with mode `0700` and files with mode `0600` (symlink
 | Event line max bytes | `65536` |
 | Initial backfill cap | `10` files, `500` lines/file, `256 KiB`/file (EOF cursor on skipped files; `backfill_truncated` counter) |
 | Incremental read cap | `4 MiB` per file per scan |
-| Durable outbox cap | `128` batches / `16 MiB` (`dropped_overflow` counter) |
+| Durable outbox cap | `128` batches / `16 MiB` (cursor held while full; `dropped_overflow` only if empty outbox cannot fit one batch) |
+| Sender quarantine cap | `16` files / `2 MiB` (`0700`/`0600`, oldest evicted; `quarantined_batches` counter) |
 | Raw events retention | `30` days |
 | Aggregate buckets retention | `90` days |
 | Candidate rate limit | `4` candidates/UTC day, `24h` cooldown per finding |
@@ -195,9 +196,9 @@ Common operator actions:
 ## Failure Handling
 
 - **Mini offline / SSH failure:** sender leaves batches in durable outbox, applies exponential backoff (`15s` base, `900s` max), resumes cleanly when reachable.
-- **Outbox overflow:** new events beyond capacity are dropped and counted in `dropped_overflow` (surfaced in `sender status`, `ingestion_health`, and `digest.md`).
+- **Outbox backpressure & quarantine:** the sender flushes queued batches before scanning new lines. When the outbox is full, unread lines stay on disk with the file cursor held (no drop); `dropped_overflow` only increments if an empty outbox cannot fit a single batch. Unreadable or invalid queued batch files are moved to a private, bounded `quarantine/` directory (or unlinked if oversized/symlink), counted in `quarantined_batches`, and skipped without blocking later batches or triggering transport backoff.
 - **Partial / malformed / oversized lines:** partial lines wait for `\n`; malformed or oversized lines are skipped and counted in `malformed`.
-- **Log rotation / replacement / truncation / 50-file pruning:** detected via `(st_dev, st_ino)` and byte size; counters updated in `replaced_files` and `pruned_files`.
+- **Log rotation / replacement / truncation / in-place rewrite / 50-file pruning:** detected via `(st_dev, st_ino)`, byte size, and a SHA-256 hash of line 1 (`run_start`) read through the same file descriptor; a changed header resets the cursor and metadata and increments `gaps`. When initial backfill skips the start of a `user` run (by lines, bytes, or file count), the sanitized `run_start` is sent once for the kept tail.
 - **Duplicate replay:** matching `batch_id` + SHA-256 returns `duplicate: true`; store uses `UNIQUE(event_key)` and `MAX(...)` for monotonic sender health counters. Conflicting bytes for the same `batch_id` are refused (`batch_id_conflict`).
 - **Invalid incoming batch on mini:** quarantined to `invalid_batches` table; never silently dropped.
 - **Dedicated clone `git fetch` failure:** `GIT_TERMINAL_PROMPT=0` prevents hanging; ingestion and digest still complete, edits are deferred (`fetch_status="fetch_failed"`).

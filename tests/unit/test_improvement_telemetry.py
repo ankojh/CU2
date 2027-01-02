@@ -354,9 +354,10 @@ def test_bounded_initial_line_backfill(tmp_path: Path) -> None:
     cfg = config(tmp_path, backfill_lines=2)
     write(cfg, "a.jsonl", raw() + raw("engine_ready", 2) + raw("scene_ready", 3) + raw("result", 4))
     result = run_sender_once(cfg)
-    assert (result.new_events, result.backfill_truncated) == (2, 2)
-    # run_start fell outside the window but still anchors relative time.
-    assert inbox_events(tmp_path / "inbox")[-1]["t_rel_ms"] == 3000.0
+    assert (result.new_events, result.backfill_truncated) == (3, 2)
+    events = inbox_events(tmp_path / "inbox")
+    assert [e["event"] for e in events] == ["run_start", "scene_ready", "result"]
+    assert events[-1]["t_rel_ms"] == 3000.0
 
 
 def test_bounded_initial_file_backfill_first_cycle(tmp_path: Path) -> None:
@@ -376,7 +377,7 @@ def test_files_skipped_by_backfill_stay_skipped_until_appended(tmp_path: Path) -
     write(cfg, "0.jsonl", raw("result", run="r0", at=2, outcome="done"))
     write(cfg, "1.jsonl", raw("result", run="r1", at=2, outcome="done"))
     result = run_sender_once(cfg)
-    assert (result.new_events, result.pruned_files) == (1, 0)
+    assert (result.new_events, result.pruned_files) == (2, 0)
     assert result.skipped_by_origin["test"] == 1
     assert result.skipped_by_origin["missing"] == 0
     events = inbox_events(tmp_path / "inbox")
@@ -404,8 +405,13 @@ def test_initial_backfill_is_bounded_by_bytes(tmp_path: Path) -> None:
     cfg = config(tmp_path, backfill_max_bytes=len(line) * 2 + 5)
     write(cfg, "a.jsonl", raw() + line * 10)
     result = run_sender_once(cfg)
-    assert (result.new_events, result.malformed) == (2, 0)
+    assert (result.new_events, result.malformed) == (3, 0)
     assert result.backfill_truncated >= 1
+    assert [e["event"] for e in inbox_events(tmp_path / "inbox")] == [
+        "run_start",
+        "engine_ready",
+        "engine_ready",
+    ]
     assert run_sender_once(cfg).new_events == 0
     write(cfg, "a.jsonl", line)
     assert run_sender_once(cfg).new_events == 1
@@ -544,15 +550,22 @@ def test_bounded_outbox_surfaces_overflow_to_the_store(tmp_path: Path) -> None:
     )
     write(cfg, "a.jsonl", raw() + raw("engine_ready", 2) + raw("result", 3))
     result = run_sender_once(cfg, ssh_transport=failing_transport)
-    assert (result.pending_outbox, result.dropped_overflow) == (1, 2)
+    assert (result.pending_outbox, result.dropped_overflow, result.new_events) == (1, 0, 1)
 
     deliver = good_transport(tmp_path / "inbox")
     run_sender_once(cfg, ssh_transport=deliver)
     write(cfg, "a.jsonl", raw("interrupt", 4))
     run_sender_once(cfg, ssh_transport=deliver)
+    run_sender_once(cfg, ssh_transport=deliver)
+    assert [e["event"] for e in inbox_events(tmp_path / "inbox")] == [
+        "run_start",
+        "engine_ready",
+        "result",
+        "interrupt",
+    ]
     with ImprovementStore(tmp_path / "db" / "s.sqlite3") as store:
         store.ingest_inbox(tmp_path / "inbox")
-        assert store.list_health()[0]["dropped_overflow"] == 2
+        assert store.list_health()[0]["dropped_overflow"] == 0
 
 
 def test_two_hosts_and_late_batches_keep_exact_counts(tmp_path: Path) -> None:
@@ -776,7 +789,7 @@ def test_revision_survives_backfill_truncation(tmp_path: Path) -> None:
     cfg = config(tmp_path, source_rev="ccccccc", backfill_lines=1)
     write(cfg, "a.jsonl", raw(source_rev="aaaaaaa") + raw("result", 2))
     run_sender_once(cfg)
-    assert [e["source_rev"] for e in inbox_events(tmp_path / "inbox")] == ["aaaaaaa"]
+    assert [e["source_rev"] for e in inbox_events(tmp_path / "inbox")] == ["aaaaaaa", "aaaaaaa"]
 
 
 def test_replaced_file_drops_the_previous_revision(tmp_path: Path) -> None:
@@ -910,8 +923,16 @@ def test_origin_rule_holds_when_run_start_precedes_backfill(
     write(cfg, "a.jsonl", raw("result", 3))
     second = run_sender_once(cfg)
 
-    sent = (2, 1) if header == "user" else (0, 0)
+    sent = (3, 1) if header == "user" else (0, 0)
     assert (first.new_events, second.new_events) == sent
+    if header == "user":
+        events = inbox_events(tmp_path / "inbox")
+        assert [e["event"] for e in events] == [
+            "run_start",
+            "engine_ready",
+            "engine_ready",
+            "result",
+        ]
     assert {e["origin"] for e in inbox_events(tmp_path / "inbox")} <= {"user"}
     assert skipped(cfg, second) == NO_SKIPS | ({} if header == "user" else {header: 1})
 
@@ -1046,3 +1067,208 @@ def test_delivery_units_trigger_on_new_files() -> None:
     assert path["TriggerLimitIntervalSec"] == "0"
     assert unit("service")["Unit"]["StartLimitIntervalSec"] == "0"
     assert unit("timer")["Timer"]["OnUnitActiveSec"] == "15min"
+
+
+# --- SI-1 review fixes ----------------------------------------------------------
+
+
+def test_full_outbox_sends_first_and_holds_cursor_across_files(tmp_path: Path) -> None:
+    cfg = config(
+        tmp_path,
+        mode="ssh",
+        ssh_alias="mini",
+        max_outbox_batches=1,
+        max_events_per_batch=1,
+    )
+    first_file = write(cfg, "a.jsonl", raw(run="r1"))
+    os.utime(first_file, (1, 1))
+    initial = run_sender_once(cfg, now_s=lambda: 100.0, ssh_transport=failing_transport)
+    assert (initial.ok, initial.pending_outbox, initial.dropped_overflow) == (False, 1, 0)
+
+    second_file = write(cfg, "b.jsonl", raw(run="r2") + raw("result", 2, run="r2"))
+    os.utime(second_file, (2, 2))
+    # During backoff, outbox is still full: hold cursor on b.jsonl, drop nothing, prune nothing.
+    during_backoff = run_sender_once(cfg, now_s=lambda: 105.0, ssh_transport=failing_transport)
+    assert (
+        during_backoff.deferred_backoff,
+        during_backoff.new_events,
+        during_backoff.dropped_overflow,
+        during_backoff.pruned_files,
+        during_backoff.pending_outbox,
+    ) == (True, 0, 0, 0, 1)
+
+    # Once backoff clears, sender flushes r1 FIRST, then scans r2 and delivers its events.
+    deliver = good_transport(tmp_path / "inbox")
+    recovered = run_sender_once(cfg, now_s=lambda: 200.0, ssh_transport=deliver)
+    assert (recovered.ok, recovered.sent_batches, recovered.pending_outbox) == (True, 2, 0)
+    run_sender_once(cfg, now_s=lambda: 201.0, ssh_transport=deliver)
+    assert [e["event"] for e in inbox_events(tmp_path / "inbox")] == [
+        "run_start",
+        "run_start",
+        "result",
+    ]
+
+
+def test_empty_outbox_drops_single_batch_exceeding_outbox_bytes(tmp_path: Path) -> None:
+    cfg = config(tmp_path, max_outbox_bytes=128, max_events_per_batch=1)
+    write(cfg, "a.jsonl", raw())
+    result = run_sender_once(cfg)
+    assert (result.ok, result.pending_outbox, result.dropped_overflow) == (True, 0, 1)
+
+
+def test_invalid_and_unreadable_outbox_batches_are_quarantined_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config(tmp_path, mode="ssh", ssh_alias="mini")
+    outbox = cfg.state_dir / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "000000000001-corrupt.json").write_bytes(b"{not json\n")
+    (outbox / "000000000002-badschema.json").write_bytes(b'{"v":99}\n')
+    target = tmp_path / "outside.json"
+    target.write_text("secret", encoding="utf-8")
+    (outbox / "000000000003-link.json").symlink_to(target)
+    unreadable = outbox / "000000000004-unreadable.json"
+    unreadable.write_bytes(b'{"v":1}\n')
+
+    real_read_bytes = Path.read_bytes
+
+    def fail_unreadable(self: Path) -> bytes:
+        if self == unreadable:
+            raise PermissionError(13, "denied")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_unreadable)
+    write(cfg, "a.jsonl", raw())
+    deliver = good_transport(tmp_path / "inbox")
+    result = run_sender_once(cfg, now_s=lambda: 100.0, ssh_transport=deliver)
+
+    assert (result.ok, result.deferred_backoff, result.pending_outbox) == (True, False, 0)
+    assert result.sent_batches == 1
+    assert result.quarantined_batches == 4
+    assert sender.sender_status(cfg.state_dir)["quarantined_batches"] == 4
+    assert sender.sender_status(cfg.state_dir)["retry"]["consecutive_failures"] == 0
+    assert [e["origin"] for e in inbox_events(tmp_path / "inbox")] == ["user"]
+    qdir = cfg.state_dir / "quarantine"
+    assert stat.S_IMODE(qdir.stat().st_mode) == 0o700
+    assert sorted(p.name for p in qdir.iterdir()) == [
+        "000000000001-corrupt.json",
+        "000000000002-badschema.json",
+        "000000000004-unreadable.json",
+    ]
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in qdir.iterdir())
+    assert target.exists()  # symlink itself was removed without touching its target
+
+
+def test_quarantine_is_bounded_and_unlinks_oversized_files(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    outbox = cfg.state_dir / "outbox"
+    outbox.mkdir(parents=True)
+    for idx in range(sender.MAX_QUARANTINE_FILES + 4):
+        bad = outbox / f"{idx:012d}-bad.json"
+        bad.write_bytes(b"{bad\n")
+        os.utime(bad, (idx + 1, idx + 1))
+    oversized = outbox / "999999999999-huge.json"
+    oversized.write_bytes(b"x" * (sender.MAX_QUARANTINE_BYTES + 1))
+
+    result = run_sender_once(cfg)
+    assert result.ok
+    assert result.quarantined_batches == sender.MAX_QUARANTINE_FILES + 5
+    qfiles = sorted(p.name for p in (cfg.state_dir / "quarantine").iterdir())
+    assert len(qfiles) == sender.MAX_QUARANTINE_FILES
+    assert "999999999999-huge.json" not in qfiles
+
+
+def test_rewritten_longer_file_resets_cursor_and_rechecks_origin(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    path = write(cfg, "a.jsonl", raw(run="r1"))
+    inode = path.stat().st_ino
+    first = run_sender_once(cfg)
+    assert first.new_events == 1
+
+    # Rewrite in place (same inode) to a LONGER test run.
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(
+            raw(run="r2", origin="test")
+            + raw("engine_ready", 2, run="r2")
+            + raw("result", 3, run="r2")
+        )
+    assert path.stat().st_ino == inode
+    second = run_sender_once(cfg)
+    assert (second.new_events, second.gaps) == (0, 1)
+    assert skipped(cfg, second) == NO_SKIPS | {"test": 1}
+    assert len(inbox_events(tmp_path / "inbox")) == 1
+
+    # Rewrite in place again (same inode, even longer) to a new user run.
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(
+            raw(run="r3", origin="user")
+            + raw("engine_ready", 2, run="r3")
+            + raw("scene_ready", 3, run="r3")
+            + raw("result", 4, run="r3")
+        )
+    assert path.stat().st_ino == inode
+    third = run_sender_once(cfg)
+    assert (third.new_events, third.gaps) == (4, 2)
+    assert [e["event"] for e in inbox_events(tmp_path / "inbox")] == [
+        "run_start",
+        "run_start",
+        "engine_ready",
+        "scene_ready",
+        "result",
+    ]
+
+
+def test_legacy_state_without_header_hash_rechecks_origin(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    path = write(cfg, "a.jsonl", raw(run="r1"))
+    run_sender_once(cfg)
+    state_path = cfg.state_dir / "tail_state.json"
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    for meta in saved["files"].values():
+        meta.pop("header_hash", None)
+        meta.pop("start_sent", None)
+    state_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    # File rewritten in place to a longer test run before sender restarts.
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(raw(run="r2", origin="test") + raw("result", 2, run="r2"))
+    result = run_sender_once(cfg)
+    assert (result.new_events, result.gaps) == (0, 1)
+    assert skipped(cfg, result) == NO_SKIPS | {"test": 1}
+
+
+def test_backfill_skipped_user_file_sends_run_start_once_on_later_appends(tmp_path: Path) -> None:
+    cfg = config(tmp_path, backfill_files=1)
+    u = write(cfg, "user.jsonl", raw(run="ru", source_rev="aaaaaaa"))
+    t = write(cfg, "test.jsonl", raw(run="rt", origin="test"))
+    n = write(cfg, "new.jsonl", raw(run="rn"))
+    os.utime(u, (1, 1))
+    os.utime(t, (2, 2))
+    os.utime(n, (3, 3))
+    assert run_sender_once(cfg).new_events == 1
+
+    write(cfg, "user.jsonl", raw("engine_ready", 2, run="ru"))
+    write(cfg, "test.jsonl", raw("result", 2, run="rt"))
+    second = run_sender_once(cfg)
+    assert second.new_events == 2
+    assert skipped(cfg, second) == NO_SKIPS | {"test": 1}
+
+    write(cfg, "user.jsonl", raw("result", 3, run="ru"))
+    third = run_sender_once(cfg)
+    assert third.new_events == 1
+    events = [e for e in inbox_events(tmp_path / "inbox") if e["source_rev"] == "aaaaaaa"]
+    assert [(e["event"], e["origin"]) for e in events] == [
+        ("run_start", "user"),
+        ("engine_ready", "user"),
+        ("result", "user"),
+    ]
+
+
+def test_runlog_test_session_reads_small_regular_file_safely() -> None:
+    swift = (REPO / "mac" / "DeskAgent" / "RunLog.swift").read_text(encoding="utf-8")
+    body = swift.split("static func activeTestSession(", 1)[1].split(
+        "static func resolveOrigin(", 1
+    )[0]
+    assert "Data(contentsOf:" not in body
+    for token in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "S_IFREG", "maxTestSessionBytes"):
+        assert token in body

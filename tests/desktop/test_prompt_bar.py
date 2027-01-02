@@ -23205,6 +23205,15 @@ def test_run_origin_resolution(make_origin_agent: Callable[..., Agent], tmp_path
         ], marker
     for marker in (str(now), str(now - 1), str(now + window + 1), "soon", "inf", "nan", ""):
         assert resolve("user", marker) == "user", marker
+    marker_path = tmp_path / "test-session"
+    marker_path.unlink(missing_ok=True)
+    target = tmp_path / "real-marker"
+    target.write_text(str(now + 60), encoding="utf-8")
+    marker_path.symlink_to(target)
+    assert agent.send("resolve", base="user", dir=str(tmp_path), now=now)["origin"] == "user"
+    marker_path.unlink()
+    oversized = f"{now + 60}" + " " * 300
+    assert resolve("user", oversized) == "user"
 
 
 @pytest.mark.macos

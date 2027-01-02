@@ -15,6 +15,7 @@ final class RunLog {
     static let retentionLimit = 50
     static let testSessionMarkerName = "test-session"
     static let maxTestSessionWindow: TimeInterval = 4 * 3600
+    static let maxTestSessionBytes = 256
 
     enum Origin: String {
         case user
@@ -176,11 +177,42 @@ final class RunLog {
         return trimmed
     }()
 
-    /// True when `<supportDir>/test-session` holds a finite epoch expiry in `(now, now + 4h]`.
+    /// True when `<supportDir>/test-session` is a small regular file holding a
+    /// finite epoch expiry in `(now, now + 4h]`.
     static func activeTestSession(supportDir: URL, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
         let marker = supportDir.appendingPathComponent(testSessionMarkerName)
-        guard let data = try? Data(contentsOf: marker),
-              let raw = String(data: data, encoding: .utf8) else {
+        let fd = Darwin.open(marker.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= off_t(maxTestSessionBytes) else {
+            return false
+        }
+
+        let limit = maxTestSessionBytes + 1
+        var buffer = [UInt8](repeating: 0, count: limit)
+        var total = 0
+        while total < limit {
+            let count = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: total), limit - total)
+            }
+            if count > 0 {
+                total += count
+            } else if count == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        guard total > 0, total <= maxTestSessionBytes,
+              let raw = String(data: Data(buffer[0..<total]), encoding: .utf8) else {
             return false
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
