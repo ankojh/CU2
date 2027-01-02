@@ -2369,6 +2369,8 @@ enum Harness {
         var cu20Coordinator: TaskCoordinator?
         var cu20Workers: [String: PromptAgent] = [:]
         var cu20LogDirs: [String: URL] = [:]
+        /// Logs are written in the background: flush them before reading the files.
+        var cu20RunLogs: [String: RunLog] = [:]
         var cu20Permits = DrawPermitStore()
         var cu20CancelOwners: [String] = []
         var cu20ReleasedOwners: [String] = []
@@ -2788,6 +2790,7 @@ enum Harness {
         }
 
         func cu27LogEvents() -> [[String: Any]] {
+            cu20RunLogs["A"]?.flush()
             guard let dir = cu20LogDirs["A"],
                   let files = try? FileManager.default.contentsOfDirectory(
                       at: dir, includingPropertiesForKeys: nil
@@ -2812,6 +2815,7 @@ enum Harness {
         func cu28LogEvents() -> [[String: Any]] {
             var events: [[String: Any]] = []
             for key in ["A", "B"] {
+                cu20RunLogs[key]?.flush()
                 guard let dir = cu20LogDirs[key],
                       let files = try? FileManager.default.contentsOfDirectory(
                         at: dir, includingPropertiesForKeys: nil
@@ -8019,6 +8023,7 @@ enum Harness {
                         stateFileSuffix: key == "A" ? nil : "worker-\(key)",
                         workerID: key == "A" ? nil : "worker-\(key)"
                     )
+                    cu20RunLogs[key] = log
                     // With real gates the worker wires its own, as in the app.
                     let w = try! coord.createWorker(runLog: log, gates: useRealGates ? nil : [PassThroughGate()])
                     if useRealGates {
@@ -8769,6 +8774,7 @@ enum Harness {
                 let aLogDir = baseURL.appendingPathComponent("runs-A", isDirectory: true)
                 cu20LogDirs["A"] = aLogDir
                 let aLog = RunLog(directory: aLogDir, stateFileSuffix: nil, workerID: nil)
+                cu20RunLogs["A"] = aLog
                 let aWorker: PromptAgent
                 do {
                     aWorker = try coord.createWorker(runLog: aLog, gates: nil, actionMode: .background)
@@ -8836,6 +8842,7 @@ enum Harness {
                     let bLogDir = baseURL.appendingPathComponent("runs-B", isDirectory: true)
                     cu20LogDirs["B"] = bLogDir
                     let bLog = RunLog(directory: bLogDir, stateFileSuffix: "worker-B", workerID: "worker-B")
+                    cu20RunLogs["B"] = bLog
                     let bWorker = try! coord.createWorker(runLog: bLog, gates: nil, actionMode: .foreground)
                     cu20Workers["B"] = bWorker
                     cu20Phases["B"] = []
@@ -9422,6 +9429,7 @@ enum Harness {
                     let logDir = baseURL.appendingPathComponent("runs-\(key)", isDirectory: true)
                     cu20LogDirs[key] = logDir
                     let log = RunLog(directory: logDir, stateFileSuffix: suffix, workerID: suffix)
+                    cu20RunLogs[key] = log
                     guard let w = try? coord.createWorker(runLog: log, gates: nil, actionMode: mode) else {
                         return nil
                     }
