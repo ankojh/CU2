@@ -52,11 +52,13 @@ from .publish import (
     DEFAULT_GH_BIN,
     DEFAULT_RELEASE_BRANCH,
     CiReader,
+    CiRerunner,
     _is_ancestor,
     advance_release_branch,
     detect_installed_releases,
     has_in_flight_candidate,
     make_gh_ci_reader,
+    make_gh_ci_rerunner,
     step_publish_pipeline,
 )
 from .research import fetch_arxiv_research, lookup_research, seed_baseline_research
@@ -1706,6 +1708,7 @@ def run_cycle(
     functional_gate: FunctionalGate | None = None,
     research_fetcher: Callable[[str], list[dict[str, str]]] | None = None,
     ci_reader: CiReader | None = None,
+    ci_rerunner: CiRerunner | None = None,
     now_utc: datetime | None = None,
 ) -> CycleResult:
     """Execute one locked improvement cycle on the mini."""
@@ -1881,6 +1884,19 @@ def run_cycle(
                         github_repo=config.github_repo,
                         repo_clone=config.repo_clone,
                     )
+                    active_rerunner = (
+                        ci_rerunner
+                        if ci_rerunner is not None
+                        else (
+                            make_gh_ci_rerunner(
+                                gh_bin=config.gh_bin,
+                                github_repo=config.github_repo,
+                                repo_clone=config.repo_clone,
+                            )
+                            if ci_reader is None
+                            else None
+                        )
+                    )
                     had_in_flight = has_in_flight_candidate(store)
                     if had_in_flight:
                         pub_res = step_publish_pipeline(
@@ -1889,6 +1905,7 @@ def run_cycle(
                             worktrees_dir=wt_root,
                             state_dir=config.state_dir,
                             ci_reader=active_ci,
+                            ci_rerunner=active_rerunner,
                             remote_name=config.remote_name,
                             remote_branch=config.remote_branch,
                             release_branch=config.release_branch,
@@ -1947,6 +1964,7 @@ def run_cycle(
                                 worktrees_dir=wt_root,
                                 state_dir=config.state_dir,
                                 ci_reader=active_ci,
+                                ci_rerunner=active_rerunner,
                                 remote_name=config.remote_name,
                                 remote_branch=config.remote_branch,
                                 release_branch=config.release_branch,
@@ -1969,6 +1987,7 @@ def run_cycle(
                         store,
                         repo_clone=config.repo_clone,
                         ci_reader=active_ci,
+                        ci_rerunner=active_rerunner,
                         remote_name=config.remote_name,
                         remote_branch=config.remote_branch,
                         release_branch=config.release_branch,
