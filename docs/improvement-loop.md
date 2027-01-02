@@ -102,7 +102,7 @@ PYTHONPATH=src python3.12 -m deskagent.improvement.cli --state-dir "$HOME/.local
 ```
 
 Subcommands:
-- `cycle [--inbox-dir] [--digest-dir] [--db-path] [--repo-clone] [--worktrees-dir] [--min-samples 2] [--max-candidates-per-day 1] [--cooldown-hours 24] [--baseline-rev REV] [--no-prune-inbox] [--no-edits] [--no-fetch] [--no-research]`
+- `cycle [--inbox-dir] [--digest-dir] [--db-path] [--repo-clone] [--worktrees-dir] [--min-samples 2] [--max-candidates-per-day 4] [--publish] [--gh-bin PATH] [--github-repo OWNER/REPO] [--ci-timeout-hours 3] [--release-branch release] [--eval-min-samples 10] [--cooldown-hours 24] [--baseline-rev REV] [--no-prune-inbox] [--no-edits] [--no-fetch] [--no-research]`
   - Wires `default_proposal_provider`, `run_trusted_functional_gate`, and `run_trusted_offline_benchmark` by default (pure-Python structural/control-flow verification without executing fetched repository code); iterates ranked eligible issues, skips `deduped_or_cooling`/`no_proposal`, and deduplicates identical `(base_sha, feature_flag)` patches across related findings (e.g. `launch_app` and `bring_to_front`).
 - `ingest [--inbox-dir] [--no-prune-inbox]`
 - `digest [--digest-dir] [--baseline-rev REV] [--print-markdown]`
@@ -153,7 +153,7 @@ All directories are created with mode `0700` and files with mode `0600` (symlink
 | Durable outbox cap | `128` batches / `16 MiB` (`dropped_overflow` counter) |
 | Raw events retention | `30` days |
 | Aggregate buckets retention | `90` days |
-| Candidate rate limit | `1` candidate/day, `24h` cooldown per finding |
+| Candidate rate limit | `4` candidates/UTC day, `24h` cooldown per finding |
 | Candidate diff limit | `<= 3` files, `<= 120` changed lines, allowlisted paths only |
 | Research cache rate limit | `1` lookup per topic per `7` days (offline seeded fallback) |
 | Digest cap | Top `5` issues, max `3` sanitized samples per issue |
@@ -309,7 +309,7 @@ the selected build, host, stage, flow and warm state. A regression or manual
 rollback suppresses that feature on future bases and writes the mini's local
 `disabled_features.json`. This affects consumers of that file only. Reverting
 a release on another host still requires the normal application release process.
-The timer never pushes, merges or replaces a running app.
+When run with `--publish`, the timer advances one candidate at a time through `tested -> pushed -> merged -> released -> kept` (side exits `ci_failed`, `held`, and `regressed -> reverting -> reverted`) using non-forced fast-forward pushes only, gating merges on completed successful `Linux x86-64 CPU (X11 target)` and `macOS 14+ arm64` check runs for the exact SHA (read via `--gh-bin`, default `gh`), re-checking the real diff merge gate, advancing the `release` branch fast-forward only to the newest green `origin/main` commit, detecting installed builds by commit ancestry, and judging live regressions after `10` matching samples. `PAUSE_EDITS` and `DISABLED` stop all pushes, merges, reverts and `release` branch moves. The timer never replaces a running app directly.
 
 ## Optional Mac mini requests for code changes
 
