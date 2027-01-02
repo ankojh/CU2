@@ -14,7 +14,6 @@ from .test_improvement_requests import (
     TEST_FILE,
     TEST_TEXT,
     Webhook,
-    actions,
     gate,
     no_fix_cycle,
     open_request,
@@ -35,9 +34,9 @@ def test_a_result_with_no_work_of_its_own_is_refused(
     """Accepted today: the pipeline then records the commit as merged and may revert it."""
     rid = open_request(world)
     sha = main_sha(world) if which == "request_base" else push_main(world, "person.txt")
-    git(world.seed, "push", "-q", "origin", f"{sha}:refs/heads/improvement/req-{rid}")
+    git(world.seed, "fetch", "-q", "origin")
 
-    code, out = submit(world, capsys, rid, sha)
+    code, out = submit(world, capsys, rid, sha, repo=world.seed)
     if code == 0:
         step(world, FakeCi())
     assert code != 0, (out, [(r["state"], r["merged_sha"]) for r in rows(world)])
@@ -68,7 +67,11 @@ def test_change_inside_a_safety_function_with_a_wrapped_signature_is_held(
 ) -> None:
     """The scope walk stops at the ``) -> bool`` line and never reads the function name."""
     seed(world, {path: before})
-    ok, reason = gate(world, write(path, before.replace("v20 = 20\n", "v20 = 0\n")))
+    ok, reason = gate(
+        world,
+        write(path, before.replace("v20 = 20\n", "v20 = 0\n")),
+        allowed_prefixes=("src/deskagent/learning/", "mac/DeskAgent/"),
+    )
     assert not ok, reason
 
 
@@ -91,11 +94,12 @@ def test_a_closed_request_does_not_block_other_findings(
     world: World, webhook: Webhook, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The ID is hash(base, finding): newer evidence collides and ends the search."""
+    from .test_improvement_requests import profile_lookup
 
     def evidence(rev: str) -> CycleResult:
         world.telemetry(source_rev=rev, duration_ms=500_000)
         world.telemetry(source_rev=rev, duration_ms=500_000)
-        actions(world, ("click",), source_rev=rev, ms=5_000)
+        profile_lookup(world, source_rev=rev, duration_ms=5_000, runs_count=6, driver_warm=True)
         return no_fix_cycle(world)
 
     evidence(REV)

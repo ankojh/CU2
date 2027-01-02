@@ -118,11 +118,15 @@ ALLOWED_EDIT_PREFIXES: tuple[str, ...] = (
     "mac/DeskAgent/FrontWindow.swift",
 )
 
-# Broader edit allowlist and diff limits for SI-4 requested code (still subject
-# to PROHIBITED_PATH_SUBSTRINGS, diff safety checks and pure test additions).
+# Explicit file-level allowlist for SI-4 requested code. Only ordinary files
+# reviewed to hold no approval, grant, cancellation, Stop, takeover, input,
+# credential or spending logic are listed here. PROHIBITED_PATH_SUBSTRINGS and
+# diff safety checks remain enforced as a second layer.
 REQUESTED_EDIT_PREFIXES: tuple[str, ...] = (
-    "src/deskagent/",
-    "mac/DeskAgent/",
+    "src/deskagent/learning/normalize.py",
+    "src/deskagent/improvement/cache_config.json",
+    "src/deskagent/drivers/desktop/frames.py",
+    "mac/DeskAgent/DrawGeometry.swift",
 )
 REQUESTED_MAX_FILES = 10
 REQUESTED_MAX_DIFF_LINES = 400
@@ -204,6 +208,7 @@ PROHIBITED_PATH_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,180}$")
+_ALLOWED_NEW_TEST_RE = re.compile(r"^tests/(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]*\.py$")
 _ALLOWED_IMPROVEMENT_FILES: frozenset[str] = frozenset(
     {
         "src/deskagent/improvement/cache.py",
@@ -379,8 +384,8 @@ def check_candidate_paths(
     """Validate that *rel_path* is safe, allowlisted and not prohibited.
 
     When ``allow_test_additions`` is True (used only by SI-4 requested code and
-    reverts of SI-4 commits), top-level ``tests/`` paths are exempted from the
-    ``tests/`` entry while all other prohibited substrings (including
+    reverts of SI-4 commits), only ``tests/**/test_*.py`` paths are exempted
+    from the ``tests/`` entry while all other prohibited substrings (including
     ``conftest.py`` and pytest configuration) remain unconditionally blocked.
     """
     if not isinstance(rel_path, str) or _SAFE_REL_PATH_RE.fullmatch(rel_path) is None:
@@ -388,7 +393,9 @@ def check_candidate_paths(
     if rel_path.startswith("/") or ".." in rel_path.split("/") or rel_path.startswith("."):
         raise ProposalValidationError(f"path traversal or hidden path refused: {rel_path}")
     lowered = rel_path.lower()
-    is_top_level_test = allow_test_additions and lowered.startswith("tests/")
+    is_top_level_test = (
+        allow_test_additions and _ALLOWED_NEW_TEST_RE.fullmatch(rel_path) is not None
+    )
     for banned in PROHIBITED_PATH_SUBSTRINGS:
         if banned == "tests/" and is_top_level_test:
             continue

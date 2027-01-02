@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -139,6 +140,63 @@ _PY_TEST_DEF_RE = re.compile(
     r"^\s*(?:async\s+)?(?:def\s+(test_[A-Za-z0-9_]*)|class\s+(Test[A-Za-z0-9_]*))"
 )
 _SWIFT_TEST_DEF_RE = re.compile(r"^\s*(?:func\s+(test[A-Za-z0-9_]*))\b")
+_ALLOWED_NEW_TEST_PATH_RE = re.compile(r"^tests/(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]*\.py$")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_URL_HOST_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://(?:[^/@\s]+@)?([A-Za-z0-9.\[\]:-]+)")
+_HOME_PATH_RE = re.compile(
+    r"(?:(?:^|[\s'\"=:(])/(?:Users|home)/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+_IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+_IPV6_CANDIDATE_RE = re.compile(r"(?<![A-Fa-f0-9:])([A-Fa-f0-9:]{3,39})(?![A-Fa-f0-9:])")
+_PRIVATE_HOST_RE = re.compile(
+    r"\b[A-Za-z0-9][A-Za-z0-9-]{0,62}(?:\.[A-Za-z0-9-]{1,63})*"
+    r"\.(?:local|lan|home\.arpa|internal|ts\.net|corp|localdomain|home)\b",
+    re.IGNORECASE,
+)
+_AUTHOR_FQDN_RE = re.compile(
+    r"\b[A-Za-z0-9][A-Za-z0-9-]{0,62}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,}\b"
+)
+_KEY_SECRET_RE = re.compile(
+    r"(?:\b(?:sk|pk|rk|ghp|gho|ghu|ghs|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{4,}"
+    r"|\bbearer\s+\S+"
+    r"|\b(?:akia|asia)[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{20,}"
+    r"|-----BEGIN\s+[A-Z0-9 ]*KEY-----)",
+    re.IGNORECASE,
+)
+_CTRL_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
+)
+_SYNTHETIC_DOMAINS = frozenset(
+    {
+        "example.com",
+        "example.org",
+        "example.net",
+        "localhost",
+        "noreply.github.com",
+        "users.noreply.github.com",
+    }
+)
+_SYNTHETIC_SUFFIXES = (
+    ".example",
+    ".invalid",
+    ".test",
+    ".example.com",
+    ".example.org",
+    ".example.net",
+)
+_SYNTHETIC_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("0.0.0.0/32"),
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("2001:db8::/32"),
+)
+_DISALLOWED_FIXTURE_SCOPES = frozenset({"session", "module", "package"})
 
 
 def _normalize_for_safety_scan(text: str) -> str:
@@ -263,6 +321,76 @@ def _check_scope_and_window(
     return True, "ok"
 
 
+def _is_synthetic_host(host: str) -> bool:
+    h = host.strip().lower().strip("[]").rstrip(".")
+    if not h:
+        return False
+    if h in _SYNTHETIC_DOMAINS or any(h.endswith(suf) for suf in _SYNTHETIC_SUFFIXES):
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return any(addr in net for net in _SYNTHETIC_NETS)
+
+
+def _is_synthetic_ip(raw: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return True  # Not an IP address
+    return any(addr in net for net in _SYNTHETIC_NETS)
+
+
+def _privacy_hit(
+    text: str, *, allow_synthetic: bool = True, check_fqdn: bool = False
+) -> str | None:
+    if _CTRL_BIDI_RE.search(text):
+        return "control_or_bidi"
+    if _KEY_SECRET_RE.search(text):
+        return "secret_or_key"
+    if _HOME_PATH_RE.search(text):
+        return "home_path"
+    for m in _EMAIL_RE.finditer(text):
+        domain = m.group(1)
+        if not (allow_synthetic and _is_synthetic_host(domain)):
+            return "email"
+    for m in _URL_HOST_RE.finditer(text):
+        host = m.group(1)
+        if ":" in host and not host.startswith("["):
+            host = host.split(":", 1)[0]
+        if not (allow_synthetic and _is_synthetic_host(host)):
+            return "url"
+    for m in _IPV4_RE.finditer(text):
+        cand = m.group(1)
+        try:
+            addr = ipaddress.IPv4Address(cand)
+        except ValueError:
+            continue
+        if not (allow_synthetic and any(addr in net for net in _SYNTHETIC_NETS)):
+            return "ip_address"
+    for m in _IPV6_CANDIDATE_RE.finditer(text):
+        cand = m.group(1)
+        if cand.count(":") < 2:
+            continue
+        try:
+            addr6 = ipaddress.IPv6Address(cand)
+        except ValueError:
+            continue
+        if not (allow_synthetic and any(addr6 in net for net in _SYNTHETIC_NETS)):
+            return "ip_address"
+    for m in _PRIVATE_HOST_RE.finditer(text):
+        host = m.group(0)
+        if not (allow_synthetic and _is_synthetic_host(host)):
+            return "hostname"
+    if check_fqdn:
+        for m in _AUTHOR_FQDN_RE.finditer(text):
+            token = m.group(0)
+            if not (allow_synthetic and _is_synthetic_host(token)):
+                return "hostname"
+    return None
+
+
 def _check_commit_messages_sanitized(
     repo: Path,
     base_sha: str,
@@ -278,8 +406,72 @@ def _check_commit_messages_sanitized(
         for line in msg.splitlines():
             if not line.strip():
                 continue
-            if is_sensitive_string(line):
+            if is_sensitive_string(line) or _privacy_hit(line, allow_synthetic=False):
                 return False, "sensitive_commit_message"
+
+    # Also scan author and committer names/emails (synthetic emails allowed).
+    try:
+        meta_proc = _git(
+            repo,
+            "log",
+            "--format=%an%x1f%ae%x1f%cn%x1f%ce%x00",
+            f"{base_sha}..{candidate_sha}",
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "commit_meta_failed"
+    if meta_proc.returncode != 0:
+        return False, "commit_meta_failed"
+    for rec in meta_proc.stdout.split("\x00"):
+        if not rec.strip():
+            continue
+        fields = rec.split("\x1f")
+        if len(fields) != 4:
+            return False, "commit_meta_malformed"
+        author_name, author_email, committer_name, committer_email = fields
+        for name in (author_name, committer_name):
+            if _privacy_hit(name, allow_synthetic=True, check_fqdn=True):
+                return False, "sensitive_commit_author"
+        for email in (author_email, committer_email):
+            if _privacy_hit(email, allow_synthetic=True):
+                return False, "sensitive_commit_author"
+            em = _EMAIL_RE.search(email)
+            if em and not _is_synthetic_host(em.group(1)):
+                return False, "sensitive_commit_author"
+    return True, "ok"
+
+
+def _check_requested_file_privacy(
+    repo: Path,
+    base_sha: str,
+    candidate_sha: str,
+    rel_path: str,
+) -> tuple[bool, str]:
+    hit = _privacy_hit(rel_path, allow_synthetic=True)
+    if hit:
+        return False, _sanitize_reason(f"sensitive_file_path:{hit}:{rel_path}")
+    try:
+        diff_proc = _git(
+            repo,
+            "diff",
+            "--no-renames",
+            "--no-color",
+            "-U0",
+            base_sha,
+            candidate_sha,
+            "--",
+            rel_path,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "privacy_diff_failed"
+    if diff_proc.returncode != 0:
+        return False, "privacy_diff_failed"
+    for line in diff_proc.stdout.splitlines():
+        if line.startswith(("+++ ", "--- ", "@@")):
+            continue
+        if line.startswith("+"):
+            line_hit = _privacy_hit(line[1:], allow_synthetic=True)
+            if line_hit:
+                return False, _sanitize_reason(f"sensitive_added_line:{line_hit}:{rel_path}")
     return True, "ok"
 
 
@@ -299,6 +491,222 @@ def _collect_test_names(lines: list[str], rel_path: str) -> set[str]:
     return names
 
 
+def _is_literal_expr(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
+        return _is_literal_expr(node.operand)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_literal_expr(elt) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            k is not None and _is_literal_expr(k) and _is_literal_expr(v)
+            for k, v in zip(node.keys, node.values, strict=True)
+        )
+    return False
+
+
+def _is_docstring_stmt(stmt: ast.stmt) -> bool:
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
+
+
+def _target_root_name(node: ast.expr) -> str | None:
+    cur: ast.expr = node
+    while isinstance(cur, (ast.Attribute, ast.Subscript)):
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        return cur.id
+    return None
+
+
+def _iter_assignment_targets(node: ast.expr) -> list[ast.expr]:
+    if isinstance(node, (ast.Tuple, ast.List)):
+        out: list[ast.expr] = []
+        for elt in node.elts:
+            out.extend(_iter_assignment_targets(elt))
+        return out
+    if isinstance(node, ast.Starred):
+        return _iter_assignment_targets(node.value)
+    return [node]
+
+
+def _check_fixture_decorator(dec: ast.expr, rel_path: str) -> tuple[bool, str]:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    is_fixture = (isinstance(target, ast.Name) and target.id == "fixture") or (
+        isinstance(target, ast.Attribute) and target.attr == "fixture"
+    )
+    if not is_fixture:
+        return True, "ok"
+    if isinstance(dec, ast.Call):
+        for kw in dec.keywords:
+            if kw.arg == "autouse":
+                if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    return False, _sanitize_reason(f"test_autouse_fixture:{rel_path}")
+            elif kw.arg == "scope" and not (
+                isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+                and kw.value.value not in _DISALLOWED_FIXTURE_SCOPES
+            ):
+                return False, _sanitize_reason(f"test_broad_fixture_scope:{rel_path}")
+    return True, "ok"
+
+
+def _is_real_test_body(body: list[ast.stmt]) -> bool:
+    stmts = body[1:] if body and _is_docstring_stmt(body[0]) else body
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        ):
+            continue
+        if isinstance(stmt, ast.Return) and stmt.value is None:
+            continue
+        return True
+    return False
+
+
+def _validate_new_test_ast(source: str, rel_path: str) -> tuple[bool, str]:
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError:
+        return False, _sanitize_reason(f"test_syntax_error:{rel_path}")
+
+    imported_names: set[str] = set()
+    has_real_test = False
+
+    def _check_func(
+        node: ast.FunctionDef | ast.AsyncFunctionDef, *, in_test_class: bool
+    ) -> tuple[bool, str]:
+        nonlocal has_real_test
+        if node.name.startswith("pytest_"):
+            return False, _sanitize_reason(f"test_config_hook:{rel_path}")
+        for dec in node.decorator_list:
+            ok, reason = _check_fixture_decorator(dec, rel_path)
+            if not ok:
+                return False, reason
+        if (
+            node.name.startswith("test_")
+            and (in_test_class or node in tree.body)
+            and _is_real_test_body(node.body)
+        ):
+            has_real_test = True
+        return True, "ok"
+
+    for idx, stmt in enumerate(tree.body):
+        if idx == 0 and _is_docstring_stmt(stmt):
+            continue
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                imported_names.add(local)
+            continue
+        if isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name == "*":
+                    return False, _sanitize_reason(f"test_star_import:{rel_path}")
+                imported_names.add(alias.asname or alias.name)
+            continue
+        if isinstance(stmt, ast.Assign):
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                return False, _sanitize_reason(f"test_disallowed_module_stmt:{rel_path}")
+            name = stmt.targets[0].id
+            if name == "pytestmark":
+                return False, _sanitize_reason(f"test_config_hook:{rel_path}")
+            if not _is_literal_expr(stmt.value):
+                return False, _sanitize_reason(f"test_non_literal_constant:{rel_path}")
+            continue
+        if isinstance(stmt, ast.AnnAssign):
+            if not isinstance(stmt.target, ast.Name) or stmt.value is None:
+                return False, _sanitize_reason(f"test_disallowed_module_stmt:{rel_path}")
+            if stmt.target.id == "pytestmark":
+                return False, _sanitize_reason(f"test_config_hook:{rel_path}")
+            if not _is_literal_expr(stmt.value):
+                return False, _sanitize_reason(f"test_non_literal_constant:{rel_path}")
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            ok, reason = _check_func(stmt, in_test_class=False)
+            if not ok:
+                return False, reason
+            continue
+        if isinstance(stmt, ast.ClassDef):
+            in_test_class = stmt.name.startswith("Test")
+            for c_idx, c_stmt in enumerate(stmt.body):
+                if c_idx == 0 and _is_docstring_stmt(c_stmt):
+                    continue
+                if isinstance(c_stmt, ast.Pass):
+                    continue
+                if isinstance(c_stmt, ast.Assign):
+                    if (
+                        len(c_stmt.targets) != 1
+                        or not isinstance(c_stmt.targets[0], ast.Name)
+                        or not _is_literal_expr(c_stmt.value)
+                    ):
+                        return False, _sanitize_reason(f"test_disallowed_class_stmt:{rel_path}")
+                    continue
+                if isinstance(c_stmt, ast.AnnAssign):
+                    if (
+                        not isinstance(c_stmt.target, ast.Name)
+                        or c_stmt.value is None
+                        or not _is_literal_expr(c_stmt.value)
+                    ):
+                        return False, _sanitize_reason(f"test_disallowed_class_stmt:{rel_path}")
+                    continue
+                if isinstance(c_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    ok, reason = _check_func(c_stmt, in_test_class=in_test_class)
+                    if not ok:
+                        return False, reason
+                    continue
+                return False, _sanitize_reason(f"test_disallowed_class_stmt:{rel_path}")
+            continue
+        return False, _sanitize_reason(f"test_disallowed_module_stmt:{rel_path}")
+
+    # Walk entire AST to block mutations of any imported module/name and nested fixtures/hooks.
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("pytest_"):
+                return False, _sanitize_reason(f"test_config_hook:{rel_path}")
+            for dec in node.decorator_list:
+                ok, reason = _check_fixture_decorator(dec, rel_path)
+                if not ok:
+                    return False, reason
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                for sub in _iter_assignment_targets(tgt):
+                    root = _target_root_name(sub)
+                    if root is not None and root in imported_names:
+                        return False, _sanitize_reason(f"test_mutates_import:{rel_path}")
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            root = _target_root_name(node.target)
+            if root is not None and root in imported_names:
+                return False, _sanitize_reason(f"test_mutates_import:{rel_path}")
+        elif isinstance(node, ast.Delete):
+            for tgt in node.targets:
+                root = _target_root_name(tgt)
+                if root is not None and root in imported_names:
+                    return False, _sanitize_reason(f"test_mutates_import:{rel_path}")
+        elif isinstance(node, ast.NamedExpr):
+            root = _target_root_name(node.target)
+            if root is not None and root in imported_names:
+                return False, _sanitize_reason(f"test_mutates_import:{rel_path}")
+        elif isinstance(node, ast.Call) and (
+            isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr") and node.args
+        ):
+            root = _target_root_name(node.args[0])
+            if root is not None and root in imported_names:
+                return False, _sanitize_reason(f"test_mutates_import:{rel_path}")
+
+    if not has_real_test:
+        return False, _sanitize_reason(f"test_missing_real_test:{rel_path}")
+    return True, "ok"
+
+
 def _check_test_diff_additions(
     repo: Path,
     base_sha: str,
@@ -306,68 +714,18 @@ def _check_test_diff_additions(
     rel_path: str,
     status: str,
 ) -> tuple[bool, str]:
-    if status == "D":
-        return False, _sanitize_reason(f"test_file_deleted:{rel_path}")
-    try:
-        diff_proc = _git(
-            repo,
-            "diff",
-            "--no-renames",
-            "--no-color",
-            "-U0",
-            base_sha,
-            candidate_sha,
-            "--",
-            rel_path,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return False, "test_diff_failed"
-    if diff_proc.returncode != 0:
-        return False, "test_diff_failed"
-    old_lines: list[str] | None = None
-    existing_names: set[str] = set()
-    if status == "M":
-        old_lines = _read_blob_lines(repo, base_sha, rel_path)
-        if old_lines is None:
-            return False, _sanitize_reason(f"test_blob_unreadable:{rel_path}")
-        existing_names = _collect_test_names(old_lines, rel_path)
-    added_lines: list[str] = []
-    hunk_headers: list[str] = []
-    for line in diff_proc.stdout.splitlines():
-        if line.startswith("+++ ") or line.startswith("--- "):
-            continue
-        if line.startswith("@@"):
-            hunk_headers.append(line)
-            continue
-        if line.startswith("\\"):
-            # "\ No newline at end of file" indicates the previous line was altered.
-            if status == "M":
-                return False, _sanitize_reason(f"existing_test_modified:{rel_path}")
-            continue
-        if line.startswith("-"):
-            return False, _sanitize_reason(f"existing_test_modified:{rel_path}")
-        if line.startswith("+"):
-            added_lines.append(line[1:])
-    if status == "M" and old_lines is not None:
-        for header in hunk_headers:
-            m = _HUNK_HEADER_RE.match(header)
-            if not m:
-                return False, _sanitize_reason(f"existing_test_modified:{rel_path}")
-            old_start = int(m.group("old_start"))
-            old_count = int(m.group("old_count")) if m.group("old_count") is not None else 1
-            # Pure additions to an existing test file must strictly append at EOF.
-            if old_count != 0 or old_start < len(old_lines):
-                return False, _sanitize_reason(f"existing_test_mid_file_edit:{rel_path}")
-    added_blob = "\n".join(added_lines)
-    if status == "M":
-        if _TEST_WEAKENING_RE.search(added_blob):
-            return False, _sanitize_reason(f"test_weakening_mark:{rel_path}")
-        redefined = existing_names & _collect_test_names(added_lines, rel_path)
-        if redefined:
-            return False, _sanitize_reason(f"existing_test_redefined:{rel_path}")
-    if _TEST_CONFIG_HOOK_RE.search(added_blob):
+    del base_sha  # Only brand-new test files are allowed for requested code.
+    if status != "A":
+        return False, _sanitize_reason(f"test_file_not_new:{status}:{rel_path}")
+    if _ALLOWED_NEW_TEST_PATH_RE.fullmatch(rel_path) is None:
+        return False, _sanitize_reason(f"test_file_invalid_path:{rel_path}")
+    new_lines = _read_blob_lines(repo, candidate_sha, rel_path)
+    if new_lines is None:
+        return False, _sanitize_reason(f"test_blob_unreadable:{rel_path}")
+    source = "\n".join(new_lines)
+    if _TEST_CONFIG_HOOK_RE.search(source):
         return False, _sanitize_reason(f"test_config_hook:{rel_path}")
-    return True, "ok"
+    return _validate_new_test_ast(source, rel_path)
 
 
 def _check_requested_diff_safety(
@@ -375,7 +733,10 @@ def _check_requested_diff_safety(
     base_sha: str,
     candidate_sha: str,
     rel_path: str,
+    status: str = "M",
 ) -> tuple[bool, str]:
+    if status not in ("A", "M", "D"):
+        return False, _sanitize_reason(f"safety_unsupported_status:{status}:{rel_path}")
     try:
         diff_proc = _git(
             repo,
@@ -395,8 +756,14 @@ def _check_requested_diff_safety(
 
     old_lines: list[str] | None = None
     new_lines: list[str] | None = None
-    old_loaded = False
-    new_loaded = False
+    if status != "A":
+        old_lines = _read_blob_lines(repo, base_sha, rel_path)
+        if old_lines is None:
+            return False, _sanitize_reason(f"safety_old_blob_unreadable:{rel_path}")
+    if status != "D":
+        new_lines = _read_blob_lines(repo, candidate_sha, rel_path)
+        if new_lines is None:
+            return False, _sanitize_reason(f"safety_new_blob_unreadable:{rel_path}")
 
     for line in diff_proc.stdout.splitlines():
         if line.startswith("+++ ") or line.startswith("--- "):
@@ -404,7 +771,7 @@ def _check_requested_diff_safety(
         if line.startswith("@@"):
             m = _HUNK_HEADER_RE.match(line)
             if not m:
-                continue
+                return False, _sanitize_reason(f"safety_hunk_unparseable:{rel_path}")
             ctx = m.group("ctx")
             if ctx:
                 hit = _safety_hit(ctx)
@@ -414,12 +781,6 @@ def _check_requested_diff_safety(
             old_count = int(m.group("old_count")) if m.group("old_count") is not None else 1
             new_start = int(m.group("new_start"))
             new_count = int(m.group("new_count")) if m.group("new_count") is not None else 1
-            if not old_loaded:
-                old_lines = _read_blob_lines(repo, base_sha, rel_path)
-                old_loaded = True
-            if not new_loaded:
-                new_lines = _read_blob_lines(repo, candidate_sha, rel_path)
-                new_loaded = True
             if old_lines is not None:
                 ok, reason = _check_scope_and_window(old_lines, old_start, old_count, rel_path)
                 if not ok:
@@ -997,10 +1358,15 @@ def check_merge_gate(
         return False, f"too_many_lines:{total_lines}>{line_limit}"
 
     if requested_code:
+        if tokens[1] != base_sha:
+            return False, "not_single_commit_on_base"
         msg_ok, msg_reason = _check_commit_messages_sanitized(repo, base_sha, candidate_sha)
         if not msg_ok:
             return False, msg_reason
         for rel_path in touched:
+            p_ok, p_reason = _check_requested_file_privacy(repo, base_sha, candidate_sha, rel_path)
+            if not p_ok:
+                return False, p_reason
             if rel_path.lower().startswith("tests/"):
                 t_ok, t_reason = _check_test_diff_additions(
                     repo, base_sha, candidate_sha, rel_path, file_statuses[rel_path]
@@ -1009,7 +1375,7 @@ def check_merge_gate(
                     return False, t_reason
             else:
                 s_ok, s_reason = _check_requested_diff_safety(
-                    repo, base_sha, candidate_sha, rel_path
+                    repo, base_sha, candidate_sha, rel_path, file_statuses[rel_path]
                 )
                 if not s_ok:
                     return False, s_reason

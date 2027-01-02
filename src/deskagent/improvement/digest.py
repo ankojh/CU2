@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .analyzer import RankedIssue, rank_issues
-from .handoff import requests_summary
+from .handoff import is_requestable_code_location, requests_summary
 from .publish import pipeline_summary
 from .research import sanitize_generic_terms
 from .schema import atomic_write_private, is_sensitive_string, utc_now_iso
@@ -134,7 +134,13 @@ def build_evidence_payload(
         "outcomes": _outcome_totals(store),
         "reading": _reading_for(store, leading) if leading else None,
         "cache": _cache_totals(store),
-        "issues": [issue.to_dict() for issue in top_issues[:5]],
+        "issues": [
+            {
+                **issue.to_dict(),
+                "needs_person": not is_requestable_code_location(issue.code_location),
+            }
+            for issue in top_issues[:5]
+        ],
         "patterns": [
             {
                 "pattern_id": p["pattern_id"],
@@ -258,8 +264,9 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
                 f"incomplete={issue['incomplete_count']}, failures={issue['failure_count']}, retries={issue['retry_count']}, "
                 f"top_errors={err_txt}"
             )
+            person_suffix = " | **Action**: needs a person" if issue.get("needs_person") else ""
             lines.append(
-                f"- **Confidence**: {issue['confidence']} | **Code**: `{issue['code_location']}`"
+                f"- **Confidence**: {issue['confidence']} | **Code**: `{issue['code_location']}`{person_suffix}"
             )
             lines.append(f"- **Experiment**: {issue['recommended_experiment']}")
             lines.append(f"- **Samples (ms)**: {issue['samples_ms'][:3]}")
@@ -369,6 +376,7 @@ def render_digest_markdown(evidence: dict[str, Any]) -> str:
             f" | **Submitted**: `{counts_r.get('submitted', 0)}`"
             f" | **Rejected**: `{counts_r.get('rejected', 0)}`"
             f" | **Expired**: `{counts_r.get('expired', 0)}`"
+            f" | **Undelivered**: `{counts_r.get('undelivered', 0)}`"
         )
         for req in list(requests.get("open") or []) + list(requests.get("finished") or []):
             sha_part = (
