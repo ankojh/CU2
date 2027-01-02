@@ -1408,51 +1408,6 @@ def _check_same_volume(config: UpdaterConfig) -> None:
         )
 
 
-def _backup_try_key(app_path: Path) -> str:
-    rev = read_bundle_revision(app_path) or ""
-    return f"{app_path}|{rev}"
-
-
-def _find_fallback_backup(
-    config: UpdaterConfig,
-    backup_root: Path,
-    tried_keys: set[str],
-    run: CommandRunner,
-) -> tuple[Path, Path, str] | None:
-    """Return newest owned, non-symlink, signature-good ``*/DeskAgent.app`` not yet tried."""
-    if not backup_root.is_dir() or backup_root.is_symlink():
-        return None
-    uid = os.getuid()
-    candidates: list[tuple[float, str, Path, Path]] = []
-    with contextlib.suppress(OSError):
-        for entry in os.scandir(backup_root):
-            try:
-                dir_st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != uid:
-                continue
-            parent_dir = Path(entry.path)
-            app_path = parent_dir / "DeskAgent.app"
-            try:
-                app_st = os.lstat(app_path)
-            except OSError:
-                continue
-            if not stat.S_ISDIR(app_st.st_mode) or app_st.st_uid != uid:
-                continue
-            if not _is_within_dir(app_path, backup_root):
-                continue
-            candidates.append((dir_st.st_mtime, entry.name, parent_dir, app_path))
-    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    for _, _, parent_dir, app_path in candidates:
-        key = _backup_try_key(app_path)
-        if key in tried_keys:
-            continue
-        if _check_bundle_health(config, app_path, run) == "good":
-            return parent_dir, app_path, key
-    return None
-
-
 def _is_displaced_dir(path: Path | None, backup_root: Path) -> bool:
     return (
         path is not None
@@ -1570,7 +1525,28 @@ def _restore_backup_app(
         displaced_app=str(displaced_app) if displaced_app is not None else "",
         failed_target_rev=failed_target_rev,
     )
-    os.rename(backup_app, config.app_path)
+    try:
+        os.rename(backup_app, config.app_path)
+    except OSError:
+        # The backup cannot be moved (for example locked in Finder). Put the
+        # displaced app back instead of leaving no app in place.
+        if displaced_app is None or not displaced_app.is_dir():
+            raise
+        os.rename(displaced_app, config.app_path)
+        _cleanup_displaced_dir(displaced_dir, backup_root)
+        _write_pending_install(
+            pending_file,
+            phase="rolling_back",
+            dest=config.app_path,
+            backup_dir=str(backup_dir) if backup_dir is not None else "",
+            backup_app=str(backup_app),
+            stage_app="",
+            old_rev=old_rev,
+            target_rev=old_rev,
+            tried_both=True,
+            failed_target_rev=failed_target_rev,
+        )
+        return _launch_and_confirm_app(config, run), True
     if backup_dir is not None:
         with contextlib.suppress(OSError):
             backup_dir.rmdir()
@@ -1845,57 +1821,6 @@ def _recover_pending_install(
         internal["recovery_hold_kind"] = None
         internal["recovery_unknown_attempts"] = 0
         internal["recovery_error_attempts"] = 0
-        internal["recovery_tried_backups"] = []
-
-    def _load_tried_backups() -> list[str]:
-        raw_list = internal.get("recovery_tried_backups")
-        if not isinstance(raw_list, list):
-            return []
-        return [item for item in raw_list if isinstance(item, str) and item]
-
-    def _try_fallback_backup() -> tuple[bool, bool, bool]:
-        """Try newest untried good copy in install-backups.
-
-        Returns ``(attempted, restored_ok, kept_displaced)``.
-        """
-        tried_list = _load_tried_backups()
-        found = _find_fallback_backup(config, backup_root, set(tried_list), run)
-        if found is None:
-            return False, False, False
-        fb_dir, fb_app, fb_key = found
-        live_pid = _find_app_pid(config, run)
-        if live_pid is not None and (
-            _is_prompt_or_worker_running(config, run) is not None
-            or not _stop_app_process(config, live_pid, run)
-        ):
-            return False, False, False
-        tried_list.append(fb_key)
-        internal["recovery_tried_backups"] = tried_list
-        _save_state(config, internal)
-        fb_ok, fb_kept = _restore_backup_app(
-            config,
-            pending_file,
-            fb_app,
-            fb_dir,
-            old_rev,
-            run,
-            backup_root=backup_root,
-            existing_displaced_app=displaced_app,
-            existing_displaced_dir=displaced_dir,
-            failed_target_rev=rollback_failed_target,
-        )
-        if not fb_ok and fb_kept:
-            # Record the displaced copy that just failed in dest so fallback
-            # does not swap the same two failing copies back and forth.
-            updated = _read_json_dict(pending_file)
-            disp_raw = updated.get("backup_app") if updated else None
-            if isinstance(disp_raw, str) and disp_raw:
-                disp_key = _backup_try_key(Path(disp_raw))
-                if disp_key not in tried_list:
-                    tried_list.append(disp_key)
-                    internal["recovery_tried_backups"] = tried_list
-                    _save_state(config, internal)
-        return True, fb_ok, fb_kept
 
     def recovery_backoff_fail(
         code: str,
@@ -1954,23 +1879,9 @@ def _recover_pending_install(
             )
         )
 
-    # Nothing to recover in the record: before treating this as a first install,
-    # check for any unnamed good copy in install-backups.
+    # Nothing to recover: no app and no backup (e.g. interrupted first install
+    # before moving the staged app into place). Clear and proceed normally.
     if not has_app and not has_backup:
-        fb_tried, fb_ok, fb_kept = _try_fallback_backup()
-        if fb_tried:
-            if not fb_ok:
-                msg = (
-                    "Previous install was interrupted; restored fallback backup but it did not stay running; keeping other copy and will retry launching."
-                    if fb_kept
-                    else "Previous install was interrupted; restored fallback backup but it did not stay running; will retry launching."
-                )
-                internal.update(last_error="install_failed", reason=msg)
-                return recovery_backoff_fail("install_failed", msg, allow_newer_release=True)
-            return clear_and_report_restored(
-                "install_interrupted",
-                "Previous install was interrupted; restored previous app.",
-            )
         clear_pending_and_temp()
         _save_state(config, internal)
         return None
@@ -2162,23 +2073,6 @@ def _recover_pending_install(
                 "install_failed",
                 "Interrupted install failed to start; restored previous app.",
             )
-        # Last resort: no usable untried backup is named in the record, so look
-        # for another good, owned, non-symlink copy in install-backups.
-        if bundle_health == "broken" or _find_app_pid(config, run) is None:
-            fb_tried, fb_ok, fb_kept = _try_fallback_backup()
-            if fb_tried:
-                if not fb_ok:
-                    msg = (
-                        "Interrupted install failed to start; restored fallback backup but it did not stay running; keeping other copy and will retry launching."
-                        if fb_kept
-                        else "Interrupted install failed to start; restored fallback backup but it did not stay running; will retry launching."
-                    )
-                    internal.update(last_error="install_failed", reason=msg)
-                    return recovery_backoff_fail("install_failed", msg, allow_newer_release=True)
-                return clear_and_report_restored(
-                    "install_failed",
-                    "Interrupted install failed to start; restored previous app.",
-                )
         # Keep pending record and retry with recovery backoff (never blocks forever).
         msg = (
             "Both installed and backup apps failed to start; keeping backup and will retry launching."
@@ -2444,6 +2338,8 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
     pending_file = config.state_dir / PENDING_INSTALL_FILENAME
 
     failed_with_exception = False
+    retry_at = internal.get("recovery_next_retry_at")
+    waiting = isinstance(retry_at, (int, float)) and now < float(retry_at)
     try:
         # Finish or undo any interrupted swap before cleaning staging or trusting
         # the installed revision stamp.
@@ -2510,7 +2406,8 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         except Exception:
             os.close(lock_fd)
             raise
-    if not failed_with_exception and internal.get("recovery_error_attempts"):
+    # Only a real recovery attempt ends the streak, not a cycle that just waits.
+    if not failed_with_exception and not waiting and internal.get("recovery_error_attempts"):
         internal["recovery_error_attempts"] = 0
         with contextlib.suppress(OSError):
             _save_state(config, internal)
@@ -2903,7 +2800,6 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
                     recovery_hold_kind=None,
                     recovery_unknown_attempts=0,
                     recovery_error_attempts=0,
-                    recovery_tried_backups=[],
                     attempts=0,
                     next_retry_at=None,
                     last_error=None,
