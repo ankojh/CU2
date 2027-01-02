@@ -1020,190 +1020,105 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
     _remove_tree(config.state_dir / "build")
     _remove_tree(config.state_dir / "stage")
 
+    def emit(
+        state: UpdaterState,
+        *,
+        available: str | None = None,
+        build_kind: BuildKind | None = None,
+        last_error: str | None = None,
+        reason: str | None = None,
+        attempts: int | None = None,
+        next_retry_at: float | None = None,
+        installed_rev: str | None = None,
+        save: bool = True,
+        ts: float | None = None,
+    ) -> dict[str, Any]:
+        if save:
+            _save_state(config, internal)
+        return _write_status(
+            config,
+            state=state,
+            installed=installed if installed_rev is None else installed_rev,
+            available=available,
+            build_kind=build_kind,
+            last_error=last_error,
+            reason=reason,
+            attempts=int(internal.get("attempts") or 0) if attempts is None else attempts,
+            next_retry_at=next_retry_at,
+            last_checked_at=checked_at,
+            last_installed_at=internal.get("last_installed_at"),
+            now=now if ts is None else ts,
+        )
+
+    def reset_ready(reason: str | None = None, *, clear_block: bool = False) -> None:
+        _remove_tree(config.state_dir / "ready")
+        internal["ready_sha"] = None
+        internal["ready_build_kind"] = None
+        internal["last_error"] = None
+        internal["reason"] = reason
+        if clear_block:
+            internal["blocked_sha"] = None
+
+    def retry_fail(exc: _UpdaterError, target_sha: str, build_kind: BuildKind | None) -> dict[str, Any]:
+        return _record_retryable_failure(
+            config, internal, installed=installed, target_sha=target_sha,
+            build_kind=build_kind, code=exc.code, reason=exc.reason, now=now, checked_at=checked_at,
+        )
+
+    reason_map = {
+        "deferred_busy": "Waiting for the current task to finish.",
+        "deferred_cooldown": "Waiting 5 minutes after the last task.",
+        "deferred_locked": "Waiting for the screen to unlock.",
+    }
+
     try:
         try:
             target_sha = _ensure_clone_and_fetch(config, run)
-        except UpdaterBlocked as exc:
-            internal["last_error"] = exc.code
-            internal["reason"] = exc.reason
-            internal["last_checked_at"] = checked_at
-            _save_state(config, internal)
-            return _write_status(
-                config,
-                state="blocked",
-                installed=installed,
-                available=internal.get("target_sha"),
-                build_kind=None,
-                last_error=exc.code,
-                reason=exc.reason,
-                attempts=int(internal.get("attempts") or 0),
-                next_retry_at=None,
-                last_checked_at=checked_at,
-                last_installed_at=internal.get("last_installed_at"),
-                now=now,
-            )
-        except UpdaterRetryableError as exc:
-            internal["last_error"] = exc.code
-            internal["reason"] = exc.reason
-            internal["last_checked_at"] = checked_at
-            _save_state(config, internal)
-            return _write_status(
-                config,
-                state="failed",
-                installed=installed,
-                available=internal.get("target_sha"),
-                build_kind=None,
-                last_error=exc.code,
-                reason=exc.reason,
-                attempts=int(internal.get("attempts") or 0),
-                next_retry_at=None,
-                last_checked_at=checked_at,
-                last_installed_at=internal.get("last_installed_at"),
-                now=now,
-            )
+        except (UpdaterBlocked, UpdaterRetryableError) as exc:
+            internal.update(last_error=exc.code, reason=exc.reason, last_checked_at=checked_at)
+            state: UpdaterState = "blocked" if isinstance(exc, UpdaterBlocked) else "failed"
+            return emit(state, available=internal.get("target_sha"), last_error=exc.code, reason=exc.reason)
 
         if internal.get("target_sha") != target_sha:
             if internal.get("ready_sha") != target_sha:
                 _remove_tree(config.state_dir / "ready")
-            internal["target_sha"] = target_sha
-            internal["attempts"] = 0
-            internal["next_retry_at"] = None
-            internal["blocked_sha"] = None
-            internal["last_error"] = None
-            internal["reason"] = None
-            internal["ready_sha"] = None
-            internal["ready_build_kind"] = None
+            internal.update(
+                target_sha=target_sha, attempts=0, next_retry_at=None, blocked_sha=None,
+                last_error=None, reason=None, ready_sha=None, ready_build_kind=None,
+            )
         internal["last_checked_at"] = checked_at
 
         build_kind: BuildKind
         if installed is not None:
             installed_full = _resolve_commit_in_repo(config, installed, run)
             if installed_full is None:
-                internal["blocked_sha"] = target_sha
-                internal["last_error"] = "installed_revision_missing_in_repo"
-                internal["reason"] = "Installed build is not in release history; leaving it untouched."
-                _remove_tree(config.state_dir / "ready")
-                internal["ready_sha"] = None
-                _save_state(config, internal)
-                return _write_status(
-                    config,
-                    state="blocked",
-                    installed=installed,
-                    available=target_sha,
-                    build_kind=None,
-                    last_error="installed_revision_missing_in_repo",
-                    reason=str(internal["reason"]),
-                    attempts=0,
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
-                )
+                msg = "Installed build is not in release history; leaving it untouched."
+                reset_ready(msg)
+                internal.update(blocked_sha=target_sha, last_error="installed_revision_missing_in_repo")
+                return emit("blocked", available=target_sha, last_error="installed_revision_missing_in_repo", reason=msg, attempts=0)
             if installed_full == target_sha:
-                _remove_tree(config.state_dir / "ready")
-                internal["ready_sha"] = None
-                internal["ready_build_kind"] = None
-                internal["blocked_sha"] = None
-                internal["last_error"] = None
-                internal["reason"] = None
-                _save_state(config, internal)
-                return _write_status(
-                    config,
-                    state="up_to_date",
-                    installed=installed,
-                    available=None,
-                    build_kind=None,
-                    last_error=None,
-                    reason=None,
-                    attempts=0,
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
-                )
-            release_older = _is_ancestor(config, target_sha, installed_full, run)
-            if release_older is True:
-                _remove_tree(config.state_dir / "ready")
-                internal["ready_sha"] = None
-                internal["ready_build_kind"] = None
-                internal["last_error"] = None
-                internal["reason"] = "Installed build already includes the latest release."
-                _save_state(config, internal)
-                return _write_status(
-                    config,
-                    state="up_to_date",
-                    installed=installed,
-                    available=None,
-                    build_kind=None,
-                    last_error=None,
-                    reason=str(internal["reason"]),
-                    attempts=0,
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
-                )
-            release_newer = _is_ancestor(config, installed_full, target_sha, run)
-            if release_newer is not True:
-                _remove_tree(config.state_dir / "ready")
-                internal["ready_sha"] = None
-                internal["blocked_sha"] = target_sha
-                internal["last_error"] = "unrelated_history"
-                internal["reason"] = "Release does not contain the installed build; leaving it untouched."
-                _save_state(config, internal)
-                return _write_status(
-                    config,
-                    state="blocked",
-                    installed=installed,
-                    available=target_sha,
-                    build_kind=None,
-                    last_error="unrelated_history",
-                    reason=str(internal["reason"]),
-                    attempts=0,
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
-                )
+                reset_ready(clear_block=True)
+                return emit("up_to_date", attempts=0)
+            if _is_ancestor(config, target_sha, installed_full, run) is True:
+                msg = "Installed build already includes the latest release."
+                reset_ready(msg)
+                return emit("up_to_date", reason=msg, attempts=0)
+            if _is_ancestor(config, installed_full, target_sha, run) is not True:
+                msg = "Release does not contain the installed build; leaving it untouched."
+                reset_ready(msg)
+                internal.update(blocked_sha=target_sha, last_error="unrelated_history")
+                return emit("blocked", available=target_sha, last_error="unrelated_history", reason=msg, attempts=0)
             try:
                 changed = _diff_changed_paths(config, installed_full, target_sha, run)
             except UpdaterRetryableError as exc:
-                return _record_retryable_failure(
-                    config,
-                    internal,
-                    installed=installed,
-                    target_sha=target_sha,
-                    build_kind=None,
-                    code=exc.code,
-                    reason=exc.reason,
-                    now=now,
-                    checked_at=checked_at,
-                )
+                return retry_fail(exc, target_sha, None)
             build_kind = classify_changed_paths(changed)
             if build_kind == "none":
-                _remove_tree(config.state_dir / "ready")
-                internal["ready_sha"] = None
-                internal["ready_build_kind"] = None
-                internal["last_error"] = None
-                internal["reason"] = "No app files changed in release."
-                _save_state(config, internal)
-                return _write_status(
-                    config,
-                    state="up_to_date",
-                    installed=installed,
-                    available=None,
-                    build_kind="none",
-                    last_error=None,
-                    reason=str(internal["reason"]),
-                    attempts=0,
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
-                )
+                msg = "No app files changed in release."
+                reset_ready(msg)
+                return emit("up_to_date", build_kind="none", reason=msg, attempts=0)
         else:
-            # Installed revision is unknown: rebuild a complete bundle so Python
-            # and resources stay consistent with the native executable.
+            # Unknown installed revision: build a complete bundle to stay consistent.
             build_kind = "complete"
 
         ready_app = config.state_dir / "ready" / "DeskAgent.app"
@@ -1214,90 +1129,29 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
         )
         if not have_ready:
             if internal.get("blocked_sha") == target_sha and internal.get("last_error") in _COMMIT_BLOCK_CODES:
-                return _write_status(
-                    config,
-                    state="blocked",
-                    installed=installed,
-                    available=target_sha,
-                    build_kind=build_kind,
-                    last_error=str(internal.get("last_error")),
-                    reason=internal.get("reason"),
-                    attempts=int(internal.get("attempts") or 0),
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
+                return emit(
+                    "blocked", available=target_sha, build_kind=build_kind,
+                    last_error=str(internal.get("last_error")), reason=internal.get("reason"), save=False,
                 )
             next_retry_at = internal.get("next_retry_at")
             if isinstance(next_retry_at, (int, float)) and now < float(next_retry_at):
-                return _write_status(
-                    config,
-                    state="failed",
-                    installed=installed,
-                    available=target_sha,
-                    build_kind=build_kind,
-                    last_error=internal.get("last_error"),
-                    reason=internal.get("reason"),
-                    attempts=int(internal.get("attempts") or 0),
-                    next_retry_at=float(next_retry_at),
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
+                return emit(
+                    "failed", available=target_sha, build_kind=build_kind,
+                    last_error=internal.get("last_error"), reason=internal.get("reason"),
+                    next_retry_at=float(next_retry_at), save=False,
                 )
-            _write_status(
-                config,
-                state="building",
-                installed=installed,
-                available=target_sha,
-                build_kind=build_kind,
-                last_error=None,
-                reason=None,
-                attempts=int(internal.get("attempts") or 0),
-                next_retry_at=None,
-                last_checked_at=checked_at,
-                last_installed_at=internal.get("last_installed_at"),
-                now=now,
-            )
+            emit("building", available=target_sha, build_kind=build_kind, save=False)
             try:
                 checkout_dir = _prepare_clean_checkout(config, target_sha, run)
                 ready_app = _build_and_verify(config, checkout_dir, target_sha, build_kind, settings, run)
             except UpdaterBlocked as exc:
                 if exc.code in _COMMIT_BLOCK_CODES:
                     internal["blocked_sha"] = target_sha
-                internal["last_error"] = exc.code
-                internal["reason"] = exc.reason
-                internal["next_retry_at"] = None
-                _save_state(config, internal)
-                return _write_status(
-                    config,
-                    state="blocked",
-                    installed=installed,
-                    available=target_sha,
-                    build_kind=build_kind,
-                    last_error=exc.code,
-                    reason=exc.reason,
-                    attempts=int(internal.get("attempts") or 0),
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
-                )
+                internal.update(last_error=exc.code, reason=exc.reason, next_retry_at=None)
+                return emit("blocked", available=target_sha, build_kind=build_kind, last_error=exc.code, reason=exc.reason)
             except UpdaterRetryableError as exc:
-                return _record_retryable_failure(
-                    config,
-                    internal,
-                    installed=installed,
-                    target_sha=target_sha,
-                    build_kind=build_kind,
-                    code=exc.code,
-                    reason=exc.reason,
-                    now=now,
-                    checked_at=checked_at,
-                )
-            internal["ready_sha"] = target_sha
-            internal["ready_build_kind"] = build_kind
-            internal["last_error"] = None
-            internal["reason"] = None
+                return retry_fail(exc, target_sha, build_kind)
+            internal.update(ready_sha=target_sha, ready_build_kind=build_kind, last_error=None, reason=None)
             _save_state(config, internal)
 
         checkout_dir = config.state_dir / "checkout"
@@ -1305,179 +1159,41 @@ def run_update(config: UpdaterConfig) -> dict[str, Any]:
             try:
                 checkout_dir = _prepare_clean_checkout(config, target_sha, run)
             except UpdaterRetryableError as exc:
-                return _record_retryable_failure(
-                    config,
-                    internal,
-                    installed=installed,
-                    target_sha=target_sha,
-                    build_kind=build_kind,
-                    code=exc.code,
-                    reason=exc.reason,
-                    now=now,
-                    checked_at=checked_at,
-                )
+                return retry_fail(exc, target_sha, build_kind)
 
-        # Decide whether to install right now or leave the verified build ready.
-        busy_reason = _is_prompt_or_worker_running(config, run)
-        if busy_reason is not None:
-            internal["last_error"] = busy_reason if manual_request else None
-            internal["reason"] = "Waiting for the current task to finish."
-            _save_state(config, internal)
-            return _write_status(
-                config,
-                state="ready",
-                installed=installed,
-                available=target_sha,
-                build_kind=build_kind,
-                last_error=internal["last_error"],
-                reason=str(internal["reason"]),
-                attempts=int(internal.get("attempts") or 0),
-                next_retry_at=None,
-                last_checked_at=checked_at,
-                last_installed_at=internal.get("last_installed_at"),
-                now=now,
-            )
-
-        if not manual_request:
+        defer_outcome: str | None = None
+        if _is_prompt_or_worker_running(config, run) is not None:
+            defer_outcome = "deferred_busy"
+        elif not manual_request:
             since = _seconds_since_last_run(config, now)
             if since is not None and since < config.cooldown_seconds:
-                internal["last_error"] = None
-                internal["reason"] = "Waiting 5 minutes after the last task."
-                _save_state(config, internal)
-                return _write_status(
-                    config,
-                    state="ready",
-                    installed=installed,
-                    available=target_sha,
-                    build_kind=build_kind,
-                    last_error=None,
-                    reason=str(internal["reason"]),
-                    attempts=int(internal.get("attempts") or 0),
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
+                defer_outcome = "deferred_cooldown"
+            elif not _is_screen_unlocked(run):
+                defer_outcome = "deferred_locked"
+
+        if defer_outcome is None:
+            emit("installing", available=target_sha, build_kind=build_kind, save=False)
+            try:
+                outcome = _install_ready_app(config, checkout_dir, ready_app, run, manual_request=manual_request)
+            except UpdaterBlocked as exc:
+                internal.update(last_error=exc.code, reason=exc.reason)
+                return emit("blocked", available=target_sha, build_kind=build_kind, last_error=exc.code, reason=exc.reason)
+            except UpdaterRetryableError as exc:
+                return retry_fail(exc, target_sha, build_kind)
+            if outcome == "installed":
+                installed_now = read_bundle_revision(config.app_path) or target_sha
+                done_now = config.clock()
+                internal.update(
+                    ready_sha=None, ready_build_kind=None, blocked_sha=None,
+                    attempts=0, next_retry_at=None, last_error=None, reason=None,
+                    last_installed_at=_iso_utc(done_now),
                 )
-            if not _is_screen_unlocked(run):
-                internal["last_error"] = None
-                internal["reason"] = "Waiting for the screen to unlock."
-                _save_state(config, internal)
-                return _write_status(
-                    config,
-                    state="ready",
-                    installed=installed,
-                    available=target_sha,
-                    build_kind=build_kind,
-                    last_error=None,
-                    reason=str(internal["reason"]),
-                    attempts=int(internal.get("attempts") or 0),
-                    next_retry_at=None,
-                    last_checked_at=checked_at,
-                    last_installed_at=internal.get("last_installed_at"),
-                    now=now,
-                )
+                return emit("up_to_date", installed_rev=installed_now, attempts=0, ts=done_now)
+            defer_outcome = outcome
 
-        _write_status(
-            config,
-            state="installing",
-            installed=installed,
-            available=target_sha,
-            build_kind=build_kind,
-            last_error=None,
-            reason=None,
-            attempts=int(internal.get("attempts") or 0),
-            next_retry_at=None,
-            last_checked_at=checked_at,
-            last_installed_at=internal.get("last_installed_at"),
-            now=now,
-        )
-        try:
-            outcome = _install_ready_app(
-                config,
-                checkout_dir,
-                ready_app,
-                run,
-                manual_request=manual_request,
-            )
-        except UpdaterBlocked as exc:
-            internal["last_error"] = exc.code
-            internal["reason"] = exc.reason
-            _save_state(config, internal)
-            return _write_status(
-                config,
-                state="blocked",
-                installed=installed,
-                available=target_sha,
-                build_kind=build_kind,
-                last_error=exc.code,
-                reason=exc.reason,
-                attempts=int(internal.get("attempts") or 0),
-                next_retry_at=None,
-                last_checked_at=checked_at,
-                last_installed_at=internal.get("last_installed_at"),
-                now=now,
-            )
-        except UpdaterRetryableError as exc:
-            return _record_retryable_failure(
-                config,
-                internal,
-                installed=installed,
-                target_sha=target_sha,
-                build_kind=build_kind,
-                code=exc.code,
-                reason=exc.reason,
-                now=now,
-                checked_at=checked_at,
-            )
-
-        if outcome == "installed":
-            installed_now = read_bundle_revision(config.app_path) or target_sha
-            internal["ready_sha"] = None
-            internal["ready_build_kind"] = None
-            internal["blocked_sha"] = None
-            internal["attempts"] = 0
-            internal["next_retry_at"] = None
-            internal["last_error"] = None
-            internal["reason"] = None
-            internal["last_installed_at"] = _iso_utc(config.clock())
-            _save_state(config, internal)
-            return _write_status(
-                config,
-                state="up_to_date",
-                installed=installed_now,
-                available=None,
-                build_kind=None,
-                last_error=None,
-                reason=None,
-                attempts=0,
-                next_retry_at=None,
-                last_checked_at=checked_at,
-                last_installed_at=internal["last_installed_at"],
-                now=config.clock(),
-            )
-
-        reason_map = {
-            "deferred_busy": "Waiting for the current task to finish.",
-            "deferred_cooldown": "Waiting 5 minutes after the last task.",
-            "deferred_locked": "Waiting for the screen to unlock.",
-        }
-        internal["last_error"] = "prompt_running" if (manual_request and outcome == "deferred_busy") else None
-        internal["reason"] = reason_map[outcome]
-        _save_state(config, internal)
-        return _write_status(
-            config,
-            state="ready",
-            installed=installed,
-            available=target_sha,
-            build_kind=build_kind,
-            last_error=internal["last_error"],
-            reason=str(internal["reason"]),
-            attempts=int(internal.get("attempts") or 0),
-            next_retry_at=None,
-            last_checked_at=checked_at,
-            last_installed_at=internal.get("last_installed_at"),
-            now=config.clock(),
-        )
+        err_code = "prompt_running" if (manual_request and defer_outcome == "deferred_busy") else None
+        internal.update(last_error=err_code, reason=reason_map[defer_outcome])
+        return emit("ready", available=target_sha, build_kind=build_kind, last_error=err_code, reason=reason_map[defer_outcome])
     finally:
         os.close(lock_fd)
 
