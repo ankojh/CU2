@@ -125,8 +125,6 @@ ALLOWED_EDIT_PREFIXES: tuple[str, ...] = (
 REQUESTED_EDIT_PREFIXES: tuple[str, ...] = (
     "src/deskagent/learning/normalize.py",
     "src/deskagent/improvement/cache_config.json",
-    "src/deskagent/drivers/desktop/frames.py",
-    "mac/DeskAgent/DrawGeometry.swift",
 )
 REQUESTED_MAX_FILES = 10
 REQUESTED_MAX_DIFF_LINES = 400
@@ -390,10 +388,11 @@ def check_candidate_paths(
 ) -> str:
     """Validate that *rel_path* is safe, allowlisted and not prohibited.
 
-    When ``allow_test_additions`` is True (used only by SI-4 requested code and
-    reverts of SI-4 commits), only ``tests/**/test_*.py`` paths are exempted
-    from the ``tests/`` entry while all other prohibited substrings (including
-    ``conftest.py`` and pytest configuration) remain unconditionally blocked.
+    When ``allow_test_additions`` is True (used only when reverting an older
+    merged SI-4 commit that added a test file), only ``tests/**/test_*.py``
+    paths are exempted from the ``tests/`` entry while all other prohibited
+    substrings (including ``conftest.py`` and pytest configuration) remain
+    unconditionally blocked. Requested code may not touch ``tests/`` at all.
     """
     if not isinstance(rel_path, str) or _SAFE_REL_PATH_RE.fullmatch(rel_path) is None:
         raise ProposalValidationError(f"unsafe candidate path: {rel_path!r}")
@@ -1030,12 +1029,11 @@ def _owned_branch_and_short_ids(
 
     requests_dir = state_dir / "requests"
     if requests_dir.is_dir():
+        from .handoff import read_request_file
+
         for req_file in requests_dir.glob("*.json"):
-            try:
-                data = json.loads(req_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, dict):
+            data = read_request_file(req_file, quarantine=True, validate=False)
+            if data is None:
                 continue
             for key in ("branch_name", "submitted_branch"):
                 val = data.get(key)

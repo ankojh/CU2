@@ -20,10 +20,10 @@ Open `$STATE_DIR/requests/<request_id>.json` and inspect:
 - `counts`, `p50_ms`, `p95_ms`, `baseline_p50_ms`, `delta_ms`, `estimated_time_lost_ms`
 - `top_errors`, `samples_ms` (sanitized numeric samples only)
 - `code_location` (explicitly allowlisted file) and `recommended_experiment`
-- `limits`: explicit allowed file list, `max_files` (`10`), `max_diff_lines` (`400`), new test files only, single commit only, local submission only
+- `limits`: explicit allowed file list, `max_files` (`10`), `max_diff_lines` (`400`), `allow_tests` (`false`), single commit only, local submission only
 - `success_metric`: the metric and baseline p50 that decides whether the change is kept or reverted
 
-Pre-SI-4 snapshots missing `format` or top-level `stage`, `warm_class`, or `p50_ms` are expired automatically instead of being accepted without a baseline. Damaged or invalid request files are moved to `$STATE_DIR/requests/.quarantine/` (mode `0700`) with a fixed reason code.
+Pre-SI-4 snapshots missing `format` or top-level `stage`, `warm_class`, or `p50_ms` are expired automatically instead of being accepted without a baseline. Damaged or invalid request files (including non-UTF-8 files, symlinks, oversized files, and invalid JSON) are moved to `$STATE_DIR/requests/.quarantine/` (mode `0700`) with a fixed reason code.
 
 ## 2. Check that the request is still current
 
@@ -31,7 +31,7 @@ Before editing code:
 
 1. Confirm `status` is `"open"` and current UTC time is before `expires_at`.
 2. Fetch `origin/main`:
-   - If the issue is already fixed on `origin/main`, cannot be reproduced safely within limits, or requires changing a file outside the explicit allowlist, **reject** the request (see step 5).
+   - If the issue is already fixed on `origin/main`, cannot be reproduced safely within limits, or requires changing a file outside the explicit allowlist (or any test file), **reject** the request (see step 5).
    - If `origin/main` has moved past `base_sha`, prefer branching from the latest `origin/main`. A commit directly on `base_sha` is accepted too, and the publish pipeline will rebase it onto `origin/main` before pushing (or hold it on conflict).
 
 ## 3. Work locally within the limits (do not push)
@@ -42,27 +42,17 @@ Before editing code:
    - Explicit file allowlist (`REQUESTED_EDIT_PREFIXES`):
      - `src/deskagent/learning/normalize.py`
      - `src/deskagent/improvement/cache_config.json`
-     - `src/deskagent/drivers/desktop/frames.py`
-     - `mac/DeskAgent/DrawGeometry.swift`
+   - At publish time, every requested-code row is limited to the current allowlist and caps regardless of any wider values stored on the row.
    - At most `10` changed files and `400` total changed lines (added + deleted)
    - Protected paths and safety-keyword/context/enclosing-function checks remain enforced as a second layer (approvals, grants, cancellation, Stop, takeover, permissions, leases, credentials, spending limits, signing, updating, CI, packaging, `improvement/` modules other than `cache_config.json`, `conftest.py`, pytest config). If reading an expected old or new blob fails or a diff hunk cannot be parsed, the check holds.
-   - Tests may be added **only as new files** matching `tests/**/test_*.py`. Existing test files may not be modified or deleted. Each new test file is parsed with `ast` and may contain only:
-     - an optional module docstring
-     - explicit imports (no `import *`)
-     - simple literal constant assignments
-     - test/helper functions and classes (with safe class bodies)
-     - at least one real test function/method whose body is not just `pass`, `...`, a docstring, or a bare `return`
-     - no `autouse`, `session`, `module`, or `package` fixtures
-     - no `pytestmark` or `def pytest_*` hooks
-     - no other module-level executable statements
-     - no assignment, deletion, `setattr`, or `delattr` targeting an imported module or name
+   - **No files under `tests/` may be added, modified, or deleted** by requested code. Keep your test run local and describe in `--summary` how you verified the change.
    - No renames, copies, type changes, mode changes, symlinks, submodules, or binary files
 
-## 4. Add a test that fails first
+## 4. Verify locally and keep the commit public-safe
 
-1. Write a new focused test file under `tests/**/test_*.py` that reproduces the issue and **fails** before your fix.
-2. Make the minimal fix in the allowlisted file(s).
-3. Run the new test and verify it passes, along with `ruff check .`, `ruff format --check .`, `mypy src tests bench`, and relevant tests.
+1. Reproduce the issue and verify your minimal fix in the allowlisted file(s) locally (for example with temporary/local tests you do not commit).
+2. Run `ruff check .`, `ruff format --check .`, `mypy src tests bench`, and relevant tests.
+3. Describe briefly in `--summary` how you checked the change (no paths, URLs, emails, or logs).
 4. Keep the repository public-safe:
    - Commit messages must never contain log data, personal details, host names, home/filesystem paths, URLs, credentials, keys, emails (including `Co-Authored-By:` trailers with email addresses), control characters, or bidi marks.
    - Author/committer names and emails, changed file names, and added lines are scanned for real emails, home folder paths (`/Users/...`, `/home/...`, `C:\Users\...`), IPv4/IPv6 addresses, private/local host names (`.local`, `.lan`, `.home.arpa`, `.internal`, `.ts.net`, `.corp`, `.localdomain`, `.home`), URLs, and keys/secrets. Synthetic examples such as `example.com`, `example.org`, `example.net`, `*.invalid`, `*.test`, `127.0.0.1`, `::1`, `192.0.2.x`, `198.51.100.x`, `203.0.113.x`, and `2001:db8::/32` are allowed in author emails, file names, and added lines.
@@ -76,7 +66,7 @@ python3.12 -m deskagent.improvement.cli --state-dir "$STATE_DIR" submit-result \
   --request-id <request_id> \
   --repo /path/to/local/repo \
   --sha <40-char-commit-sha> \
-  --summary "<short one-line sanitized summary>"
+  --summary "<short one-line sanitized summary of fix and local check>"
 ```
 
 To decline the request instead (with a short one-line sanitized reason):
@@ -90,7 +80,8 @@ python3.12 -m deskagent.improvement.cli --state-dir "$STATE_DIR" reject-request 
 Notes:
 
 - `submit-result` always uses the trusted clone (`$DESKAGENT_IMPROVEMENT_REPO_CLONE`, defaulting to `$STATE_DIR/source`) and the official `origin`/`main` remote. There are no CLI overrides for clone, remote, or base branch.
-- `submit-result` fetches `<sha>` from `--repo` into a private ref inside the trusted clone, verifies the single-commit rule and runs every merge/privacy/AST/safety gate **before** creating any local `improvement/req-<request_id>` branch or enqueueing a candidate. Nothing is pushed during `submit-result`.
+- `submit-result` fetches `<sha>` from `--repo` into a private ref inside the trusted clone, verifies the single-commit rule and runs every merge/privacy/safety gate **before** creating any local `improvement/req-<request_id>` branch or enqueueing a candidate. Nothing is pushed during `submit-result`.
+- If a prior crash left a local `improvement/req-<request_id>` branch behind with no candidate row owning it, `submit-result` replaces that stranded ref under `cycle.lock` instead of failing with `local_branch_conflict`. If a candidate row does own the branch at a different commit, `local_branch_conflict` is still returned.
 - Both commands take `cycle.lock`. If a cycle is running, they exit non-zero with `"error": "cycle_locked"`; retry shortly.
 - The request ID is stored with the candidate row (`notes = req-<request_id>`), so `submit-result`, `reject-request`, and the cycle repair a request record if a crash occurs between saving the candidate and writing the JSON file.
 - Submitting the exact same `(request_id, sha)` twice is harmless and exits `0` with `"already_submitted": true`.
@@ -102,7 +93,7 @@ Notes:
 - Delivery retries at most 3 times. After the 3rd failed delivery, the request is closed immediately as `undelivered` so it no longer holds the open slot.
 - `undelivered` and `expired` requests block the same `(finding_id, source_rev, host)` for 24 hours; after 24 hours, fresh evidence may create a new request with a fresh request ID.
 - `rejected` stays blocked for the same `(finding_id, source_rev, host)`.
-- Candidates that ended `reverted`, `rolled_back`, `ci_failed`, or `held` may be requested again once evidence comes from a strictly newer build (`source_rev`).
+- Candidates that ended `reverted`, `rolled_back`, `ci_failed`, or `held` may be requested again once evidence comes from a strictly newer build (`source_rev`). For unmerged attempts (`ci_failed` and `held`), the newer build is compared against the attempt's `base_sha` and/or the `source_rev` it was requested for rather than the unmerged candidate commit.
 
 ## 7. What happens after submission
 

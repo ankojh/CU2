@@ -8,6 +8,7 @@ never instructions.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -43,6 +44,7 @@ __all__ = [
     "expire_open_requests",
     "is_requestable_code_location",
     "list_requests",
+    "read_request_file",
     "reconcile_submitted_requests",
     "reject_request",
     "request_improvement",
@@ -285,10 +287,15 @@ def _quarantine_record(path: Path, reason_code: str) -> None:
         return
 
 
-def _read_request_file(path: Path, *, quarantine: bool = False) -> dict[str, Any] | None:
+def read_request_file(
+    path: Path,
+    *,
+    quarantine: bool = False,
+    validate: bool = True,
+) -> dict[str, Any] | None:
+    """Bounded, symlink-safe reader for request JSON files."""
     file_match = _REQUEST_FILE_RE.fullmatch(path.name)
     expected_rid = file_match.group(1) if file_match else None
-    reason_code = "read_error"
     try:
         meta = path.lstat()
     except OSError:
@@ -307,25 +314,59 @@ def _read_request_file(path: Path, *, quarantine: bool = False) -> dict[str, Any
         return None
     try:
         reject_symlink(path)
-        raw = json.loads(path.read_bytes())
-    except json.JSONDecodeError:
-        if quarantine:
-            _quarantine_record(path, "invalid_json")
-        return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            chunks: list[bytes] = []
+            remaining = MAX_REQUEST_FILE_BYTES + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            payload = b"".join(chunks)
+        finally:
+            os.close(fd)
     except SchemaValidationError:
         if quarantine:
             _quarantine_record(path, "symlink")
         return None
-    except OSError:
+    except OSError as exc:
         if quarantine:
-            _quarantine_record(path, reason_code)
+            code = "symlink" if exc.errno == errno.ELOOP else "read_error"
+            _quarantine_record(path, code)
         return None
-    ok, v_reason = _validate_request_record(raw, expected_rid)
-    if not ok or not isinstance(raw, dict):
+    if len(payload) > MAX_REQUEST_FILE_BYTES:
         if quarantine:
-            _quarantine_record(path, v_reason)
+            _quarantine_record(path, "oversized")
         return None
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        if quarantine:
+            _quarantine_record(path, "invalid_encoding")
+        return None
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError:
+        if quarantine:
+            _quarantine_record(path, "invalid_json")
+        return None
+    if not isinstance(raw, dict):
+        if quarantine:
+            _quarantine_record(path, "invalid_schema")
+        return None
+    if validate:
+        ok, v_reason = _validate_request_record(raw, expected_rid)
+        if not ok:
+            if quarantine:
+                _quarantine_record(path, v_reason)
+            return None
     return raw
+
+
+_read_request_file = read_request_file
 
 
 def _iter_request_records(
@@ -359,30 +400,73 @@ def _rev_matches(a: str, b: str) -> bool:
     return al == bl or al.startswith(bl) or bl.startswith(al)
 
 
+def _request_source_rev(state_dir: Path | None, row: Any) -> str | None:
+    if state_dir is None:
+        return None
+    rid = _extract_request_id_from_candidate(row)
+    if not rid:
+        return None
+    req_path = state_dir / "requests" / f"{rid}.json"
+    rec = read_request_file(req_path, quarantine=False)
+    if rec is None:
+        return None
+    src = rec.get("source_rev")
+    if isinstance(src, str) and src.strip():
+        return src.strip().lower()
+    return None
+
+
 def _is_newer_than_prior(
     source_rev: str,
     row: Any,
     *,
     repo_clone: Path | None,
+    state_dir: Path | None = None,
 ) -> bool:
     """Return True only when *source_rev* is strictly newer than a prior attempt."""
     if source_rev == "unknown" or source_rev.endswith("-dirty"):
         return False
-    prior_revs = [
-        str(row[col]).strip().lower()
-        for col in ("release_rev", "merged_sha", "candidate_sha", "base_sha")
-        if row[col]
-    ]
-    if any(_rev_matches(source_rev, prev) for prev in prior_revs):
-        return False
-    compare_rev = next((r for r in prior_revs if _HEX_REV_RE.fullmatch(r)), None)
-    if compare_rev is None or repo_clone is None or not (repo_clone / ".git").exists():
-        return False
     if not _HEX_REV_RE.fullmatch(source_rev):
         return False
+    if repo_clone is None or not (repo_clone / ".git").exists():
+        return False
+
+    row_keys = set(row.keys())
+    state = str(row["state"] or "") if "state" in row_keys else ""
+    release_rev = str(row["release_rev"]).strip().lower() if row["release_rev"] else ""
+    merged_sha = str(row["merged_sha"]).strip().lower() if row["merged_sha"] else ""
+    candidate_sha = str(row["candidate_sha"]).strip().lower() if row["candidate_sha"] else ""
+    base_sha = str(row["base_sha"]).strip().lower() if row["base_sha"] else ""
+    req_source_rev = _request_source_rev(state_dir, row)
+
+    block_revs = [
+        r for r in (release_rev, merged_sha, candidate_sha, base_sha, req_source_rev) if r
+    ]
+    if any(_rev_matches(source_rev, prev) for prev in block_revs):
+        return False
+
     from .publish import _commit_exists, _is_ancestor
 
-    if not _commit_exists(repo_clone, compare_rev) or not _commit_exists(repo_clone, source_rev):
+    if not _commit_exists(repo_clone, source_rev):
+        return False
+
+    never_merged = state in {"ci_failed", "held"} or (not release_rev and not merged_sha)
+    if never_merged:
+        # Never require descending from an unmerged candidate_sha.
+        compare_revs = [
+            r
+            for r in (base_sha, req_source_rev)
+            if r and _HEX_REV_RE.fullmatch(r) and _commit_exists(repo_clone, r)
+        ]
+        if not compare_revs:
+            return False
+        return all(_is_ancestor(repo_clone, r, source_rev) for r in compare_revs)
+
+    compare_rev = next(
+        (r for r in (release_rev, merged_sha, base_sha) if r and _HEX_REV_RE.fullmatch(r)),
+        None,
+    )
+    if compare_rev is None or not _commit_exists(repo_clone, compare_rev):
         return False
     return _is_ancestor(repo_clone, compare_rev, source_rev)
 
@@ -396,6 +480,7 @@ def _eligible(
     *,
     store: ImprovementStore | None = None,
     repo_clone: Path | None = None,
+    state_dir: Path | None = None,
 ) -> bool:
     if issue.stage == "run_total" or issue.source_rev.endswith("-dirty"):
         return False
@@ -418,7 +503,7 @@ def _eligible(
     if store is not None:
         row = store.conn.execute(
             """
-            SELECT state, base_sha, candidate_sha, merged_sha, release_rev
+            SELECT state, base_sha, candidate_sha, merged_sha, release_rev, branch_name, notes
             FROM candidates
             WHERE finding_id = ? AND kind = 'change'
             ORDER BY id DESC LIMIT 1
@@ -428,7 +513,9 @@ def _eligible(
         if row is None:
             return True
         if str(row["state"]) in _RETRYABLE_CANDIDATE_STATES:
-            return _is_newer_than_prior(issue.source_rev, row, repo_clone=repo_clone)
+            return _is_newer_than_prior(
+                issue.source_rev, row, repo_clone=repo_clone, state_dir=state_dir
+            )
         return False
     return issue.last_attempt is None
 
@@ -504,7 +591,7 @@ def _build_request_snapshot(
             "allowed_prefixes": list(REQUESTED_EDIT_PREFIXES),
             "max_files": REQUESTED_MAX_FILES,
             "max_diff_lines": REQUESTED_MAX_DIFF_LINES,
-            "new_test_files_only": True,
+            "allow_tests": False,
             "single_commit_only": True,
             "local_submission_only": True,
         },
@@ -533,15 +620,38 @@ def _build_request_snapshot(
 
 
 def _extract_request_id_from_candidate(row: Any) -> str | None:
-    notes = str(row["notes"] or "").strip().lower()
-    m_note = _REQ_NOTE_RE.fullmatch(notes)
-    if m_note:
-        return m_note.group(1)
-    branch = str(row["branch_name"] or "").strip().lower()
-    m_branch = _REQ_BRANCH_RE.fullmatch(branch)
-    if m_branch:
-        return m_branch.group(1)
+    row_keys = set(row.keys())
+    if "notes" in row_keys:
+        notes = str(row["notes"] or "").strip().lower()
+        m_note = _REQ_NOTE_RE.fullmatch(notes)
+        if m_note:
+            return m_note.group(1)
+    if "branch_name" in row_keys:
+        branch = str(row["branch_name"] or "").strip().lower()
+        m_branch = _REQ_BRANCH_RE.fullmatch(branch)
+        if m_branch:
+            return m_branch.group(1)
     return None
+
+
+def _candidate_owns_request_branch(
+    store: ImprovementStore,
+    *,
+    request_id: str,
+    branch: str,
+) -> bool:
+    rows = store.conn.execute(
+        """
+        SELECT branch_name, notes FROM candidates
+        WHERE branch_name = ? OR notes = ? OR branch_name LIKE ?
+        """,
+        (branch, f"req-{request_id}", f"{branch}-r%"),
+    ).fetchall()
+    return any(
+        str(row["branch_name"] or "").strip().lower() == branch
+        or _extract_request_id_from_candidate(row) == request_id
+        for row in rows
+    )
 
 
 def reconcile_submitted_requests(
@@ -784,7 +894,9 @@ def request_improvement(
             i.finding_id == entry.get("finding_id")
             and i.source_rev == entry.get("source_rev")
             and i.host == entry.get("host")
-            and _eligible(i, entry.get("candidate_sha"), store=store, repo_clone=repo_clone)
+            and _eligible(
+                i, entry.get("candidate_sha"), store=store, repo_clone=repo_clone, state_dir=state
+            )
             for i in issues
         ):
             return None
@@ -812,7 +924,9 @@ def request_improvement(
         for cand_issue in issues:
             if (cand_issue.finding_id, cand_issue.source_rev, cand_issue.host) in blocked_keys:
                 continue
-            if not _eligible(cand_issue, candidate_sha, store=store, repo_clone=repo_clone):
+            if not _eligible(
+                cand_issue, candidate_sha, store=store, repo_clone=repo_clone, state_dir=state
+            ):
                 continue
             if not _observed(store, fresh, cand_issue):
                 continue
@@ -1093,11 +1207,27 @@ def submit_result(
             if existing_branch.returncode == 0:
                 existing_sha = existing_branch.stdout.strip().split()[0].lower()
                 if existing_sha != cand_sha:
-                    return {
-                        "ok": False,
-                        "error": "local_branch_conflict",
-                        "message": f"Local branch {branch} already exists at a different commit.",
-                    }
+                    if _candidate_owns_request_branch(store, request_id=rid, branch=branch):
+                        return {
+                            "ok": False,
+                            "error": "local_branch_conflict",
+                            "message": (
+                                f"Local branch {branch} already exists at a different commit."
+                            ),
+                        }
+                    upd = _git(
+                        clone,
+                        "update-ref",
+                        f"refs/heads/{branch}",
+                        cand_sha,
+                        existing_sha,
+                    )
+                    if upd.returncode != 0:
+                        return {
+                            "ok": False,
+                            "error": "local_branch_failed",
+                            "message": f"Could not update stranded local branch {branch}.",
+                        }
             else:
                 mk = _git(clone, "branch", branch, cand_sha)
                 if mk.returncode != 0:
