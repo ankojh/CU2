@@ -1,0 +1,87 @@
+"""The DA menu's updater status and Install Now item, and how it is packaged."""
+
+from __future__ import annotations
+
+import plistlib
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+from tests.swift_cache import cached_swift_harness, require_swiftc
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MAC = REPO_ROOT / "mac" / "DeskAgent"
+
+
+@pytest.mark.macos
+def test_updater_menu_reads_status_and_writes_the_request() -> None:
+    harness = cached_swift_harness(
+        require_swiftc(),
+        [
+            "-parse-as-library",
+            "-Onone",
+            str(MAC / "UpdaterMenu.swift"),
+            str(REPO_ROOT / "tests" / "fixtures" / "updater_menu_harness.swift"),
+        ],
+    )
+    done = subprocess.run([str(harness)], capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ok"
+
+
+def test_app_menu_uses_the_updater_menu() -> None:
+    app = (MAC / "App.swift").read_text(encoding="utf-8")
+    assert "UpdaterMenu.loadStatus(from: dir)" in app
+    assert "UpdaterMenu.requestInstallNow(in: dir)" in app
+    assert "#selector(installUpdateMenuClicked)" in app
+    will_open = app[app.index("func menuWillOpen") :]
+    assert "refreshUpdateMenu()" in will_open[: will_open.index("\n    }")]
+    for item in ("updateSeparator", "updateAction", "updateBuild"):
+        assert f"{item}.isHidden = true" in app
+
+
+def test_updater_menu_runs_no_processes() -> None:
+    source = (MAC / "UpdaterMenu.swift").read_text(encoding="utf-8")
+    code = re.sub(r"//[^\n]*", "", source)
+    forbidden = r"\bProcess\b|NSTask|posix_spawn|\bsystem\(|popen|\bexecv|/git\b|\"git\""
+    assert re.search(forbidden, code) is None
+    assert re.search(r"dev_build|build_app|dev_install|xcodebuild", code) is None
+
+
+def test_project_compiles_the_updater_menu() -> None:
+    project = (REPO_ROOT / "mac/DeskAgent.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    assert project.count("UpdaterMenu.swift in Sources") == 2
+
+
+def test_launch_agent_template() -> None:
+    path = REPO_ROOT / "packaging/improvement/launchd/com.deskagent.updater.plist"
+    agent = plistlib.loads(path.read_bytes())
+    assert agent["Label"] == "com.deskagent.updater"
+    assert agent["StartInterval"] == 300
+    assert agent["WatchPaths"] == ["__REQUEST_FILE__"]
+    assert agent["RunAtLoad"] is True
+    assert agent["Umask"] == 0o077
+    assert "KeepAlive" not in agent
+    assert agent["ProgramArguments"][:3] == ["__PYTHON__", "__UPDATER_SCRIPT__", "once"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="BUG: launchd's default PATH lacks Homebrew, so build_app.sh cannot find uv",
+)
+def test_launch_agent_gives_the_build_a_path_with_uv() -> None:
+    path = REPO_ROOT / "packaging/improvement/launchd/com.deskagent.updater.plist"
+    agent = plistlib.loads(path.read_bytes())
+    assert "PATH" in agent.get("EnvironmentVariables", {})
+
+
+@pytest.mark.parametrize("name", ["install_updater.sh", "remove_updater.sh"])
+def test_updater_scripts_parse(name: str) -> None:
+    done = subprocess.run(
+        ["bash", "-n", str(REPO_ROOT / "packaging" / "macos" / name)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stderr

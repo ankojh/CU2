@@ -1,0 +1,917 @@
+"""Standalone DeskAgent release updater, driven by a local bare repo and a fake runner.
+
+Git commands run for real against the local repository; the macOS tools and the
+build/install scripts are faked, so every test runs offline on Linux.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import plistlib
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from scripts import deskagent_updater as updater
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+INSTALL_UPDATER = REPO_ROOT / "packaging" / "macos" / "install_updater.sh"
+REMOVE_UPDATER = REPO_ROOT / "packaging" / "macos" / "remove_updater.sh"
+
+SPEECH = b"ParakeetTranscriber"
+HARNESS = b"DESKAGENT_DEV_HARNESS_BUILD"
+NATIVE_FILE = "mac/DeskAgent/App.swift"
+
+
+def _git(cwd: Path, *args: str) -> str:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(cwd),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    done = subprocess.run(
+        ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True, timeout=30
+    )
+    return done.stdout.strip()
+
+
+def _write(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+def _make_app(app: Path, revision: str | None, executable: bytes) -> None:
+    info: dict[str, str] = {"CFBundleIdentifier": "local.deskagent.host"}
+    if revision is not None:
+        info["DeskAgentSourceRevision"] = revision
+    _write(app / "Contents" / "Info.plist", plistlib.dumps(info))
+    _write(app / "Contents" / "MacOS" / "DeskAgent", executable, 0o755)
+
+
+def _make_python_root(root: Path) -> None:
+    _write(root / "bin" / "python3.12", b"#!/bin/sh\n", 0o755)
+
+
+def _make_browsers(root: Path) -> None:
+    (root / "chromium-1260").mkdir(parents=True, exist_ok=True)
+    (root / "chromium_headless_shell-1260").mkdir(parents=True, exist_ok=True)
+
+
+def _locked_plist(locked: bool) -> str:
+    session = {"kCGSSessionOnConsoleKey": True, "CGSSessionScreenIsLocked": locked}
+    return plistlib.dumps({"IOConsoleUsers": [session]}).decode("utf-8")
+
+
+class Harness:
+    """One fake Mac: a release remote, an installed app and a scripted runner."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.work = root / "work"
+        self.bare = root / "release.git"
+        self.support = root / "DeskAgent Support"
+        self.state = self.support / "updater"
+        self.app = root / "Applications" / "DeskAgent.app"
+        self.now = time.time()
+        self.calls: list[tuple[list[str], dict[str, str]]] = []
+
+        self.build_returncode = 0
+        self.build_stderr = ""
+        self.built_revision: str | None = "HEAD"
+        self.built_executable = b"native " + SPEECH
+        self.built_resources = True
+        self.install_returncode = 0
+        self.install_stderr = ""
+        self.codesign_verify_returncode = 0
+        self.requirement = 'designated => identifier "local.deskagent.host"'
+        self.assertions = ""
+        self.app_pid: str | None = None
+        self.process_table = ""
+        self.ioreg_returncode = 0
+        self.screen_locked = False
+
+        self.work.mkdir(parents=True)
+        _git(root, "init", "--bare", "--initial-branch=release", str(self.bare))
+        _git(self.work, "init", "--initial-branch=release")
+        _git(self.work, "remote", "add", "origin", str(self.bare))
+        self.base = self.commit(
+            {
+                "packaging/macos/dev_build.sh": "#!/bin/sh\n",
+                "packaging/macos/build_app.sh": "#!/bin/sh\n",
+                "packaging/macos/dev_install.sh": "#!/bin/sh\n",
+                NATIVE_FILE: "// base\n",
+                "docs/readme.md": "base\n",
+            }
+        )
+        _make_app(self.app, self.base[:12], b"installed " + SPEECH)
+
+    # -- release history -------------------------------------------------
+
+    def commit(self, files: Mapping[str, str]) -> str:
+        for name, text in files.items():
+            _write(self.work / name, text.encode("utf-8"))
+        _git(self.work, "add", "-A")
+        _git(self.work, "commit", "-m", "change")
+        _git(self.work, "push", "--force", "origin", "HEAD:release")
+        return _git(self.work, "rev-parse", "HEAD")
+
+    def publish(self, path: str = NATIVE_FILE) -> str:
+        previous = self.work / path
+        text = previous.read_text(encoding="utf-8") if previous.is_file() else ""
+        return self.commit({path: text + "change\n"})
+
+    # -- runner ----------------------------------------------------------
+
+    def config(self, **overrides: Any) -> updater.UpdaterConfig:
+        values: dict[str, Any] = {
+            "state_dir": self.state,
+            "app_path": self.app,
+            "support_dir": self.support,
+            "repo_url": str(self.bare),
+            "allow_local_repo_url": True,
+            "runner": self.run,
+            "clock": lambda: self.now,
+        }
+        values.update(overrides)
+        return updater.UpdaterConfig(**values)
+
+    def update(self) -> dict[str, Any]:
+        return updater.run_update(self.config())
+
+    def run(
+        self,
+        cmd: Sequence[str],
+        cwd: Path | None,
+        env: Mapping[str, str] | None,
+        timeout: float,
+    ) -> updater.CommandResult:
+        args = list(cmd)
+        environment = dict(env or {})
+        self.calls.append((args, environment))
+        if args[0] == "git":
+            done = subprocess.run(
+                args, cwd=cwd, env=environment, capture_output=True, text=True, timeout=timeout
+            )
+            return updater.CommandResult(done.returncode, done.stdout, done.stderr)
+        if args[0] == "nice":
+            return self._build(Path(args[-1]), cwd, environment)
+        if args[0] == "bash":
+            return self._install(environment)
+        if args[:2] == ["codesign", "--verify"]:
+            return updater.CommandResult(self.codesign_verify_returncode, "", "")
+        if args[:2] == ["codesign", "-d"]:
+            return updater.CommandResult(0, self.requirement, "")
+        if args[:2] == ["ps", "-p"]:
+            return updater.CommandResult(0, f"{self.app}/Contents/MacOS/DeskAgent\n", "")
+        if args[:2] == ["ps", "-axo"]:
+            return updater.CommandResult(0, self.process_table, "")
+        if args[0] == "pmset":
+            return updater.CommandResult(0, self.assertions, "")
+        if args[0] == "pgrep":
+            if self.app_pid is None:
+                return updater.CommandResult(1, "", "")
+            return updater.CommandResult(0, self.app_pid + "\n", "")
+        if args[0] == "ioreg":
+            return updater.CommandResult(
+                self.ioreg_returncode, _locked_plist(self.screen_locked), ""
+            )
+        raise AssertionError(f"unexpected command: {args}")
+
+    def _build(
+        self, script: Path, cwd: Path | None, env: Mapping[str, str]
+    ) -> updater.CommandResult:
+        if self.build_returncode != 0:
+            return updater.CommandResult(self.build_returncode, "", self.build_stderr)
+        assert cwd is not None
+        build_dir = Path(env["DESKAGENT_MACOS_BUILD_DIR"])
+        complete = script.name == "build_app.sh"
+        app = build_dir / "DeskAgent.app" if complete else build_dir / "products" / "DeskAgent.app"
+        revision = self.built_revision
+        if revision == "HEAD":
+            revision = _git(cwd, "rev-parse", "HEAD")[:12]
+        _make_app(app, revision, self.built_executable)
+        if complete and self.built_resources:
+            resources = app / "Contents" / "Resources"
+            _make_python_root(resources / "python")
+            (resources / "browser").mkdir(parents=True)
+            (resources / "site-packages").mkdir(parents=True)
+        return updater.CommandResult(0, "", "")
+
+    def _install(self, env: Mapping[str, str]) -> updater.CommandResult:
+        if self.install_returncode != 0:
+            return updater.CommandResult(self.install_returncode, "", self.install_stderr)
+        destination = Path(env["DESKAGENT_APP_DEST"])
+        shutil.rmtree(destination)
+        shutil.copytree(env["DESKAGENT_BUILD_APP"], destination)
+        return updater.CommandResult(0, "", "")
+
+    # -- inspection ------------------------------------------------------
+
+    def builds(self) -> list[tuple[str, dict[str, str]]]:
+        return [(Path(a[-1]).name, env) for a, env in self.calls if a[0] == "nice"]
+
+    def installs(self) -> list[dict[str, str]]:
+        return [env for a, env in self.calls if a[0] == "bash"]
+
+    def installed_revision(self) -> str | None:
+        return updater.read_bundle_revision(self.app)
+
+    def executable(self) -> bytes:
+        return (self.app / "Contents" / "MacOS" / "DeskAgent").read_bytes()
+
+    def status_file(self) -> dict[str, Any]:
+        loaded = json.loads((self.state / "status.json").read_text(encoding="utf-8"))
+        assert isinstance(loaded, dict)
+        return loaded
+
+    # -- situations ------------------------------------------------------
+
+    def request_install_now(self, contents: str = "1\n") -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "install-now").write_text(contents, encoding="utf-8")
+
+    def record_run(self, age_seconds: float) -> None:
+        path = self.support / "runs" / "run.jsonl"
+        _write(path, b"{}\n")
+        os.utime(path, (self.now - age_seconds, self.now - age_seconds))
+
+    def start_prompt(self) -> Path:
+        path = self.support / "run" / f"prompt-state-{os.getpid()}.json"
+        _write(path, b"{}")
+        return path
+
+
+@pytest.fixture
+def mac(tmp_path: Path) -> Harness:
+    return Harness(tmp_path)
+
+
+# -- revision comparison --------------------------------------------------
+
+
+def test_up_to_date_builds_nothing(mac: Harness) -> None:
+    status = mac.update()
+    assert status["state"] == "up_to_date"
+    assert status["installed"] == mac.base[:12]
+    assert status == mac.status_file()
+    assert mac.builds() == [] and mac.installs() == []
+    assert stat.S_IMODE((mac.state / "status.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE(mac.state.stat().st_mode) == 0o700
+
+
+def test_newer_release_is_built_and_installed(mac: Harness) -> None:
+    head = mac.publish()
+    status = mac.update()
+    assert status["state"] == "up_to_date"
+    assert status["installed"] == head[:12]
+    assert status["last_installed_at"] is not None
+    assert mac.installed_revision() == head[:12]
+    [(script, env)] = mac.builds()
+    assert script == "dev_build.sh"
+    assert env["DESKAGENT_DEV_SIGN"] == "identity"
+    assert "DESKAGENT_DEV_HARNESS" not in env
+    [install_env] = mac.installs()
+    assert install_env["DESKAGENT_APP_DEST"] == str(mac.app)
+    assert install_env["DESKAGENT_STAGE_DIR"] == str(mac.state / "stage")
+    assert install_env["DESKAGENT_BACKUP_DIR"] == str(mac.support / "install-backups")
+    assert not (mac.state / "ready").exists()
+
+
+def test_older_release_never_downgrades(mac: Harness) -> None:
+    newer = mac.publish()
+    mac.update()
+    _git(mac.work, "push", "--force", "origin", f"{mac.base}:refs/heads/release")
+    mac.calls.clear()
+    status = mac.update()
+    assert status["state"] == "up_to_date"
+    assert status["reason"] == "Installed build already includes the latest release."
+    assert mac.installed_revision() == newer[:12]
+    assert mac.builds() == [] and mac.installs() == []
+
+
+def test_unrelated_history_is_blocked(mac: Harness) -> None:
+    mac.update()
+    _git(mac.work, "checkout", "--orphan", "fresh")
+    mac.commit({NATIVE_FILE: "// orphan\n"})
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "unrelated_history")
+    assert mac.installed_revision() == mac.base[:12]
+    assert mac.builds() == []
+
+
+def test_installed_revision_missing_from_repo_is_blocked(mac: Harness) -> None:
+    _make_app(mac.app, "0123456789ab", b"local " + SPEECH)
+    status = mac.update()
+    assert status["state"] == "blocked"
+    assert status["last_error"] == "installed_revision_missing_in_repo"
+    assert mac.builds() == [] and mac.installs() == []
+
+
+@pytest.mark.parametrize("revision", [None, "not-a-revision"])
+def test_unknown_installed_revision_builds_a_complete_bundle(
+    mac: Harness, revision: str | None
+) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    _make_app(mac.app, revision, b"installed " + SPEECH)
+    status = mac.update()
+    assert status["state"] == "up_to_date"
+    assert [name for name, _ in mac.builds()] == ["build_app.sh"]
+    assert mac.installed_revision() == mac.base[:12]
+
+
+# -- path classification and build dispatch -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("path", "kind"),
+    [
+        ("mac/DeskAgent/App.swift", "native"),
+        ("mac/LocalSpeech/Package.swift", "native"),
+        ("mac/DeskAgent.xcodeproj/project.pbxproj", "native"),
+        ("packaging/macos/dev_sign_lib.sh", "native"),
+        ("src/deskagent/cli.py", "complete"),
+        ("src/deskagent/improvement/__init__.py", "complete"),
+        ("src/deskagent/improvement/cache.py", "complete"),
+        ("src/deskagent/improvement/cache_config.json", "complete"),
+        ("pyproject.toml", "complete"),
+        ("uv.lock", "complete"),
+        ("requirements-dev.txt", "complete"),
+        ("profiles/base.json", "complete"),
+        ("packaging/macos/build_app.sh", "complete"),
+        ("src/deskagent/improvement/telemetry.py", "none"),
+        ("docs/macos.md", "none"),
+        ("tests/unit/test_x.py", "none"),
+        (".github/workflows/ci.yml", "none"),
+        ("scripts/deskagent_updater.py", "none"),
+    ],
+)
+def test_classify_changed_paths(path: str, kind: str) -> None:
+    assert updater.classify_changed_paths([path]) == kind
+
+
+def test_classification_takes_the_largest_kind() -> None:
+    classify = updater.classify_changed_paths
+    assert classify(["docs/a.md", NATIVE_FILE]) == "native"
+    assert classify([NATIVE_FILE, "src/deskagent/cli.py"]) == "complete"
+    assert classify([]) == "none"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/notes.md",
+        "tests/unit/test_x.py",
+        ".github/workflows/ci.yml",
+        "src/deskagent/improvement/telemetry.py",
+    ],
+)
+def test_non_app_changes_build_nothing(mac: Harness, path: str) -> None:
+    mac.publish(path)
+    status = mac.update()
+    assert (status["state"], status["build_kind"]) == ("up_to_date", "none")
+    assert mac.builds() == [] and mac.installs() == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["src/deskagent/improvement/cache.py", "src/deskagent/improvement/cache_config.json"],
+)
+def test_app_improvement_files_dispatch_the_complete_build(mac: Harness, path: str) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    mac.publish(path)
+    assert mac.update()["state"] == "up_to_date"
+    [(script, env)] = mac.builds()
+    assert script == "build_app.sh"
+    assert env["DESKAGENT_MACOS_PYTHON_ROOT"] == str(resources / "python")
+    assert env["DESKAGENT_PLAYWRIGHT_BROWSERS"] == str(resources / "browser")
+
+
+def test_settings_inputs_win_over_the_installed_app(mac: Harness, tmp_path: Path) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    python_root, browsers = tmp_path / "py", tmp_path / "browsers"
+    _make_python_root(python_root)
+    _make_browsers(browsers)
+    mac.state.mkdir(parents=True)
+    (mac.state / "settings.json").write_text(
+        json.dumps({"python_root": str(python_root), "playwright_browsers": str(browsers)}),
+        encoding="utf-8",
+    )
+    mac.publish("src/deskagent/cli.py")
+    mac.update()
+    [(_, env)] = mac.builds()
+    assert env["DESKAGENT_MACOS_PYTHON_ROOT"] == str(python_root)
+    assert env["DESKAGENT_PLAYWRIGHT_BROWSERS"] == str(browsers)
+
+
+def test_unusable_settings_fall_back_to_the_installed_app(mac: Harness) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    mac.state.mkdir(parents=True)
+    (mac.state / "settings.json").write_text(
+        json.dumps({"python_root": "relative/py", "playwright_browsers": "/does/not/exist"}),
+        encoding="utf-8",
+    )
+    mac.publish("src/deskagent/cli.py")
+    mac.update()
+    [(_, env)] = mac.builds()
+    assert env["DESKAGENT_MACOS_PYTHON_ROOT"] == str(resources / "python")
+    assert env["DESKAGENT_PLAYWRIGHT_BROWSERS"] == str(resources / "browser")
+
+
+@pytest.mark.parametrize(
+    ("have_python", "error"),
+    [(False, "missing_python_input"), (True, "missing_browser_input")],
+)
+def test_missing_bundle_inputs_block_the_build(mac: Harness, have_python: bool, error: str) -> None:
+    if have_python:
+        _make_python_root(mac.app / "Contents" / "Resources" / "python")
+    mac.publish("src/deskagent/cli.py")
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", error)
+    assert mac.builds() == [] and mac.installs() == []
+
+
+def test_build_script_exit_2_blocks_a_complete_build(mac: Harness) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    mac.publish("src/deskagent/cli.py")
+    mac.build_returncode, mac.build_stderr = 2, "BLOCKED: xcodebuild is required"
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "build_blocked")
+    assert status["reason"] == "BLOCKED: xcodebuild is required"
+    assert status["attempts"] == 0
+
+
+# -- idle gating ----------------------------------------------------------
+
+
+def _prompt_state(mac: Harness) -> None:
+    mac.start_prompt()
+
+
+def _assertion(mac: Harness) -> None:
+    mac.assertions = 'pid 7(DeskAgent): PreventUserIdleSystemSleep named: "Running a prompt"'
+
+
+def _worker_child(mac: Harness) -> None:
+    mac.app_pid = "4242"
+    mac.process_table = " 4242 /x/python3.12 /x/Resources/worker/worker.py\n"
+
+
+@pytest.mark.parametrize("busy", [_prompt_state, _assertion, _worker_child])
+@pytest.mark.parametrize("manual", [False, True])
+def test_a_run_in_progress_defers_the_install(mac: Harness, busy: Any, manual: bool) -> None:
+    head = mac.publish()
+    busy(mac)
+    if manual:
+        mac.request_install_now()
+    status = mac.update()
+    assert (status["state"], status["available"]) == ("ready", head[:12])
+    assert status["reason"] == "Waiting for the current task to finish."
+    assert status["last_error"] == ("prompt_running" if manual else None)
+    assert mac.installs() == []
+    assert mac.installed_revision() == mac.base[:12]
+    assert not (mac.state / "install-now").exists()
+
+
+def test_state_file_of_a_dead_process_does_not_block(mac: Harness) -> None:
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait(timeout=30)
+    _write(mac.support / "run" / f"prompt-state-{child.pid}.json", b"{}")
+    mac.publish()
+    assert mac.update()["state"] == "up_to_date"
+
+
+def test_cooldown_after_a_run_then_install_without_rebuilding(mac: Harness) -> None:
+    head = mac.publish()
+    mac.record_run(age_seconds=100)
+    status = mac.update()
+    assert status["state"] == "ready"
+    assert status["reason"] == "Waiting 5 minutes after the last task."
+    assert mac.installs() == []
+    mac.now += 201
+    assert mac.update()["installed"] == head[:12]
+    assert len(mac.builds()) == 1 and len(mac.installs()) == 1
+
+
+@pytest.mark.parametrize("failed_ioreg", [False, True])
+def test_locked_or_unknown_screen_defers(mac: Harness, failed_ioreg: bool) -> None:
+    mac.publish()
+    if failed_ioreg:
+        mac.ioreg_returncode = 1
+    else:
+        mac.screen_locked = True
+    status = mac.update()
+    assert status["state"] == "ready"
+    assert status["reason"] == "Waiting for the screen to unlock."
+    assert mac.installs() == []
+    assert (mac.state / "ready" / "DeskAgent.app").is_dir()
+
+
+def test_install_now_bypasses_cooldown_and_lock(mac: Harness) -> None:
+    head = mac.publish()
+    mac.record_run(age_seconds=1)
+    mac.screen_locked = True
+    mac.request_install_now()
+    status = mac.update()
+    assert status["installed"] == head[:12]
+    assert not (mac.state / "install-now").exists()
+
+
+def test_install_now_request_contents_are_ignored(mac: Harness, tmp_path: Path) -> None:
+    head = mac.publish()
+    marker = tmp_path / "pwned"
+    payload = f"touch {marker}\n{tmp_path}/evil.app\n{mac.base}\n"
+    mac.request_install_now(payload)
+    status = mac.update()
+    assert status["installed"] == head[:12]
+    assert not marker.exists()
+    for args, env in mac.calls:
+        joined = " ".join([*args, *env.values()])
+        assert "pwned" not in joined and "evil.app" not in joined
+
+
+# -- failure handling -----------------------------------------------------
+
+
+def test_failed_build_keeps_the_installed_app(mac: Harness) -> None:
+    mac.publish()
+    mac.build_returncode, mac.build_stderr = 1, "noise\ndev_build.sh: swiftc failed"
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("failed", "build_failed")
+    assert status["reason"] == "dev_build.sh: swiftc failed"
+    assert status["attempts"] == 1
+    assert mac.installed_revision() == mac.base[:12]
+    assert mac.installs() == []
+    assert not (mac.state / "build").exists() and not (mac.state / "ready").exists()
+
+
+def test_failed_start_is_reported_after_dev_install_restores(mac: Harness) -> None:
+    mac.publish()
+    before = mac.executable()
+    mac.install_returncode = 1
+    mac.install_stderr = "dev_install.sh: new app did not start (process exited); restoring backup"
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("failed", "install_failed")
+    assert "restoring backup" in status["reason"]
+    assert status["attempts"] == 1
+    assert mac.executable() == before
+    assert not (mac.state / "stage").exists() and not (mac.state / "ready").exists()
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "a prompt is running",
+        "a worker is running",
+        "a prompt started while staging",
+        "a worker started while staging",
+    ],
+)
+def test_busy_dev_install_exit_does_not_burn_a_retry(mac: Harness, message: str) -> None:
+    head = mac.publish()
+    mac.install_returncode, mac.install_stderr = 1, f"dev_install.sh: {message}; not installing"
+    for _ in range(4):
+        status = mac.update()
+        assert (status["state"], status["attempts"]) == ("ready", 0)
+    assert len(mac.builds()) == 1
+    mac.install_returncode = 0
+    assert mac.update()["installed"] == head[:12]
+
+
+def test_retry_limit_backoff_and_reset_on_new_commit(mac: Harness) -> None:
+    mac.publish()
+    mac.build_returncode = 1
+    start = mac.now
+
+    assert mac.update()["next_retry_at"] == updater._iso_utc(start + 900)
+    mac.now = start + 899
+    assert mac.update()["attempts"] == 1
+    assert len(mac.builds()) == 1
+
+    mac.now = start + 900
+    second = mac.update()
+    assert second["attempts"] == 2
+    assert second["next_retry_at"] == updater._iso_utc(start + 900 + 3600)
+    mac.now = start + 900 + 3599
+    mac.update()
+    assert len(mac.builds()) == 2
+
+    mac.now = start + 900 + 3600
+    third = mac.update()
+    assert (third["state"], third["last_error"]) == ("blocked", "retry_limit_reached")
+    assert (third["attempts"], third["next_retry_at"]) == (3, None)
+    mac.now += 7 * 86400
+    assert mac.update()["state"] == "blocked"
+    assert len(mac.builds()) == 3
+
+    head = mac.publish()
+    mac.build_returncode = 0
+    status = mac.update()
+    assert (status["installed"], status["attempts"]) == (head[:12], 0)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="BUG: a failed fetch overwrites last_error, which lifts the per-commit block",
+)
+def test_fetch_failure_does_not_lift_the_retry_limit(mac: Harness, tmp_path: Path) -> None:
+    mac.publish()
+    mac.build_returncode = 1
+    for _ in range(3):
+        mac.update()
+        mac.now += 4000
+    assert mac.status_file()["last_error"] == "retry_limit_reached"
+
+    offline = tmp_path / "offline.git"
+    mac.bare.rename(offline)
+    assert mac.update()["last_error"] == "fetch_failed"
+    offline.rename(mac.bare)
+    mac.update()
+    assert len(mac.builds()) == 3
+
+
+def test_interrupted_run_is_cleaned_up_and_recovers(mac: Harness) -> None:
+    head = mac.publish()
+    for name in ("build", "stage"):
+        _write(mac.state / name / "DeskAgent.app" / "partial", b"x")
+    # An unfinished "ready" app that state.json never recorded is rebuilt.
+    _make_app(mac.state / "ready" / "DeskAgent.app", "ffffffffffff", b"stale")
+    status = mac.update()
+    assert status["installed"] == head[:12]
+    assert len(mac.builds()) == 1
+    assert not (mac.state / "build").exists() and not (mac.state / "stage").exists()
+
+
+def test_lock_contention_returns_locked_out(mac: Harness) -> None:
+    mac.request_install_now()
+    fd = os.open(mac.state / "updater.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert mac.update() == {"locked_out": True}
+        assert mac.calls == []
+        assert (mac.state / "install-now").exists()
+    finally:
+        os.close(fd)
+    assert mac.update()["state"] == "up_to_date"
+
+
+# -- verification ---------------------------------------------------------
+
+
+def _lose_speech(mac: Harness) -> None:
+    mac.built_executable = b"native without speech"
+
+
+def _no_stamp(mac: Harness) -> None:
+    mac.built_revision = None
+
+
+def _wrong_stamp(mac: Harness) -> None:
+    mac.built_revision = "0123456789ab"
+
+
+def _harness_build(mac: Harness) -> None:
+    mac.built_executable = SPEECH + HARNESS
+
+
+def _bad_signature(mac: Harness) -> None:
+    mac.codesign_verify_returncode = 1
+
+
+def _cdhash(mac: Harness) -> None:
+    mac.requirement = 'designated => cdhash H"0123456789abcdef"'
+
+
+@pytest.mark.parametrize(
+    ("break_build", "state", "error"),
+    [
+        (_lose_speech, "blocked", "local_speech_lost"),
+        (_no_stamp, "blocked", "missing_source_revision"),
+        (_wrong_stamp, "blocked", "source_revision_mismatch"),
+        (_harness_build, "blocked", "dev_harness_build"),
+        (_bad_signature, "failed", "signature_invalid"),
+        (_cdhash, "blocked", "signature_cdhash"),
+    ],
+)
+def test_unverified_build_is_never_installed(
+    mac: Harness, break_build: Any, state: str, error: str
+) -> None:
+    mac.publish()
+    break_build(mac)
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == (state, error)
+    assert mac.installs() == []
+    assert mac.installed_revision() == mac.base[:12]
+    assert not (mac.state / "build").exists() and not (mac.state / "ready").exists()
+    if state == "blocked":
+        mac.update()
+        assert len(mac.builds()) == 1
+
+
+def test_incomplete_complete_bundle_is_refused(mac: Harness) -> None:
+    resources = mac.app / "Contents" / "Resources"
+    _make_python_root(resources / "python")
+    _make_browsers(resources / "browser")
+    mac.publish("src/deskagent/cli.py")
+    mac.built_resources = False
+    status = mac.update()
+    assert status["last_error"] == "incomplete_bundle"
+    assert mac.installs() == []
+
+
+@pytest.mark.xfail(strict=True, reason="BUG: dev_build.sh never writes DeskAgentSourceRevision")
+def test_native_build_script_stamps_the_source_revision() -> None:
+    script = (REPO_ROOT / "packaging/macos/dev_build.sh").read_text(encoding="utf-8")
+    assert "DeskAgentSourceRevision" in script
+
+
+# -- security -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url", ["https://github.com/someone/CU2.git", "file:///tmp/repo", "ext::sh -c id"]
+)
+def test_unofficial_repo_url_is_refused_before_any_command(mac: Harness, url: str) -> None:
+    status = updater.run_update(mac.config(repo_url=url, allow_local_repo_url=False))
+    assert (status["state"], status["last_error"]) == ("blocked", "invalid_repo_url")
+    assert mac.calls == []
+
+
+def test_official_url_is_the_default_and_https_only(tmp_path: Path) -> None:
+    config = updater.UpdaterConfig(tmp_path, tmp_path, tmp_path)
+    assert config.repo_url == "https://github.com/ankojh/CU2.git"
+    assert not config.allow_local_repo_url
+    assert updater._git_env(config)["GIT_ALLOW_PROTOCOL"] == "https"
+
+
+def test_tampered_origin_is_refused(mac: Harness, tmp_path: Path) -> None:
+    mac.update()
+    _git(mac.state / "repo", "remote", "set-url", "origin", str(tmp_path / "evil.git"))
+    mac.publish()
+    mac.calls.clear()
+    status = mac.update()
+    assert (status["state"], status["last_error"]) == ("blocked", "unexpected_remote_url")
+    assert not any("fetch" in args for args, _ in mac.calls)
+    assert mac.builds() == []
+
+
+def test_symlinked_status_file_is_refused(mac: Harness, tmp_path: Path) -> None:
+    victim = tmp_path / "victim"
+    victim.write_text("keep", encoding="utf-8")
+    mac.state.mkdir(parents=True)
+    (mac.state / "status.json").symlink_to(victim)
+    with pytest.raises(updater.UpdaterBlocked) as caught:
+        mac.update()
+    assert caught.value.code == "unsafe_path"
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
+def test_symlinked_settings_file_is_ignored(mac: Harness, tmp_path: Path) -> None:
+    python_root, browsers = tmp_path / "py", tmp_path / "browsers"
+    _make_python_root(python_root)
+    _make_browsers(browsers)
+    real = tmp_path / "settings.json"
+    real.write_text(
+        json.dumps({"python_root": str(python_root), "playwright_browsers": str(browsers)}),
+        encoding="utf-8",
+    )
+    mac.state.mkdir(parents=True)
+    (mac.state / "settings.json").symlink_to(real)
+    mac.publish("src/deskagent/cli.py")
+    assert mac.update()["last_error"] == "missing_python_input"
+
+
+def test_symlinked_install_request_is_not_honoured(mac: Harness, tmp_path: Path) -> None:
+    victim = tmp_path / "victim"
+    victim.write_text("keep", encoding="utf-8")
+    mac.publish()
+    mac.screen_locked = True
+    mac.state.mkdir(parents=True)
+    (mac.state / "install-now").symlink_to(victim)
+    assert mac.update()["state"] == "ready"
+    assert mac.installs() == []
+    assert not (mac.state / "install-now").is_symlink()
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
+# -- install_updater.sh / remove_updater.sh -------------------------------
+
+
+def _script(script: Path, home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(script), "--home", str(home), "--dry-run", *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home)},
+    )
+
+
+def _install_updater(home: Path, *args: str) -> None:
+    done = _script(INSTALL_UPDATER, home, "--python", sys.executable, *args)
+    assert done.returncode == 0, done.stderr
+    assert "launchctl skipped" in done.stdout
+
+
+def test_install_updater_dry_run(tmp_path: Path) -> None:
+    home = tmp_path / "home & <owner>"
+    support = home / "Library/Application Support/DeskAgent"
+    app = home / "Applications/DeskAgent.app"
+    _make_app(app, "abcdef012345", b"app")
+    _install_updater(home, "--python-root", "/opt/py", "--playwright-browsers", "/opt/browsers")
+
+    state = support / "updater"
+    installed = state / "bin" / "deskagent_updater.py"
+    assert installed.read_bytes() == (REPO_ROOT / "scripts/deskagent_updater.py").read_bytes()
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    assert stat.S_IMODE(installed.stat().st_mode) == 0o700
+    assert json.loads((state / "settings.json").read_text(encoding="utf-8")) == {
+        "playwright_browsers": "/opt/browsers",
+        "python_root": "/opt/py",
+    }
+    status = json.loads((state / "status.json").read_text(encoding="utf-8"))
+    assert (status["v"], status["state"], status["installed"]) == (1, "checking", "abcdef012345")
+
+    plist = plistlib.loads((home / "Library/LaunchAgents/com.deskagent.updater.plist").read_bytes())
+    assert plist["ProgramArguments"] == [
+        sys.executable,
+        str(installed),
+        "once",
+        "--state-dir",
+        str(state),
+        "--app-path",
+        str(app),
+        "--support-dir",
+        str(support),
+    ]
+    assert plist["WatchPaths"] == [str(state / "install-now")]
+    assert plist["StartInterval"] == 300
+
+    # Reinstalling keeps earlier settings and status.
+    (state / "status.json").write_text("{}", encoding="utf-8")
+    _install_updater(home)
+    assert (state / "status.json").read_text(encoding="utf-8") == "{}"
+    assert "/opt/py" in (state / "settings.json").read_text(encoding="utf-8")
+
+
+def test_install_updater_refuses_a_symlinked_state_dir(tmp_path: Path) -> None:
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    support = home / "Library/Application Support/DeskAgent"
+    support.mkdir(parents=True)
+    elsewhere.mkdir()
+    (support / "updater").symlink_to(elsewhere)
+    done = _script(INSTALL_UPDATER, home, "--python", sys.executable)
+    assert done.returncode != 0
+    assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.parametrize("keep_cache", [False, True])
+def test_remove_updater_leaves_the_app_and_owner_data(tmp_path: Path, keep_cache: bool) -> None:
+    home = tmp_path / "home"
+    support = home / "Library/Application Support/DeskAgent"
+    state = support / "updater"
+    plist = home / "Library/LaunchAgents/com.deskagent.updater.plist"
+    _install_updater(home)
+    kept = [
+        home / "Applications/DeskAgent.app/Contents/MacOS/DeskAgent",
+        support / "runs/run.jsonl",
+        support / "install-backups/DeskAgent-1/marker",
+        support / "signing/password",
+    ]
+    for path in kept:
+        _write(path, b"keep")
+    _write(state / "repo/HEAD", b"cache")
+    for name in ("build/x", "stage/x", "ready/x", "state.json", "install-now", "updater.lock"):
+        _write(state / name, b"x")
+
+    done = _script(REMOVE_UPDATER, home, *(["--keep-cache"] if keep_cache else []))
+    assert done.returncode == 0, done.stderr
+    assert not plist.exists()
+    assert all(path.read_bytes() == b"keep" for path in kept)
+    if keep_cache:
+        assert sorted(p.name for p in state.iterdir()) == ["repo"]
+    else:
+        assert not state.exists()
