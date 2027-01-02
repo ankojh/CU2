@@ -715,25 +715,57 @@ def _resolve_remote_ref(repo: Path, remote_name: str, branch: str) -> tuple[bool
     return True, parts[0]
 
 
+def _parse_push_porcelain_flag(stdout: str, sha: str, branch: str) -> str | None:
+    """Return the single git-push ``--porcelain`` status flag for *sha* -> *branch*."""
+    target = f"{sha}:refs/heads/{branch}"
+    matched: str | None = None
+    for raw_line in stdout.splitlines():
+        line = raw_line.rstrip("\r\n")
+        parts = line.split("\t", 2)
+        if len(parts) < 2:
+            continue
+        flag, refspec = parts[0], parts[1]
+        if refspec == target:
+            if matched is not None:
+                return None
+            matched = flag
+    return matched
+
+
 def _push_fast_forward(
     repo: Path,
     remote_name: str,
     sha: str,
     branch: str,
 ) -> tuple[bool, str]:
-    """Push exact *sha* to ``refs/heads/<branch>`` with no force flags ever."""
+    """Push exact *sha* to ``refs/heads/<branch>`` with no force flags ever.
+
+    Uses ``--porcelain`` to distinguish a push that actually updated the remote
+    ref (``"ok"``) from ``"up_to_date"``, ``"push_outcome_unknown"`` and
+    ``"push_rejected"``.
+    """
     if not _HEX_SHA_RE.fullmatch(sha):
         return False, "invalid_sha"
     if not _is_safe_branch_name(branch):
         return False, "invalid_branch"
     try:
-        proc = _git(repo, "push", "--", remote_name, f"{sha}:refs/heads/{branch}")
+        proc = _git(repo, "push", "--porcelain", "--", remote_name, f"{sha}:refs/heads/{branch}")
     except (subprocess.TimeoutExpired, OSError):
         return False, "push_error"
+    flag = _parse_push_porcelain_flag(proc.stdout, sha, branch)
     if proc.returncode == 0:
-        return True, "ok"
+        if flag in (" ", "*"):
+            return True, "ok"
+        if flag == "=":
+            return True, "up_to_date"
+        return True, "push_outcome_unknown"
     stderr = (proc.stderr or "").lower()
-    if "non-fast-forward" in stderr or "fetch first" in stderr or "rejected" in stderr:
+    if (
+        flag == "!"
+        or "non-fast-forward" in stderr
+        or "fetch first" in stderr
+        or "rejected" in stderr
+    ):
         return False, "push_rejected"
     return False, "push_failed"
 
@@ -1743,16 +1775,40 @@ def _set_merge_intent(
             "candidate_sha": candidate_sha,
             "main_sha": main_sha,
             "created_at": now_iso,
+            "status": "pending",
         },
     )
 
 
-def _has_merge_intent(store: ImprovementStore, candidate_id: int, candidate_sha: str) -> bool:
+def _mark_merge_intent_pushed(
+    store: ImprovementStore,
+    candidate_id: int,
+    candidate_sha: str,
+    main_sha: str,
+    now_iso: str,
+) -> None:
+    """Persist durable confirmation that this loop's own push updated ``main``."""
+    store.set_flag(
+        _merge_intent_key(candidate_id),
+        {
+            "candidate_id": candidate_id,
+            "candidate_sha": candidate_sha,
+            "main_sha": main_sha,
+            "created_at": now_iso,
+            "status": "pushed_updated",
+        },
+    )
+
+
+def _has_confirmed_merge_push(
+    store: ImprovementStore, candidate_id: int, candidate_sha: str
+) -> bool:
     raw = store.get_flag(_merge_intent_key(candidate_id), None)
     return (
         isinstance(raw, dict)
         and raw.get("candidate_id") == candidate_id
         and raw.get("candidate_sha") == candidate_sha
+        and raw.get("status") == "pushed_updated"
     )
 
 
@@ -2199,14 +2255,14 @@ def _advance_one(
             "held", cand_id, "held", branch_name, cand_sha, detail="branch_or_commit_missing"
         )
 
-    # Crash recovery: credit as merged only when this loop recorded a merge intent
-    # right before pushing this exact SHA from state 'pushed'.
+    # Crash recovery: credit as merged only when this loop durably confirmed
+    # that its own push updated main for this exact SHA from state 'pushed'.
     try:
         in_main = _is_ancestor(repo_clone, cand_sha, main_sha)
     except Exception as exc:
         return _hold_on_error(exc)
     if in_main:
-        if state == "pushed" and _has_merge_intent(store, cand_id, cand_sha):
+        if state == "pushed" and _has_confirmed_merge_push(store, cand_id, cand_sha):
             _mark_merged(store, row, cand_sha, now_iso)
             return PublishResult(
                 "merged", cand_id, "merged", branch_name, cand_sha, detail="already_in_main"
@@ -2414,9 +2470,16 @@ def _advance_one(
 
     _set_merge_intent(store, cand_id, cand_sha, main_sha, now_iso)
     ok_merge, merge_reason = _push_fast_forward(repo_clone, remote_name, cand_sha, remote_branch)
-    if ok_merge:
+    if ok_merge and merge_reason == "ok":
+        _mark_merge_intent_pushed(store, cand_id, cand_sha, main_sha, now_iso)
         _mark_merged(store, row, cand_sha, now_iso)
         return PublishResult("merged", cand_id, "merged", branch_name, cand_sha, detail="ok")
+
+    if ok_merge:
+        _hold_candidate(store, row, "landed_outside_loop")
+        return PublishResult(
+            "held", cand_id, "held", branch_name, cand_sha, detail="landed_outside_loop"
+        )
 
     if merge_reason == "push_rejected":
         ok_refetch, new_main_sha = _fetch_remote_branch(repo_clone, remote_name, remote_branch)
@@ -2425,9 +2488,9 @@ def _advance_one(
                 "merge_deferred", cand_id, "pushed", branch_name, cand_sha, detail="refetch_failed"
             )
         if _is_ancestor(repo_clone, cand_sha, new_main_sha):
-            _mark_merged(store, row, cand_sha, now_iso)
+            _hold_candidate(store, row, "landed_outside_loop")
             return PublishResult(
-                "merged", cand_id, "merged", branch_name, cand_sha, detail="already_in_main"
+                "held", cand_id, "held", branch_name, cand_sha, detail="landed_outside_loop"
             )
         _clear_merge_intent(store, cand_id)
         halt = _halt_status(store, state_dir)

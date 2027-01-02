@@ -1124,6 +1124,15 @@ def _cleanup_orphan_candidate_artifacts(
                 continue
             dot_git = child / ".git"
             if not dot_git.is_file():
+                # Crash during `git worktree add` can leave an empty unowned dir.
+                if child.parent.resolve() == wt_root:
+                    try:
+                        is_empty = not any(child.iterdir())
+                    except OSError:
+                        continue
+                    if is_empty:
+                        with contextlib.suppress(OSError):
+                            child.rmdir()
                 continue
             try:
                 content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
