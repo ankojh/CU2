@@ -201,6 +201,13 @@ PROHIBITED_PATH_SUBSTRINGS: tuple[str, ...] = (
     "pyproject.toml",
     "setup.cfg",
     "tox.ini",
+    # Build, project and files invoked directly by CI
+    "makefile",
+    "uv.lock",
+    "mac/deskagent.xcodeproj/",
+    "src/deskagent/contracts/export.py",
+    "scripts/collect_release_evidence.py",
+    "bench/evaluate.py",
 )
 
 _SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,180}$")
@@ -990,6 +997,164 @@ def _record_candidate(
         )
 
 
+_LOOP_BRANCH_RE = re.compile(r"^improvement/[0-9]{8}-[0-9a-f]{8}$")
+_LOOP_WORKTREE_RE = re.compile(r"^wt-[0-9a-f]{8}$")
+_REBASE_SUFFIX_RE_LOOP = re.compile(r"-r[0-9]+$")
+
+
+def _owned_branch_and_short_ids(
+    store: ImprovementStore,
+    *,
+    state_dir: Path,
+) -> tuple[set[str], set[str]]:
+    owned_branches: set[str] = set()
+    owned_short_ids: set[str] = set()
+    for row in store.conn.execute(
+        "SELECT branch_name FROM candidates WHERE branch_name IS NOT NULL"
+    ).fetchall():
+        branch = str(row["branch_name"]).strip()
+        if not branch:
+            continue
+        owned_branches.add(branch)
+        stem = _REBASE_SUFFIX_RE_LOOP.sub("", branch)
+        owned_branches.add(stem)
+        if _LOOP_BRANCH_RE.fullmatch(stem):
+            owned_short_ids.add(stem.rsplit("-", 1)[1])
+
+    requests_dir = state_dir / "requests"
+    if requests_dir.is_dir():
+        for req_file in requests_dir.glob("*.json"):
+            try:
+                data = json.loads(req_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            for key in ("branch_name", "submitted_branch"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    branch = val.strip()
+                    owned_branches.add(branch)
+                    stem = _REBASE_SUFFIX_RE_LOOP.sub("", branch)
+                    owned_branches.add(stem)
+                    if _LOOP_BRANCH_RE.fullmatch(stem):
+                        owned_short_ids.add(stem.rsplit("-", 1)[1])
+    return owned_branches, owned_short_ids
+
+
+def _cleanup_orphan_candidate_artifacts(
+    store: ImprovementStore,
+    *,
+    repo_clone: Path,
+    worktrees_dir: Path,
+    state_dir: Path,
+) -> None:
+    """Remove leftover loop-created worktrees and branches that no row or request owns."""
+    if not (repo_clone / ".git").exists():
+        return
+    owned_branches, owned_short_ids = _owned_branch_and_short_ids(store, state_dir=state_dir)
+    wt_root = worktrees_dir.resolve()
+
+    # 1. Remove registered git worktrees inside wt_root created by candidate prep.
+    try:
+        wt_list = _git(repo_clone, "worktree", "list", "--porcelain")
+    except (subprocess.TimeoutExpired, OSError):
+        wt_list = None
+    if wt_list is not None and wt_list.returncode == 0:
+        entries: list[dict[str, str]] = []
+        current: dict[str, str] = {}
+        for line in wt_list.stdout.splitlines():
+            if not line.strip():
+                if current:
+                    entries.append(current)
+                    current = {}
+                continue
+            if " " in line:
+                k, v = line.split(" ", 1)
+                current[k] = v.strip()
+            else:
+                current[line.strip()] = ""
+        if current:
+            entries.append(current)
+
+        for entry in entries:
+            raw_path = entry.get("worktree")
+            if not raw_path:
+                continue
+            wt_path = Path(raw_path)
+            if wt_path.parent.resolve() != wt_root:
+                continue
+            if _LOOP_WORKTREE_RE.fullmatch(wt_path.name) is None:
+                continue
+            short_id = wt_path.name[3:]
+            if short_id in owned_short_ids:
+                continue
+            branch_ref = entry.get("branch", "")
+            branch_name = (
+                branch_ref.removeprefix("refs/heads/")
+                if branch_ref.startswith("refs/heads/")
+                else None
+            )
+            if branch_name is not None and (
+                _LOOP_BRANCH_RE.fullmatch(branch_name) is None or branch_name in owned_branches
+            ):
+                continue
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                _git(repo_clone, "worktree", "remove", "--force", str(wt_path))
+            if wt_path.exists():
+                shutil.rmtree(wt_path, ignore_errors=True)
+
+    # 2. Remove partial loop worktree dirs whose .git file points into this clone.
+    if wt_root.is_dir():
+        clone_wt_meta = (repo_clone.resolve() / ".git" / "worktrees").resolve()
+        for child in wt_root.iterdir():
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if _LOOP_WORKTREE_RE.fullmatch(child.name) is None:
+                continue
+            short_id = child.name[3:]
+            if short_id in owned_short_ids:
+                continue
+            dot_git = child / ".git"
+            if not dot_git.is_file():
+                continue
+            try:
+                content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if not content.startswith("gitdir:"):
+                continue
+            gitdir_raw = content.split(":", 1)[1].strip()
+            gitdir_path = (child / gitdir_raw).resolve()
+            if clone_wt_meta not in gitdir_path.parents:
+                continue
+            shutil.rmtree(child, ignore_errors=True)
+
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        _git(repo_clone, "worktree", "prune")
+
+    # 3. Delete orphan loop-created branches (never touches improvement/req-* or owned refs).
+    try:
+        refs = _git(
+            repo_clone,
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/improvement/",
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return
+    if refs.returncode != 0:
+        return
+    for line in refs.stdout.splitlines():
+        branch = line.strip()
+        if not branch or _LOOP_BRANCH_RE.fullmatch(branch) is None:
+            continue
+        if branch in owned_branches:
+            continue
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            _git(repo_clone, "branch", "-D", branch)
+
+
 def _run_candidate_attempt(
     store: ImprovementStore,
     issue: RankedIssue,
@@ -1625,12 +1790,26 @@ def run_cycle(
                     fetcher=active_fetcher,
                     now_utc=ref_utc,
                 )
-            md_path, json_path = write_digest_artifacts(
-                store,
-                config.digest_dir,
-                issues=issues,
-                baseline_rev=config.baseline_rev,
-            )
+            md_path: Path | None = None
+            json_path: Path | None = None
+            notes: list[str] = []
+
+            def _try_write_digest(
+                current_issues: list[RankedIssue],
+            ) -> tuple[Path | None, Path | None]:
+                try:
+                    return write_digest_artifacts(
+                        store,
+                        config.digest_dir,
+                        issues=current_issues,
+                        baseline_rev=config.baseline_rev,
+                    )
+                except Exception:
+                    if "digest_write_failed" not in notes:
+                        notes.append("digest_write_failed")
+                    return md_path, json_path
+
+            md_path, json_path = _try_write_digest(issues)
             store.set_flag("last_cycle_at", ref_utc.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
             base_sha: str | None = None
@@ -1641,7 +1820,6 @@ def run_cycle(
             publish_status = "disabled"
             release_status = "disabled"
             release_sha: str | None = None
-            notes: list[str] = []
 
             if (config.enable_edits or config.enable_publish) and config.repo_clone is not None:
                 if config.fetch_remote:
@@ -1717,8 +1895,15 @@ def run_cycle(
                         candidate_branch = pub_res.branch_name
                         candidate_sha = pub_res.candidate_sha
                     elif config.enable_edits and issues:
+                        _cleanup_orphan_candidate_artifacts(
+                            store,
+                            repo_clone=config.repo_clone,
+                            worktrees_dir=wt_root,
+                            state_dir=config.state_dir,
+                        )
                         provider = proposal_provider or default_proposal_provider
                         saw_deduped = False
+                        saw_blocked: str | None = None
                         for issue in issues:
                             attempt_status, attempt_branch, attempt_sha = _run_candidate_attempt(
                                 store,
@@ -1735,13 +1920,18 @@ def run_cycle(
                                 continue
                             if attempt_status == "no_proposal":
                                 continue
+                            if attempt_status in ("worktree_exists", "worktree_failed"):
+                                saw_blocked = attempt_status
+                                continue
                             candidate_status = attempt_status
                             candidate_branch = attempt_branch
                             candidate_sha = attempt_sha
                             break
                         else:
                             candidate_status = (
-                                "deduped_or_cooling" if saw_deduped else "no_proposal"
+                                saw_blocked
+                                if saw_blocked is not None
+                                else ("deduped_or_cooling" if saw_deduped else "no_proposal")
                             )
                         if candidate_status == "tested":
                             pub_res = step_publish_pipeline(
@@ -1783,16 +1973,18 @@ def run_cycle(
                         min_samples=config.min_samples,
                         baseline_rev=config.baseline_rev,
                     )
-                    md_path, json_path = write_digest_artifacts(
-                        store,
-                        config.digest_dir,
-                        issues=issues,
-                        baseline_rev=config.baseline_rev,
-                    )
+                    md_path, json_path = _try_write_digest(issues)
             elif config.enable_edits and config.repo_clone is not None:
                 if base_sha is not None and issues:
+                    _cleanup_orphan_candidate_artifacts(
+                        store,
+                        repo_clone=config.repo_clone,
+                        worktrees_dir=wt_root,
+                        state_dir=config.state_dir,
+                    )
                     provider = proposal_provider or default_proposal_provider
                     saw_deduped = False
+                    saw_blocked = None
                     for issue in issues:
                         attempt_status, attempt_branch, attempt_sha = _run_candidate_attempt(
                             store,
@@ -1809,12 +2001,19 @@ def run_cycle(
                             continue
                         if attempt_status == "no_proposal":
                             continue
+                        if attempt_status in ("worktree_exists", "worktree_failed"):
+                            saw_blocked = attempt_status
+                            continue
                         candidate_status = attempt_status
                         candidate_branch = attempt_branch
                         candidate_sha = attempt_sha
                         break
                     else:
-                        candidate_status = "deduped_or_cooling" if saw_deduped else "no_proposal"
+                        candidate_status = (
+                            saw_blocked
+                            if saw_blocked is not None
+                            else ("deduped_or_cooling" if saw_deduped else "no_proposal")
+                        )
                     # Refresh digest to show latest candidate attempt.
                     issues = rank_issues(
                         store,
@@ -1822,12 +2021,7 @@ def run_cycle(
                         min_samples=config.min_samples,
                         baseline_rev=config.baseline_rev,
                     )
-                    md_path, json_path = write_digest_artifacts(
-                        store,
-                        config.digest_dir,
-                        issues=issues,
-                        baseline_rev=config.baseline_rev,
-                    )
+                    md_path, json_path = _try_write_digest(issues)
                 elif base_sha is not None and not issues:
                     candidate_status = "idle_no_issues"
 
@@ -1866,12 +2060,7 @@ def run_cycle(
                     notes.append("improvement_request_deferred")
 
             if requests_changed:
-                md_path, json_path = write_digest_artifacts(
-                    store,
-                    config.digest_dir,
-                    issues=issues,
-                    baseline_rev=config.baseline_rev,
-                )
+                md_path, json_path = _try_write_digest(issues)
 
             return CycleResult(
                 status="ok",
@@ -1883,8 +2072,8 @@ def run_cycle(
                 issues_count=len(issues),
                 patterns_count=len(patterns),
                 regressed_candidates=regressed,
-                digest_path=str(md_path),
-                evidence_path=str(json_path),
+                digest_path=str(md_path) if md_path is not None else None,
+                evidence_path=str(json_path) if json_path is not None else None,
                 base_sha=base_sha,
                 fetch_status=fetch_status,
                 candidate_status=candidate_status,

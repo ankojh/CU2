@@ -1318,3 +1318,109 @@ def test_conditional_webhook_for_unhandled_repeat_issue(
     transport.assert_called_once()
     assert result.candidate_status == "no_proposal"
     assert not world.branches()
+
+
+def test_orphan_candidate_worktree_and_branch_cleaned_but_request_branch_kept(
+    world: World,
+) -> None:
+    world.telemetry()
+    evidence = world.cycle(enable_edits=False).evidence_path
+    finding = json.loads(Path(str(evidence)).read_text())["issues"][0]["finding_id"]
+    base = git(world.clone, "rev-parse", "main")
+    short = hashlib.sha256(f"{finding}|{base}".encode()).hexdigest()[:8]
+    orphan_branch = f"improvement/{world.clock[0].strftime('%Y%m%d')}-{short}"
+    orphan_wt = world.config.state_dir / "worktrees" / f"wt-{short}"
+    orphan_wt.parent.mkdir(parents=True, exist_ok=True)
+    git(world.clone, "worktree", "add", "-q", "-b", orphan_branch, str(orphan_wt), base)
+
+    # Create an unmerged code-request branch that must never be touched.
+    req_branch = f"improvement/req-{'a' * 24}"
+    git(world.clone, "branch", req_branch, base)
+
+    result = world.cycle()
+    assert result.candidate_status == "tested"
+    assert not orphan_wt.exists()
+    assert req_branch in world.branches()
+
+
+def test_blocked_first_finding_continues_to_next_finding(world: World) -> None:
+    from deskagent.improvement.loop import ProposalEdit, ProposalOutput
+
+    # Seed two distinct findings via send_runs (profile_lookup and slow action).
+    runs: list[list[dict[str, Any]]] = [
+        [
+            {"event": "run_start", "at": 1.0, "origin": "user"},
+            {
+                "event": "cache_event",
+                "at": 1.1,
+                "tool": "profile_lookup",
+                "cache_outcome": "miss",
+                "duration_ms": 900,
+            },
+            {"event": "action_start", "at": 2.0, "id": "c", "tool": "click"},
+            {"event": "action_end", "at": 2.4, "id": "c", "tool": "click", "ok": True},
+            {"event": "change_verified", "at": 2.5},
+            {"event": "result", "at": 2.6, "ok": True},
+        ]
+        for _ in range(3)
+    ]
+    send_runs(world.root, world.config.inbox_dir, runs)
+    evidence = world.cycle(enable_edits=False).evidence_path
+    issues = json.loads(Path(str(evidence)).read_text())["issues"]
+    assert len(issues) >= 2
+    first = issues[0]
+    base = git(world.clone, "rev-parse", "main")
+    short = hashlib.sha256(f"{first['finding_id']}|{base}".encode()).hexdigest()[:8]
+    # Plain non-git directory blocks only the first finding.
+    blocker = world.config.state_dir / "worktrees" / f"wt-{short}" / "marker"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("keep")
+
+    def provider(proposal_in: ProposalInput, _wt: Path) -> ProposalOutput:
+        return ProposalOutput(
+            finding_id=proposal_in.finding_id,
+            summary="Enable profile cache",
+            rationale="Blocked first finding should fall through.",
+            feature_flag="profile_cache",
+            edits=(
+                ProposalEdit(
+                    path=CONFIG_REL,
+                    old=DISABLED_CONFIG,
+                    new=DISABLED_CONFIG.replace("false", "true"),
+                ),
+            ),
+        )
+
+    result = world.cycle(provider=provider)
+    assert result.candidate_status == "tested"
+    assert result.candidate_sha is not None
+    assert blocker.read_text() == "keep"
+
+
+def test_digest_failure_does_not_stop_publish(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deskagent.improvement import loop
+    from deskagent.improvement.publish import CiCheckResult
+
+    world.telemetry()
+
+    def boom(*args: object, **kwargs: object) -> tuple[Path, Path]:
+        raise ValueError("refusing to emit sensitive string in digest")
+
+    def benchmark(worktree: Path, issue: RankedIssue) -> BenchmarkResult:
+        enabled = json.loads((worktree / CONFIG_REL).read_text())["profile_cache_enabled"]
+        return BenchmarkResult(f"{issue.stage}.p50_ms", (10.0, 1.0)[int(enabled)], 3, True)
+
+    monkeypatch.setattr(loop, "write_digest_artifacts", boom)
+    result = run_cycle(
+        replace(world.config, enable_publish=True),
+        benchmark_runner=benchmark,
+        ci_reader=lambda _sha: CiCheckResult("success", "ok"),
+        now_utc=world.clock[0],
+    )
+    assert result.status == "ok"
+    assert "digest_write_failed" in result.notes
+    assert result.publish_status == "pushed"
+    assert result.digest_path is None
+    assert result.evidence_path is None

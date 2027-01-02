@@ -10,13 +10,16 @@ Regression path:
 Safety guarantees:
 - Runs under the caller's ``cycle.lock`` and never waits/sleeps for CI.
 - Strictly fast-forward pushes only (no ``--force``, no ``+`` refspec anywhere).
-- Merges to ``main`` only when BOTH required CI checks are completed and
-  successful for the exact commit SHA; missing, pending, cancelled, skipped or
-  unreadable is never success.
-- Re-runs the merge gate on the real ``origin/main..sha`` diff just before
+- Merges to ``main`` only when the newest push run of ``.github/workflows/ci.yml``
+  (latest attempt) for the exact repo and commit SHA has BOTH required jobs
+  completed and successful; missing, pending, cancelled, skipped or unreadable
+  is never success.
+- Requires the candidate to be exactly one commit whose sole parent is the base
+  and re-runs the merge gate on the real ``origin/main..sha`` diff just before
   merging (path allowlist/prohibited list, file/line limits, no renames,
-  copies, type changes, mode changes, symlinks, submodules or binary files).
-- Reads GitHub check runs with ``gh api`` using an argument list, never a shell.
+  copies, delete+add pairs, case collisions, type changes, mode changes,
+  symlinks, submodules or binary files).
+- Reads GitHub Actions runs/jobs with ``gh api`` using an argument list, never a shell.
 - Respects ``PAUSE_EDITS`` and ``DISABLED`` by stopping all pushes, merges,
   reverts and ``release`` branch moves.
 """
@@ -34,7 +37,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from .schema import ensure_private_dir, is_sensitive_string, utc_now_iso
 from .store import ImprovementStore
@@ -48,6 +51,7 @@ __all__ = [
     "DEFAULT_RELEASE_LOOKBACK",
     "IN_FLIGHT_STATES",
     "REQUIRED_CI_CHECKS",
+    "REQUIRED_CI_WORKFLOW_PATH",
     "CiCheckResult",
     "CiReader",
     "PublishResult",
@@ -56,12 +60,15 @@ __all__ = [
     "detect_installed_releases",
     "enqueue_candidate",
     "evaluate_check_runs",
+    "evaluate_workflow_jobs",
     "has_in_flight_candidate",
     "make_gh_ci_reader",
     "pipeline_summary",
+    "select_latest_ci_workflow_run",
     "step_publish_pipeline",
 ]
 
+REQUIRED_CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 REQUIRED_CI_CHECKS: tuple[str, ...] = (
     "Linux x86-64 CPU (X11 target)",
     "macOS 14+ arm64",
@@ -558,6 +565,14 @@ def _git_bytes(
     )
 
 
+def _halt_status(store: ImprovementStore, state_dir: Path | None) -> str | None:
+    if store.is_disabled():
+        return "disabled"
+    if state_dir is not None and (state_dir / "PAUSE_EDITS").exists():
+        return "paused"
+    return None
+
+
 def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
     if not _HEX_REV_RE.fullmatch(ancestor) or not _HEX_REV_RE.fullmatch(descendant):
         return False
@@ -653,27 +668,231 @@ def _infer_github_repo(repo_clone: Path | None) -> str | None:
     return slug if _SAFE_REPO_SLUG_RE.fullmatch(slug) else None
 
 
+def _extract_pages(payload: Any) -> list[dict[str, Any]] | None:
+    if isinstance(payload, dict):
+        return [payload]
+    if isinstance(payload, list) and payload and all(isinstance(p, dict) for p in payload):
+        return payload
+    return None
+
+
+def _is_pos_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _timestamp_sort_value(value: Any) -> float:
+    if not isinstance(value, str):
+        return -1.0
+    parsed = _parse_iso_utc(value)
+    return parsed.timestamp() if parsed is not None else -1.0
+
+
+def select_latest_ci_workflow_run(
+    payload: Any,
+    sha: str,
+    *,
+    expected_repo: str,
+    workflow_path: str = REQUIRED_CI_WORKFLOW_PATH,
+) -> tuple[int | None, int | None, CiCheckResult | None]:
+    """Select the newest push workflow run (latest attempt) for exact repo and SHA.
+
+    Returns ``(run_id, run_attempt, None)`` only when the selected run is
+    ``completed`` with conclusion ``success``; otherwise returns
+    ``(None, None, CiCheckResult(...))``.
+    """
+    target_sha = sha.lower()
+    if not _HEX_SHA_RE.fullmatch(target_sha):
+        return None, None, CiCheckResult("unreadable", "invalid_sha")
+    if not expected_repo or _SAFE_REPO_SLUG_RE.fullmatch(expected_repo) is None:
+        return None, None, CiCheckResult("unreadable", "missing_github_repo")
+    pages = _extract_pages(payload)
+    if pages is None:
+        return None, None, CiCheckResult("unreadable", "malformed_workflow_runs")
+
+    expected_slug = expected_repo.lower()
+    matching: list[dict[str, Any]] = []
+    saw_other = False
+    for page in pages:
+        runs = page.get("workflow_runs")
+        if not isinstance(runs, list):
+            return None, None, CiCheckResult("unreadable", "missing_workflow_runs_list")
+        for run in runs:
+            if not isinstance(run, dict):
+                return None, None, CiCheckResult("unreadable", "malformed_workflow_run_entry")
+            head_sha = run.get("head_sha")
+            event = run.get("event")
+            path = run.get("path")
+            repo_obj = run.get("repository")
+            repo_full = repo_obj.get("full_name") if isinstance(repo_obj, dict) else None
+            if (
+                not isinstance(head_sha, str)
+                or head_sha.lower() != target_sha
+                or event != "push"
+                or path != workflow_path
+                or not isinstance(repo_full, str)
+                or repo_full.lower() != expected_slug
+            ):
+                saw_other = True
+                continue
+            matching.append(run)
+
+    if not matching:
+        detail = "wrong_sha_or_missing" if saw_other else "workflow_missing"
+        return None, None, CiCheckResult("missing", detail)
+
+    def _run_key(entry: dict[str, Any]) -> tuple[float, int, int, int]:
+        created_ts = _timestamp_sort_value(entry.get("created_at"))
+        raw_num = entry.get("run_number")
+        run_num = raw_num if _is_pos_int(raw_num) else 0
+        raw_id = entry.get("id")
+        run_id = raw_id if _is_pos_int(raw_id) else 0
+        raw_att = entry.get("run_attempt")
+        run_att = raw_att if _is_pos_int(raw_att) else 0
+        return (created_ts, run_num, run_id, run_att)
+
+    best_key = max(_run_key(r) for r in matching)
+    tied = [r for r in matching if _run_key(r) == best_key]
+    if len(tied) > 1:
+        outcomes = {(str(r.get("status") or ""), str(r.get("conclusion") or "")) for r in tied}
+        if len(outcomes) > 1:
+            return None, None, CiCheckResult("unreadable", "workflow_ambiguous")
+
+    latest = tied[0]
+    run_id = latest.get("id")
+    run_attempt = latest.get("run_attempt")
+    if not _is_pos_int(run_id) or not _is_pos_int(run_attempt):
+        return None, None, CiCheckResult("unreadable", "workflow_missing_id_or_attempt")
+
+    status = latest.get("status")
+    conclusion = latest.get("conclusion")
+    if status in ("queued", "in_progress", "waiting", "pending", "requested"):
+        return None, None, CiCheckResult("pending", "workflow_pending")
+    if status == "completed":
+        if conclusion == "success":
+            return int(run_id), int(run_attempt), None
+        return (
+            None,
+            None,
+            CiCheckResult("failed", _sanitize_reason(f"workflow_failed:{conclusion or 'failed'}")),
+        )
+    return None, None, CiCheckResult("unreadable", "workflow_unreadable")
+
+
+def evaluate_workflow_jobs(
+    payload: Any,
+    sha: str,
+    *,
+    run_id: int,
+    run_attempt: int,
+    required_checks: Sequence[str] = REQUIRED_CI_CHECKS,
+) -> CiCheckResult:
+    """Verify both required jobs succeeded for exact SHA, workflow run_id and run_attempt."""
+    target_sha = sha.lower()
+    if not _HEX_SHA_RE.fullmatch(target_sha):
+        return CiCheckResult("unreadable", "invalid_sha")
+    if not _is_pos_int(run_id) or not _is_pos_int(run_attempt):
+        return CiCheckResult("unreadable", "invalid_run_identity")
+    pages = _extract_pages(payload)
+    if pages is None:
+        return CiCheckResult("unreadable", "malformed_workflow_jobs")
+
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    saw_mismatch = False
+    for page in pages:
+        jobs = page.get("jobs")
+        if not isinstance(jobs, list):
+            return CiCheckResult("unreadable", "missing_workflow_jobs_list")
+        for job in jobs:
+            if not isinstance(job, dict):
+                return CiCheckResult("unreadable", "malformed_workflow_job_entry")
+            head_sha = job.get("head_sha")
+            job_run_id = job.get("run_id")
+            job_attempt = job.get("run_attempt")
+            if (
+                not isinstance(head_sha, str)
+                or head_sha.lower() != target_sha
+                or not _is_pos_int(job_run_id)
+                or int(job_run_id) != run_id
+                or not _is_pos_int(job_attempt)
+                or int(job_attempt) != run_attempt
+            ):
+                saw_mismatch = True
+                continue
+            name = job.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            by_name.setdefault(name, []).append(job)
+
+    checks: dict[str, str] = {}
+    failed: list[str] = []
+    pending: list[str] = []
+    missing: list[str] = []
+    unreadable: list[str] = []
+
+    for req_name in required_checks:
+        entries = by_name.get(req_name, [])
+        if not entries:
+            checks[req_name] = "missing"
+            missing.append(req_name)
+            continue
+        if len(entries) > 1:
+            outcomes = {
+                (str(e.get("status") or ""), str(e.get("conclusion") or "")) for e in entries
+            }
+            if len(outcomes) > 1:
+                checks[req_name] = "unreadable"
+                unreadable.append(req_name)
+                continue
+        entry = entries[0]
+        status = entry.get("status")
+        conclusion = entry.get("conclusion")
+        if status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            checks[req_name] = "pending"
+            pending.append(req_name)
+        elif status == "completed":
+            if conclusion == "success":
+                checks[req_name] = "success"
+            else:
+                checks[req_name] = str(conclusion or "failed")
+                failed.append(req_name)
+        else:
+            checks[req_name] = "unreadable"
+            unreadable.append(req_name)
+
+    if failed:
+        return CiCheckResult("failed", _sanitize_reason(f"jobs_failed:{','.join(failed)}"), checks)
+    if unreadable:
+        return CiCheckResult(
+            "unreadable", _sanitize_reason(f"jobs_unreadable:{','.join(unreadable)}"), checks
+        )
+    if pending:
+        return CiCheckResult(
+            "pending", _sanitize_reason(f"jobs_pending:{','.join(pending)}"), checks
+        )
+    if missing:
+        prefix = "wrong_sha_or_missing" if saw_mismatch else "jobs_missing"
+        return CiCheckResult("missing", _sanitize_reason(f"{prefix}:{','.join(missing)}"), checks)
+    return CiCheckResult("success", "ok", checks)
+
+
 def evaluate_check_runs(
     payload: Any,
     sha: str,
     *,
     required_checks: Sequence[str] = REQUIRED_CI_CHECKS,
 ) -> CiCheckResult:
-    """Strictly evaluate GitHub check-runs JSON for exact commit *sha*.
+    """Strictly evaluate raw GitHub check-runs JSON for exact commit *sha*.
 
-    Accepts either a single check-runs object or a list of paginated objects
-    (as emitted by ``gh api --paginate --slurp``).  Any missing, pending,
-    cancelled, skipped, wrong-SHA, ambiguous or malformed result is NOT success.
+    Note: check-runs payloads do not carry workflow path, event or repository;
+    production gating uses ``make_gh_ci_reader`` with
+    ``select_latest_ci_workflow_run`` and ``evaluate_workflow_jobs``.
     """
-    if not _HEX_SHA_RE.fullmatch(sha):
+    target_sha = sha.lower()
+    if not _HEX_SHA_RE.fullmatch(target_sha):
         return CiCheckResult("unreadable", "invalid_sha")
 
-    pages: list[Any]
-    if isinstance(payload, dict):
-        pages = [payload]
-    elif isinstance(payload, list) and payload and all(isinstance(p, dict) for p in payload):
-        pages = payload
-    else:
+    pages = _extract_pages(payload)
+    if pages is None:
         return CiCheckResult("unreadable", "malformed_check_runs")
 
     matching_by_name: dict[str, list[dict[str, Any]]] = {}
@@ -686,7 +905,7 @@ def evaluate_check_runs(
             if not isinstance(run, dict):
                 return CiCheckResult("unreadable", "malformed_check_run_entry")
             head_sha = run.get("head_sha")
-            if not isinstance(head_sha, str) or head_sha.lower() != sha:
+            if not isinstance(head_sha, str) or head_sha.lower() != target_sha:
                 saw_wrong_sha = True
                 continue
             name = run.get("name")
@@ -707,12 +926,13 @@ def evaluate_check_runs(
             missing.append(req_name)
             continue
 
-        def _sort_key(entry: dict[str, Any]) -> tuple[str, str, int]:
-            completed = str(entry.get("completed_at") or "")
-            started = str(entry.get("started_at") or "")
+        def _sort_key(entry: dict[str, Any]) -> tuple[float, int]:
+            # Rank by start time and id (never completed_at) so a newer
+            # in-progress check is not shadowed by an older green run.
+            started = _timestamp_sort_value(entry.get("started_at"))
             raw_id = entry.get("id")
             entry_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
-            return (completed, started, entry_id)
+            return (started, entry_id)
 
         if len(candidates) > 1:
             keys = {_sort_key(c) for c in candidates}
@@ -765,23 +985,19 @@ def make_gh_ci_reader(
     github_repo: str | None = None,
     repo_clone: Path | None = None,
     required_checks: Sequence[str] = REQUIRED_CI_CHECKS,
+    workflow_path: str = REQUIRED_CI_WORKFLOW_PATH,
     timeout_s: float = 30.0,
 ) -> CiReader:
-    """Build a ``CiReader`` that calls ``gh api`` as an argument list (no shell)."""
+    """Build a ``CiReader`` calling ``gh api`` as an argument list (no shell).
+
+    Reads the newest push workflow run of ``workflow_path`` (latest attempt) for
+    the exact repository and commit SHA, then verifies both required jobs
+    completed with ``success`` for that exact run ID, attempt and SHA.
+    """
     slug = github_repo or _infer_github_repo(repo_clone)
 
-    def _read(sha: str) -> CiCheckResult:
-        if not slug or _SAFE_REPO_SLUG_RE.fullmatch(slug) is None:
-            return CiCheckResult("unreadable", "missing_github_repo")
-        if not _HEX_SHA_RE.fullmatch(sha):
-            return CiCheckResult("unreadable", "invalid_sha")
-        cmd = [
-            gh_bin,
-            "api",
-            "--paginate",
-            "--slurp",
-            f"repos/{slug}/commits/{sha}/check-runs?per_page=100&filter=latest",
-        ]
+    def _gh_api_json(endpoint: str) -> tuple[Any | None, CiCheckResult | None]:
+        cmd = [gh_bin, "api", "--paginate", "--slurp", endpoint]
         try:
             proc = subprocess.run(
                 cmd,
@@ -791,14 +1007,45 @@ def make_gh_ci_reader(
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return CiCheckResult("unreadable", "gh_invocation_failed")
+            return None, CiCheckResult("unreadable", "gh_invocation_failed")
         if proc.returncode != 0 or not proc.stdout.strip():
-            return CiCheckResult("unreadable", f"gh_exit_{proc.returncode}")
+            return None, CiCheckResult("unreadable", f"gh_exit_{proc.returncode}")
         try:
-            payload = json.loads(proc.stdout)
+            return json.loads(proc.stdout), None
         except json.JSONDecodeError:
-            return CiCheckResult("unreadable", "gh_invalid_json")
-        return evaluate_check_runs(payload, sha, required_checks=required_checks)
+            return None, CiCheckResult("unreadable", "gh_invalid_json")
+
+    def _read(sha: str) -> CiCheckResult:
+        if not slug or _SAFE_REPO_SLUG_RE.fullmatch(slug) is None:
+            return CiCheckResult("unreadable", "missing_github_repo")
+        target_sha = sha.lower()
+        if not _HEX_SHA_RE.fullmatch(target_sha):
+            return CiCheckResult("unreadable", "invalid_sha")
+        runs_payload, err = _gh_api_json(
+            f"repos/{slug}/actions/runs?head_sha={target_sha}&event=push&per_page=100"
+        )
+        if err is not None:
+            return err
+        run_id, run_attempt, run_err = select_latest_ci_workflow_run(
+            runs_payload,
+            target_sha,
+            expected_repo=slug,
+            workflow_path=workflow_path,
+        )
+        if run_err is not None or run_id is None or run_attempt is None:
+            return run_err or CiCheckResult("unreadable", "workflow_unreadable")
+        jobs_payload, j_err = _gh_api_json(
+            f"repos/{slug}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100"
+        )
+        if j_err is not None:
+            return j_err
+        return evaluate_workflow_jobs(
+            jobs_payload,
+            target_sha,
+            run_id=run_id,
+            run_attempt=run_attempt,
+            required_checks=required_checks,
+        )
 
     return _read
 
@@ -889,6 +1136,8 @@ def check_merge_gate(
     tokens = parents_proc.stdout.strip().split()
     if len(tokens) != 2 or tokens[0] != candidate_sha:
         return False, f"non_linear_commit:parents={max(0, len(tokens) - 1)}"
+    if tokens[1] != base_sha:
+        return False, "multiple_commits_from_base"
 
     try:
         raw_proc = _git_bytes(
@@ -959,8 +1208,33 @@ def check_merge_gate(
 
     if not touched:
         return False, "empty_diff"
+    if any(st == "D" for st in file_statuses.values()) and any(
+        st == "A" for st in file_statuses.values()
+    ):
+        return False, "delete_and_add_pair"
     if len(touched) > file_limit:
         return False, f"too_many_files:{len(touched)}>{file_limit}"
+
+    # Reject any touched path that collides case-insensitively with another path in the tree.
+    try:
+        tree_proc = _git_bytes(repo, "ls-tree", "-r", "--name-only", "-z", candidate_sha)
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "ls_tree_failed"
+    if tree_proc.returncode != 0:
+        return False, "ls_tree_failed"
+    seen_casefolded: dict[str, str] = {}
+    touched_casefolded = {path.casefold() for path in touched}
+    for raw_tree_path in tree_proc.stdout.split(b"\x00"):
+        if not raw_tree_path:
+            continue
+        tree_path = raw_tree_path.decode("utf-8", errors="replace")
+        key = tree_path.casefold()
+        prior = seen_casefolded.get(key)
+        if prior is not None and prior != tree_path:
+            if key in touched_casefolded:
+                return False, _sanitize_reason(f"case_collision:{tree_path}")
+        else:
+            seen_casefolded[key] = tree_path
 
     try:
         numstat_proc = _git_bytes(
@@ -1097,6 +1371,12 @@ def _rebase_onto_main(
             return False, None, None, "rebase_empty"
         if not _is_ancestor(repo_clone, main_sha, new_sha):
             return False, None, None, "rebase_not_descendant"
+        rb_parents = _git(repo_clone, "rev-list", "--parents", "-n", "1", new_sha)
+        p_tokens = rb_parents.stdout.strip().split()
+        if rb_parents.returncode != 0 or len(p_tokens) != 2 or p_tokens[0] != new_sha:
+            return False, None, None, "rebase_multiple_commits"
+        if p_tokens[1] != main_sha:
+            return False, None, None, "multiple_commits_from_base"
         new_branch = _unique_local_branch(repo_clone, branch_name, start_num=next_rebase_num)
         mk_br = _git(repo_clone, "branch", new_branch, new_sha)
         if mk_br.returncode != 0:
@@ -1377,6 +1657,7 @@ def _start_revert_if_needed(
     repo_clone: Path,
     worktrees_dir: Path,
     main_sha: str,
+    state_dir: Path | None = None,
 ) -> tuple[Any | None, str | None]:
     """Ensure any ``regressed`` change candidate has a revert commit queued."""
     from .loop import (
@@ -1385,6 +1666,10 @@ def _start_revert_if_needed(
         DEFAULT_MAX_FILES,
         _write_disabled_features_file,
     )
+
+    halt = _halt_status(store, state_dir)
+    if halt is not None:
+        return None, halt
 
     regressed = store.conn.execute(
         """
@@ -1477,6 +1762,10 @@ def _start_revert_if_needed(
         )
         return None, "revert_gate_failed"
 
+    halt = _halt_status(store, state_dir)
+    if halt is not None:
+        return None, halt
+
     now_iso = utc_now_iso()
     dedupe_key = f"revert-{orig_id}-{revert_sha[:12]}"
     with store.transaction() as conn:
@@ -1538,6 +1827,7 @@ def _advance_one(
     *,
     repo_clone: Path,
     worktrees_dir: Path,
+    state_dir: Path | None = None,
     remote_name: str,
     remote_branch: str,
     main_sha: str,
@@ -1653,6 +1943,9 @@ def _advance_one(
             hold_reason=None,
         )
         cand_sha, branch_name, rebase_count = new_sha, new_branch, next_num
+        halt = _halt_status(store, state_dir)
+        if halt is not None:
+            return PublishResult(halt, cand_id, "tested", branch_name, cand_sha, detail=halt)
         ok_push, push_reason = _push_fast_forward(repo_clone, remote_name, cand_sha, branch_name)
         if not ok_push:
             return PublishResult(
@@ -1698,6 +1991,9 @@ def _advance_one(
             return PublishResult(
                 "held", cand_id, "held", branch_name, cand_sha, detail="push_rejected_non_ff"
             )
+        halt = _halt_status(store, state_dir)
+        if halt is not None:
+            return PublishResult(halt, cand_id, "tested", branch_name, cand_sha, detail=halt)
         ok_push, push_reason = _push_fast_forward(repo_clone, remote_name, cand_sha, branch_name)
         if not ok_push:
             if push_reason == "push_rejected":
@@ -1762,6 +2058,10 @@ def _advance_one(
         _hold_candidate(store, row, f"merge_gate_failed:{gate_reason}")
         return PublishResult("held", cand_id, "held", branch_name, cand_sha, detail=gate_reason)
 
+    halt = _halt_status(store, state_dir)
+    if halt is not None:
+        return PublishResult(halt, cand_id, "pushed", branch_name, cand_sha, detail=halt)
+
     ok_merge, merge_reason = _push_fast_forward(repo_clone, remote_name, cand_sha, remote_branch)
     if ok_merge:
         _mark_merged(store, row, cand_sha, now_iso)
@@ -1778,6 +2078,9 @@ def _advance_one(
             return PublishResult(
                 "merged", cand_id, "merged", branch_name, cand_sha, detail="already_in_main"
             )
+        halt = _halt_status(store, state_dir)
+        if halt is not None:
+            return PublishResult(halt, cand_id, "pushed", branch_name, cand_sha, detail=halt)
         return _rebase_and_push(new_main_sha)
 
     return PublishResult(
@@ -1797,10 +2100,9 @@ def advance_release_branch(
     state_dir: Path | None = None,
 ) -> tuple[str, str | None]:
     """Advance ``release_branch`` fast-forward only to newest green ``origin/main`` commit."""
-    if store.is_disabled():
-        return "disabled", None
-    if state_dir is not None and (state_dir / "PAUSE_EDITS").exists():
-        return "paused", None
+    halt = _halt_status(store, state_dir)
+    if halt is not None:
+        return halt, None
     if not _is_safe_branch_name(release_branch):
         return "invalid_release_branch", None
 
@@ -1815,6 +2117,7 @@ def advance_release_branch(
     if current_release_sha is not None:
         _fetch_remote_branch(repo_clone, remote_name, release_branch)
         if current_release_sha == main_sha:
+            store.set_flag("release_scan_cursor", None)
             store.set_flag("release_branch_sha", current_release_sha)
             store.set_flag("last_release_status", "up_to_date")
             return "up_to_date", current_release_sha
@@ -1824,31 +2127,79 @@ def advance_release_branch(
         if not _is_ancestor(repo_clone, current_release_sha, main_sha):
             store.set_flag("last_release_status", "release_diverged")
             return "release_diverged", current_release_sha
-        rev_range = f"{current_release_sha}..{main_sha}"
-    else:
-        rev_range = main_sha
 
+    limit = max(1, lookback)
+    start_sha = main_sha
+    raw_cursor = store.get_flag("release_scan_cursor", None)
+    if isinstance(raw_cursor, dict):
+        c_main = raw_cursor.get("main_sha")
+        c_rel = raw_cursor.get("release_sha")
+        c_next = raw_cursor.get("next_sha")
+        if (
+            c_main == main_sha
+            and c_rel == current_release_sha
+            and isinstance(c_next, str)
+            and _HEX_SHA_RE.fullmatch(c_next)
+            and _commit_exists(repo_clone, c_next)
+            and _is_ancestor(repo_clone, c_next, main_sha)
+            and (
+                current_release_sha is None
+                or (
+                    c_next != current_release_sha
+                    and _is_ancestor(repo_clone, current_release_sha, c_next)
+                )
+            )
+        ):
+            start_sha = c_next
+
+    rev_range = (
+        f"{current_release_sha}..{start_sha}" if current_release_sha is not None else start_sha
+    )
     try:
-        log = _git(repo_clone, "rev-list", "--first-parent", f"-n{max(1, lookback)}", rev_range)
+        log = _git(repo_clone, "rev-list", "--first-parent", f"-n{limit + 1}", rev_range)
     except (subprocess.TimeoutExpired, OSError):
         return "rev_list_failed", current_release_sha
     if log.returncode != 0:
         return "rev_list_failed", current_release_sha
 
-    commits = [line.strip().lower() for line in log.stdout.splitlines() if line.strip()]
+    all_commits = [line.strip().lower() for line in log.stdout.splitlines() if line.strip()]
+    commits = all_commits[:limit]
+    next_cursor_sha = all_commits[limit] if len(all_commits) > limit else None
+
     for sha in commits:
         if not _HEX_SHA_RE.fullmatch(sha):
             continue
+        halt = _halt_status(store, state_dir)
+        if halt is not None:
+            store.set_flag("last_release_status", halt)
+            return halt, current_release_sha
         ci = ci_reader(sha)
         if ci.state == "success":
+            halt = _halt_status(store, state_dir)
+            if halt is not None:
+                store.set_flag("last_release_status", halt)
+                return halt, current_release_sha
             ok_push, push_reason = _push_fast_forward(repo_clone, remote_name, sha, release_branch)
             if ok_push:
                 status = "created" if current_release_sha is None else "advanced"
+                store.set_flag("release_scan_cursor", None)
                 store.set_flag("release_branch_sha", sha)
                 store.set_flag("last_release_status", status)
                 return status, sha
             store.set_flag("last_release_status", push_reason)
             return push_reason, current_release_sha
+
+    if next_cursor_sha is not None and _HEX_SHA_RE.fullmatch(next_cursor_sha):
+        store.set_flag(
+            "release_scan_cursor",
+            {
+                "main_sha": main_sha,
+                "release_sha": current_release_sha,
+                "next_sha": next_cursor_sha,
+            },
+        )
+    else:
+        store.set_flag("release_scan_cursor", None)
 
     status = "no_green_commit"
     if current_release_sha is not None:
@@ -1875,17 +2226,20 @@ def step_publish_pipeline(
 ) -> PublishResult:
     """Execute one non-blocking step of the persisted publish pipeline."""
     ref_utc = now_utc or datetime.now(UTC)
-    if store.is_disabled():
-        store.set_flag("last_publish_status", "disabled")
-        return PublishResult("disabled", release_status="disabled")
-    if (state_dir / "PAUSE_EDITS").exists():
-        store.set_flag("last_publish_status", "paused")
-        return PublishResult("paused", release_status="paused")
+    halt = _halt_status(store, state_dir)
+    if halt is not None:
+        store.set_flag("last_publish_status", halt)
+        return PublishResult(halt, release_status=halt)
 
     ok_main, main_sha = _fetch_remote_branch(repo_clone, remote_name, remote_branch)
     if not ok_main or main_sha is None:
         store.set_flag("last_publish_status", "deferred_fetch_failed")
         return PublishResult("deferred_fetch_failed", release_status="deferred_fetch_failed")
+
+    halt = _halt_status(store, state_dir)
+    if halt is not None:
+        store.set_flag("last_publish_status", halt)
+        return PublishResult(halt, release_status=halt)
 
     active = _select_active_candidate(store)
     if active is None:
@@ -1894,6 +2248,7 @@ def step_publish_pipeline(
             repo_clone=repo_clone,
             worktrees_dir=worktrees_dir,
             main_sha=main_sha,
+            state_dir=state_dir,
         )
         if active is None:
             result = PublishResult(rev_note or "idle")
@@ -1903,6 +2258,7 @@ def step_publish_pipeline(
                 active,
                 repo_clone=repo_clone,
                 worktrees_dir=worktrees_dir,
+                state_dir=state_dir,
                 remote_name=remote_name,
                 remote_branch=remote_branch,
                 main_sha=main_sha,
@@ -1918,6 +2274,7 @@ def step_publish_pipeline(
             active,
             repo_clone=repo_clone,
             worktrees_dir=worktrees_dir,
+            state_dir=state_dir,
             remote_name=remote_name,
             remote_branch=remote_branch,
             main_sha=main_sha,

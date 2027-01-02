@@ -58,6 +58,99 @@ def _outcome_totals(store: ImprovementStore) -> dict[str, int]:
     return {str(r["outcome"]): int(r["n"]) for r in rows}
 
 
+_KNOWN_HOLD_CODES: frozenset[str] = frozenset(
+    {
+        "feature_disabled",
+        "invalid_candidate_ref",
+        "branch_or_commit_missing",
+        "too_many_rebases",
+        "rebase_conflict",
+        "rebase_rev_parse_failed",
+        "rebase_empty",
+        "rebase_not_descendant",
+        "rebase_branch_failed",
+        "rebase_multiple_commits",
+        "push_rejected_non_ff",
+        "merge_gate_failed",
+        "revert_target_missing",
+        "revert_conflict",
+        "revert_empty",
+        "revert_commit_failed",
+        "revert_rev_parse_failed",
+        "revert_branch_failed",
+        "revert_gate_failed",
+        "revert_held",
+        "revert_ci_failed",
+        "ci_timeout",
+        "checks_failed",
+        "checks_unreadable",
+        "checks_pending",
+        "checks_missing",
+        "wrong_sha_or_missing",
+        "workflow_missing",
+        "workflow_failed",
+        "workflow_unreadable",
+        "workflow_pending",
+        "workflow_ambiguous",
+        "workflow_missing_id_or_attempt",
+        "jobs_failed",
+        "jobs_unreadable",
+        "jobs_pending",
+        "jobs_missing",
+        "gh_invocation_failed",
+        "gh_invalid_json",
+        "missing_github_repo",
+        "malformed_workflow_runs",
+        "malformed_workflow_jobs",
+        "missing_workflow_runs_list",
+        "missing_workflow_jobs_list",
+        "malformed_workflow_run_entry",
+        "malformed_workflow_job_entry",
+        "invalid_sha",
+        "invalid_run_identity",
+        "non_linear_commit",
+        "multiple_commits_from_base",
+        "delete_and_add_pair",
+        "case_collision",
+        "disallowed_path",
+        "too_many_files",
+        "too_many_lines",
+        "binary_file",
+        "rename_or_copy",
+        "type_change",
+        "symlink",
+        "submodule",
+        "mode_change",
+        "empty_diff",
+        "sensitive_commit_message",
+        "existing_test_modified",
+        "existing_test_mid_file_edit",
+        "existing_test_redefined",
+        "test_file_deleted",
+        "test_weakening_mark",
+        "test_config_hook",
+        "safety_context",
+        "safety_scope",
+        "safety_hunk",
+        "safety_diff",
+    }
+)
+
+
+def _safe_hold_code(reason: Any) -> str | None:
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    parts = [part.strip().lower() for part in reason.split(":") if part.strip()]
+    if not parts:
+        return None
+    head = parts[0]
+    if head in _KNOWN_HOLD_CODES:
+        return head
+    if head.startswith("gh_exit_"):
+        return "gh_exit_error"
+    return "other"
+
+
 _SAFE_REPO_REL_RE_DIGEST = re.compile(
     r"^(?:src|mac|scripts|tests|docs|packaging)/[A-Za-z0-9_./-]+(?::\d+)?$"
 )
@@ -124,6 +217,11 @@ def build_evidence_payload(
     last_sync = max(last_sync_times) if last_sync_times else None
     patterns = store.list_patterns(min_runs=3)[:5]
     candidates = store.list_candidates(limit=10)
+    pipeline_data = pipeline_summary(store, state_dir=store.db_path.parent)
+    if isinstance(pipeline_data.get("in_flight"), dict):
+        pipeline_data["in_flight"]["hold_reason"] = _safe_hold_code(
+            pipeline_data["in_flight"].get("hold_reason")
+        )
     payload: dict[str, Any] = {
         "v": 1,
         "format": "deskagent.improvement.evidence.v1",
@@ -163,11 +261,11 @@ def build_evidence_payload(
                 "kind": c.get("kind") or "change",
                 "merged_sha": c.get("merged_sha"),
                 "ci_status": c.get("ci_status"),
-                "hold_reason": c.get("hold_reason"),
+                "hold_reason": _safe_hold_code(c.get("hold_reason")),
             }
             for c in candidates
         ],
-        "pipeline": pipeline_summary(store, state_dir=store.db_path.parent),
+        "pipeline": pipeline_data,
         "requests": requests_summary(store.db_path.parent, include_notes=False),
         "disabled_features": store.get_flag("disabled_features", []),
         "unverified_live": [
